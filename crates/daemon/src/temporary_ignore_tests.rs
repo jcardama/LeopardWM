@@ -290,8 +290,7 @@ fn tiled_and_floating_toggle_out_and_back() {
     assert!(!state.temporary_ignores.contains_key(&20));
 }
 
-#[test]
-fn readmitted_window_stays_on_connected_monitor_after_return() {
+fn disconnected_monitor_with_ignored_window() -> (AppState, Vec<MonitorInfo>) {
     let primary = state().monitors[&1].clone();
     let secondary = MonitorInfo {
         id: 2,
@@ -301,30 +300,96 @@ fn readmitted_window_stays_on_connected_monitor_after_return() {
         device_name: "DISPLAY2".to_string(),
         scale_factor: 1.0,
     };
-    let mut state =
-        AppState::new_with_config(Config::default(), vec![primary.clone(), secondary.clone()]);
+    let third = MonitorInfo {
+        id: 3,
+        rect: Rect::new(3840, 0, 1920, 1080),
+        work_area: Rect::new(3840, 0, 1920, 1040),
+        is_primary: false,
+        device_name: "DISPLAY3".to_string(),
+        scale_factor: 1.0,
+    };
+    let monitors = vec![primary, secondary, third];
+    let mut state = AppState::new_with_config(Config::default(), monitors.clone());
     inject(&mut state, 10, "Tiled", "TiledClass", 1010);
-    state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(2020, 100, 800, 600);
     state.workspaces.get_mut(&2).unwrap()[0]
         .insert_window(10, None)
         .unwrap();
-    state.reconcile_monitors(vec![primary.clone()]);
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(20, None)
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
     assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
     ignore_foreground(&mut state, 10);
-    state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(100, 100, 800, 600);
+    (state, monitors)
+}
+
+#[test]
+fn readmitted_window_stays_on_connected_monitor_after_return() {
+    let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
+    state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(3940, 100, 800, 600);
     assert!(matches!(
         state.handle_command(IpcCommand::ToggleIgnore),
         IpcResponse::Ok
     ));
-    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+    assert_eq!(state.find_window_workspace(10), Some((3, 0)));
 
-    let mut returned = secondary;
-    returned.id = 99;
-    state.reconcile_monitors(vec![primary, returned]);
-    assert!(state.workspaces[&1].iter().any(|ws| ws.contains_window(10)));
+    monitors[1].id = 99;
+    state.reconcile_monitors(monitors);
+    assert!(state.workspaces[&3].iter().any(|ws| ws.contains_window(10)));
     assert!(state.workspaces[&99]
         .iter()
         .all(|ws| !ws.contains_window(10)));
+    assert!(state.workspaces[&99]
+        .iter()
+        .any(|ws| ws.contains_window(20)));
+}
+
+#[test]
+fn readmitted_in_place_returns_to_disconnected_monitor() {
+    for rekey in [false, true] {
+        let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
+        if rekey {
+            monitors[0].id = 11;
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+        }
+        assert!(matches!(
+            state.handle_command(IpcCommand::ToggleIgnore),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.find_window_workspace(10), Some((monitors[0].id, 0)));
+
+        monitors[1].id = 99;
+        state.reconcile_monitors(monitors.clone());
+        assert!(state.workspaces[&99]
+            .iter()
+            .any(|ws| ws.contains_window(10)));
+        assert!(state.workspaces[&99]
+            .iter()
+            .any(|ws| ws.contains_window(20)));
+        assert!(state.workspaces[&monitors[0].id]
+            .iter()
+            .all(|ws| !ws.contains_window(10)));
+    }
+}
+
+#[test]
+fn moved_readmission_requests_save_after_forgetting_stash() {
+    let (mut state, _) = disconnected_monitor_with_ignored_window();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    state.install_save_channel(tx);
+    state.request_save_if_changed();
+    assert_eq!(rx.try_recv(), Ok(()));
+    state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(3940, 100, 800, 600);
+    state.focused_monitor = 3;
+    assert!(matches!(
+        state.handle_command(IpcCommand::ToggleIgnore),
+        IpcResponse::Ok
+    ));
+    assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(20));
+    assert!(!state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+    assert_eq!(state.last_persisted_sig, Some(state.persisted_signature()));
+    assert_eq!(rx.try_recv(), Ok(()));
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub(crate) struct TemporaryIgnoreEntry {
     pub token: u64,
     pub process_id: u32,
     pub class_name: String,
+    pub monitor_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +235,10 @@ impl AppState {
         }
         self.cancel_matching_unfinished_move_size_ui(hwnd);
         let snapshot = self.snapshot_layout();
+        let monitor_name = self
+            .find_window_workspace(hwnd)
+            .and_then(|(monitor_id, _)| self.monitors.get(&monitor_id))
+            .map(|monitor| monitor.device_name.clone());
         let was_tiled = self.remove_managed_membership(hwnd);
         self.release_unmanaged_native_state(hwnd);
         let (process_id, class_name) = self
@@ -246,6 +251,7 @@ impl AppState {
                 token,
                 process_id,
                 class_name: class_name.clone(),
+                monitor_name,
             },
         );
         match self.reflow_peers_after_unmanage(hwnd, was_tiled, snapshot) {
@@ -309,7 +315,21 @@ impl AppState {
     }
 
     fn commit_readmit(&mut self, hwnd: u64) {
-        self.forget_stashed_windows(&[hwnd]);
+        let original_monitor = self
+            .temporary_ignores
+            .get(&hwnd)
+            .and_then(|entry| entry.monitor_name.as_ref());
+        let current_monitor = self
+            .find_window_workspace(hwnd)
+            .and_then(|(monitor_id, _)| self.monitors.get(&monitor_id))
+            .map(|monitor| &monitor.device_name);
+        if !original_monitor
+            .zip(current_monitor)
+            .is_some_and(|(original, current)| original == current)
+        {
+            self.forget_stashed_windows(&[hwnd]);
+            self.request_save_if_changed();
+        }
         self.temporary_ignores.remove(&hwnd);
         let _ = self.clear_ignore_identity(hwnd);
         self.adopt_os_foreground_without_stealing_focus(hwnd);
