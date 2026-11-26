@@ -9,6 +9,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Settings no longer overwrites changes made while it opens.** Configuration reloads and tray quick toggles now reach the opening window before its next save.
 - **LeopardWM now starts without the Microsoft Visual C++ Redistributable.**
 - **`lwm` now prints help when run without arguments.** It exits successfully instead of reporting a usage error.
+- **Scrolling between columns now animates in park mode on multi-monitor setups.** Columns are parked when the layout settles.
 
 ## 0.4.0
 
