@@ -67,6 +67,7 @@ impl SettingsWindowHandle {
             return None;
         }
 
+        win32::begin_config_session();
         let section = initial_section.map(String::from);
         let handle = std::thread::Builder::new()
             .name("settings-window".into())
@@ -80,9 +81,17 @@ impl SettingsWindowHandle {
                 ) {
                     warn!("Settings window error: {}", log_text::text(e));
                 }
+                win32::end_config_session();
                 SETTINGS_OPEN.store(false, Ordering::SeqCst);
-            })
-            .ok()?;
+            });
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(_) => {
+                win32::end_config_session();
+                SETTINGS_OPEN.store(false, Ordering::SeqCst);
+                return None;
+            }
+        };
 
         Some(SettingsWindowHandle { _thread: handle })
     }

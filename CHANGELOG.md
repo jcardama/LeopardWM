@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.1
+
+### Fixes
+
+- **Settings no longer overwrites changes made while it opens.** Configuration reloads and tray quick toggles now reach the opening window before its next save.
+
 ## 0.4.0
 
 ### Features

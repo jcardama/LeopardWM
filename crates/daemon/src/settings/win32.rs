@@ -139,10 +139,21 @@ struct PendingConfig {
     reload: Option<String>,
     tray: Option<String>,
     wake_posted: bool,
+    accepting: bool,
 }
 
 impl PendingConfig {
-    fn enqueue(&mut self, kind: ConfigPush, script: String) -> bool {
+    fn begin(&mut self) {
+        *self = Self {
+            accepting: true,
+            ..Self::default()
+        };
+    }
+
+    fn enqueue(&mut self, kind: ConfigPush, script: String, ready: bool) -> bool {
+        if !self.accepting {
+            return false;
+        }
         match kind {
             ConfigPush::Reload => {
                 self.reload = Some(script);
@@ -150,7 +161,11 @@ impl PendingConfig {
             }
             ConfigPush::Tray => self.tray = Some(script),
         }
-        if self.wake_posted {
+        ready && self.request_wake()
+    }
+
+    fn request_wake(&mut self) -> bool {
+        if self.wake_posted || (self.reload.is_none() && self.tray.is_none()) {
             false
         } else {
             self.wake_posted = true;
@@ -172,7 +187,21 @@ static PENDING_CONFIG: Mutex<PendingConfig> = Mutex::new(PendingConfig {
     reload: None,
     tray: None,
     wake_posted: false,
+    accepting: false,
 });
+
+pub(super) fn begin_config_session() {
+    PENDING_CONFIG
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .begin();
+}
+
+pub(super) fn end_config_session() {
+    *PENDING_CONFIG
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = PendingConfig::default();
+}
 
 /// Thread id of the open settings window's message loop, or `None` when closed.
 /// We target the thread queue (not the HWND) so a destroyed or recycled window
@@ -268,22 +297,20 @@ fn push_config(config: &Config, kind: ConfigPush) {
     let window = SETTINGS_WINDOW
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let Some(hwnd) = *window else { return };
+    let Ok(mut pending) = PENDING_CONFIG.lock() else {
+        return;
+    };
+    if !pending.accepting {
+        return;
+    }
     let script = match kind {
         ConfigPush::Reload => super::html::reload_config_script(config),
         ConfigPush::Tray => super::html::tray_config_script(config),
     };
     let Ok(script) = script else { return };
-    if let Ok(mut pending) = PENDING_CONFIG.lock() {
-        if pending.enqueue(kind, script)
-            && unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut _)),
-                    WM_SETTINGS_PUSH_CONFIG,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            }
+    if pending.enqueue(kind, script, window.is_some()) {
+        let hwnd = HWND(window.unwrap() as *mut _);
+        if unsafe { PostMessageW(Some(hwnd), WM_SETTINGS_PUSH_CONFIG, WPARAM(0), LPARAM(0)) }
             .is_err()
         {
             pending.wake_failed();
@@ -414,9 +441,6 @@ pub fn run_settings_window(
         let _ = SetWindowPos(hwnd, None, x, y, width, height, flags);
 
         if let Ok(mut g) = SETTINGS_THREAD.lock() {
-            if let Ok(mut pending) = PENDING_CONFIG.lock() {
-                *pending = PendingConfig::default();
-            }
             *g = Some(GetCurrentThreadId());
             if let Ok(mut pending) = PENDING_RECORDED.lock() {
                 pending.clear();
@@ -509,9 +533,28 @@ pub fn run_settings_window(
         *LAST_SAVE_RESULT
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
-        *SETTINGS_WINDOW
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(hwnd.0 as isize);
+        let init_js = "init(window._initConfig)".to_string();
+        let _ = webview.evaluate_script(&init_js);
+
+        let fallback_scripts: Vec<_> = {
+            let mut window = SETTINGS_WINDOW
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut pending = PENDING_CONFIG
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *window = Some(hwnd.0 as isize);
+            if pending.request_wake()
+                && PostMessageW(Some(hwnd), WM_SETTINGS_PUSH_CONFIG, WPARAM(0), LPARAM(0)).is_err()
+            {
+                pending.drain().collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for script in fallback_scripts {
+            let _ = webview.evaluate_script(&script);
+        }
         let _ = PostMessageW(Some(hwnd), WM_SETTINGS_PUSH_HEALTH, WPARAM(0), LPARAM(0));
         let _ = PostMessageW(Some(hwnd), WM_SETTINGS_PUSH_SNAPSHOT, WPARAM(0), LPARAM(0));
         let _ = PostMessageW(
@@ -523,9 +566,6 @@ pub fn run_settings_window(
         if let Some(sender) = close_tx.upgrade() {
             let _ = sender.send(SettingsEvent::RequestHealth);
         }
-
-        let init_js = "init(window._initConfig)".to_string();
-        let _ = webview.evaluate_script(&init_js);
 
         if let Some(section) = initial_section {
             let nav_js = format!(
@@ -1112,10 +1152,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_push_drops_without_session_and_retains_while_opening() {
+        let mut pending = PendingConfig::default();
+        assert!(!pending.enqueue(ConfigPush::Reload, "no session".into(), false));
+        assert!(pending.drain().next().is_none());
+        pending.begin();
+        assert!(!pending.enqueue(ConfigPush::Tray, "old tray".into(), false));
+        assert!(!pending.enqueue(ConfigPush::Reload, "reload".into(), false));
+        assert!(!pending.enqueue(ConfigPush::Tray, "tray".into(), false));
+        assert!(pending.request_wake());
+        assert_eq!(pending.drain().collect::<Vec<_>>(), ["reload", "tray"]);
+        assert!(pending.drain().next().is_none());
+        assert!(!pending.request_wake());
+        pending = PendingConfig::default();
+        assert!(!pending.enqueue(ConfigPush::Tray, "closed".into(), false));
+        pending.begin();
+        assert!(!pending.request_wake());
+        assert!(pending.drain().next().is_none());
+    }
+
+    #[test]
     fn config_push_coalesces_all_short_sequences() {
         for len in 0..=7 {
             for bits in 0..(1 << len) {
                 let mut pending = PendingConfig::default();
+                pending.begin();
                 let mut sequence = Vec::new();
                 for i in 0..len {
                     let reload = bits & (1 << i) != 0;
@@ -1127,7 +1188,8 @@ mod tests {
                             } else {
                                 ConfigPush::Tray
                             },
-                            script.clone()
+                            script.clone(),
+                            true
                         ),
                         i == 0
                     );
@@ -1151,7 +1213,7 @@ mod tests {
                     "sequence {bits:b}, length {len}"
                 );
                 assert!(pending.drain().next().is_none());
-                assert!(pending.enqueue(ConfigPush::Tray, "next".into()));
+                assert!(pending.enqueue(ConfigPush::Tray, "next".into(), true));
             }
         }
     }
@@ -1159,14 +1221,16 @@ mod tests {
     #[test]
     fn config_push_retries_failed_wake_and_resets_session() {
         let mut pending = PendingConfig::default();
-        assert!(pending.enqueue(ConfigPush::Reload, "reload".into()));
+        pending.begin();
+        assert!(pending.enqueue(ConfigPush::Reload, "reload".into(), true));
         pending.wake_failed();
-        assert!(pending.enqueue(ConfigPush::Tray, "tray".into()));
+        assert!(pending.enqueue(ConfigPush::Tray, "tray".into(), true));
         assert_eq!(pending.drain().collect::<Vec<_>>(), ["reload", "tray"]);
-        assert!(pending.enqueue(ConfigPush::Reload, "old session".into()));
+        assert!(pending.enqueue(ConfigPush::Reload, "old session".into(), true));
         pending = PendingConfig::default();
         assert!(pending.drain().next().is_none());
-        assert!(pending.enqueue(ConfigPush::Tray, "new session".into()));
+        pending.begin();
+        assert!(pending.enqueue(ConfigPush::Tray, "new session".into(), true));
         assert_eq!(pending.drain().collect::<Vec<_>>(), ["new session"]);
     }
 
