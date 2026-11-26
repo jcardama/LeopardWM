@@ -180,6 +180,7 @@ impl AppState {
         }
         self.focused_monitor = target_monitor;
         self.previous_focused_hwnd = Some(drag.hwnd);
+        self.release_departing_hwnd_ghost(drag.hwnd);
         self.restore_snap_for_window(drag.hwnd);
         if let Err(e) = self.apply_layout() {
             warn!(
@@ -258,6 +259,7 @@ impl AppState {
         }
         self.focused_monitor = target.monitor;
         self.previous_focused_hwnd = Some(drag.hwnd);
+        self.release_departing_hwnd_ghost(drag.hwnd);
         self.disable_snap_for_window(drag.hwnd);
         if let Err(e) = self.apply_layout() {
             warn!("Failed to apply layout after tiling dragged window: {}", e);
@@ -800,7 +802,13 @@ impl AppState {
                 }
             }
             // Show ghost at the target slot position (recompute from updated layout).
-            self.show_merge_drop_ghost(hwnd, is_same_column, target_monitor_id, viewport);
+            self.show_merge_drop_ghost(
+                hwnd,
+                is_same_column,
+                is_new_column,
+                target_monitor_id,
+                viewport,
+            );
         }
     }
 
@@ -1105,6 +1113,7 @@ impl AppState {
         &mut self,
         hwnd: u64,
         is_same_column: bool,
+        is_new_column: bool,
         target_monitor_id: MonitorId,
         viewport: Rect,
     ) {
@@ -1175,6 +1184,27 @@ impl AppState {
                     Rect::new(ghost_col_rect.x, slot_y, ghost_col_rect.width, slot_height)
                 };
                 self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect: ghost });
+            } else if is_new_column {
+                let row_rect = workspace
+                    .row_rects(viewport)
+                    .get(ghost_row)
+                    .copied()
+                    .unwrap_or(viewport);
+                let width = row_rect.width.clamp(0, 4);
+                if width > 0 && row_rect.height > 0 {
+                    let bounds =
+                        column_bounds_from_placements_for_row(workspace, viewport, ghost_row);
+                    let hint_x = if bounds.is_empty() {
+                        row_rect.x + workspace.gap()
+                    } else {
+                        compute_insertion_hint_x(&bounds, ghost_col, workspace.gap())
+                    };
+                    let x =
+                        (hint_x - width / 2).clamp(row_rect.x, row_rect.x + row_rect.width - width);
+                    self.pending_drag_hint = Some(DragHintAction::ShowGhost {
+                        rect: Rect::new(x, row_rect.y, width, row_rect.height),
+                    });
+                }
             }
         }
     }

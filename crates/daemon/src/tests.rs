@@ -5891,6 +5891,128 @@ fn floating_drag_consecutive_hints_track_column_identity() {
 }
 
 #[test]
+fn tiled_drag_float_drop_does_not_animate_from_stale_slot() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let fixture = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+    fixture.resume();
+    let hwnd = fixture.window_id;
+    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = false;
+    state.config.behavior.swap_chain_ghost_animation = false;
+    state
+        .injected_window_info
+        .insert(hwnd, make_test_window_info(hwnd));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(hwnd, Some(500))
+        .unwrap();
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: start,
+            generation: 0,
+        }),
+    ));
+    let snapshot = state.snapshot_layout();
+    assert!(snapshot.contains_key(&hwnd));
+    state.start_layout_transition(snapshot);
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    state.toggle_drag_drop(hwnd);
+    state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+    assert!(state.focused_workspace().unwrap().is_floating(hwnd));
+    let mut placements = state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(state.layout_viewport(1));
+    let transition = state
+        .layout_transition
+        .as_ref()
+        .expect("transition still active");
+    AppState::apply_transition_interpolation(transition, &mut placements);
+    assert_eq!(
+        placements
+            .iter()
+            .find(|p| p.window_id == hwnd)
+            .unwrap()
+            .rect,
+        released
+    );
+}
+
+#[test]
+fn floating_drag_quick_drop_does_not_animate_from_stored_rect() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+    let first = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let second = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 600, 500, 400));
+    for owner in [&dragged, &first, &second] {
+        owner.resume();
+    }
+    let hwnd = dragged.window_id;
+    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = false;
+    state.config.behavior.swap_chain_ghost_animation = false;
+    for id in [hwnd, first.window_id, second.window_id] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_reduce_motion(true);
+    ws.insert_window(first.window_id, Some(500)).unwrap();
+    ws.insert_window_in_column(second.window_id, 0).unwrap();
+    ws.add_floating(hwnd, start).unwrap();
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: start,
+            generation: 0,
+        }),
+    ));
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    state.toggle_drag_drop(hwnd);
+    state.update_drag_hint_at(hwnd, 100, 700, 1, false);
+    assert_eq!(
+        state
+            .layout_transition
+            .as_ref()
+            .unwrap()
+            .start_rects
+            .get(&hwnd),
+        Some(&start)
+    );
+    state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+    let viewport = state.layout_viewport(1);
+    let mut placements = state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(viewport);
+    let landing = placements
+        .iter()
+        .find(|p| p.window_id == hwnd)
+        .unwrap()
+        .rect;
+    let transition = state
+        .layout_transition
+        .as_ref()
+        .expect("preview transition still active");
+    AppState::apply_transition_interpolation(transition, &mut placements);
+    let first_frame = placements
+        .iter()
+        .find(|p| p.window_id == hwnd)
+        .unwrap()
+        .rect;
+    assert_eq!(first_frame, landing);
+    assert_ne!(first_frame, start);
+}
+
+#[test]
 fn floating_drag_new_column_scrolls_into_view() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
@@ -5919,11 +6041,31 @@ fn floating_drag_new_column_scrolls_into_view() {
         }),
     ));
     state.toggle_drag_drop(hwnd);
-    state.update_drag_hint_at(hwnd, 1918, 500, 1, true);
+    state.update_drag_hint_at(hwnd, 100, 500, 1, false);
+    let slot_ghost = pending_show_ghost_rect(&state).unwrap();
+    state.update_drag_hint_at(hwnd, 1918, 500, 1, false);
+    let edge_ghost = pending_show_ghost_rect(&state).unwrap();
+    let viewport = state.layout_viewport(1);
+    assert_ne!(edge_ghost, slot_ghost);
+    assert_eq!(edge_ghost.width, 4);
+    assert!(
+        edge_ghost.x >= viewport.x
+            && edge_ghost.x + edge_ghost.width <= viewport.x + viewport.width
+    );
+    assert!(edge_ghost.x >= viewport.x + viewport.width - 20);
     let hint = state.drag_state.as_ref().unwrap().last_drop_target.unwrap();
     assert_eq!(hint.insert_index, 1);
+    assert_eq!(hint.window_slot, None);
     move_float_drag_fixture(hwnd, start.x + 100, start.y);
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+    assert_eq!(
+        state
+            .focused_workspace()
+            .unwrap()
+            .find_window_location_rc(hwnd),
+        Some((0, 1, 0))
+    );
+    assert!(!state.focused_workspace().unwrap().is_floating(hwnd));
     let placement = state
         .focused_workspace()
         .unwrap()
