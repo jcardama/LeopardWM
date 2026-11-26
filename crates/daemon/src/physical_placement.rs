@@ -2741,7 +2741,11 @@ mod tests {
 
         let _desktop = FixtureDesktop::enter();
         let stationary = PlacementOwner::spawn_at(Rect::new(0, 0, 100, 100));
+        let row_prefix = PlacementOwner::spawn_at(Rect::new(0, 0, 100, 100));
+        let stationary_row = PlacementOwner::spawn_at(Rect::new(0, 0, 100, 100));
         stationary.resume();
+        row_prefix.resume();
+        stationary_row.resume();
         let mut failures = Vec::new();
         for frame_first in [true, false] {
             let mut config = crate::config::Config::default();
@@ -2763,22 +2767,47 @@ mod tests {
             state.paused = false;
             state.reduce_motion = false;
             state.injected_window_maximized.insert(0, false);
-            state
-                .injected_window_maximized
-                .insert(stationary.window_id, false);
+            for id in [
+                stationary.window_id,
+                row_prefix.window_id,
+                stationary_row.window_id,
+            ] {
+                state.injected_window_maximized.insert(id, false);
+            }
             state.injected_apply_placements_behavior =
                 Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
             let moving = &mut state.workspaces.get_mut(&1).unwrap()[0];
-            moving.insert_window(0, Some(400)).unwrap();
-            moving.set_scroll_offset(-800.0);
-            moving.animate_scroll_to(0.0, Some(100), Some(leopardwm_core_layout::Easing::Linear));
+            moving.set_row_layout(&[0.5, 0.5]);
+            moving.insert_window_in_row(0, 0, Some(400)).unwrap();
+            moving
+                .insert_window_in_row(row_prefix.window_id, 1, Some(800))
+                .unwrap();
+            moving
+                .insert_window_in_row(stationary_row.window_id, 1, Some(400))
+                .unwrap();
+            moving.set_scroll_offset_for_row(0, -800.0);
+            moving.animate_scroll_to_for_row(
+                0,
+                0.0,
+                Some(100),
+                Some(leopardwm_core_layout::Easing::Linear),
+            );
             let idle = &mut state.workspaces.get_mut(&2).unwrap()[0];
             idle.insert_window(stationary.window_id, Some(400)).unwrap();
             idle.set_scroll_offset(200.0);
             state.tick_animations(10);
-            let moving_rect = state.workspaces[&1][0]
-                .compute_placements_animated(state.layout_viewport(1))[0]
-                .rect;
+            let placements =
+                state.workspaces[&1][0].compute_placements_animated(state.layout_viewport(1));
+            let moving_rect = placements.iter().find(|p| p.window_id == 0).unwrap().rect;
+            let idle_row = placements
+                .iter()
+                .find(|p| p.window_id == stationary_row.window_id)
+                .unwrap();
+            assert_eq!(idle_row.row_index, 1);
+            assert_eq!(idle_row.visibility, Visibility::Visible);
+            let idle_row_rect = idle_row.rect;
+            assert!(state.workspaces[&1][0].is_animating_for_row(0));
+            assert!(!state.workspaces[&1][0].is_animating_for_row(1));
             let idle_rect = state.workspaces[&2][0]
                 .compute_placements_animated(state.layout_viewport(2))[0]
                 .rect;
@@ -2789,6 +2818,10 @@ mod tests {
             assert!(
                 idle_rect.x < 1000 && idle_rect.x + idle_rect.width > 1000,
                 "idle={idle_rect:?}"
+            );
+            assert!(
+                idle_row_rect.x < 1000 && idle_row_rect.x + idle_row_rect.width > 1000,
+                "stationary row={idle_row_rect:?}"
             );
             let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
             let worker = crate::animation_worker::AnimationWorkerHandle::spawn(
@@ -2805,8 +2838,9 @@ mod tests {
                 }
                 let actual_moving = state.expected_physical_rect(0);
                 let idle_parked = state.is_physically_parked(stationary.window_id);
-                if actual_moving != Some(moving_rect) || !idle_parked {
-                    failures.push(format!("frame_first={frame_first} frame={frame}: moving={actual_moving:?} expected={moving_rect:?}, idle_parked={idle_parked}"));
+                let stationary_row_parked = state.is_physically_parked(stationary_row.window_id);
+                if actual_moving != Some(moving_rect) || !idle_parked || !stationary_row_parked {
+                    failures.push(format!("frame_first={frame_first} frame={frame}: moving={actual_moving:?} expected={moving_rect:?}, idle_parked={idle_parked}, stationary_row_parked={stationary_row_parked}"));
                 }
             }
             state.apply_worker_cancelled.store(true, Ordering::SeqCst);
@@ -2816,6 +2850,7 @@ mod tests {
             state.tick_animations(100);
             state.apply_layout().unwrap();
             assert!(state.is_physically_parked(stationary.window_id));
+            assert!(state.is_physically_parked(stationary_row.window_id));
             let parked = state.prepare_physical_placements_with_parked(
                 vec![placement(0, moving_rect, Visibility::Visible)],
                 &Default::default(),
