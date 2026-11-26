@@ -119,9 +119,56 @@ mod tests {
             ws.set_reduce_motion(reduce_motion);
             ws.insert_window(1, Some(480)).unwrap();
             ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+            if !reduce_motion {
+                ws.tick_animation(100);
+                assert!(ws.is_animating());
+            }
+            let current = ws.effective_scroll_offset();
             ws.reconcile_scroll_bounds(1000);
+            assert_eq!(ws.effective_scroll_offset(), current);
+            assert_eq!(ws.is_animating(), !reduce_motion);
             ws.tick_animation(1000);
             assert_eq!(ws.scroll_offset(), -480.0, "{reduce_motion}");
+        }
+    }
+
+    #[test]
+    fn removing_centered_last_column_restores_centered_scroll_bound() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_center_columns(CenterColumns::Off);
+        ws.set_center_past_edges(true);
+        for id in 1..=3 {
+            ws.insert_window(id, Some(500)).unwrap();
+        }
+        ws.focus_window(3).unwrap();
+        ws.center_focused_column_animated(1000);
+        ws.tick_animation(1000);
+        assert_eq!(ws.scroll_offset(), 750.0);
+
+        ws.remove_window(3).unwrap();
+        ws.reconcile_scroll_bounds(1000);
+
+        assert_eq!(ws.scroll_offset(), 250.0);
+    }
+
+    #[test]
+    fn middle_column_right_alignment_survives_reconciliation() {
+        for reduce_motion in [false, true] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.set_center_columns(CenterColumns::Off);
+            ws.set_center_past_edges(true);
+            ws.set_reduce_motion(reduce_motion);
+            for (id, width) in [(1, 200), (2, 200), (3, 800)] {
+                ws.insert_window(id, Some(width)).unwrap();
+            }
+            ws.focus_window(2).unwrap();
+            ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+            ws.reconcile_scroll_bounds(1000);
+            assert_eq!(ws.is_animating(), !reduce_motion);
+            ws.tick_animation(1000);
+            assert_eq!(ws.scroll_offset(), -600.0);
+            ws.reconcile_scroll_bounds(1000);
+            assert_eq!(ws.scroll_offset(), -600.0);
         }
     }
 

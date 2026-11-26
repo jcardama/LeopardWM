@@ -799,12 +799,24 @@ impl Workspace {
             let first_center = first_width / 2;
             let last_x = self.column_x_for_row(row_idx, last_idx);
             let last_center = last_x.saturating_add(self.effective_column_width(last) / 2);
-            min_scroll = min_scroll
-                .min(first_center.saturating_sub(vis_w / 2) as f64)
-                .min(first_width.saturating_sub(vis_w) as f64);
-            max_scroll = max_scroll
-                .max(last_center.saturating_sub(vis_w / 2) as f64)
-                .max(last_x as f64);
+            min_scroll = min_scroll.min(first_center.saturating_sub(vis_w / 2) as f64);
+            max_scroll = max_scroll.max(last_center.saturating_sub(vis_w / 2) as f64);
+        }
+        (min_scroll, max_scroll)
+    }
+
+    fn edge_alignment_scroll_bounds_for_row(&self, row_idx: usize, vis_w: i32) -> (f64, f64) {
+        let (mut min_scroll, mut max_scroll) = self.past_edge_scroll_bounds_for_row(row_idx, vis_w);
+        let mut active = self.rows[row_idx]
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| self.is_column_active(column));
+        if let Some((first_idx, first)) = active.next() {
+            let (last_idx, _) = active.next_back().unwrap_or((first_idx, first));
+            min_scroll =
+                min_scroll.min(self.effective_column_width(first).saturating_sub(vis_w) as f64);
+            max_scroll = max_scroll.max(self.column_x_for_row(row_idx, last_idx) as f64);
         }
         (min_scroll, max_scroll)
     }
@@ -858,8 +870,31 @@ impl Workspace {
     pub fn reconcile_scroll_bounds(&mut self, viewport_width: i32) {
         let vis_w = self.visible_width(viewport_width);
         for row_idx in 0..self.rows.len() {
+            let current = self.effective_scroll_offset_for_row(row_idx);
+            let target = self.rows[row_idx]
+                .active_animation
+                .as_ref()
+                .map_or(current, |anim| anim.target());
             let (min_scroll, max_scroll) = if self.center_past_edges {
-                self.past_edge_scroll_bounds_for_row(row_idx, vis_w)
+                let (mut min_scroll, mut max_scroll) =
+                    self.past_edge_scroll_bounds_for_row(row_idx, vis_w);
+                let edge_aligned = self.rows[row_idx]
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, column)| self.is_column_active(column))
+                    .any(|(idx, column)| {
+                        let x = self.column_x_for_row(row_idx, idx);
+                        target == x as f64
+                            || target
+                                == x.saturating_add(self.effective_column_width(column))
+                                    .saturating_sub(vis_w) as f64
+                    });
+                if edge_aligned {
+                    min_scroll = min_scroll.min(target);
+                    max_scroll = max_scroll.max(target);
+                }
+                (min_scroll, max_scroll)
             } else {
                 (
                     0.0,
@@ -868,11 +903,6 @@ impl Workspace {
             };
             let (min_scroll, max_scroll) =
                 self.scroll_bounds_for_row(row_idx, viewport_width, min_scroll, max_scroll);
-            let current = self.effective_scroll_offset_for_row(row_idx);
-            let target = self.rows[row_idx]
-                .active_animation
-                .as_ref()
-                .map_or(current, |anim| anim.target());
             let bounds = min_scroll..=max_scroll;
             if bounds.contains(&target)
                 && (bounds.contains(&current)
@@ -1137,7 +1167,7 @@ impl Workspace {
         };
         let (min_scroll, max_scroll) =
             if self.center_past_edges && alignment != ColumnAlignment::Center {
-                self.past_edge_scroll_bounds_for_row(fr, vis_w)
+                self.edge_alignment_scroll_bounds_for_row(fr, vis_w)
             } else {
                 (f64::NEG_INFINITY, f64::INFINITY)
             };
