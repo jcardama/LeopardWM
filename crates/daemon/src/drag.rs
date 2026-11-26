@@ -94,10 +94,10 @@ impl AppState {
             && self
                 .drag_state
                 .as_ref()
-                .is_some_and(|drag| drag.hwnd == hwnd && drag.is_tiled && !drag.float_on_drop)
+                .is_some_and(|drag| drag.hwnd == hwnd && !drag.drop_toggled)
             && leopardwm_platform_win32::drag_float_requested(hwnd)
         {
-            self.switch_drag_to_floating(hwnd);
+            self.toggle_drag_drop(hwnd);
         }
         let Some(drag) = self.drag_state.as_mut().filter(|drag| drag.hwnd == hwnd) else {
             return false;
@@ -110,7 +110,7 @@ impl AppState {
             return true;
         }
         drag.last_hint_update = Some(now);
-        if drag.is_tiled && !drag.float_on_drop {
+        if drag.is_tiled != drag.drop_toggled {
             self.update_drag_hint(hwnd);
         } else {
             self.show_border(hwnd);
@@ -118,11 +118,11 @@ impl AppState {
         true
     }
 
-    pub(crate) fn switch_drag_to_floating(&mut self, hwnd: u64) {
+    pub(crate) fn toggle_drag_drop(&mut self, hwnd: u64) {
         let Some(drag) = self
             .drag_state
             .as_ref()
-            .filter(|drag| drag.hwnd == hwnd && drag.is_tiled && !drag.float_on_drop)
+            .filter(|drag| drag.hwnd == hwnd && !drag.drop_toggled)
             .cloned()
         else {
             return;
@@ -133,9 +133,12 @@ impl AppState {
             }
         }
         if let Some(current) = self.drag_state.as_mut() {
-            current.float_on_drop = true;
+            current.drop_toggled = true;
+            current.last_hint_update = None;
         }
-        self.reset_drag_preview_without_target(hwnd);
+        if drag.is_tiled {
+            self.reset_drag_preview_without_target(hwnd);
+        }
     }
 
     pub(crate) fn finalize_float_drag(&mut self, drag: &DragState, rect: Rect) -> bool {
@@ -189,12 +192,84 @@ impl AppState {
         true
     }
 
+    pub(crate) fn finalize_floating_tiled_drop(&mut self, drag: &DragState, rect: Rect) -> bool {
+        let Some(target) = drag.last_drop_target else {
+            return false;
+        };
+        if drag.preview_mode == DragPreviewMode::SafeBand
+            || !self.monitors.contains_key(&target.monitor)
+        {
+            return false;
+        }
+        let target_idx = self.active_workspace_idx(target.monitor);
+        let Some(workspace) = self
+            .workspaces
+            .get(&target.monitor)
+            .and_then(|v| v.get(target_idx))
+        else {
+            return false;
+        };
+        let placeholder = workspace.find_window_location_rc(DRAG_PLACEHOLDER_HWND);
+        let (row, column, slot, new_column) = if drag.preview_mode == DragPreviewMode::Body {
+            let Some((row, column, slot)) = placeholder else {
+                return false;
+            };
+            let existing = workspace.rows()[row]
+                .column(column)
+                .is_some_and(|c| c.len() > 1);
+            (row, column, slot, !existing)
+        } else if target.window_slot.is_none() {
+            (target.target_row, target.insert_index, 0, true)
+        } else {
+            return false;
+        };
+        if workspace.rows().get(row).is_none()
+            || !self
+                .workspaces
+                .get(&drag.source_monitor)
+                .and_then(|v| v.get(drag.source_workspace_idx))
+                .is_some_and(|ws| ws.is_floating(drag.hwnd))
+        {
+            return false;
+        }
+        self.clear_drag_placeholder();
+        let source =
+            &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()[drag.source_workspace_idx];
+        if !source.remove_floating(drag.hwnd) {
+            return false;
+        }
+        let target_workspace = &mut self.workspaces.get_mut(&target.monitor).unwrap()[target_idx];
+        let inserted = if new_column {
+            target_workspace.insert_window_at_row_column(drag.hwnd, row, None, column)
+        } else {
+            target_workspace.insert_window_in_row_column_at(drag.hwnd, row, column, slot)
+        };
+        if inserted.is_err() {
+            let source = &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()
+                [drag.source_workspace_idx];
+            let _ = source.add_floating(drag.hwnd, rect);
+            return false;
+        }
+        let _ = target_workspace.focus_window(drag.hwnd);
+        if target.monitor != drag.source_monitor {
+            self.forget_stashed_windows(&[drag.hwnd]);
+        }
+        self.focused_monitor = target.monitor;
+        self.previous_focused_hwnd = Some(drag.hwnd);
+        self.disable_snap_for_window(drag.hwnd);
+        if let Err(e) = self.apply_layout() {
+            warn!("Failed to apply layout after tiling dragged window: {}", e);
+        }
+        self.sync_foreground_window();
+        true
+    }
+
     fn abandon_tiled_drop(&mut self, drag: &DragState) {
         self.restore_removed_drag_source(drag);
         self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
     }
 
-    fn reset_drag_preview_without_target(&mut self, hwnd: u64) {
+    pub(crate) fn reset_drag_preview_without_target(&mut self, hwnd: u64) {
         let mut snapshot = self.snapshot_layout();
         if self.clear_drag_placeholder() {
             snapshot.remove(&hwnd);
@@ -369,6 +444,16 @@ impl AppState {
         }
 
         let ws_idx = self.active_workspace_idx(target_monitor_id);
+        if !self.monitors.contains_key(&target_monitor_id)
+            || self
+                .workspaces
+                .get(&target_monitor_id)
+                .and_then(|v| v.get(ws_idx))
+                .is_none()
+        {
+            self.reset_drag_preview_without_target(hwnd);
+            return;
+        }
         let target_row = self
             .workspaces
             .get(&target_monitor_id)
@@ -380,7 +465,10 @@ impl AppState {
             .unwrap_or(0);
         let source_row = self.drag_state.as_ref().map(|d| d.source_row).unwrap_or(0);
 
-        if target_monitor_id != source_monitor || target_row != source_row {
+        if target_monitor_id != source_monitor
+            || target_row != source_row
+            || self.drag_state.as_ref().is_some_and(|drag| !drag.is_tiled)
+        {
             if let Some(snapshot) = restoration_snapshot {
                 self.start_layout_transition(snapshot);
                 if let Err(e) = self.apply_layout() {
@@ -480,6 +568,7 @@ impl AppState {
                             self.drag_state.as_ref().map(|d| d.source_row).unwrap_or(0);
                         if target_row != source_row
                             || target_monitor_id != source_monitor
+                            || self.drag_state.as_ref().is_some_and(|drag| !drag.is_tiled)
                             || column_bounds.is_empty()
                         {
                             let insert_idx = compute_insertion_index(&column_bounds, cursor_x);
@@ -584,7 +673,12 @@ impl AppState {
             }
 
             let source_row = self.drag_state.as_ref().map(|d| d.source_row).unwrap_or(0);
-            if !is_new_column && target_row == source_row && !is_same_column && !target_is_tabbed {
+            if !is_new_column
+                && target_row == source_row
+                && !is_same_column
+                && !target_is_tabbed
+                && self.drag_state.as_ref().is_some_and(|drag| drag.is_tiled)
+            {
                 if let Some(ref r) = col_rect {
                     if is_safe_drag_band(r, cursor_y) {
                         let mut snapshot = self.snapshot_layout();

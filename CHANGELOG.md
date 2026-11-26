@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## 0.4.1
 
+### Features
+
+- **Right-click while dragging to tile a floating window.** Drop it where the hint points; the hint now updates as soon as you right-click. Thanks to @gczark for the request. (#193)
+
 ### Fixes
 
 - **Settings no longer overwrites changes made while it opens.** Configuration reloads and tray quick toggles now reach the opening window before its next save.

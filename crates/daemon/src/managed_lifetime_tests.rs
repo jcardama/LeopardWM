@@ -712,7 +712,7 @@ fn removed_tiled_drag(hwnd: u64) -> DragState {
     DragState {
         hwnd,
         is_tiled: true,
-        float_on_drop: false,
+        drop_toggled: false,
         start_visible_rect: None,
         source_monitor: 1,
         source_workspace_idx: 0,

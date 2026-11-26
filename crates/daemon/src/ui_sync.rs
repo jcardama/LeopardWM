@@ -213,7 +213,7 @@ impl AppState {
             return;
         }
         if let Some(drag) = self.drag_state.as_ref().filter(|drag| drag.is_tiled) {
-            if drag.float_on_drop {
+            if drag.drop_toggled {
                 frame.hide();
                 return;
             }

@@ -576,7 +576,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
     state.drag_state = Some(DragState {
         hwnd: 10,
         is_tiled: true,
-        float_on_drop: false,
+        drop_toggled: false,
         start_visible_rect: None,
         source_monitor: 1,
         source_workspace_idx: 0,

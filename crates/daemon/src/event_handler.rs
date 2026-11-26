@@ -452,6 +452,7 @@ impl AppState {
             | WindowEvent::Minimized(hwnd, _)
             | WindowEvent::Restored(hwnd)
             | WindowEvent::MovedOrResized(hwnd)
+            | WindowEvent::DragDropToggled(hwnd)
             | WindowEvent::MoveSizeStart(hwnd, _)
             | WindowEvent::MoveSizeEnd(hwnd)
             | WindowEvent::TitleChanged(hwnd)
@@ -474,6 +475,7 @@ impl AppState {
             | WindowEvent::Minimized(id, _)
             | WindowEvent::Restored(id)
             | WindowEvent::MovedOrResized(id)
+            | WindowEvent::DragDropToggled(id)
             | WindowEvent::MoveSizeStart(id, _)
             | WindowEvent::MoveSizeEnd(id)
             | WindowEvent::TitleChanged(id)
@@ -537,6 +539,17 @@ impl AppState {
             WindowEvent::MoveSizeStart(hwnd, capture) => self.on_move_size_start(hwnd, capture),
             WindowEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
             WindowEvent::MovedOrResized(hwnd) => self.on_window_moved_or_resized(hwnd, false),
+            WindowEvent::DragDropToggled(hwnd) => {
+                if !self.paused
+                    && self
+                        .drag_state
+                        .as_ref()
+                        .is_some_and(|drag| drag.hwnd == hwnd)
+                {
+                    self.toggle_drag_drop(hwnd);
+                    self.update_active_drag(hwnd);
+                }
+            }
             WindowEvent::DisplayChange => self.on_display_change(),
             // Work-area changes normally reconcile through the debounced
             // DisplayChangeSettled path; handle direct dispatch defensively.
@@ -3265,10 +3278,8 @@ impl AppState {
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
-            float_on_drop: false,
-            start_visible_rect: start_capture
-                .filter(|_| is_tiled)
-                .map(|capture| capture.rect),
+            drop_toggled: false,
+            start_visible_rect: start_capture.map(|capture| capture.rect),
             source_monitor,
             source_workspace_idx: source_ws_idx,
             source_row,
@@ -3283,7 +3294,7 @@ impl AppState {
             source_column_peers: Vec::new(),
             source_column_width,
         });
-        if is_tiled && !self.paused {
+        if !self.paused && self.find_window_workspace(hwnd).is_some() {
             if let Some(capture) = start_capture {
                 leopardwm_platform_win32::arm_drag_float(hwnd, capture.generation);
             }
@@ -3348,6 +3359,18 @@ impl AppState {
         };
 
         if !drag.is_tiled {
+            let requested = leopardwm_platform_win32::take_drag_float_request(hwnd);
+            if !self.paused
+                && (drag.drop_toggled || requested)
+                && leopardwm_platform_win32::get_window_visible_rect(hwnd).is_some_and(|rect| {
+                    drag.start_visible_rect.is_some_and(|start| start != rect)
+                        && self.finalize_floating_tiled_drop(&drag, rect)
+                })
+            {
+                leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+                return;
+            }
+            self.reset_drag_preview_without_target(hwnd);
             // Floating geometry uses the visible DWM rect, not GetWindowRect.
             // Placement adds invisible-border insets; storing the outer rect would
             // grow the window by about 14 px on each drop.
@@ -3377,7 +3400,7 @@ impl AppState {
 
         let requested = leopardwm_platform_win32::take_drag_float_request(hwnd);
         if !self.paused
-            && (drag.float_on_drop || requested)
+            && (drag.drop_toggled || requested)
             && leopardwm_platform_win32::get_window_visible_rect(hwnd).is_some_and(|rect| {
                 drag.start_visible_rect.is_some_and(|start| start != rect)
                     && self.finalize_float_drag(&drag, rect)
@@ -4762,7 +4785,7 @@ mod failed_drop_lookup_tests {
         state.drag_state = Some(DragState {
             hwnd,
             is_tiled: true,
-            float_on_drop: false,
+            drop_toggled: false,
             start_visible_rect: None,
             source_monitor: 1,
             source_workspace_idx: 0,

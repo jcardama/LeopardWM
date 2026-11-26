@@ -67,6 +67,8 @@ pub enum WindowEvent {
     },
     /// A window was moved or resized by the user.
     MovedOrResized(WindowId),
+    /// A secondary click requested a different drag drop mode.
+    DragDropToggled(WindowId),
     /// User started dragging/resizing a window.
     MoveSizeStart(WindowId, Option<MoveStartCapture>),
     /// User finished dragging/resizing a window.

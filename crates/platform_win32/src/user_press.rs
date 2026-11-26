@@ -131,6 +131,9 @@ fn handle_drag_float_mouse(ncode: i32, message: u32, self_injected: bool, swappe
                 return false;
             }
             DRAG_FLOAT_REQUESTED.store(hwnd, Ordering::SeqCst);
+            if let Some(sender) = crate::event_hooks::clone_event_sender() {
+                let _ = sender.send(crate::event_hooks::WindowEvent::DragDropToggled(hwnd));
+            }
             SWALLOW_SECONDARY_UP.store(true, Ordering::SeqCst);
             true
         }
@@ -379,6 +382,11 @@ mod tests {
     #[test]
     fn late_arming_after_primary_release_does_not_request_or_swallow() {
         let _guard = PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let _sender_guard = crate::event_hooks::GLOBAL_SENDER_TEST_LOCK.lock().unwrap();
+        let previous_sender = crate::event_hooks::clone_event_sender();
+        crate::event_hooks::clear_event_sender();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        crate::event_hooks::set_event_sender(sender).unwrap();
         disarm_drag_float();
         DRAG_FLOAT_REQUESTED.store(0, Ordering::SeqCst);
         PRIMARY_BUTTON_HELD.store(false, Ordering::SeqCst);
@@ -402,10 +410,18 @@ mod tests {
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         arm_drag_float(42, PRIMARY_PRESS_GENERATION.load(Ordering::SeqCst));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::WindowEvent::DragDropToggled(42))
+        ));
         assert!(take_drag_float_request(42));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONUP, false, false));
         disarm_drag_float();
+        crate::event_hooks::clear_event_sender();
+        if let Some(sender) = previous_sender {
+            crate::event_hooks::set_event_sender(sender).unwrap();
+        }
     }
 
     #[test]
