@@ -560,7 +560,7 @@ impl AppState {
                 .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor_y));
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, target_row);
-            let (target_col, is_new_column) = match strip_hit {
+            let (live_target_col, is_new_column) = match strip_hit {
                 Some(hit) => (hit.column_idx, false),
                 None => match compute_target_column_index(&column_bounds, cursor_x) {
                     Some(idx) => (idx, false),
@@ -583,6 +583,21 @@ impl AppState {
                 },
             };
 
+            let placeholder_column = workspace
+                .find_window_location_rc(DRAG_PLACEHOLDER_HWND)
+                .filter(|(row, col, _)| {
+                    *row == target_row
+                        && workspace.rows()[*row]
+                            .column(*col)
+                            .is_some_and(|c| c.len() == 1)
+                })
+                .map(|(_, col, _)| col);
+            let (target_col, is_new_column) = match placeholder_column {
+                Some(col) if !is_new_column && live_target_col == col => (col, true),
+                Some(col) if live_target_col > col => (live_target_col - 1, is_new_column),
+                _ => (live_target_col, is_new_column),
+            };
+
             // Determine if the dragged window is in the target column.
             let target_col_obj = if is_new_column {
                 None
@@ -590,7 +605,7 @@ impl AppState {
                 workspace
                     .rows()
                     .get(target_row)
-                    .and_then(|r| r.column(target_col))
+                    .and_then(|r| r.column(live_target_col))
             };
             let is_same_column = !is_new_column && target_col_obj.is_some_and(|c| c.contains(hwnd));
             let target_is_tabbed = !is_new_column && target_col_obj.is_some_and(|c| c.is_tabbed());
@@ -632,7 +647,7 @@ impl AppState {
                     return;
                 }
                 let col_rect =
-                    match compute_column_rect(workspace, viewport, target_row, target_col) {
+                    match compute_column_rect(workspace, viewport, target_row, live_target_col) {
                         Some(r) => r,
                         None => {
                             self.reset_drag_preview_without_target(hwnd);
@@ -766,7 +781,6 @@ impl AppState {
                 let snapshot = self.snapshot_layout();
                 self.remove_drag_window_from_source(hwnd, source_monitor, source_ws_idx);
                 let Some(target_is_tabbed_final) = self.insert_drag_placeholder_at_target(
-                    cursor_x,
                     target_row,
                     target_col,
                     window_slot,
@@ -1025,59 +1039,18 @@ impl AppState {
     /// Insert the drag placeholder at the target column; returns whether the target is tabbed, or `None` to abort the hint.
     fn insert_drag_placeholder_at_target(
         &mut self,
-        cursor_x: i32,
         target_row: usize,
         target_col: usize,
         window_slot: usize,
         is_new_column: bool,
         target_monitor_id: MonitorId,
     ) -> Option<bool> {
-        // Resolve an existing target by its occupants after placeholder/source removal.
         let tgt_idx = self.active_workspace_idx(target_monitor_id);
-        let resolved_col = (!is_new_column)
-            .then(|| {
-                let ws = self.workspaces.get(&target_monitor_id)?.get(tgt_idx)?;
-                self.drag_state
-                    .as_ref()?
-                    .target_column_peers
-                    .iter()
-                    .find_map(|&peer| {
-                        ws.find_window_location_rc(peer)
-                            .filter(|(row, _, _)| *row == target_row)
-                            .map(|(_, col, _)| col)
-                    })
-            })
-            .flatten();
-        let adj_target_col = if let Some(col) = resolved_col {
-            col
-        } else if self
-            .drag_state
-            .as_ref()
-            .is_some_and(|d| d.removed_from_source)
-        {
-            // Re-derive from updated layout.
-            let viewport = self.layout_viewport(target_monitor_id);
-            let tgt_idx = self.active_workspace_idx(target_monitor_id);
-            let ws = self
-                .workspaces
-                .get(&target_monitor_id)
-                .and_then(|v| v.get(tgt_idx))?;
-            let bounds = column_bounds_from_placements_for_row(ws, viewport, target_row);
-            if is_new_column {
-                compute_insertion_index(&bounds, cursor_x)
-            } else {
-                compute_target_column_index(&bounds, cursor_x)?
-            }
-        } else {
-            target_col
-        };
-
-        let tgt_idx = self.active_workspace_idx(target_monitor_id);
-        let target_is_tabbed_final = if let Some(ws) = self
+        let ws = self
             .workspaces
             .get_mut(&target_monitor_id)
-            .and_then(|v| v.get_mut(tgt_idx))
-        {
+            .and_then(|v| v.get_mut(tgt_idx))?;
+        let target_is_tabbed_final = {
             let source_col_width = self.drag_state.as_ref().and_then(|d| d.source_column_width);
             let row_col_count = ws
                 .rows()
@@ -1096,22 +1069,22 @@ impl AppState {
                         DRAG_PLACEHOLDER_HWND,
                         target_row,
                         source_col_width,
-                        adj_target_col,
+                        target_col,
                     );
                 }
                 false
             } else {
-                let it = adj_target_col < row_col_count
+                let it = target_col < row_col_count
                     && ws
                         .rows()
                         .get(target_row)
-                        .and_then(|r| r.column(adj_target_col))
+                        .and_then(|r| r.column(target_col))
                         .is_some_and(|c| c.is_tabbed());
-                if adj_target_col < row_col_count {
+                if target_col < row_col_count {
                     let _ = ws.insert_window_in_row_column_at(
                         DRAG_PLACEHOLDER_HWND,
                         target_row,
-                        adj_target_col,
+                        target_col,
                         window_slot,
                     );
                 } else {
@@ -1123,8 +1096,6 @@ impl AppState {
                 }
                 it
             }
-        } else {
-            false
         };
         Some(target_is_tabbed_final)
     }

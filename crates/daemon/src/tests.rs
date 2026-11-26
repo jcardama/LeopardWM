@@ -5751,62 +5751,143 @@ fn floating_drag_merge_in_gap_creates_column_at_hint() {
 }
 
 #[test]
-fn floating_drag_gap_then_column_merges_at_second_hint() {
-    let _desktop = display_change_regression::FixtureDesktop::enter();
-    let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
-    let left = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
-    let right = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
-    for owner in [&dragged, &left, &right] {
-        owner.resume();
+fn floating_drag_consecutive_hints_track_column_identity() {
+    #[derive(Clone, Copy, Debug)]
+    enum Hover {
+        Gap,
+        Column(usize),
     }
-    let hwnd = dragged.window_id;
-    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
-    state.paused = false;
-    state.reduce_motion = true;
-    for id in [hwnd, left.window_id, right.window_id] {
+    use Hover::{Column, Gap};
+    let cases: &[(&str, usize, &[Hover], bool)] = &[
+        ("gap to B to C", 3, &[Gap, Column(1), Column(2)], true),
+        ("gap to left", 2, &[Gap, Column(0)], true),
+        ("gap to right", 2, &[Gap, Column(1)], false),
+        ("column to gap", 2, &[Column(0), Gap], false),
+        ("gap to same gap", 2, &[Gap, Gap], false),
+    ];
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    for &(name, count, sequence, drop_at_end) in cases {
+        let dragged =
+            display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+        let columns: Vec<_> = (0..count)
+            .map(|i| {
+                display_change_regression::PlacementOwner::spawn_at(Rect::new(
+                    100 + i as i32 * 400,
+                    100,
+                    300,
+                    500,
+                ))
+            })
+            .collect();
+        dragged.resume();
+        for owner in &columns {
+            owner.resume();
+        }
+        let hwnd = dragged.window_id;
+        let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
         state
             .injected_window_info
-            .insert(id, make_test_window_info(id));
-    }
-    let ws = state.focused_workspace_mut().unwrap();
-    ws.insert_window(left.window_id, Some(500)).unwrap();
-    ws.insert_window(right.window_id, Some(500)).unwrap();
-    ws.add_floating(hwnd, start).unwrap();
-    let layout = state.snapshot_layout();
-    let a = layout[&left.window_id];
-    let b = layout[&right.window_id];
-    let gap_x = a.x + a.width + (b.x - a.x - a.width) / 2;
-    state.handle_window_event(WindowEvent::MoveSizeStart(
-        hwnd,
-        Some(leopardwm_platform_win32::MoveStartCapture {
-            rect: start,
-            generation: 0,
-        }),
-    ));
-    state.toggle_drag_drop(hwnd);
-    state.update_drag_hint_at(hwnd, gap_x, a.y + a.height / 2, 1, false);
-    assert_eq!(
+            .insert(hwnd, make_test_window_info(hwnd));
+        for owner in &columns {
+            state
+                .injected_window_info
+                .insert(owner.window_id, make_test_window_info(owner.window_id));
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .insert_window(owner.window_id, Some(300))
+                .unwrap();
+        }
         state
-            .focused_workspace()
+            .focused_workspace_mut()
             .unwrap()
-            .find_window_location_rc(DRAG_PLACEHOLDER_HWND),
-        Some((0, 1, 0))
-    );
-    let b = state.snapshot_layout()[&right.window_id];
-    state.update_drag_hint_at(hwnd, b.x + b.width / 2, b.y + b.height / 2, 1, false);
-    let ws = state.focused_workspace().unwrap();
-    let (_, right_column, _) = ws.find_window_location_rc(right.window_id).unwrap();
-    let (_, placeholder_column, _) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
-    assert_eq!(placeholder_column, right_column);
-    move_float_drag_fixture(hwnd, start.x + 100, start.y);
-    state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
-    let ws = state.focused_workspace().unwrap();
-    assert_eq!(
-        ws.find_window_location_rc(hwnd).unwrap().1,
-        ws.find_window_location_rc(right.window_id).unwrap().1
-    );
-    assert!(!ws.is_floating(hwnd));
+            .add_floating(hwnd, start)
+            .unwrap();
+        state.handle_window_event(WindowEvent::MoveSizeStart(
+            hwnd,
+            Some(leopardwm_platform_win32::MoveStartCapture {
+                rect: start,
+                generation: 0,
+            }),
+        ));
+        state.toggle_drag_drop(hwnd);
+        for &hover in sequence {
+            let layout = state.snapshot_layout();
+            let x = match hover {
+                Column(index) => {
+                    let rect = layout[&columns[index].window_id];
+                    rect.x + rect.width / 2
+                }
+                Gap => {
+                    let ws = state.focused_workspace().unwrap();
+                    let placeholder = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND);
+                    if placeholder
+                        .is_some_and(|(row, col, _)| ws.rows()[row].column(col).unwrap().len() == 1)
+                    {
+                        let rect = layout[&DRAG_PLACEHOLDER_HWND];
+                        rect.x + rect.width / 2
+                    } else {
+                        let a = layout[&columns[0].window_id];
+                        let b = layout[&columns[1].window_id];
+                        a.x + a.width + (b.x - a.x - a.width) / 2
+                    }
+                }
+            };
+            state.update_drag_hint_at(hwnd, x, 780, 1, false);
+        }
+        let ws = state.focused_workspace().unwrap();
+        let (row, col, slot) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+        let final_hover = *sequence.last().unwrap();
+        let expected_window = match final_hover {
+            Column(index) => {
+                assert_eq!(
+                    (row, col),
+                    (
+                        0,
+                        ws.find_window_location_rc(columns[index].window_id)
+                            .unwrap()
+                            .1
+                    ),
+                    "{name}"
+                );
+                assert_eq!(slot, 1, "{name}");
+                columns[index].window_id
+            }
+            Gap => {
+                assert_eq!((row, col, slot), (0, 1, 0), "{name}");
+                assert_eq!(ws.rows()[row].column(col).unwrap().len(), 1, "{name}");
+                DRAG_PLACEHOLDER_HWND
+            }
+        };
+        let ghost =
+            pending_show_ghost_rect(&state).unwrap_or_else(|| panic!("{name}: missing ghost"));
+        let layout = state.snapshot_layout();
+        let rect = layout[&expected_window];
+        let placeholder = layout[&DRAG_PLACEHOLDER_HWND];
+        let top = rect.y.min(placeholder.y);
+        let bottom = (rect.y + rect.height).max(placeholder.y + placeholder.height);
+        assert!(
+            ghost.x >= rect.x
+                && ghost.x + ghost.width <= rect.x + rect.width
+                && ghost.y >= top
+                && ghost.y + ghost.height <= bottom,
+            "{name}: ghost {ghost:?}, target {rect:?}, placeholder {placeholder:?}"
+        );
+        if drop_at_end {
+            move_float_drag_fixture(hwnd, start.x + 100, start.y);
+            state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(
+                ws.find_window_location_rc(hwnd).unwrap().1,
+                ws.find_window_location_rc(expected_window).unwrap().1,
+                "{name}"
+            );
+            assert!(!ws.is_floating(hwnd), "{name}");
+        }
+    }
 }
 
 #[test]
