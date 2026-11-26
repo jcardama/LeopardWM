@@ -1153,22 +1153,40 @@ mod tests {
 
     #[test]
     fn config_push_drops_without_session_and_retains_while_opening() {
-        let mut pending = PendingConfig::default();
-        assert!(!pending.enqueue(ConfigPush::Reload, "no session".into(), false));
-        assert!(pending.drain().next().is_none());
-        pending.begin();
-        assert!(!pending.enqueue(ConfigPush::Tray, "old tray".into(), false));
-        assert!(!pending.enqueue(ConfigPush::Reload, "reload".into(), false));
-        assert!(!pending.enqueue(ConfigPush::Tray, "tray".into(), false));
-        assert!(pending.request_wake());
-        assert_eq!(pending.drain().collect::<Vec<_>>(), ["reload", "tray"]);
-        assert!(pending.drain().next().is_none());
-        assert!(!pending.request_wake());
-        pending = PendingConfig::default();
-        assert!(!pending.enqueue(ConfigPush::Tray, "closed".into(), false));
-        pending.begin();
-        assert!(!pending.request_wake());
-        assert!(pending.drain().next().is_none());
+        struct EndSession;
+        impl Drop for EndSession {
+            fn drop(&mut self) {
+                end_config_session();
+            }
+        }
+
+        let _lock = crate::tests::SETTINGS_CONFIG_TEST_LOCK.blocking_lock();
+        let _end_session = EndSession;
+        assert!(SETTINGS_WINDOW.lock().unwrap().is_none());
+        let config = Config::default();
+        let reload = super::super::html::reload_config_script(&config).unwrap();
+        let tray = super::super::html::tray_config_script(&config).unwrap();
+
+        begin_config_session();
+        push_tray_config(&config);
+        push_reload_config(&config);
+        push_tray_config(&config);
+        let (wake_posted, scripts) = {
+            let mut pending = PENDING_CONFIG.lock().unwrap();
+            (pending.wake_posted, pending.drain().collect::<Vec<_>>())
+        };
+        assert!(!wake_posted);
+        assert_eq!(scripts, [reload, tray]);
+
+        end_config_session();
+        push_reload_config(&config);
+        push_tray_config(&config);
+        let (wake_posted, scripts) = {
+            let mut pending = PENDING_CONFIG.lock().unwrap();
+            (pending.wake_posted, pending.drain().collect::<Vec<_>>())
+        };
+        assert!(!wake_posted);
+        assert!(scripts.is_empty());
     }
 
     #[test]

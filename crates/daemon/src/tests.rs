@@ -3,6 +3,8 @@ use leopardwm_core_layout::{Rect, Workspace};
 use std::sync::atomic::Ordering;
 
 static REAL_WINDOW_STYLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SETTINGS_CONFIG_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 #[test]
 fn crash_report_preserves_existing_file_in_temp_root() {
@@ -26058,6 +26060,7 @@ fn test_taskbar_buttons_paused_reload_keeps_buttons_shown_until_resume() {
 
 #[tokio::test]
 async fn test_taskbar_buttons_paused_tray_selection_keeps_buttons_shown_until_resume() {
+    let _settings_lock = SETTINGS_CONFIG_TEST_LOCK.lock().await;
     use config::TaskbarButtons::*;
     let mut state = taskbar_policy_state();
     state.sync_taskbar_buttons();
