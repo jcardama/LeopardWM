@@ -795,12 +795,16 @@ impl Workspace {
             .filter(|(_, column)| self.is_column_active(column));
         if let Some((first_idx, first)) = active.next() {
             let (last_idx, last) = active.next_back().unwrap_or((first_idx, first));
-            let first_center = self.effective_column_width(first) / 2;
-            let last_center = self
-                .column_x_for_row(row_idx, last_idx)
-                .saturating_add(self.effective_column_width(last) / 2);
-            min_scroll = min_scroll.min(first_center.saturating_sub(vis_w / 2) as f64);
-            max_scroll = max_scroll.max(last_center.saturating_sub(vis_w / 2) as f64);
+            let first_width = self.effective_column_width(first);
+            let first_center = first_width / 2;
+            let last_x = self.column_x_for_row(row_idx, last_idx);
+            let last_center = last_x.saturating_add(self.effective_column_width(last) / 2);
+            min_scroll = min_scroll
+                .min(first_center.saturating_sub(vis_w / 2) as f64)
+                .min(first_width.saturating_sub(vis_w) as f64);
+            max_scroll = max_scroll
+                .max(last_center.saturating_sub(vis_w / 2) as f64)
+                .max(last_x as f64);
         }
         (min_scroll, max_scroll)
     }

@@ -63,8 +63,8 @@ mod tests {
                     (800, 1, ColumnAlignment::Right, false, 0.0),
                     (800, 3, ColumnAlignment::Left, false, 1460.0),
                     (800, 3, ColumnAlignment::Right, false, 1460.0),
-                    (800, 1, ColumnAlignment::Right, true, -80.0),
-                    (800, 3, ColumnAlignment::Left, true, 1540.0),
+                    (800, 1, ColumnAlignment::Right, true, -160.0),
+                    (800, 3, ColumnAlignment::Left, true, 1620.0),
                     (1200, 2, ColumnAlignment::Left, false, 810.0),
                     (1200, 2, ColumnAlignment::Right, false, 1050.0),
                 ] {
@@ -107,6 +107,21 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn single_column_aligns_right_past_strip_edge() {
+        for reduce_motion in [false, true] {
+            let mut ws = Workspace::with_gaps(10, 20);
+            ws.set_center_columns(CenterColumns::Off);
+            ws.set_center_past_edges(true);
+            ws.set_reduce_motion(reduce_motion);
+            ws.insert_window(1, Some(480)).unwrap();
+            ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+            ws.reconcile_scroll_bounds(1000);
+            ws.tick_animation(1000);
+            assert_eq!(ws.scroll_offset(), -480.0, "{reduce_motion}");
         }
     }
 

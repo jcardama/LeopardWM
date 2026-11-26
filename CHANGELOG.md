@@ -10,6 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Aligning a column right now reaches the right edge with Center past edges on.** Before, the first column stopped centered; aligning the last column left had the same limit. Thanks to @Daiivy for the report. (#175)
 - **Settings no longer overwrites changes made while it opens.** Configuration reloads and tray quick toggles now reach the opening window before its next save.
 - **LeopardWM now starts without the Microsoft Visual C++ Redistributable.**
 - **`lwm` now prints help when run without arguments.** It exits successfully instead of reporting a usage error.
