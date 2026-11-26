@@ -30,6 +30,9 @@ use window_inspect::handle_doctor_windows;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args_os().len() == 1 {
+        Cli::parse_from(std::env::args_os().chain(std::iter::once("--help".into())));
+    }
     let cli = Cli::parse();
 
     match cli.command {

@@ -27,6 +27,9 @@ jobs:
       - name: Verify executable versions
         shell: pwsh
         run: ./.github/verify-executable-versions.ps1
+      - name: Verify static CRT
+        shell: pwsh
+        run: ./.github/verify-static-crt.ps1
       # GitHub-hosted Windows runners are x64; run tests natively.
       - run: cargo test --all --target x86_64-pc-windows-msvc
       - name: Package zip archives

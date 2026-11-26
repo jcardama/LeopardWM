@@ -16,7 +16,7 @@ The workflow:
 
 1. Checks out the tagged commit on `windows-latest` with the stable MSVC toolchain.
 2. Builds release binaries for both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
-3. Verifies that `leopardwm.exe` and `leopardwm-watchdog.exe` use the Windows GUI subsystem on all built targets.
+3. Verifies the Windows GUI subsystem on `leopardwm.exe` and `leopardwm-watchdog.exe`, executable versions, and static CRT linkage on all built targets.
 4. Runs `cargo test --all --target x86_64-pc-windows-msvc` on the x64 GitHub-hosted runner.
 5. Packages `leopardwm.exe`, `leopardwm-cli.exe`, `lwm.exe`, `leopardwm-watchdog.exe`, `README.md`, and `LICENSE` into `LeopardWM-{version}-x86_64-windows.zip` and `LeopardWM-{version}-arm64-windows.zip`.
 6. Builds per-machine MSIs for both architectures with `cargo wix` and `wix/main.wxs`.
@@ -57,6 +57,7 @@ The section header is `## X.Y.Z` without a `v` prefix; brackets are also accepte
    - `cargo build --release`
    - `pwsh ./.github/verify-gui-subsystems.ps1`
    - `pwsh ./.github/verify-executable-versions.ps1`
+   - `pwsh ./.github/verify-static-crt.ps1`
    - `cargo test --all`
    - `cargo clippy --all -- -D warnings`
    - `cargo fmt --all -- --check`
