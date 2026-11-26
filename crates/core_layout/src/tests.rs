@@ -133,6 +133,25 @@ mod tests {
     }
 
     #[test]
+    fn edge_alignment_survives_window_turnover_in_column() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_center_columns(CenterColumns::Off);
+        ws.set_center_past_edges(true);
+        ws.set_reduce_motion(true);
+        ws.insert_window(1, Some(500)).unwrap();
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        assert_eq!(ws.scroll_offset(), -500.0);
+
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.reconcile_scroll_bounds(1000);
+        assert_eq!(ws.scroll_offset(), -500.0);
+
+        ws.remove_window(1).unwrap();
+        ws.reconcile_scroll_bounds(1000);
+        assert_eq!(ws.scroll_offset(), -500.0);
+    }
+
+    #[test]
     fn removing_centered_last_column_restores_centered_scroll_bound() {
         for (gap, widths, expected) in [
             (0, [500, 250, 500], 125.0),

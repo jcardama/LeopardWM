@@ -876,35 +876,41 @@ impl Workspace {
                 .active_animation
                 .as_ref()
                 .map_or(current, |anim| anim.target());
-            let authorized = self.center_past_edges
-                && self.rows[row_idx]
-                    .edge_alignment
-                    .as_ref()
-                    .is_some_and(|intent| {
-                        self.rows[row_idx]
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .any(|(idx, column)| {
-                                if !self.is_column_active(column)
-                                    || !intent
-                                        .windows
-                                        .iter()
-                                        .any(|id| column.windows().contains(id))
-                                {
-                                    return false;
-                                }
-                                let x = self.column_x_for_row(row_idx, idx);
-                                let edge = match intent.edge {
-                                    crate::row::FitEdge::Left => x,
-                                    crate::row::FitEdge::Right => x
-                                        .saturating_add(self.effective_column_width(column))
-                                        .saturating_sub(vis_w),
-                                };
-                                target == edge as f64
-                            })
-                    });
-            if !authorized {
+            let matched_column =
+                if self.center_past_edges {
+                    self.rows[row_idx]
+                        .edge_alignment
+                        .as_ref()
+                        .and_then(|intent| {
+                            self.rows[row_idx].columns.iter().enumerate().find_map(
+                                |(idx, column)| {
+                                    if !self.is_column_active(column)
+                                        || !intent
+                                            .windows
+                                            .iter()
+                                            .any(|id| column.windows().contains(id))
+                                    {
+                                        return None;
+                                    }
+                                    let x = self.column_x_for_row(row_idx, idx);
+                                    let edge = match intent.edge {
+                                        crate::row::FitEdge::Left => x,
+                                        crate::row::FitEdge::Right => x
+                                            .saturating_add(self.effective_column_width(column))
+                                            .saturating_sub(vis_w),
+                                    };
+                                    (target == edge as f64).then_some(idx)
+                                },
+                            )
+                        })
+                } else {
+                    None
+                };
+            let authorized = matched_column.is_some();
+            if let Some(idx) = matched_column {
+                let windows = self.rows[row_idx].columns[idx].windows().to_vec();
+                self.rows[row_idx].edge_alignment.as_mut().unwrap().windows = windows;
+            } else {
                 self.rows[row_idx].edge_alignment = None;
             }
             let (min_scroll, max_scroll) = if self.center_past_edges {
