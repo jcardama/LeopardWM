@@ -12878,6 +12878,36 @@ fn test_reconcile_restores_stashed_layout_on_monitor_return() {
 }
 
 #[test]
+fn test_forgotten_minimized_floating_window_can_return_to_monitor() {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    ws.add_floating(100, Rect::new(2000, 100, 500, 400))
+        .unwrap();
+    ws.insert_window(200, Some(650)).unwrap();
+    assert!(ws.mark_minimized(100));
+
+    state.reconcile_monitors(test_monitors());
+    assert!(state.workspaces[&1][0].is_minimized(100));
+    assert!(state.workspaces.get_mut(&1).unwrap()[0].mark_restored(100));
+    state.forget_stashed_windows(&[100]);
+
+    let mut returned = two_monitors();
+    returned[1].id = 99;
+    state.reconcile_monitors(returned);
+    assert!(state.workspaces[&99][0].contains_window(200));
+    state.focused_monitor = 1;
+    state.move_window_to_monitor_transactional(100, 99).unwrap();
+
+    let ws = &state.workspaces[&99][0];
+    assert!(ws.is_floating(100));
+    assert!(!ws.is_minimized(100));
+    assert!(ws
+        .compute_placements(state.monitors[&99].work_area)
+        .iter()
+        .any(|placement| placement.window_id == 100));
+}
+
+#[test]
 fn test_stashed_layout_survives_persistence_roundtrip() {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
