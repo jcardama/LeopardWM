@@ -276,7 +276,9 @@ impl AppState {
     ) -> Option<leopardwm_core_layout::Rect> {
         let (monitor_id, ws_idx) = self.find_window_workspace(hwnd)?;
         let workspace = self.workspaces.get(&monitor_id)?.get(ws_idx)?;
-        let animating = workspace.is_animating()
+        let animating = workspace
+            .find_window_location_rc(hwnd)
+            .is_some_and(|(row, _, _)| workspace.is_animating_for_row(row))
             || self
                 .layout_transition
                 .as_ref()
@@ -297,7 +299,14 @@ impl AppState {
             ),
         );
         if animating {
-            Some(overlay)
+            if self
+                .current_physical_visibility(hwnd)
+                .is_some_and(|visibility| visibility != leopardwm_core_layout::Visibility::Visible)
+            {
+                None
+            } else {
+                Some(overlay)
+            }
         } else {
             self.project_decoration_rect(hwnd, overlay)
         }

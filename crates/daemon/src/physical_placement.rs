@@ -574,21 +574,6 @@ impl AppState {
         &mut self,
         placements: Vec<WindowPlacement>,
     ) -> Vec<WindowPlacement> {
-        self.project_physical_placements(placements, true)
-    }
-
-    pub(crate) fn apply_animation_physical_projection(
-        &mut self,
-        placements: Vec<WindowPlacement>,
-    ) -> Vec<WindowPlacement> {
-        self.project_physical_placements(placements, false)
-    }
-
-    fn project_physical_placements(
-        &mut self,
-        placements: Vec<WindowPlacement>,
-        park_visible_columns: bool,
-    ) -> Vec<WindowPlacement> {
         let request_id = self.physical_request_seq.wrapping_add(1);
         self.physical_request_seq = request_id;
         self.physical_dispatch_request_id
@@ -599,7 +584,7 @@ impl AppState {
         let mut presentations = HashMap::new();
         let mut physical = Vec::with_capacity(placements.len());
         let mut columns = HashMap::new();
-        if park_visible_columns && self.config.layout.offscreen_mode == OffscreenMode::Park {
+        if self.config.layout.offscreen_mode == OffscreenMode::Park {
             for placement in &placements {
                 if placement.visibility != Visibility::Visible
                     || placement.column_index == usize::MAX
@@ -613,6 +598,9 @@ impl AppState {
                 else {
                     continue;
                 };
+                if self.workspaces[&owner_id][workspace].is_animating_for_row(placement.row_index) {
+                    continue;
+                }
                 let Some(owner) = self.monitors.get(&owner_id).map(|monitor| monitor.rect) else {
                     continue;
                 };
@@ -645,9 +633,7 @@ impl AppState {
                 physical.push(logical);
                 continue;
             };
-            let should_park = if park_visible_columns
-                && self.config.layout.offscreen_mode == OffscreenMode::Park
-            {
+            let should_park = if self.config.layout.offscreen_mode == OffscreenMode::Park {
                 if self.is_transition_exit(logical.window_id) {
                     // Synthetic exit placements do not retain their source column indices.
                     logical.rect.width <= owner.width
@@ -1204,6 +1190,13 @@ mod tests {
             let ahead = Rect::new(601, 100, 400, 300);
             let border = state.compute_tiled_border_overlay_rect(100, ahead, 3);
             assert_eq!(border, Some(Rect::new(599, 98, 404, 304)));
+            state.apply_physical_projection(vec![placement(
+                100,
+                Rect::new(-32768, -32768, 400, 300),
+                Visibility::OffScreenRight,
+            )]);
+            assert_eq!(state.compute_tiled_border_overlay_rect(100, ahead, 3), None);
+            state.apply_physical_projection(vec![placement(100, flush, Visibility::Visible)]);
             let oversized = Rect::new(0, 100, 1100, 300);
             assert!(state
                 .compute_tiled_border_overlay_rect(100, oversized, 3)
@@ -2676,52 +2669,96 @@ mod tests {
     }
 
     #[test]
-    fn park_mode_scroll_frame_slides_across_neighbor_and_settled_layout_parks() {
-        let mut config = crate::config::Config::default();
-        config.layout.offscreen_mode = OffscreenMode::Park;
-        config.layout.gap = 0;
-        config.layout.outer_gap_left = 0;
-        config.layout.outer_gap_right = 0;
-        config.layout.outer_gap_top = 0;
-        config.layout.outer_gap_bottom = 0;
-        config.behavior.swap_chain_ghost_animation = false;
-        let mut state = AppState::new_with_config(
-            config,
-            vec![
-                monitor(1, 0, 0, 1000, 1000),
-                monitor(2, 1000, 0, 1000, 1000),
-            ],
-        );
-        state.paused = false;
-        state.reduce_motion = false;
-        state.injected_window_maximized.insert(0, false);
-        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
-        workspace.insert_window(0, Some(400)).unwrap();
-        workspace.set_scroll_offset(-800.0);
-        workspace.animate_scroll_to(0.0, Some(100), Some(leopardwm_core_layout::Easing::Linear));
-        state.tick_animations(10);
-        let logical = state.workspaces[&1][0].compute_placements_animated(state.layout_viewport(1));
-        let rect = logical[0].rect;
-        assert!(rect.x < 1000 && rect.x + rect.width > 1000);
+    fn park_mode_scroll_and_stationary_columns_follow_motion_in_both_apply_paths() {
+        use crate::state::TestApplyPlacementsBehavior;
+        use crate::tests::display_change_regression::{FixtureDesktop, PlacementOwner};
+        use std::time::Duration;
 
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
-        let worker = crate::animation_worker::AnimationWorkerHandle::spawn(
-            event_tx,
-            state.apply_worker_cancelled.clone(),
-        )
-        .unwrap();
-        assert!(state.send_animation_frame(&worker).unwrap());
-        assert_eq!(state.expected_physical_rect(0), Some(rect));
-        assert!(!state.is_physically_parked(0));
-
-        let settled =
-            state.prepare_physical_placements_with_parked(logical, &Default::default(), |_| false);
-        assert_ne!(settled[0].visibility, Visibility::Visible);
-        assert!(parking_clears_monitors(
-            settled[0].rect,
-            &[state.monitors[&1].rect, state.monitors[&2].rect]
-        ));
-        drop(worker);
+        let _desktop = FixtureDesktop::enter();
+        let stationary = PlacementOwner::spawn_at(Rect::new(0, 0, 100, 100));
+        stationary.resume();
+        let mut failures = Vec::new();
+        for frame_first in [true, false] {
+            let mut config = crate::config::Config::default();
+            config.layout.offscreen_mode = OffscreenMode::Park;
+            config.layout.center_past_edges = true;
+            config.layout.gap = 0;
+            config.layout.outer_gap_left = 0;
+            config.layout.outer_gap_right = 0;
+            config.layout.outer_gap_top = 0;
+            config.layout.outer_gap_bottom = 0;
+            config.behavior.swap_chain_ghost_animation = false;
+            let mut state = AppState::new_with_config(
+                config,
+                vec![
+                    monitor(1, 0, 0, 1000, 1000),
+                    monitor(2, 1000, 0, 1000, 1000),
+                ],
+            );
+            state.paused = false;
+            state.reduce_motion = false;
+            state.injected_window_maximized.insert(0, false);
+            state
+                .injected_window_maximized
+                .insert(stationary.window_id, false);
+            state.injected_apply_placements_behavior =
+                Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+            let moving = &mut state.workspaces.get_mut(&1).unwrap()[0];
+            moving.insert_window(0, Some(400)).unwrap();
+            moving.set_scroll_offset(-800.0);
+            moving.animate_scroll_to(0.0, Some(100), Some(leopardwm_core_layout::Easing::Linear));
+            let idle = &mut state.workspaces.get_mut(&2).unwrap()[0];
+            idle.insert_window(stationary.window_id, Some(400)).unwrap();
+            idle.set_scroll_offset(200.0);
+            state.tick_animations(10);
+            let moving_rect = state.workspaces[&1][0]
+                .compute_placements_animated(state.layout_viewport(1))[0]
+                .rect;
+            let idle_rect = state.workspaces[&2][0]
+                .compute_placements_animated(state.layout_viewport(2))[0]
+                .rect;
+            assert!(
+                moving_rect.x < 1000 && moving_rect.x + moving_rect.width > 1000,
+                "moving={moving_rect:?}"
+            );
+            assert!(
+                idle_rect.x < 1000 && idle_rect.x + idle_rect.width > 1000,
+                "idle={idle_rect:?}"
+            );
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+            let worker = crate::animation_worker::AnimationWorkerHandle::spawn(
+                event_tx,
+                state.apply_worker_cancelled.clone(),
+            )
+            .unwrap();
+            let release = worker.block_for_test();
+            for frame in [frame_first, !frame_first] {
+                if frame {
+                    assert!(state.send_animation_frame(&worker).unwrap());
+                } else {
+                    state.apply_layout().unwrap();
+                }
+                let actual_moving = state.expected_physical_rect(0);
+                let idle_parked = state.is_physically_parked(stationary.window_id);
+                if actual_moving != Some(moving_rect) || !idle_parked {
+                    failures.push(format!("frame_first={frame_first} frame={frame}: moving={actual_moving:?} expected={moving_rect:?}, idle_parked={idle_parked}"));
+                }
+            }
+            state.apply_worker_cancelled.store(true, Ordering::SeqCst);
+            release.send(()).unwrap();
+            drop(worker);
+            state.apply_worker_cancelled.store(false, Ordering::SeqCst);
+            state.tick_animations(100);
+            state.apply_layout().unwrap();
+            assert!(state.is_physically_parked(stationary.window_id));
+            let parked = state.prepare_physical_placements_with_parked(
+                vec![placement(0, moving_rect, Visibility::Visible)],
+                &Default::default(),
+                |_| false,
+            );
+            assert_ne!(parked[0].visibility, Visibility::Visible);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 
     #[test]
@@ -2780,17 +2817,19 @@ mod tests {
                 assert_eq!(dispatched.len(), 1);
                 let physical = &dispatched[0];
                 if physical.visibility == Visibility::Visible {
-                    assert!(
-                        !rects_overlap_positive(physical.rect, neighbor.rect),
-                        "transition={layout_transition} frame={frame}"
-                    );
+                    if layout_transition || !state.workspaces[&1][0].is_animating_for_row(0) {
+                        assert!(
+                            !rects_overlap_positive(physical.rect, neighbor.rect),
+                            "transition={layout_transition} frame={frame}"
+                        );
+                    }
                 } else {
                     assert!(state.is_physically_parked(0));
                     assert_eq!(state.project_decoration_rect(0, logical_rect), None);
                     assert!(!state.physical_landing_is_safe_to_expose(0));
                     assert_eq!(state.acknowledged_visible_rect(0), None);
                 }
-                if frame == 0 {
+                if frame == 0 && layout_transition {
                     assert_ne!(
                         physical.visibility,
                         Visibility::Visible,

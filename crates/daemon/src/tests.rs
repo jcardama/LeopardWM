@@ -25929,7 +25929,7 @@ mod maximized_admission_tests;
 mod maximized_admission_regression;
 
 #[path = "display_change_regression.rs"]
-mod display_change_regression;
+pub(crate) mod display_change_regression;
 
 #[test]
 fn test_taskbar_buttons_background_admission_respects_policy() {

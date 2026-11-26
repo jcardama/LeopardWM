@@ -491,7 +491,7 @@ impl AppState {
             leopardwm_platform_win32::is_placement_parked,
         );
         self.animation_inflight_request_id = None;
-        let dispatched_placements = self.apply_animation_physical_projection(dispatched_placements);
+        let dispatched_placements = self.apply_physical_projection(dispatched_placements);
 
         // Partition into live placements + ghost-thumbnail updates. Ghost
         // wids are excluded from `placements` so the worker doesn't fire
