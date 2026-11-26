@@ -5621,21 +5621,81 @@ fn floating_drag_tiles_at_previewed_slot() {
             generation: 0,
         }),
     ));
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    assert_ne!(released, start);
     state.toggle_drag_drop(hwnd);
     let target_rect = state.snapshot_layout()[&target.window_id];
     state.update_drag_hint_at(hwnd, target_rect.x + 10, target_rect.y + 1, 1, false);
+    assert_eq!(
+        leopardwm_platform_win32::get_window_visible_rect(hwnd),
+        Some(released)
+    );
     assert!(pending_show_ghost_rect(&state).is_some());
     let preview = state
         .focused_workspace()
         .unwrap()
         .find_window_location_rc(DRAG_PLACEHOLDER_HWND)
         .unwrap();
-    move_float_drag_fixture(hwnd, start.x + 100, start.y);
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
     let workspace = state.focused_workspace().unwrap();
     assert!(!workspace.is_floating(hwnd));
     assert_eq!(workspace.find_window_location_rc(hwnd), Some(preview));
     assert_eq!(workspace.focused_window(), Some(hwnd));
+}
+
+#[test]
+fn floating_drag_fallback_records_release_before_preview_cleanup() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+    let target = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    dragged.resume();
+    target.resume();
+    let hwnd = dragged.window_id;
+    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, target.window_id] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(target.window_id, Some(500)).unwrap();
+    ws.add_floating(hwnd, start).unwrap();
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: start,
+            generation: 0,
+        }),
+    ));
+    state.toggle_drag_drop(hwnd);
+    state.update_drag_hint_at(hwnd, 100, 500, 1, false);
+    assert!(state
+        .focused_workspace()
+        .unwrap()
+        .find_window_location_rc(DRAG_PLACEHOLDER_HWND)
+        .is_some());
+    state.drag_state.as_mut().unwrap().last_drop_target = None;
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+    assert_eq!(
+        leopardwm_platform_win32::get_window_visible_rect(hwnd),
+        Some(released)
+    );
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.is_floating(hwnd));
+    assert_eq!(
+        ws.floating_windows()
+            .iter()
+            .find(|w| w.id == hwnd)
+            .unwrap()
+            .rect,
+        released
+    );
 }
 
 #[test]
@@ -5688,6 +5748,112 @@ fn floating_drag_merge_in_gap_creates_column_at_hint() {
     assert_eq!(ws.find_window_location_rc(hwnd), Some((0, 1, 0)));
     assert_eq!(ws.find_window_location_rc(left.window_id), Some((0, 0, 0)));
     assert_eq!(ws.find_window_location_rc(right.window_id), Some((0, 2, 0)));
+}
+
+#[test]
+fn floating_drag_gap_then_column_merges_at_second_hint() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+    let left = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let right = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
+    for owner in [&dragged, &left, &right] {
+        owner.resume();
+    }
+    let hwnd = dragged.window_id;
+    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, left.window_id, right.window_id] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(left.window_id, Some(500)).unwrap();
+    ws.insert_window(right.window_id, Some(500)).unwrap();
+    ws.add_floating(hwnd, start).unwrap();
+    let layout = state.snapshot_layout();
+    let a = layout[&left.window_id];
+    let b = layout[&right.window_id];
+    let gap_x = a.x + a.width + (b.x - a.x - a.width) / 2;
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: start,
+            generation: 0,
+        }),
+    ));
+    state.toggle_drag_drop(hwnd);
+    state.update_drag_hint_at(hwnd, gap_x, a.y + a.height / 2, 1, false);
+    assert_eq!(
+        state
+            .focused_workspace()
+            .unwrap()
+            .find_window_location_rc(DRAG_PLACEHOLDER_HWND),
+        Some((0, 1, 0))
+    );
+    let b = state.snapshot_layout()[&right.window_id];
+    state.update_drag_hint_at(hwnd, b.x + b.width / 2, b.y + b.height / 2, 1, false);
+    let ws = state.focused_workspace().unwrap();
+    let (_, right_column, _) = ws.find_window_location_rc(right.window_id).unwrap();
+    let (_, placeholder_column, _) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+    assert_eq!(placeholder_column, right_column);
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(
+        ws.find_window_location_rc(hwnd).unwrap().1,
+        ws.find_window_location_rc(right.window_id).unwrap().1
+    );
+    assert!(!ws.is_floating(hwnd));
+}
+
+#[test]
+fn floating_drag_new_column_scrolls_into_view() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+    let target = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    dragged.resume();
+    target.resume();
+    let hwnd = dragged.window_id;
+    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, target.window_id] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_reduce_motion(true);
+    ws.insert_window(target.window_id, Some(1900)).unwrap();
+    ws.add_floating(hwnd, start).unwrap();
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: start,
+            generation: 0,
+        }),
+    ));
+    state.toggle_drag_drop(hwnd);
+    state.update_drag_hint_at(hwnd, 1918, 500, 1, true);
+    let hint = state.drag_state.as_ref().unwrap().last_drop_target.unwrap();
+    assert_eq!(hint.insert_index, 1);
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+    let placement = state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements(state.layout_viewport(1))
+        .into_iter()
+        .find(|p| p.window_id == hwnd)
+        .unwrap();
+    assert_eq!(
+        placement.visibility,
+        leopardwm_core_layout::Visibility::Visible
+    );
 }
 
 #[test]

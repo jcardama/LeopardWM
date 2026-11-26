@@ -476,11 +476,9 @@ impl AppState {
         // Filter out the dragged window and placeholder so SetWindowPos doesn't
         // fight the OS drag or try to position the sentinel.
         if let Some(ref drag) = self.drag_state {
-            if drag.is_tiled {
-                all_placements.retain(|p| {
-                    p.window_id != drag.hwnd && p.window_id != crate::state::DRAG_PLACEHOLDER_HWND
-                });
-            }
+            all_placements.retain(|p| {
+                p.window_id != drag.hwnd && p.window_id != crate::state::DRAG_PLACEHOLDER_HWND
+            });
         }
 
         let dispatched_placements = self.filter_application_fullscreen_placements(all_placements);
@@ -619,11 +617,9 @@ impl AppState {
         // Filter out the dragged window and placeholder so SetWindowPos doesn't
         // fight the OS drag or try to position the sentinel.
         if let Some(ref drag) = self.drag_state {
-            if drag.is_tiled {
-                all_placements.retain(|p| {
-                    p.window_id != drag.hwnd && p.window_id != crate::state::DRAG_PLACEHOLDER_HWND
-                });
-            }
+            all_placements.retain(|p| {
+                p.window_id != drag.hwnd && p.window_id != crate::state::DRAG_PLACEHOLDER_HWND
+            });
         }
 
         // Unchanged placements need no worker unless a landing or recovery is

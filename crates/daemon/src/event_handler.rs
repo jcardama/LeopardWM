@@ -3359,10 +3359,11 @@ impl AppState {
         };
 
         if !drag.is_tiled {
+            let visible_rect = leopardwm_platform_win32::get_window_visible_rect(hwnd);
             let requested = leopardwm_platform_win32::take_drag_float_request(hwnd);
             if !self.paused
                 && (drag.drop_toggled || requested)
-                && leopardwm_platform_win32::get_window_visible_rect(hwnd).is_some_and(|rect| {
+                && visible_rect.is_some_and(|rect| {
                     drag.start_visible_rect.is_some_and(|start| start != rect)
                         && self.finalize_floating_tiled_drop(&drag, rect)
                 })
@@ -3370,13 +3371,11 @@ impl AppState {
                 leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
                 return;
             }
-            self.reset_drag_preview_without_target(hwnd);
             // Floating geometry uses the visible DWM rect, not GetWindowRect.
             // Placement adds invisible-border insets; storing the outer rect would
             // grow the window by about 14 px on each drop.
             if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
-                if let Some(visible_rect) = leopardwm_platform_win32::get_window_visible_rect(hwnd)
-                {
+                if let Some(visible_rect) = visible_rect {
                     if let Some(workspace) = self
                         .workspaces
                         .get_mut(&monitor_id)
@@ -3394,6 +3393,7 @@ impl AppState {
                     }
                 }
             }
+            self.reset_drag_preview_without_target(hwnd);
             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
             return;
         }

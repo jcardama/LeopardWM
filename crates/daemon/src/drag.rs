@@ -233,6 +233,7 @@ impl AppState {
             return false;
         }
         self.clear_drag_placeholder();
+        let viewport_width = self.layout_viewport(target.monitor).width;
         let source =
             &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()[drag.source_workspace_idx];
         if !source.remove_floating(drag.hwnd) {
@@ -251,6 +252,7 @@ impl AppState {
             return false;
         }
         let _ = target_workspace.focus_window(drag.hwnd);
+        target_workspace.ensure_focused_visible_animated(viewport_width);
         if target.monitor != drag.source_monitor {
             self.forget_stashed_windows(&[drag.hwnd]);
         }
@@ -1030,9 +1032,25 @@ impl AppState {
         is_new_column: bool,
         target_monitor_id: MonitorId,
     ) -> Option<bool> {
-        // Insert placeholder at target to shift target windows.
-        // Recompute target_col since removing from source may have shifted indices.
-        let adj_target_col = if self
+        // Resolve an existing target by its occupants after placeholder/source removal.
+        let tgt_idx = self.active_workspace_idx(target_monitor_id);
+        let resolved_col = (!is_new_column)
+            .then(|| {
+                let ws = self.workspaces.get(&target_monitor_id)?.get(tgt_idx)?;
+                self.drag_state
+                    .as_ref()?
+                    .target_column_peers
+                    .iter()
+                    .find_map(|&peer| {
+                        ws.find_window_location_rc(peer)
+                            .filter(|(row, _, _)| *row == target_row)
+                            .map(|(_, col, _)| col)
+                    })
+            })
+            .flatten();
+        let adj_target_col = if let Some(col) = resolved_col {
+            col
+        } else if self
             .drag_state
             .as_ref()
             .is_some_and(|d| d.removed_from_source)
