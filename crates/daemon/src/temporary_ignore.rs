@@ -328,12 +328,12 @@ impl AppState {
             .is_some_and(|(original, current)| original == current)
         {
             self.forget_stashed_windows(&[hwnd]);
-            self.request_save_if_changed();
         }
         self.temporary_ignores.remove(&hwnd);
         let _ = self.clear_ignore_identity(hwnd);
         self.adopt_os_foreground_without_stealing_focus(hwnd);
         info!("Re-admitted temporarily ignored window {}", hwnd);
+        self.request_save_if_changed();
     }
 
     fn adopt_os_foreground_without_stealing_focus(&mut self, hwnd: u64) {

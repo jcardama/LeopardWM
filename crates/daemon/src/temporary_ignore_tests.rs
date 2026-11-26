@@ -381,11 +381,12 @@ fn moved_readmission_requests_save_after_forgetting_stash() {
     state.request_save_if_changed();
     assert_eq!(rx.try_recv(), Ok(()));
     state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(3940, 100, 800, 600);
-    state.focused_monitor = 3;
+    assert_eq!(state.focused_monitor, 1);
     assert!(matches!(
         state.handle_command(IpcCommand::ToggleIgnore),
         IpcResponse::Ok
     ));
+    assert_eq!(state.focused_monitor, 3);
     assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(20));
     assert!(!state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
     assert_eq!(state.last_persisted_sig, Some(state.persisted_signature()));
