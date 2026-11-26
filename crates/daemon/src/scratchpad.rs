@@ -376,7 +376,9 @@ impl AppState {
                 }
             })
             .unwrap_or(false);
-        if !reinserted {
+        if reinserted {
+            self.forget_stashed_windows(&[wid]);
+        } else {
             // Reattach failed (no workspace, or a duplicate that detach
             // somehow missed). The window is uncloaked but may still be
             // parked off-screen from the holding state, so pull it back
@@ -435,6 +437,7 @@ impl AppState {
             self.position_scratchpad_window(wid, rect, frame_insets);
             return false;
         }
+        self.forget_stashed_windows(&[wid]);
         // Rehome the parked HWND from the pre-hide inset record before layout
         // can query frame metrics. This is also the positioning path while
         // tiling is paused, when apply_layout is a no-op.

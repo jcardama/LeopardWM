@@ -13254,6 +13254,59 @@ fn test_stashed_scratchpad_summoned_on_another_monitor_stays_there() {
     assert!(state.workspaces[&2][0].contains_window(200));
 }
 
+fn scratchpad_on_disconnected_monitor() -> AppState {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.focused_monitor = 2;
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(0, Some(500))
+        .unwrap();
+    state.scratchpad_stash();
+    state.scratchpad_toggle();
+    assert!(state.workspaces[&2][0].is_floating(0));
+    state.reconcile_monitors(test_monitors());
+    assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(0));
+    state.focused_monitor = 1;
+    state.scratchpad_toggle();
+    assert!(!state.scratchpad.unwrap().shown);
+    state
+}
+
+#[test]
+fn test_scratchpad_summoned_after_disconnect_stays_on_connected_monitor() {
+    let mut state = scratchpad_on_disconnected_monitor();
+    state.scratchpad_toggle();
+    assert!(state.workspaces[&1][0].is_floating(0));
+
+    let mut returned = two_monitors();
+    returned[1].id = 99;
+    state.reconcile_monitors(returned);
+    assert!(state.workspaces[&1].iter().any(|ws| ws.contains_window(0)));
+    assert!(state.workspaces[&99]
+        .iter()
+        .all(|ws| !ws.contains_window(0)));
+}
+
+#[test]
+fn test_scratchpad_released_after_disconnect_stays_on_connected_monitor() {
+    let mut state = scratchpad_on_disconnected_monitor();
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(200, Some(500))
+        .unwrap();
+    state.scratchpad_stash();
+    assert!(state.workspaces[&1][0].contains_window(0));
+    assert!(!state.workspaces[&1][0].is_floating(0));
+
+    let mut returned = two_monitors();
+    returned[1].id = 99;
+    state.reconcile_monitors(returned);
+    assert!(state.workspaces[&1].iter().any(|ws| ws.contains_window(0)));
+    assert!(state.workspaces[&99]
+        .iter()
+        .all(|ws| !ws.contains_window(0)));
+}
+
 #[test]
 fn test_stashed_edit_config_pull_moves_window_without_reclaiming_it() {
     let mut monitors = two_monitors();

@@ -291,6 +291,43 @@ fn tiled_and_floating_toggle_out_and_back() {
 }
 
 #[test]
+fn readmitted_window_stays_on_connected_monitor_after_return() {
+    let primary = state().monitors[&1].clone();
+    let secondary = MonitorInfo {
+        id: 2,
+        rect: Rect::new(1920, 0, 1920, 1080),
+        work_area: Rect::new(1920, 0, 1920, 1040),
+        is_primary: false,
+        device_name: "DISPLAY2".to_string(),
+        scale_factor: 1.0,
+    };
+    let mut state =
+        AppState::new_with_config(Config::default(), vec![primary.clone(), secondary.clone()]);
+    inject(&mut state, 10, "Tiled", "TiledClass", 1010);
+    state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(2020, 100, 800, 600);
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(10, None)
+        .unwrap();
+    state.reconcile_monitors(vec![primary.clone()]);
+    assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+    ignore_foreground(&mut state, 10);
+    state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(100, 100, 800, 600);
+    assert!(matches!(
+        state.handle_command(IpcCommand::ToggleIgnore),
+        IpcResponse::Ok
+    ));
+    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+
+    let mut returned = secondary;
+    returned.id = 99;
+    state.reconcile_monitors(vec![primary, returned]);
+    assert!(state.workspaces[&1].iter().any(|ws| ws.contains_window(10)));
+    assert!(state.workspaces[&99]
+        .iter()
+        .all(|ws| !ws.contains_window(10)));
+}
+
+#[test]
 fn ignored_window_stays_out_through_lifecycle_and_release() {
     let mut state = managed_state();
     let paused = state.paused;

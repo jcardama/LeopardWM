@@ -309,6 +309,7 @@ impl AppState {
     }
 
     fn commit_readmit(&mut self, hwnd: u64) {
+        self.forget_stashed_windows(&[hwnd]);
         self.temporary_ignores.remove(&hwnd);
         let _ = self.clear_ignore_identity(hwnd);
         self.adopt_os_foreground_without_stealing_focus(hwnd);
