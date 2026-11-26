@@ -84,9 +84,10 @@ impl AppState {
         for stash in self.stashed_monitor_layouts.values_mut() {
             for ws in &mut stash.workspaces {
                 for &wid in windows {
-                    ws.mark_restored(wid);
                     let _ = ws.remove_window(wid);
-                    ws.remove_floating(wid);
+                    if ws.remove_floating(wid) {
+                        ws.mark_restored(wid);
+                    }
                 }
             }
         }

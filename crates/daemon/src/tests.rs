@@ -12878,6 +12878,51 @@ fn test_reconcile_restores_stashed_layout_on_monitor_return() {
 }
 
 #[test]
+fn test_forgetting_minimized_tiled_window_preserves_stashed_edge_alignment() {
+    use crate::config::{CenterColumnsConfig, CenteringModeConfig};
+    use leopardwm_core_layout::ColumnAlignment;
+
+    let mut config = test_config();
+    config.layout.center_columns.center_columns = CenterColumnsConfig::Fit;
+    config.layout.centering_mode = CenteringModeConfig::JustInView;
+    config.layout.center_past_edges = true;
+    config.layout.gap = 10;
+    config.layout.outer_gap_left = 20;
+    config.layout.outer_gap_right = 20;
+    let mut state = AppState::new_with_config(config, two_monitors());
+    let viewport = state.monitors[&2].work_area;
+    let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    ws.insert_window(100, Some(400)).unwrap();
+    ws.insert_window(200, Some(400)).unwrap();
+    assert!(ws.mark_minimized(100));
+    ws.focus_window(200).unwrap();
+    ws.align_focused_column_animated(ColumnAlignment::Left, viewport.width);
+    ws.stop_animation();
+    assert_eq!(ws.scroll_offset(), 0.0);
+
+    state.reconcile_monitors(test_monitors());
+    state.forget_stashed_windows(&[100]);
+    let mut returned = two_monitors();
+    returned[1].id = 99;
+    state.reconcile_monitors(returned);
+
+    let ws = &state.workspaces[&99][0];
+    assert!(ws.contains_window(200));
+    assert!(!ws.contains_window(100));
+    assert_eq!(ws.scroll_offset(), 0.0);
+    let placement = ws.compute_placements(state.monitors[&99].work_area);
+    assert_eq!(
+        placement
+            .iter()
+            .find(|p| p.window_id == 200)
+            .unwrap()
+            .rect
+            .x,
+        viewport.x + 20
+    );
+}
+
+#[test]
 fn test_forgotten_minimized_floating_window_can_return_to_monitor() {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
