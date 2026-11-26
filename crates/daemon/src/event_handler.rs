@@ -548,6 +548,13 @@ impl AppState {
                 {
                     self.toggle_drag_drop(hwnd);
                     self.update_active_drag(hwnd);
+                    if self
+                        .drag_state
+                        .as_ref()
+                        .is_some_and(|drag| drag.is_tiled && !drag.drop_toggled)
+                    {
+                        self.show_border(hwnd);
+                    }
                 }
             }
             WindowEvent::DisplayChange => self.on_display_change(),
@@ -3274,7 +3281,6 @@ impl AppState {
                 None,
             )
         };
-        leopardwm_platform_win32::take_drag_float_request(hwnd);
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
@@ -3360,9 +3366,8 @@ impl AppState {
 
         if !drag.is_tiled {
             let visible_rect = leopardwm_platform_win32::get_window_visible_rect(hwnd);
-            let requested = leopardwm_platform_win32::take_drag_float_request(hwnd);
             if !self.paused
-                && (drag.drop_toggled || requested)
+                && drag.drop_toggled
                 && visible_rect.is_some_and(|rect| {
                     drag.start_visible_rect.is_some_and(|start| start != rect)
                         && self.finalize_floating_tiled_drop(&drag, rect)
@@ -3398,9 +3403,8 @@ impl AppState {
             return;
         }
 
-        let requested = leopardwm_platform_win32::take_drag_float_request(hwnd);
         if !self.paused
-            && (drag.drop_toggled || requested)
+            && drag.drop_toggled
             && leopardwm_platform_win32::get_window_visible_rect(hwnd).is_some_and(|rect| {
                 drag.start_visible_rect.is_some_and(|start| start != rect)
                     && self.finalize_float_drag(&drag, rect)

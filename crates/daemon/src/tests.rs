@@ -5497,7 +5497,7 @@ fn float_drag_drop_keeps_visible_rect_and_leaves_tiling() {
         .as_mut()
         .expect("fixture must be classified as a move");
     assert_eq!(drag.start_visible_rect, Some(start));
-    drag.drop_toggled = true;
+    state.handle_window_event(WindowEvent::DragDropToggled(hwnd));
 
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
 
@@ -5599,6 +5599,157 @@ fn toggle_event_shows_floating_hint_without_motion() {
 }
 
 #[test]
+fn floating_drag_toggled_border_follows_motion_with_hint() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+    let target = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    dragged.resume();
+    target.resume();
+    let hwnd = dragged.window_id;
+    let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, target.window_id] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(target.window_id, Some(500)).unwrap();
+    ws.add_floating(hwnd, start).unwrap();
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: start,
+            generation: 0,
+        }),
+    ));
+    state.last_border_show_hwnd.store(0, Ordering::Relaxed);
+    state.handle_window_event(WindowEvent::DragDropToggled(hwnd));
+    assert_eq!(state.last_border_show_hwnd.load(Ordering::Relaxed), hwnd);
+    state.update_drag_hint_at(hwnd, 100, 500, 1, false);
+    assert!(state
+        .drag_state
+        .as_ref()
+        .unwrap()
+        .last_drop_target
+        .is_some());
+    move_float_drag_fixture(hwnd, start.x + 100, start.y);
+    assert_ne!(
+        leopardwm_platform_win32::get_window_visible_rect(hwnd),
+        Some(start)
+    );
+    state.last_border_show_hwnd.store(0, Ordering::Relaxed);
+    state.drag_state.as_mut().unwrap().last_hint_update = None;
+    state.update_active_drag(hwnd);
+    assert_eq!(state.last_border_show_hwnd.load(Ordering::Relaxed), hwnd);
+    state.update_drag_hint_at(hwnd, 100, 500, 1, false);
+    assert!(state
+        .drag_state
+        .as_ref()
+        .unwrap()
+        .last_drop_target
+        .is_some());
+}
+
+fn assert_double_toggle_restores_original_drop_behavior(is_tiled: bool) {
+    {
+        let _desktop = display_change_regression::FixtureDesktop::enter();
+        let dragged =
+            display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
+        let target =
+            display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+        dragged.resume();
+        target.resume();
+        let hwnd = dragged.window_id;
+        let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
+        for id in [hwnd, target.window_id] {
+            state
+                .injected_window_info
+                .insert(id, make_test_window_info(id));
+        }
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(target.window_id, Some(500)).unwrap();
+        if is_tiled {
+            ws.insert_window(hwnd, Some(500)).unwrap();
+        } else {
+            ws.add_floating(hwnd, start).unwrap();
+        }
+        state.handle_window_event(WindowEvent::MoveSizeStart(
+            hwnd,
+            Some(leopardwm_platform_win32::MoveStartCapture {
+                rect: start,
+                generation: 0,
+            }),
+        ));
+        move_float_drag_fixture(hwnd, start.x + 100, start.y);
+        let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        state.handle_window_event(WindowEvent::DragDropToggled(hwnd));
+        if !is_tiled {
+            state.update_drag_hint_at(hwnd, 100, 500, 1, false);
+            assert!(state
+                .focused_workspace()
+                .unwrap()
+                .contains_window(DRAG_PLACEHOLDER_HWND));
+        }
+        state.handle_window_event(WindowEvent::DragDropToggled(hwnd));
+        assert!(!state.drag_state.as_ref().unwrap().drop_toggled);
+        if is_tiled {
+            let target_rect = state.snapshot_layout()[&target.window_id];
+            state.update_drag_hint_at(hwnd, target_rect.x + 10, target_rect.y + 1, 1, false);
+            assert!(state
+                .focused_workspace()
+                .unwrap()
+                .contains_window(DRAG_PLACEHOLDER_HWND));
+        } else {
+            assert!(!state
+                .focused_workspace()
+                .unwrap()
+                .contains_window(DRAG_PLACEHOLDER_HWND));
+            assert!(matches!(
+                state.pending_drag_hint,
+                Some(DragHintAction::Hide)
+            ));
+        }
+        state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(ws.is_floating(hwnd), !is_tiled);
+        assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+        if is_tiled {
+            let dragged_location = ws.find_window_location_rc(hwnd).unwrap();
+            let target_location = ws.find_window_location_rc(target.window_id).unwrap();
+            assert_eq!(
+                (dragged_location.0, dragged_location.1),
+                (target_location.0, target_location.1)
+            );
+        } else {
+            assert_eq!(
+                ws.floating_windows()
+                    .iter()
+                    .find(|w| w.id == hwnd)
+                    .unwrap()
+                    .rect,
+                released
+            );
+        }
+    }
+}
+
+#[test]
+fn tiled_drag_double_toggle_restores_tiled_drop() {
+    assert_double_toggle_restores_original_drop_behavior(true);
+}
+
+#[test]
+fn floating_drag_double_toggle_restores_floating_drop() {
+    assert_double_toggle_restores_original_drop_behavior(false);
+}
+
+#[test]
 fn floating_drag_tiles_at_previewed_slot() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
@@ -5630,7 +5781,7 @@ fn floating_drag_tiles_at_previewed_slot() {
     move_float_drag_fixture(hwnd, start.x + 100, start.y);
     let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
     assert_ne!(released, start);
-    state.toggle_drag_drop(hwnd);
+    state.handle_window_event(WindowEvent::DragDropToggled(hwnd));
     let target_rect = state.snapshot_layout()[&target.window_id];
     state.update_drag_hint_at(hwnd, target_rect.x + 10, target_rect.y + 1, 1, false);
     assert_eq!(

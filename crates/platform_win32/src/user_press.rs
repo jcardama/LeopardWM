@@ -17,7 +17,6 @@ static KEYBOARD_OBSERVER_GENERATION: AtomicU64 = AtomicU64::new(0);
 static MOUSE_OBSERVER_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DRAG_FLOAT_ARMED: AtomicU64 = AtomicU64::new(0);
 static DRAG_FLOAT_ARMED_GENERATION: AtomicU64 = AtomicU64::new(0);
-static DRAG_FLOAT_REQUESTED: AtomicU64 = AtomicU64::new(0);
 static SWALLOW_SECONDARY_UP: AtomicBool = AtomicBool::new(false);
 static PRIMARY_BUTTON_HELD: AtomicBool = AtomicBool::new(false);
 static PRIMARY_PRESS_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -40,7 +39,6 @@ pub(crate) fn capture_move_size_start(hwnd: u64) -> Option<crate::event_hooks::M
 
 pub fn arm_drag_float(hwnd: u64, generation: u64) {
     disarm_drag_float();
-    DRAG_FLOAT_REQUESTED.store(0, Ordering::SeqCst);
     DRAG_FLOAT_ARMED_GENERATION.store(generation, Ordering::SeqCst);
     DRAG_FLOAT_ARMED.store(hwnd, Ordering::SeqCst);
     if !PRIMARY_BUTTON_HELD.load(Ordering::SeqCst)
@@ -52,17 +50,6 @@ pub fn arm_drag_float(hwnd: u64, generation: u64) {
 
 pub fn disarm_drag_float() {
     DRAG_FLOAT_ARMED.store(0, Ordering::SeqCst);
-}
-
-pub fn drag_float_requested(hwnd: u64) -> bool {
-    hwnd != 0 && DRAG_FLOAT_REQUESTED.load(Ordering::SeqCst) == hwnd
-}
-
-pub fn take_drag_float_request(hwnd: u64) -> bool {
-    hwnd != 0
-        && DRAG_FLOAT_REQUESTED
-            .compare_exchange(hwnd, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,7 +117,6 @@ fn handle_drag_float_mouse(ncode: i32, message: u32, self_injected: bool, swappe
                 SWALLOW_SECONDARY_UP.store(false, Ordering::SeqCst);
                 return false;
             }
-            DRAG_FLOAT_REQUESTED.store(hwnd, Ordering::SeqCst);
             if let Some(sender) = crate::event_hooks::clone_event_sender() {
                 let _ = sender.send(crate::event_hooks::WindowEvent::DragDropToggled(hwnd));
             }
@@ -388,7 +374,6 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         crate::event_hooks::set_event_sender(sender).unwrap();
         disarm_drag_float();
-        DRAG_FLOAT_REQUESTED.store(0, Ordering::SeqCst);
         PRIMARY_BUTTON_HELD.store(false, Ordering::SeqCst);
         SWALLOW_SECONDARY_UP.store(false, Ordering::SeqCst);
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONDOWN, false, false));
@@ -399,14 +384,14 @@ mod tests {
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONDOWN, false, false));
         arm_drag_float(42, original_generation);
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(!drag_float_requested(42));
+        assert!(receiver.try_recv().is_err());
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         let current_generation = PRIMARY_PRESS_GENERATION.load(Ordering::SeqCst);
         arm_drag_float(42, current_generation);
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONDOWN, false, false));
         assert_eq!(DRAG_FLOAT_ARMED.load(Ordering::SeqCst), 0);
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(!drag_float_requested(42));
+        assert!(receiver.try_recv().is_err());
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         arm_drag_float(42, PRIMARY_PRESS_GENERATION.load(Ordering::SeqCst));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
@@ -414,7 +399,12 @@ mod tests {
             receiver.try_recv(),
             Ok(crate::WindowEvent::DragDropToggled(42))
         ));
-        assert!(take_drag_float_request(42));
+        assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
+        assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::WindowEvent::DragDropToggled(42))
+        ));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONUP, false, false));
         disarm_drag_float();
@@ -439,6 +429,11 @@ mod tests {
             }
         }
         let _guard = PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let _sender_guard = crate::event_hooks::GLOBAL_SENDER_TEST_LOCK.lock().unwrap();
+        let previous_sender = crate::event_hooks::clone_event_sender();
+        crate::event_hooks::clear_event_sender();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        crate::event_hooks::set_event_sender(sender).unwrap();
         let window = OwnedWindow(unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -458,7 +453,6 @@ mod tests {
         });
         let hwnd = window.0 .0 as usize as u64;
         disarm_drag_float();
-        DRAG_FLOAT_REQUESTED.store(0, Ordering::SeqCst);
         PRIMARY_BUTTON_HELD.store(false, Ordering::SeqCst);
         SWALLOW_SECONDARY_UP.store(false, Ordering::SeqCst);
         assert!(capture_move_size_start(hwnd).is_none());
@@ -476,13 +470,17 @@ mod tests {
         assert_ne!(capture_a.generation, capture_b.generation);
         arm_drag_float(hwnd, capture_a.generation);
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(!drag_float_requested(hwnd));
+        assert!(receiver.try_recv().is_err());
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         arm_drag_float(hwnd, capture_b.generation);
         assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(take_drag_float_request(hwnd));
+        assert!(matches!(receiver.try_recv(), Ok(WindowEvent::DragDropToggled(id)) if id == hwnd));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONUP, false, false));
+        crate::event_hooks::clear_event_sender();
+        if let Some(sender) = previous_sender {
+            crate::event_hooks::set_event_sender(sender).unwrap();
+        }
     }
 
     #[test]

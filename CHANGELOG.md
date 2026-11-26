@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Features
 
-- **Right-click while dragging to tile a floating window.** Drop it where the hint points; the hint now updates as soon as you right-click. Thanks to @gczark for the request. (#193)
+- **Right-click while dragging to tile a floating window.** Drop it where the hint points; the hint now updates as soon as you right-click. Right-click again to cancel, whether dragging a floating or tiled window. Thanks to @gczark for the request. (#193)
 
 ### Fixes
 

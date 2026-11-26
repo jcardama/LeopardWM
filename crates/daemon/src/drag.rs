@@ -90,15 +90,6 @@ impl AppState {
     }
 
     pub(crate) fn update_active_drag(&mut self, hwnd: u64) -> bool {
-        if !self.paused
-            && self
-                .drag_state
-                .as_ref()
-                .is_some_and(|drag| drag.hwnd == hwnd && !drag.drop_toggled)
-            && leopardwm_platform_win32::drag_float_requested(hwnd)
-        {
-            self.toggle_drag_drop(hwnd);
-        }
         let Some(drag) = self.drag_state.as_mut().filter(|drag| drag.hwnd == hwnd) else {
             return false;
         };
@@ -110,9 +101,12 @@ impl AppState {
             return true;
         }
         drag.last_hint_update = Some(now);
-        if drag.is_tiled != drag.drop_toggled {
+        let update_hint = drag.is_tiled != drag.drop_toggled;
+        let update_border = !drag.is_tiled || drag.drop_toggled;
+        if update_hint {
             self.update_drag_hint(hwnd);
-        } else {
+        }
+        if update_border {
             self.show_border(hwnd);
         }
         true
@@ -122,7 +116,7 @@ impl AppState {
         let Some(drag) = self
             .drag_state
             .as_ref()
-            .filter(|drag| drag.hwnd == hwnd && !drag.drop_toggled)
+            .filter(|drag| drag.hwnd == hwnd)
             .cloned()
         else {
             return;
@@ -133,10 +127,10 @@ impl AppState {
             }
         }
         if let Some(current) = self.drag_state.as_mut() {
-            current.drop_toggled = true;
+            current.drop_toggled = !drag.drop_toggled;
             current.last_hint_update = None;
         }
-        if drag.is_tiled {
+        if drag.is_tiled != drag.drop_toggled {
             self.reset_drag_preview_without_target(hwnd);
         }
     }
