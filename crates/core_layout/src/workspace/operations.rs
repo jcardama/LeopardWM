@@ -999,9 +999,6 @@ impl Workspace {
         duration_ms: Option<u64>,
         easing: Option<Easing>,
     ) {
-        if let Some(row) = self.rows.get_mut(row_idx) {
-            row.edge_alignment = None;
-        }
         let vis_w = self.visible_width(viewport_width);
         let max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0);
         let clamped_target = self.clamp_scroll_offset_for_row(
@@ -1036,7 +1033,13 @@ impl Workspace {
             return;
         };
 
-        row.edge_alignment = None;
+        let current_target = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |anim| anim.target());
+        if (current_target - target).abs() >= 0.5 {
+            row.edge_alignment = None;
+        }
         if (start - target).abs() < 0.5 {
             row.scroll_offset = target;
             row.active_animation = None;

@@ -197,6 +197,13 @@ mod tests {
                 ColumnAlignment::Right,
                 250.0,
             ),
+            (
+                vec![500, 500],
+                2,
+                ColumnAlignment::Right,
+                ColumnAlignment::Left,
+                500.0,
+            ),
         ] {
             for reduce_motion in [false, true] {
                 let mut ws = Workspace::with_gaps(0, 0);
@@ -254,6 +261,30 @@ mod tests {
     }
 
     #[test]
+    fn revealing_aligned_column_preserves_edge_intent() {
+        for center_columns in [CenterColumns::Single, CenterColumns::Fit] {
+            for in_flight in [false, true] {
+                let mut ws = Workspace::with_gaps(0, 0);
+                ws.set_center_columns(center_columns);
+                ws.set_centering_mode(CenteringMode::JustInView);
+                ws.set_center_past_edges(true);
+                ws.insert_window(1, Some(500)).unwrap();
+                ws.insert_window(2, Some(800)).unwrap();
+                ws.focus_window(1).unwrap();
+                ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+                if !in_flight {
+                    ws.tick_animation(1000);
+                }
+                ws.ensure_focused_visible_animated(1000);
+                ws.reconcile_scroll_bounds(1000);
+                ws.tick_animation(1000);
+                ws.reconcile_scroll_bounds(1000);
+                assert_eq!(ws.scroll_offset(), -500.0, "{center_columns:?} {in_flight}");
+            }
+        }
+    }
+
+    #[test]
     fn non_alignment_scroll_clears_edge_intent() {
         for animated in [false, true] {
             let mut ws = Workspace::with_gaps(0, 0);
@@ -266,6 +297,8 @@ mod tests {
             ws.focus_window(2).unwrap();
             ws.align_focused_column_animated(ColumnAlignment::Left, 1000);
             if animated {
+                ws.animate_scroll_to_for_row(0, 600.0, None, None);
+                ws.tick_animation(1000);
                 ws.animate_scroll_to_for_row(0, 500.0, None, None);
                 ws.tick_animation(1000);
             } else {
