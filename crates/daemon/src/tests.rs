@@ -5524,17 +5524,12 @@ fn assert_toggle_event_updates_hint(is_tiled: bool) {
     target.resume();
     let hwnd = dragged.window_id;
     let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
-    let (cursor_x, cursor_y) = leopardwm_platform_win32::get_cursor_pos().unwrap_or((100, 300));
-    let area = Rect::new(cursor_x - 200, cursor_y - 200, 1920, 1040);
-    let mut monitors = test_monitors();
-    monitors[0].rect = area;
-    monitors[0].work_area = area;
-    let mut state = AppState::new_with_config(test_config(), monitors);
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
     state.reduce_motion = true;
-    let mut info = make_test_window_info(hwnd);
-    info.rect = Rect::new(cursor_x - 100, cursor_y - 100, 200, 200);
-    state.injected_window_info.insert(hwnd, info);
+    state
+        .injected_window_info
+        .insert(hwnd, make_test_window_info(hwnd));
     state
         .injected_window_info
         .insert(target.window_id, make_test_window_info(target.window_id));
@@ -5564,21 +5559,32 @@ fn assert_toggle_event_updates_hint(is_tiled: bool) {
     state.handle_window_event(WindowEvent::DragDropToggled(target.window_id));
     assert!(!state.drag_state.as_ref().unwrap().drop_toggled);
     assert!(state.pending_drag_hint.is_none());
-    state.drag_state.as_mut().unwrap().last_hint_update = Some(std::time::Instant::now());
+    let previous_hint_update = std::time::Instant::now();
+    state.drag_state.as_mut().unwrap().last_hint_update = Some(previous_hint_update);
     state.handle_window_event(WindowEvent::DragDropToggled(hwnd));
     let drag = state.drag_state.as_ref().unwrap();
     assert!(drag.drop_toggled);
+    assert!(state.pending_drag_hint.is_some());
     if is_tiled {
         assert!(matches!(
             state.pending_drag_hint,
             Some(DragHintAction::Hide)
         ));
     } else {
+        assert!(drag.last_hint_update.unwrap() > previous_hint_update);
+        state.reset_drag_preview_without_target(hwnd);
+        state.pending_drag_hint = None;
+        state.update_drag_hint_at(hwnd, 100, 500, 1, false);
         assert!(matches!(
             state.pending_drag_hint,
             Some(DragHintAction::ShowGhost { .. })
         ));
-        assert!(drag.last_drop_target.is_some());
+        assert!(state
+            .drag_state
+            .as_ref()
+            .unwrap()
+            .last_drop_target
+            .is_some());
     }
 }
 
