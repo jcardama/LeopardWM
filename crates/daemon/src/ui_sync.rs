@@ -276,9 +276,7 @@ impl AppState {
     ) -> Option<leopardwm_core_layout::Rect> {
         let (monitor_id, ws_idx) = self.find_window_workspace(hwnd)?;
         let workspace = self.workspaces.get(&monitor_id)?.get(ws_idx)?;
-        let animating = workspace
-            .find_window_location_rc(hwnd)
-            .is_some_and(|(row, _, _)| workspace.is_animating_for_row(row))
+        let animating = workspace.is_animating()
             || self
                 .layout_transition
                 .as_ref()

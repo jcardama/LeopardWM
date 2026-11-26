@@ -1160,6 +1160,38 @@ mod tests {
     }
 
     #[test]
+    fn bleed_border_in_stationary_row_remains_full_while_another_row_scrolls() {
+        let mut config = crate::config::Config::default();
+        config.layout.offscreen_mode = OffscreenMode::Bleed;
+        config.appearance.active_border_position = "outside".into();
+        let mut state = AppState::new_with_config(
+            config,
+            vec![
+                monitor(1, 0, 0, 1000, 1000),
+                monitor(2, 1000, 0, 1000, 1000),
+            ],
+        );
+        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        workspace.set_row_layout(&[0.5, 0.5]);
+        workspace.insert_window_in_row(0, 0, Some(400)).unwrap();
+        workspace.insert_window_in_row(100, 1, Some(400)).unwrap();
+        workspace.animate_scroll_to_for_row(
+            0,
+            100.0,
+            Some(100),
+            Some(leopardwm_core_layout::Easing::Linear),
+        );
+        let flush = Rect::new(600, 500, 400, 300);
+        let mut visible = placement(100, flush, Visibility::Visible);
+        visible.row_index = 1;
+        state.apply_physical_projection(vec![visible]);
+        assert_eq!(
+            state.compute_tiled_border_overlay_rect(100, flush, 3),
+            Some(Rect::new(598, 498, 404, 304))
+        );
+    }
+
+    #[test]
     fn animated_outside_border_follows_window_across_monitor_edge() {
         for mode in [OffscreenMode::Bleed, OffscreenMode::Park] {
             let mut config = crate::config::Config::default();
