@@ -1160,35 +1160,79 @@ mod tests {
     }
 
     #[test]
-    fn bleed_border_in_stationary_row_remains_full_while_another_row_scrolls() {
-        let mut config = crate::config::Config::default();
-        config.layout.offscreen_mode = OffscreenMode::Bleed;
-        config.appearance.active_border_position = "outside".into();
-        let mut state = AppState::new_with_config(
-            config,
-            vec![
-                monitor(1, 0, 0, 1000, 1000),
-                monitor(2, 1000, 0, 1000, 1000),
-            ],
-        );
-        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
-        workspace.set_row_layout(&[0.5, 0.5]);
-        workspace.insert_window_in_row(0, 0, Some(400)).unwrap();
-        workspace.insert_window_in_row(100, 1, Some(400)).unwrap();
-        workspace.animate_scroll_to_for_row(
-            0,
-            100.0,
-            Some(100),
-            Some(leopardwm_core_layout::Easing::Linear),
-        );
-        let flush = Rect::new(600, 500, 400, 300);
-        let mut visible = placement(100, flush, Visibility::Visible);
-        visible.row_index = 1;
-        state.apply_physical_projection(vec![visible]);
-        assert_eq!(
-            state.compute_tiled_border_overlay_rect(100, flush, 3),
-            Some(Rect::new(598, 498, 404, 304))
-        );
+    fn border_projection_follows_visibility_mode_and_row_motion() {
+        let mut failures = Vec::new();
+        for mode in [OffscreenMode::Bleed, OffscreenMode::Park] {
+            for motion in ["own row", "other row", "idle", "layout transition"] {
+                for visible in [true, false] {
+                    let mut config = crate::config::Config::default();
+                    config.layout.offscreen_mode = mode;
+                    config.appearance.active_border_position = "outside".into();
+                    config.behavior.swap_chain_ghost_animation = false;
+                    let mut state = AppState::new_with_config(
+                        config,
+                        vec![
+                            monitor(1, 0, 0, 1000, 1000),
+                            monitor(2, 1000, 0, 1000, 1000),
+                        ],
+                    );
+                    state.reduce_motion = false;
+                    let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+                    workspace.set_row_layout(&[0.5, 0.5]);
+                    workspace.insert_window_in_row(0, 0, Some(400)).unwrap();
+                    workspace.insert_window_in_row(100, 1, Some(400)).unwrap();
+                    if motion == "own row" || motion == "other row" {
+                        workspace.animate_scroll_to_for_row(
+                            usize::from(motion == "own row"),
+                            100.0,
+                            Some(100),
+                            Some(leopardwm_core_layout::Easing::Linear),
+                        );
+                    }
+                    let flush = Rect::new(600, 500, 400, 300);
+                    if motion == "layout transition" {
+                        state.start_layout_transition_with_duration(
+                            HashMap::from([(100, Rect::new(500, 500, 400, 300))]),
+                            100,
+                        );
+                    }
+                    let (physical, visibility) = if visible {
+                        (flush, Visibility::Visible)
+                    } else {
+                        (Rect::new(1100, 500, 400, 300), Visibility::OffScreenRight)
+                    };
+                    let mut window = placement(100, physical, visibility);
+                    window.row_index = 1;
+                    state.apply_physical_projection(vec![window]);
+                    let expected = if !visible {
+                        None
+                    } else if motion == "idle"
+                        || (mode == OffscreenMode::Park && motion != "own row")
+                    {
+                        Some(Rect::new(598, 498, 402, 304))
+                    } else {
+                        Some(Rect::new(598, 498, 404, 304))
+                    };
+                    let actual = state.compute_tiled_border_overlay_rect(100, flush, 3);
+                    if actual != expected {
+                        failures.push(format!("mode={mode:?} motion={motion} visible={visible}: actual={actual:?} expected={expected:?}"));
+                    }
+                    if visible && motion != "idle" {
+                        let ahead = Rect::new(601, 500, 400, 300);
+                        let expected_ahead = if mode == OffscreenMode::Park && motion != "own row" {
+                            None
+                        } else {
+                            Some(Rect::new(599, 498, 404, 304))
+                        };
+                        let actual = state.compute_tiled_border_overlay_rect(100, ahead, 3);
+                        if actual != expected_ahead {
+                            failures.push(format!("mode={mode:?} motion={motion} ahead: actual={actual:?} expected={expected_ahead:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 
     #[test]
@@ -1215,20 +1259,9 @@ mod tests {
             state.injected_window_maximized.insert(100, false);
             let flush = Rect::new(600, 100, 400, 300);
             state.apply_physical_projection(vec![placement(100, flush, Visibility::Visible)]);
-            let border = state
-                .compute_tiled_border_overlay_rect(100, flush, 3)
-                .unwrap();
-            assert_eq!(border, Rect::new(598, 98, 404, 304));
             let ahead = Rect::new(601, 100, 400, 300);
             let border = state.compute_tiled_border_overlay_rect(100, ahead, 3);
             assert_eq!(border, Some(Rect::new(599, 98, 404, 304)));
-            state.apply_physical_projection(vec![placement(
-                100,
-                Rect::new(-32768, -32768, 400, 300),
-                Visibility::OffScreenRight,
-            )]);
-            assert_eq!(state.compute_tiled_border_overlay_rect(100, ahead, 3), None);
-            state.apply_physical_projection(vec![placement(100, flush, Visibility::Visible)]);
             let oversized = Rect::new(0, 100, 1100, 300);
             assert!(state
                 .compute_tiled_border_overlay_rect(100, oversized, 3)

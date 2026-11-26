@@ -302,8 +302,22 @@ impl AppState {
                 .is_some_and(|visibility| visibility != leopardwm_core_layout::Visibility::Visible)
             {
                 None
-            } else {
+            } else if self.config.layout.offscreen_mode == crate::config::OffscreenMode::Bleed
+                || workspace
+                    .find_window_location_rc(hwnd)
+                    .is_some_and(|(row, _, _)| workspace.is_animating_for_row(row))
+            {
                 Some(overlay)
+            } else {
+                let owner = self.monitors.get(&monitor_id)?.rect;
+                if layout_rect.width <= owner.width
+                    && layout_rect.height <= owner.height
+                    && self.park_mode_requires_parking(layout_rect, monitor_id, owner)
+                {
+                    None
+                } else {
+                    self.project_decoration_rect(hwnd, overlay)
+                }
             }
         } else {
             self.project_decoration_rect(hwnd, overlay)
