@@ -769,6 +769,7 @@ impl Workspace {
         let Some(row) = self.rows.get_mut(row_idx) else {
             return;
         };
+        row.edge_alignment = None;
         if let Some(anim) = row.active_animation.take() {
             row.scroll_offset = anim.current_offset();
         }
@@ -875,22 +876,41 @@ impl Workspace {
                 .active_animation
                 .as_ref()
                 .map_or(current, |anim| anim.target());
+            let authorized = self.center_past_edges
+                && self.rows[row_idx]
+                    .edge_alignment
+                    .as_ref()
+                    .is_some_and(|intent| {
+                        self.rows[row_idx]
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .any(|(idx, column)| {
+                                if !self.is_column_active(column)
+                                    || !intent
+                                        .windows
+                                        .iter()
+                                        .any(|id| column.windows().contains(id))
+                                {
+                                    return false;
+                                }
+                                let x = self.column_x_for_row(row_idx, idx);
+                                let edge = match intent.edge {
+                                    crate::row::FitEdge::Left => x,
+                                    crate::row::FitEdge::Right => x
+                                        .saturating_add(self.effective_column_width(column))
+                                        .saturating_sub(vis_w),
+                                };
+                                target == edge as f64
+                            })
+                    });
+            if !authorized {
+                self.rows[row_idx].edge_alignment = None;
+            }
             let (min_scroll, max_scroll) = if self.center_past_edges {
                 let (mut min_scroll, mut max_scroll) =
                     self.past_edge_scroll_bounds_for_row(row_idx, vis_w);
-                let edge_aligned = self.rows[row_idx]
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, column)| self.is_column_active(column))
-                    .any(|(idx, column)| {
-                        let x = self.column_x_for_row(row_idx, idx);
-                        target == x as f64
-                            || target
-                                == x.saturating_add(self.effective_column_width(column))
-                                    .saturating_sub(vis_w) as f64
-                    });
-                if edge_aligned {
+                if authorized {
                     min_scroll = min_scroll.min(target);
                     max_scroll = max_scroll.max(target);
                 }
@@ -906,6 +926,7 @@ impl Workspace {
             let bounds = min_scroll..=max_scroll;
             if bounds.contains(&target)
                 && (bounds.contains(&current)
+                    || authorized
                     || ((self.center_columns != CenterColumns::Off || self.rows.len() > 1)
                         && self.fullscreen_window.is_none()
                         && self.rows[row_idx].active_animation.is_some()))
@@ -972,6 +993,9 @@ impl Workspace {
         duration_ms: Option<u64>,
         easing: Option<Easing>,
     ) {
+        if let Some(row) = self.rows.get_mut(row_idx) {
+            row.edge_alignment = None;
+        }
         let vis_w = self.visible_width(viewport_width);
         let max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0);
         let clamped_target = self.clamp_scroll_offset_for_row(
@@ -1006,6 +1030,7 @@ impl Workspace {
             return;
         };
 
+        row.edge_alignment = None;
         if (start - target).abs() < 0.5 {
             row.scroll_offset = target;
             row.active_animation = None;
@@ -1142,6 +1167,22 @@ impl Workspace {
             return;
         };
 
+        let intent = if self.center_past_edges {
+            match alignment {
+                ColumnAlignment::Left | ColumnAlignment::Right => Some(crate::row::EdgeAlignment {
+                    windows: row.columns[row.focused_column].windows().to_vec(),
+                    edge: if alignment == ColumnAlignment::Left {
+                        crate::row::FitEdge::Left
+                    } else {
+                        crate::row::FitEdge::Right
+                    },
+                }),
+                ColumnAlignment::Center => None,
+            }
+        } else {
+            None
+        };
+        self.rows[fr].edge_alignment = None;
         let vis_w = self.visible_width(viewport_width);
         let mut fit_target = None;
         if self.center_columns == CenterColumns::Fit {
@@ -1182,9 +1223,9 @@ impl Workspace {
             if self.reduce_motion {
                 self.stop_animation();
                 self.rows[fr].scroll_offset = target;
-                return;
+            } else {
+                self.animate_scroll_to_for_row(fr, target, None, None);
             }
-            self.animate_scroll_to_for_row(fr, target, None, None);
         } else {
             if self.reduce_motion {
                 self.stop_animation();
@@ -1200,5 +1241,6 @@ impl Workspace {
             }
             self.start_scroll_animation_for_row(fr, target, viewport_width, None, None);
         }
+        self.rows[fr].edge_alignment = intent;
     }
 }

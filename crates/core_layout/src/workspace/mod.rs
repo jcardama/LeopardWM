@@ -218,6 +218,7 @@ impl From<WorkspaceRepr> for Workspace {
                 active_animation: None,
                 maximized_column: None,
                 fit_release: Default::default(),
+                edge_alignment: None,
             };
             (vec![row], 0, vec![1.0])
         };
@@ -935,6 +936,11 @@ impl Workspace {
 
     /// Set whether center-column can scroll past content edges.
     pub fn set_center_past_edges(&mut self, allow: bool) {
+        if self.center_past_edges != allow || !allow {
+            for row in &mut self.rows {
+                row.edge_alignment = None;
+            }
+        }
         self.center_past_edges = allow;
     }
 

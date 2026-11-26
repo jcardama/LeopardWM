@@ -134,21 +134,129 @@ mod tests {
 
     #[test]
     fn removing_centered_last_column_restores_centered_scroll_bound() {
+        for (gap, widths, expected) in [
+            (0, [500, 250, 500], 125.0),
+            (0, [500, 500, 500], 250.0),
+            (20, [400, 400, 500], 120.0),
+        ] {
+            let mut ws = Workspace::with_gaps(gap, 0);
+            ws.set_center_columns(CenterColumns::Off);
+            ws.set_center_past_edges(true);
+            for (id, width) in (1..=3).zip(widths) {
+                ws.insert_window(id, Some(width)).unwrap();
+            }
+            ws.focus_window(3).unwrap();
+            ws.center_focused_column_animated(1000);
+            ws.tick_animation(1000);
+            ws.remove_window(3).unwrap();
+            ws.reconcile_scroll_bounds(1000);
+            assert_eq!(ws.scroll_offset(), expected, "gap {gap}, widths {widths:?}");
+        }
+    }
+
+    #[test]
+    fn realigning_edges_survives_reconciliation() {
+        for (widths, focused, first, second, expected) in [
+            (
+                vec![500],
+                1,
+                ColumnAlignment::Right,
+                ColumnAlignment::Left,
+                0.0,
+            ),
+            (
+                vec![500],
+                1,
+                ColumnAlignment::Left,
+                ColumnAlignment::Right,
+                -500.0,
+            ),
+            (
+                vec![500, 250, 500],
+                3,
+                ColumnAlignment::Left,
+                ColumnAlignment::Right,
+                250.0,
+            ),
+        ] {
+            for reduce_motion in [false, true] {
+                let mut ws = Workspace::with_gaps(0, 0);
+                ws.set_center_columns(CenterColumns::Off);
+                ws.set_center_past_edges(true);
+                ws.set_reduce_motion(reduce_motion);
+                for (id, width) in (1..).zip(widths.iter().copied()) {
+                    ws.insert_window(id, Some(width)).unwrap();
+                }
+                ws.focus_window(focused).unwrap();
+                ws.align_focused_column_animated(first, 1000);
+                ws.tick_animation(1000);
+                ws.align_focused_column_animated(second, 1000);
+                ws.reconcile_scroll_bounds(1000);
+                assert_eq!(
+                    ws.is_animating(),
+                    !reduce_motion,
+                    "{widths:?} {first:?} {second:?}"
+                );
+                if !reduce_motion {
+                    ws.tick_animation(20);
+                    ws.reconcile_scroll_bounds(1000);
+                    assert!(ws.is_animating(), "{widths:?} {first:?} {second:?}");
+                }
+                ws.tick_animation(1000);
+                assert_eq!(
+                    ws.scroll_offset(),
+                    expected,
+                    "{widths:?} {first:?} {second:?}"
+                );
+                ws.reconcile_scroll_bounds(1000);
+                assert_eq!(ws.scroll_offset(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn edge_alignment_is_independent_per_row() {
         let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_row_layout(&[1.0, 1.0]);
         ws.set_center_columns(CenterColumns::Off);
         ws.set_center_past_edges(true);
-        for id in 1..=3 {
-            ws.insert_window(id, Some(500)).unwrap();
+        ws.set_reduce_motion(true);
+        ws.insert_window(1, Some(500)).unwrap();
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        ws.focus_row(1);
+        for (id, width) in [(2, 500), (3, 250), (4, 500)] {
+            ws.insert_window(id, Some(width)).unwrap();
         }
-        ws.focus_window(3).unwrap();
         ws.center_focused_column_animated(1000);
-        ws.tick_animation(1000);
-        assert_eq!(ws.scroll_offset(), 750.0);
-
-        ws.remove_window(3).unwrap();
+        ws.remove_window(4).unwrap();
         ws.reconcile_scroll_bounds(1000);
+        assert_eq!(ws.rows()[0].scroll_offset(), -500.0);
+        assert_eq!(ws.rows()[1].scroll_offset(), 125.0);
+    }
 
-        assert_eq!(ws.scroll_offset(), 250.0);
+    #[test]
+    fn non_alignment_scroll_clears_edge_intent() {
+        for animated in [false, true] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.set_center_columns(CenterColumns::Off);
+            ws.set_center_past_edges(true);
+            ws.set_reduce_motion(true);
+            for (id, width) in [(1, 500), (2, 250), (3, 1000)] {
+                ws.insert_window(id, Some(width)).unwrap();
+            }
+            ws.focus_window(2).unwrap();
+            ws.align_focused_column_animated(ColumnAlignment::Left, 1000);
+            if animated {
+                ws.animate_scroll_to_for_row(0, 500.0, None, None);
+                ws.tick_animation(1000);
+            } else {
+                ws.scroll_row_by(0, 0.0, 1000);
+            }
+            assert_eq!(ws.scroll_offset(), 500.0);
+            ws.remove_window(3).unwrap();
+            ws.reconcile_scroll_bounds(1000);
+            assert_eq!(ws.scroll_offset(), 125.0, "animated {animated}");
+        }
     }
 
     #[test]

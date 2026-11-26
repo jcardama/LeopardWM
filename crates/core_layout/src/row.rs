@@ -30,6 +30,14 @@ pub struct WorkspaceRow {
     pub(crate) maximized_column: Option<MaximizedColumnState>,
     #[serde(skip)]
     pub(crate) fit_release: std::cell::RefCell<Option<FitRelease>>,
+    #[serde(skip)]
+    pub(crate) edge_alignment: Option<EdgeAlignment>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EdgeAlignment {
+    pub windows: Vec<WindowId>,
+    pub edge: FitEdge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +64,7 @@ impl Default for WorkspaceRow {
             active_animation: None,
             maximized_column: None,
             fit_release: Default::default(),
+            edge_alignment: None,
         }
     }
 }
