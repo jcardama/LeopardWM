@@ -408,11 +408,13 @@ impl AppState {
         policy: config::FixedSizeWindows,
     ) -> config::WindowAction {
         if !rule_matched
-            && policy == config::FixedSizeWindows::Float
-            && leopardwm_platform_win32::is_fixed_caption_window(window.hwnd)
+            && ((window.class_name == "#32770"
+                && leopardwm_platform_win32::is_app_dialog_hwnd(window.hwnd))
+                || (policy == config::FixedSizeWindows::Float
+                    && leopardwm_platform_win32::is_fixed_caption_window(window.hwnd)))
         {
             debug!(
-                "Floating fixed-size caption window: {} ({})",
+                "Floating window by default: {} ({})",
                 log_text::title(&window.title),
                 log_text::name(&window.class_name)
             );

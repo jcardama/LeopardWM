@@ -10,6 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **App windows built on the standard dialog class now open floating and appear in the overview.** This applies to ownerless windows on the taskbar; real dialogs remain unmanaged. Thanks to @gczark for the report. (#192)
 - **Returning monitors no longer pull back scratchpad windows summoned or released on another monitor, or windows moved to another monitor while ignored and then readmitted.**
 - **Aligning a column right now reaches the right edge with Center past edges on.** Before, the first column stopped centered; aligning the last column left had the same limit. Thanks to @Daiivy for the report. (#175)
 - **Settings no longer overwrites changes made while it opens.** Configuration reloads and tray quick toggles now reach the opening window before its next save.

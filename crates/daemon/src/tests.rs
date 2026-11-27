@@ -17925,6 +17925,110 @@ fn test_frameless_fixed_size_admission_preserves_rules_and_fullscreen() {
 }
 
 #[test]
+fn app_dialog_admission_defaults_to_float_and_respects_rules() {
+    use crate::config::{FixedSizeWindows, WindowAction, WindowRule};
+    use crate::event_handler::{AdmissionKind, AdmitOutcome};
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP,
+        WS_THICKFRAME,
+    };
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    for enumerate in [false, true] {
+        for (rule, dialog_like, expected) in [
+            (None, false, Some(true)),
+            (Some(WindowAction::Tile), false, Some(false)),
+            (Some(WindowAction::Float), false, Some(true)),
+            (Some(WindowAction::Ignore), false, None),
+            (None, true, None),
+            (Some(WindowAction::Tile), true, Some(false)),
+        ] {
+            let window = TestWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_APPWINDOW,
+                    w!("#32770"),
+                    w!("App dialog fixture"),
+                    WS_POPUP
+                        | WS_CAPTION
+                        | WS_THICKFRAME
+                        | if dialog_like {
+                            Default::default()
+                        } else {
+                            WS_MINIMIZEBOX
+                        },
+                    100,
+                    100,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            let hwnd = window.0 .0 as u64;
+            let mut config = test_config();
+            config.behavior.focus_new_windows = false;
+            config.behavior.fixed_size_windows = FixedSizeWindows::Tile;
+            if let Some(action) = rule {
+                config.window_rules = vec![WindowRule {
+                    match_class: Some("#32770".to_string()),
+                    action,
+                    ..Default::default()
+                }];
+            }
+            let mut state = AppState::new_with_config(config, test_monitors());
+            let mut info = make_test_window_info(hwnd);
+            info.class_name = "#32770".to_string();
+            if enumerate {
+                state.injected_enumerated_windows = Some(vec![info]);
+                assert_eq!(
+                    state.enumerate_and_add_windows().unwrap(),
+                    usize::from(expected.is_some())
+                );
+            } else {
+                state.injected_window_info.insert(hwnd, info);
+                let outcome = state.try_admit_window_at_with_native_ops(
+                    hwnd,
+                    AdmissionKind::Automatic,
+                    None,
+                    |_| false,
+                    |_| Ok(true),
+                );
+                assert_eq!(
+                    outcome,
+                    if expected.is_some() {
+                        AdmitOutcome::Admitted
+                    } else if rule == Some(WindowAction::Ignore) {
+                        AdmitOutcome::PersistentIgnore
+                    } else {
+                        AdmitOutcome::DialogLike
+                    }
+                );
+            }
+            let location = state.find_window_workspace(hwnd);
+            assert_eq!(location.is_some(), expected.is_some());
+            if let (Some((monitor, index)), Some(floating)) = (location, expected) {
+                assert_eq!(
+                    state.workspaces[&monitor][index].is_floating(hwnd),
+                    floating,
+                    "enumerate={enumerate} rule={rule:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fixed_caption_admission_respects_rules_and_preserves_rect() {
     use crate::config::{FixedSizeWindows, WindowAction, WindowRule};
     use crate::event_handler::{AdmissionKind, AdmitOutcome};
@@ -25202,7 +25306,8 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_MINIMIZE,
+        CreateWindowExW, DestroyWindow, SetWindowLongW, GWL_EXSTYLE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WS_EX_APPWINDOW, WS_MINIMIZE,
     };
 
     struct TestWindow(HWND);
@@ -25238,6 +25343,8 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
     }
 
     let dialog = TestWindow::new(w!("#32770"), WINDOW_STYLE::default());
+    let app_dialog = TestWindow::new(w!("#32770"), WINDOW_STYLE::default());
+    unsafe { SetWindowLongW(app_dialog.0, GWL_EXSTYLE, WS_EX_APPWINDOW.0 as i32) };
     let hidden = TestWindow::new(w!("STATIC"), WINDOW_STYLE::default());
     let minimized = TestWindow::new(w!("STATIC"), WS_MINIMIZE);
     assert!(!leopardwm_platform_win32::is_window_visible(hidden.id()));
@@ -25246,7 +25353,7 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
         Some(true)
     );
     let mut workspace = leopardwm_core_layout::Workspace::default();
-    for window in [&dialog, &hidden, &minimized] {
+    for window in [&dialog, &app_dialog, &hidden, &minimized] {
         workspace.insert_window(window.id(), Some(480)).unwrap();
     }
     let snapshot = crate::state::StateSnapshot {
@@ -25266,9 +25373,10 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
     let &(monitor, index) = restored.iter().next().unwrap();
     let workspace = &state.workspaces[&monitor][index];
     assert!(!workspace.contains_window(dialog.id()));
+    assert!(workspace.contains_window(app_dialog.id()));
     assert!(workspace.contains_window(hidden.id()));
     assert!(workspace.contains_window(minimized.id()));
-    assert_eq!(workspace.column_count(), 2);
+    assert_eq!(workspace.column_count(), 3);
 }
 
 #[test]

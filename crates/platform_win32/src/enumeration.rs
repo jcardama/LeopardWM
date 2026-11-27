@@ -70,7 +70,30 @@ pub fn is_excluded_topmost_popup_hwnd(hwnd: WindowId) -> bool {
 pub fn is_excluded_window_class_hwnd(hwnd: WindowId) -> bool {
     let mut class_buf = [0u16; 256];
     let class_len = unsafe { GetClassNameW(HWND(hwnd as *mut c_void), &mut class_buf) };
-    should_skip_window_by_class(&String::from_utf16_lossy(&class_buf[..class_len as usize]))
+    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+    let hwnd = HWND(hwnd as *mut c_void);
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+    should_skip_window_class(&class_name, ex_style, has_owner)
+}
+
+fn is_app_dialog(class_name: &str, ex_style: u32, has_owner: bool) -> bool {
+    class_name == "#32770" && ex_style & WS_EX_APPWINDOW.0 != 0 && !has_owner
+}
+
+/// Identifies an ownerless taskbar application built on the standard dialog class.
+pub fn is_app_dialog_hwnd(hwnd: WindowId) -> bool {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let mut class_buf = [0u16; 256];
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+    is_app_dialog(&class_name, ex_style, has_owner)
+}
+
+pub(crate) fn should_skip_window_class(class_name: &str, ex_style: u32, has_owner: bool) -> bool {
+    should_skip_window_by_class(class_name) && !is_app_dialog(class_name, ex_style, has_owner)
 }
 
 /// Read a window title without admission or visibility filtering.
@@ -132,7 +155,7 @@ pub fn get_window_info(hwnd_id: WindowId) -> Option<WindowInfo> {
             String::new()
         };
 
-        if should_skip_window_by_class(&class_name) {
+        if should_skip_window_class(&class_name, ex_style, false) {
             return None;
         }
 
@@ -497,7 +520,7 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
         String::new()
     };
 
-    if should_skip_window_by_class(&class_name) {
+    if should_skip_window_class(&class_name, ex_style, false) {
         return TRUE;
     }
 
@@ -608,7 +631,7 @@ pub(crate) fn should_emit_window_event_with_policy(
         String::new()
     };
 
-    !should_skip_window_by_class(&class_name)
+    !should_skip_window_class(&class_name, ex_style, false)
 }
 
 pub(crate) fn should_emit_window_event(hwnd: HWND) -> bool {
@@ -1178,6 +1201,24 @@ mod tests {
     fn test_should_treat_cloak_query_failure_as_cloaked_only_for_invalid_windows() {
         assert!(!should_treat_cloak_query_failure_as_cloaked(true));
         assert!(should_treat_cloak_query_failure_as_cloaked(false));
+    }
+
+    #[test]
+    fn dialog_class_exclusion_requires_ownerless_app_window() {
+        for (class, ex_style, has_owner, skipped) in [
+            ("#32770", WS_EX_APPWINDOW.0, true, true),
+            ("#32770", WS_EX_APPWINDOW.0, false, false),
+            ("#32770", 0, false, true),
+            ("#32770", 0, true, true),
+            ("Shell_TrayWnd", WS_EX_APPWINDOW.0, false, true),
+            ("ApplicationFrameWindow", WS_EX_APPWINDOW.0, false, false),
+        ] {
+            assert_eq!(
+                should_skip_window_class(class, ex_style, has_owner),
+                skipped,
+                "class={class} ex_style={ex_style:#x} has_owner={has_owner}"
+            );
+        }
     }
 
     #[test]

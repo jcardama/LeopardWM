@@ -10,7 +10,7 @@
 
 use crate::enumeration::{
     is_excluded_tool_window, is_excluded_topmost_popup, is_window_cloaked,
-    should_skip_window_by_class, should_skip_window_by_title,
+    should_skip_window_by_title, should_skip_window_class,
 };
 use leopardwm_core_layout::{Rect, WindowId};
 use windows::core::BOOL;
@@ -133,7 +133,7 @@ fn classify_startup(hwnd: HWND) -> Result<(), SkipReason> {
         return Err(SkipReason::SkipTitle);
     }
     let class_name = read_class_name(hwnd);
-    if should_skip_window_by_class(&class_name) {
+    if should_skip_window_class(&class_name, ex_style, false) {
         return Err(SkipReason::SkipClass);
     }
     let _ = read_rect(hwnd)?;
@@ -174,7 +174,7 @@ fn classify_live_create(hwnd: HWND) -> Result<(), SkipReason> {
     // require_title=false: empty/skip title allowed.
 
     let class_name = read_class_name(hwnd);
-    if should_skip_window_by_class(&class_name) {
+    if should_skip_window_class(&class_name, ex_style, false) {
         return Err(SkipReason::SkipClass);
     }
 
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn skip_class_and_title_leaf_predicates() {
-        assert!(should_skip_window_by_class("#32770"));
+        assert!(should_skip_window_class("#32770", 0, false));
         assert!(should_skip_window_by_title("Program Manager"));
     }
 
