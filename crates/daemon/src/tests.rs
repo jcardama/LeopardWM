@@ -3366,6 +3366,92 @@ fn test_toggle_pause_releases_unconfirmed_ghost_sources() {
 }
 
 #[test]
+fn test_layout_command_while_paused_registers_no_ghost() {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_STYLE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    const FOCUSED: u64 = u64::MAX - 85;
+
+    unsafe extern "system" fn source_wndproc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+    struct SourceWindow(HWND);
+    impl Drop for SourceWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    // Registration reads the live window class and registers a DWM thumbnail,
+    // so only a real window of a ghost-animated class can be ghosted. This one
+    // is never shown.
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(source_wndproc),
+        lpszClassName: w!("HwndWrapper[LeopardWMPausedGhostTest]"),
+        ..Default::default()
+    };
+    let source = SourceWindow(unsafe {
+        RegisterClassW(&class);
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class.lpszClassName,
+            None,
+            WINDOW_STYLE(WS_POPUP.0),
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let source_id = source.0 .0 as u64;
+    let _source_cloak = GhostCloakGuard(source_id);
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = true;
+    state.reduce_motion = false;
+    state.config.behavior.swap_chain_ghost_animation = true;
+    {
+        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        workspace.insert_window(FOCUSED, Some(800)).unwrap();
+        workspace.insert_window(source_id, Some(800)).unwrap();
+        workspace.focus_window(FOCUSED).unwrap();
+    }
+    state.previous_focused_hwnd = Some(FOCUSED);
+
+    // Widening the focused column moves the source's slot, which is what a
+    // layout transition ghosts.
+    assert_eq!(
+        state.handle_command(IpcCommand::Resize { delta: 100 }),
+        IpcResponse::Ok
+    );
+
+    assert!(
+        state.layout_transition.is_some(),
+        "the command must still start its layout transition"
+    );
+    assert!(
+        state.ghost_handles.is_empty(),
+        "no frame animates a ghost while paused, so none may be registered"
+    );
+    assert!(!leopardwm_platform_win32::is_placement_cloaked(source_id));
+    assert!(state.ghost_sources_pending_safe_landing.is_empty());
+}
+
+#[test]
 fn test_abort_active_crossfade_clears_state_without_worker_panic() {
     // No animation_worker_control installed (None) — abort should be a
     // no-op on the worker side but still clear daemon-local state.

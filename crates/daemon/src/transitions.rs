@@ -147,7 +147,9 @@ impl AppState {
         self.abort_active_ghost_transition();
 
         let mut ghosted_wids = std::collections::HashSet::new();
-        if self.config.behavior.swap_chain_ghost_animation {
+        // No frame animates or lands a ghost while tiling is paused, so a
+        // source cloaked now would stay cloaked until tiling resumes.
+        if self.config.behavior.swap_chain_ghost_animation && !self.paused {
             self.register_ghosts_for_transition(&start_rects, &mut ghosted_wids);
         }
 
