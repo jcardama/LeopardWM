@@ -6,9 +6,9 @@ use crate::window_identity::{capture_window_identity, window_identity_matches, W
 use leopardwm_core_layout::WindowId;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{GetLastError, SetLastError, HWND, RECT, WIN32_ERROR};
@@ -392,6 +392,7 @@ enum WindowStyleRequest {
         window_id: WindowId,
         hwnd: usize,
         identity: WindowIdentity,
+        intent: Option<Arc<AtomicBool>>,
         completion_sender: Option<std::sync::Weak<Sender<crate::WindowEvent>>>,
     },
     Barrier(SyncSender<()>),
@@ -429,15 +430,22 @@ fn window_style_worker() -> &'static Sender<WindowStyleRequest> {
                             window_id,
                             hwnd,
                             identity,
+                            intent,
                             completion_sender,
                         } => {
-                            restore_maximized_window_with(window_id, hwnd, identity, |event| {
-                                if let Some(sender) =
-                                    completion_sender.and_then(|sender| sender.upgrade())
-                                {
-                                    let _ = sender.send(event);
-                                }
-                            });
+                            restore_maximized_window_with(
+                                window_id,
+                                hwnd,
+                                identity,
+                                intent.as_deref(),
+                                |event| {
+                                    if let Some(sender) =
+                                        completion_sender.and_then(|sender| sender.upgrade())
+                                    {
+                                        let _ = sender.send(event);
+                                    }
+                                },
+                            );
                         }
                         WindowStyleRequest::Barrier(done) => {
                             let _ = done.send(());
@@ -452,6 +460,20 @@ fn window_style_worker() -> &'static Sender<WindowStyleRequest> {
 
 /// Queue a non-activating restore; `Ok(true)` means a completion route was captured.
 pub fn queue_maximized_window_restore(window_id: WindowId) -> Result<bool, Win32Error> {
+    queue_maximized_window_restore_with_intent(window_id, None)
+}
+
+pub fn queue_defocused_maximized_window_restore(
+    window_id: WindowId,
+    intent: Arc<AtomicBool>,
+) -> Result<bool, Win32Error> {
+    queue_maximized_window_restore_with_intent(window_id, Some(intent))
+}
+
+fn queue_maximized_window_restore_with_intent(
+    window_id: WindowId,
+    intent: Option<Arc<AtomicBool>>,
+) -> Result<bool, Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
     let identity = capture_window_identity(hwnd).ok_or(Win32Error::WindowNotFound(window_id))?;
     if identity.managed_lifetime_token.is_none() {
@@ -467,6 +489,7 @@ pub fn queue_maximized_window_restore(window_id: WindowId) -> Result<bool, Win32
             window_id,
             hwnd: hwnd.0 as usize,
             identity,
+            intent,
             completion_sender,
         })
         .expect("window style worker stopped unexpectedly");
@@ -477,6 +500,7 @@ fn restore_maximized_window_with(
     window_id: WindowId,
     hwnd_value: usize,
     identity: WindowIdentity,
+    intent: Option<&AtomicBool>,
     report: impl FnOnce(crate::WindowEvent),
 ) {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -498,21 +522,30 @@ fn restore_maximized_window_with(
         });
         return;
     }
+    let intent_active = || intent.is_none_or(|intent| intent.load(Ordering::Acquire));
     let result = crate::focus::restore_maximized_window_no_activate_with(
         window_id,
-        is_admission_target,
+        || is_admission_target() && intent_active(),
         is_zoomed,
         || unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if intent_active() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         },
         || unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            if intent_active() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            }
         },
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms as u64)),
     );
-    let still_maximized = maximized_admission_still_maximized(result, || {
+    let still_maximized = if !intent_active() {
         report_target_still_zoomed(&is_admission_target, &is_zoomed)
-    });
+    } else {
+        maximized_admission_still_maximized(result, || {
+            report_target_still_zoomed(&is_admission_target, &is_zoomed)
+        })
+    };
     report(crate::WindowEvent::MaximizedAdmissionRestored {
         window_id,
         managed_lifetime_token,
@@ -1962,7 +1995,7 @@ mod tests {
                 assert_ne!(stamp_managed_lifetime_token(window_id).unwrap(), token);
             }
             let report = std::cell::RefCell::new(None);
-            restore_maximized_window_with(window_id, hwnd.0 as usize, identity, |event| {
+            restore_maximized_window_with(window_id, hwnd.0 as usize, identity, None, |event| {
                 *report.borrow_mut() = Some(event);
             });
             assert!(

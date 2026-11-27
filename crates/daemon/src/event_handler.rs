@@ -741,9 +741,21 @@ impl AppState {
             return;
         }
         self.pending_maximized_admission_restores.remove(&hwnd);
+        let cancelled = self
+            .defocused_maximized_restore_intents
+            .remove(&hwnd)
+            .is_some_and(|intent| !intent.load(std::sync::atomic::Ordering::Acquire));
         if worker_still_maximized {
             self.window_last_maximized_at
                 .insert(hwnd, std::time::Instant::now());
+            if cancelled {
+                if let Err(error) = self.apply_layout() {
+                    warn!(
+                        "Failed to apply layout after cancelled maximized restore: {}",
+                        error
+                    );
+                }
+            }
             return;
         }
         let still_maximized = is_maximized(hwnd);
@@ -3655,6 +3667,7 @@ impl AppState {
     }
 
     pub(crate) fn recheck_deferred_window_moves(&mut self) -> bool {
+        let mut checked = false;
         if !self.paused
             && !self.applying_layout
             && !self.display_change_pending
@@ -3672,19 +3685,22 @@ impl AppState {
             });
             if ready {
                 self.deferred_maximized_placements.retain(|hwnd| {
-                    defer_snapback_while_settling(
+                    let settling = defer_snapback_while_settling(
                         self.window_managed_at.get(hwnd).copied(),
                         self.window_last_maximized_at.get(hwnd).copied(),
                         now,
-                    )
+                    );
+                    if !settling {
+                        self.last_placed_layout_rects.remove(hwnd);
+                    }
+                    settling
                 });
                 if let Err(error) = self.apply_layout() {
                     warn!("Failed to apply layout after maximized settling: {}", error);
                 }
-                return true;
+                checked = true;
             }
         }
-        let mut checked = false;
         let mut deferred = std::mem::take(&mut self.deferred_moved_or_resized);
         deferred.extend(
             self.window_move_recheck_attempts

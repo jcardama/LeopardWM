@@ -328,6 +328,260 @@ fn test_maximized_window_restores_after_focus_moves_to_another_column() {
     );
 }
 
+fn admitted_maximized_fixture(hwnd: u64) -> AppState {
+    let mut state = native_admission_state(hwnd);
+    state.paused = true;
+    assert_eq!(
+        state.try_admit_window_at_with_native_ops(
+            hwnd,
+            AdmissionKind::Automatic,
+            None,
+            |_| false,
+            |_| panic!("unexpected admission restore")
+        ),
+        AdmitOutcome::Admitted
+    );
+    state.paused = false;
+    state.layout_transition = None;
+    state
+        .window_managed_at
+        .insert(hwnd, Instant::now() - Duration::from_secs(10));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(0, Some(400))
+        .unwrap();
+    state
+}
+
+fn filter_maximized_fixture(state: &mut AppState, hwnd: u64, maximized: bool) {
+    let placements = state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(state.layout_viewport(1));
+    let observed = if maximized {
+        std::collections::HashSet::from([hwnd])
+    } else {
+        std::collections::HashSet::new()
+    };
+    state.filter_physical_placements_observed(placements, &observed);
+}
+
+#[test]
+fn test_defocus_restore_is_cancelled_when_column_regains_focus() {
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_hooks, events) = leopardwm_platform_win32::install_event_hooks().unwrap();
+    let blocker = MaximizedOwner::spawn_with_explicit_release(true);
+    assert!(leopardwm_platform_win32::remove_maximizebox(blocker.window_id).unwrap());
+    assert!(!leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_millis(20)
+    ));
+    let owner = MaximizedOwner::spawn();
+    let hwnd = owner.window_id;
+    let mut state = admitted_maximized_fixture(hwnd);
+    let _ = owner.release.send(());
+    filter_maximized_fixture(&mut state, hwnd, true);
+    assert!(state.pending_maximized_admission_restores.contains(&hwnd));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(hwnd)
+        .unwrap();
+    state.apply_layout().unwrap();
+    let _ = blocker.release.send(());
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.pending_maximized_admission_restores.contains(&hwnd) && Instant::now() < deadline {
+        if let Ok(event @ WindowEvent::MaximizedAdmissionRestored { window_id, .. }) =
+            events.recv_timeout(Duration::from_millis(20))
+        {
+            if window_id == hwnd {
+                state.handle_window_event(event);
+            }
+        }
+    }
+    assert!(!state.pending_maximized_admission_restores.contains(&hwnd));
+    assert!(
+        unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() },
+        "refocusing must cancel the queued restore"
+    );
+}
+
+#[test]
+fn test_unfocused_self_remaximize_does_not_queue_a_second_restore() {
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_hooks, events) = leopardwm_platform_win32::install_event_hooks().unwrap();
+    let owner = MaximizedOwner::spawn();
+    let hwnd = owner.window_id;
+    let mut state = admitted_maximized_fixture(hwnd);
+    let _ = owner.release.send(());
+    filter_maximized_fixture(&mut state, hwnd, true);
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.pending_maximized_admission_restores.contains(&hwnd) && Instant::now() < deadline {
+        if let Ok(event @ WindowEvent::MaximizedAdmissionRestored { window_id, .. }) =
+            events.recv_timeout(Duration::from_millis(20))
+        {
+            if window_id == hwnd {
+                state.handle_window_event(event);
+            }
+        }
+    }
+    assert!(!state.pending_maximized_admission_restores.contains(&hwnd));
+    assert!(!unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() });
+    filter_maximized_fixture(&mut state, hwnd, false);
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWMAXIMIZED);
+    }
+    assert!(unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() });
+    filter_maximized_fixture(&mut state, hwnd, true);
+    assert!(
+        !state.pending_maximized_admission_restores.contains(&hwnd),
+        "one defocus period permits only one restore"
+    );
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(hwnd)
+        .unwrap();
+    filter_maximized_fixture(&mut state, hwnd, true);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(0)
+        .unwrap();
+    filter_maximized_fixture(&mut state, hwnd, true);
+    assert!(
+        state.pending_maximized_admission_restores.contains(&hwnd),
+        "a later defocus starts a new restore period"
+    );
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn test_settling_restore_then_remaximize_replays_defocus() {
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_hooks, _events) = leopardwm_platform_win32::install_event_hooks().unwrap();
+    let owner = MaximizedOwner::spawn();
+    let hwnd = owner.window_id;
+    let mut state = admitted_maximized_fixture(hwnd);
+    let _ = owner.release.send(());
+    state.window_managed_at.insert(hwnd, Instant::now());
+    state.window_last_maximized_at.insert(hwnd, Instant::now());
+    filter_maximized_fixture(&mut state, hwnd, true);
+    filter_maximized_fixture(&mut state, hwnd, false);
+    state
+        .window_managed_at
+        .insert(hwnd, Instant::now() - Duration::from_secs(10));
+    assert!(
+        state.recheck_deferred_window_moves(),
+        "transient unmaximize must not lose the deferred replay"
+    );
+    assert!(state.pending_maximized_admission_restores.contains(&hwnd));
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn test_maximized_window_scrolled_offscreen_is_restored() {
+    use leopardwm_core_layout::Visibility;
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_hooks, _events) = leopardwm_platform_win32::install_event_hooks().unwrap();
+    let owner = MaximizedOwner::spawn();
+    let hwnd = owner.window_id;
+    let mut state = admitted_maximized_fixture(hwnd);
+    let _ = owner.release.send(());
+    let mut placements = state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(state.layout_viewport(1));
+    placements
+        .iter_mut()
+        .find(|p| p.window_id == hwnd)
+        .unwrap()
+        .visibility = Visibility::OffScreenLeft;
+    state.filter_physical_placements_observed(placements, &std::collections::HashSet::from([hwnd]));
+    assert!(
+        state.pending_maximized_admission_restores.contains(&hwnd),
+        "offscreen column must also queue restore"
+    );
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn test_settled_self_restore_reaches_tile_even_when_layout_unchanged() {
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_hooks, _events) = leopardwm_platform_win32::install_event_hooks().unwrap();
+    let owner = MaximizedOwner::spawn();
+    let peer = MaximizedOwner::spawn();
+    let hwnd = owner.window_id;
+    let _ = owner.release.send(());
+    let _ = peer.release.send(());
+    unsafe {
+        let _ = ShowWindow(HWND(peer.window_id as *mut _), SW_SHOWNOACTIVATE);
+    }
+    let mut state = admitted_maximized_fixture(hwnd);
+    {
+        let workspace = state.focused_workspace_mut().unwrap();
+        workspace.remove_window(0).unwrap();
+        workspace.insert_window(peer.window_id, Some(400)).unwrap();
+    }
+    state.window_managed_at.insert(hwnd, Instant::now());
+    state.window_last_maximized_at.insert(hwnd, Instant::now());
+    state.apply_layout().unwrap();
+    assert!(state.deferred_maximized_placements.contains(&hwnd));
+    let viewport = state.layout_viewport(1);
+    let expected = state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(viewport)
+        .into_iter()
+        .find(|p| p.window_id == hwnd)
+        .unwrap()
+        .rect;
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
+    }
+    assert!(!unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() });
+    state
+        .window_managed_at
+        .insert(hwnd, Instant::now() - Duration::from_secs(10));
+    state.deferred_moved_or_resized.insert(0);
+    assert!(state.recheck_deferred_window_moves());
+    assert!(
+        !state.deferred_moved_or_resized.contains(&0),
+        "ordinary deferred moves must still be processed on this tick"
+    );
+    let actual = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    assert!(
+        (actual.x - expected.x).abs() <= 2
+            && (actual.y - expected.y).abs() <= 2
+            && (actual.width - expected.width).abs() <= 2
+            && (actual.height - expected.height).abs() <= 2,
+        "expected {expected:?}, landed {actual:?}"
+    );
+}
+
 #[test]
 fn test_first_late_maximize_observes_fresh_app_fullscreen_before_restore() {
     let _serial = REAL_WINDOW_STYLE_TEST_LOCK

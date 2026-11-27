@@ -696,6 +696,7 @@ impl AppState {
             && self.window_last_maximized_at.is_empty()
             && self.post_admission_maximize_restore_eligible.is_empty()
             && self.defocused_maximized_restore_attempts.is_empty()
+            && self.defocused_maximized_restore_intents.is_empty()
             && self.deferred_maximized_placements.is_empty()
             && self.application_fullscreen.is_empty()
             && self.recreated_window_slots.identities.is_empty()
@@ -715,6 +716,14 @@ impl AppState {
             .retain(|hwnd, _| managed.contains(hwnd));
         self.defocused_maximized_restore_attempts
             .retain(|hwnd| managed.contains(hwnd));
+        self.defocused_maximized_restore_intents
+            .retain(|hwnd, intent| {
+                let keep = managed.contains(hwnd);
+                if !keep {
+                    intent.store(false, std::sync::atomic::Ordering::Release);
+                }
+                keep
+            });
         self.deferred_maximized_placements
             .retain(|hwnd| managed.contains(hwnd));
         self.application_fullscreen
