@@ -674,7 +674,7 @@ pub(crate) struct AppState {
     pub(crate) pending_maximized_admission_restores: HashSet<u64>,
     pub(crate) defocused_maximized_restore_attempts: HashSet<u64>,
     pub(crate) defocused_maximized_restore_intents:
-        HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        HashMap<u64, std::sync::Arc<leopardwm_platform_win32::DefocusRestoreIntent>>,
     pub(crate) deferred_maximized_placements: HashSet<u64>,
     /// Admission input baseline and restores issued for this lifetime, including the admission restore.
     pub(crate) post_admission_maximize_restore_eligible: HashMap<u64, (u64, u8)>,

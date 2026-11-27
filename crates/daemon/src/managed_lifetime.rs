@@ -147,7 +147,7 @@ impl AppState {
         self.pending_maximized_admission_restores.remove(&hwnd);
         self.defocused_maximized_restore_attempts.remove(&hwnd);
         if let Some(intent) = self.defocused_maximized_restore_intents.remove(&hwnd) {
-            intent.store(false, std::sync::atomic::Ordering::Release);
+            intent.revoke();
         }
         self.deferred_maximized_placements.remove(&hwnd);
         self.post_admission_maximize_restore_eligible.remove(&hwnd);

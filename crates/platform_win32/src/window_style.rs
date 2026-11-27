@@ -380,6 +380,33 @@ enum WindowStyleOperation {
     Restore,
 }
 
+#[derive(Debug)]
+pub struct DefocusRestoreIntent {
+    active: AtomicBool,
+    started: AtomicBool,
+}
+
+impl Default for DefocusRestoreIntent {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl DefocusRestoreIntent {
+    pub fn revoke(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+}
+
 enum WindowStyleRequest {
     Apply {
         window_id: WindowId,
@@ -392,7 +419,7 @@ enum WindowStyleRequest {
         window_id: WindowId,
         hwnd: usize,
         identity: WindowIdentity,
-        intent: Option<Arc<AtomicBool>>,
+        intent: Option<Arc<DefocusRestoreIntent>>,
         completion_sender: Option<std::sync::Weak<Sender<crate::WindowEvent>>>,
     },
     Barrier(SyncSender<()>),
@@ -465,14 +492,14 @@ pub fn queue_maximized_window_restore(window_id: WindowId) -> Result<bool, Win32
 
 pub fn queue_defocused_maximized_window_restore(
     window_id: WindowId,
-    intent: Arc<AtomicBool>,
+    intent: Arc<DefocusRestoreIntent>,
 ) -> Result<bool, Win32Error> {
     queue_maximized_window_restore_with_intent(window_id, Some(intent))
 }
 
 fn queue_maximized_window_restore_with_intent(
     window_id: WindowId,
-    intent: Option<Arc<AtomicBool>>,
+    intent: Option<Arc<DefocusRestoreIntent>>,
 ) -> Result<bool, Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
     let identity = capture_window_identity(hwnd).ok_or(Win32Error::WindowNotFound(window_id))?;
@@ -500,7 +527,7 @@ fn restore_maximized_window_with(
     window_id: WindowId,
     hwnd_value: usize,
     identity: WindowIdentity,
-    intent: Option<&AtomicBool>,
+    intent: Option<&DefocusRestoreIntent>,
     report: impl FnOnce(crate::WindowEvent),
 ) {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -522,18 +549,24 @@ fn restore_maximized_window_with(
         });
         return;
     }
-    let intent_active = || intent.is_none_or(|intent| intent.load(Ordering::Acquire));
+    let intent_active = || intent.is_none_or(DefocusRestoreIntent::is_active);
     let result = crate::focus::restore_maximized_window_no_activate_with(
         window_id,
         || is_admission_target() && intent_active(),
         is_zoomed,
         || unsafe {
             if intent_active() {
+                if let Some(intent) = intent {
+                    intent.started.store(true, Ordering::Release);
+                }
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         },
         || unsafe {
             if intent_active() {
+                if let Some(intent) = intent {
+                    intent.started.store(true, Ordering::Release);
+                }
                 let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             }
         },

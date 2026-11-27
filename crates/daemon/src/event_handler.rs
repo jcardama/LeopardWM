@@ -740,11 +740,19 @@ impl AppState {
         {
             return;
         }
+        let completed_intent = self.defocused_maximized_restore_intents.remove(&hwnd);
         self.pending_maximized_admission_restores.remove(&hwnd);
-        let cancelled = self
-            .defocused_maximized_restore_intents
-            .remove(&hwnd)
-            .is_some_and(|intent| !intent.load(std::sync::atomic::Ordering::Acquire));
+        let cancelled = completed_intent
+            .as_ref()
+            .is_some_and(|intent| !intent.is_active());
+        if worker_still_maximized
+            && cancelled
+            && completed_intent
+                .as_ref()
+                .is_some_and(|intent| !intent.started())
+        {
+            self.defocused_maximized_restore_attempts.remove(&hwnd);
+        }
         if worker_still_maximized {
             self.window_last_maximized_at
                 .insert(hwnd, std::time::Instant::now());
@@ -783,7 +791,7 @@ impl AppState {
         } else {
             self.window_last_maximized_at.remove(&hwnd);
             self.last_placed_layout_rects.remove(&hwnd);
-            if let Err(error) = self.apply_layout() {
+            if let Err(error) = self.apply_layout_forced() {
                 warn!(
                     "Failed to apply layout after maximized admission restore: {}",
                     error
@@ -3695,7 +3703,7 @@ impl AppState {
                     }
                     settling
                 });
-                if let Err(error) = self.apply_layout() {
+                if let Err(error) = self.apply_layout_forced() {
                     warn!("Failed to apply layout after maximized settling: {}", error);
                 }
                 checked = true;

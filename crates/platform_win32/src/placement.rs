@@ -1327,7 +1327,14 @@ fn build_defer_entries(
             let actual_size = actual_rect
                 .map(|rect| (rect.width, rect.height))
                 .unwrap_or((frame_rect.width, frame_rect.height));
-            let (x, y) = offscreen_frame_origin(placement, frame_rect, actual_size, monitor_rects);
+            let (mut x, y) =
+                offscreen_frame_origin(placement, frame_rect, actual_size, monitor_rects);
+            if zero_size_hidden_tab
+                && !crate::is_move_offscreen_sentinel_rect(&placement.rect)
+                && crate::is_window_maximized(placement.window_id)
+            {
+                x = x.saturating_sub(actual_size.0);
+            }
             let w = if zero_size_hidden_tab {
                 0
             } else {

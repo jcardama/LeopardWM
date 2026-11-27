@@ -216,12 +216,11 @@ impl AppState {
             .iter()
             .filter(|placement| {
                 placement.column_index != usize::MAX
-                    && (placement.visibility == leopardwm_core_layout::Visibility::Visible
-                        || (self
-                            .active_tiled_column_has_other_focus(placement.window_id)
-                            .is_some()
-                            && !leopardwm_platform_win32::is_placement_parked(placement.window_id)))
                     && leopardwm_platform_win32::is_window_maximized(placement.window_id)
+                    && (placement.visibility == leopardwm_core_layout::Visibility::Visible
+                        || (self.active_tiled_column_has_other_focus(placement.window_id)
+                            == Some(true)
+                            && !leopardwm_platform_win32::is_placement_parked(placement.window_id)))
             })
             .map(|placement| placement.window_id)
             .collect();
@@ -313,7 +312,7 @@ impl AppState {
             }
             if focus != Some(true) {
                 if let Some(intent) = self.defocused_maximized_restore_intents.get(&hwnd) {
-                    intent.store(false, Ordering::Release);
+                    intent.revoke();
                 }
             }
         }
@@ -336,12 +335,20 @@ impl AppState {
                     return true;
                 }
                 let hwnd = placement.window_id;
-                let other_column_focused = self.active_tiled_column_has_other_focus(hwnd);
+                let maximized = maximized.contains(&hwnd);
+                let tracked = self.defocused_maximized_restore_attempts.contains(&hwnd)
+                    || self.defocused_maximized_restore_intents.contains_key(&hwnd)
+                    || self.deferred_maximized_placements.contains(&hwnd);
+                let other_column_focused = if maximized || tracked {
+                    self.active_tiled_column_has_other_focus(hwnd)
+                } else {
+                    None
+                };
                 if other_column_focused == Some(false) {
                     self.defocused_maximized_restore_attempts.remove(&hwnd);
                     self.deferred_maximized_placements.remove(&hwnd);
                     if let Some(intent) = self.defocused_maximized_restore_intents.get(&hwnd) {
-                        intent.store(false, Ordering::Release);
+                        intent.revoke();
                     }
                 }
                 let settling = self.pending_maximized_admission_restores.contains(&hwnd)
@@ -350,7 +357,6 @@ impl AppState {
                         self.window_last_maximized_at.get(&hwnd).copied(),
                         now,
                     );
-                let maximized = maximized.contains(&hwnd);
                 let parked = is_placement_parked(hwnd);
                 if maximized && !parked && other_column_focused == Some(true) {
                     if settling {
@@ -360,7 +366,9 @@ impl AppState {
                     } else if self.defocused_maximized_restore_attempts.insert(hwnd) {
                         self.deferred_maximized_placements.remove(&hwnd);
                         self.post_admission_maximize_restore_eligible.remove(&hwnd);
-                        let intent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                        let intent = std::sync::Arc::new(
+                            leopardwm_platform_win32::DefocusRestoreIntent::default(),
+                        );
                         self.defocused_maximized_restore_intents
                             .insert(hwnd, intent.clone());
                         self.queue_maximized_admission_restore(
@@ -377,7 +385,7 @@ impl AppState {
                     }
                 }
                 if placement.visibility != leopardwm_core_layout::Visibility::Visible {
-                    return other_column_focused.is_none() || parked || (!settling && !maximized);
+                    return true;
                 }
                 if !should_dispatch_visible_tiled_placement(maximized, settling, parked) {
                     return false;
@@ -633,6 +641,14 @@ impl AppState {
     }
 
     pub(crate) fn apply_layout(&mut self) -> Result<LayoutApplyOutcome> {
+        self.apply_layout_inner(false)
+    }
+
+    pub(crate) fn apply_layout_forced(&mut self) -> Result<LayoutApplyOutcome> {
+        self.apply_layout_inner(true)
+    }
+
+    fn apply_layout_inner(&mut self, force: bool) -> Result<LayoutApplyOutcome> {
         self.reap_finished_pending_apply_workers_with_recovery();
         self.repin_sticky_floating_windows();
 
@@ -698,7 +714,8 @@ impl AppState {
         let bypass_fast_path = self.injected_apply_placements_behavior.is_some();
         #[cfg(not(test))]
         let bypass_fast_path = false;
-        if placements_unchanged
+        if !force
+            && placements_unchanged
             && self.physical_fast_path_ok()
             && !self.post_animation_nudge_pending
             && !self.pending_idle_layout_reapply

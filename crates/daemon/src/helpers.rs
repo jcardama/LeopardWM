@@ -720,7 +720,7 @@ impl AppState {
             .retain(|hwnd, intent| {
                 let keep = managed.contains(hwnd);
                 if !keep {
-                    intent.store(false, std::sync::atomic::Ordering::Release);
+                    intent.revoke();
                 }
                 keep
             });
