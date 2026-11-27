@@ -20010,6 +20010,22 @@ fn test_float_only_workspace_landing_does_not_retake_focus_from_unmanaged_window
 }
 
 #[test]
+fn test_float_only_workspace_sync_preserves_new_foreground_before_focus_follow() {
+    let mut state = switch_between_float_only_workspaces_without_destination_focus();
+    state.foreground_release_requests.clear();
+    state.paused = false;
+    state.injected_foreground_hwnd = Some(Some(100));
+
+    state.sync_foreground_window();
+
+    assert_eq!(
+        state.foreground_release_requests,
+        vec![],
+        "routine sync must not take foreground before the user's activation can be followed"
+    );
+}
+
+#[test]
 fn test_last_window_departure_releases_suppressed_parked_foreground() {
     let mut state = last_window_cross_workspace_state();
     state.handle_window_event(WindowEvent::Destroyed(100));

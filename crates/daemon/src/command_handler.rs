@@ -2065,6 +2065,11 @@ impl AppState {
             }
         }
         if self.previous_focused_hwnd.is_none() {
+            // Routine sync only releases foreground for empty selections. On an explicit
+            // switch, also release it if the destination has windows but no focus target.
+            if !self.selected_workspace_is_genuinely_empty() {
+                self.release_parked_foreground();
+            }
             if let Some(source_hwnd) = leaving_focus.filter(|hwnd| {
                 self.workspaces
                     .get(&monitor)
