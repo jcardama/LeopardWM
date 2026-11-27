@@ -2263,12 +2263,16 @@ function exitRecording(input) {
   if (activeRecorder === input) { activeRecorder = null; activeRecorderState = null; }
   if (wasRecording) { postRecording(false); }
 }
+function markHotkeyEdited(tr) {
+  delete tr.dataset.key;
+  delete tr.dataset.implicit;
+}
 function onRecordedChord(chord) {
   var input = activeRecorder;
   if (!input || !input.classList.contains('recording')) return;
   if (activeRecorderState) activeRecorderState.chorded = true;
   input.value = chord;
-  delete input.closest('tr').dataset.key;
+  markHotkeyEdited(input.closest('tr'));
   exitRecording(input);
   var wb = document.getElementById('hotkey-warn-bar');
   if (wb) wb.hidden = true;
@@ -2317,7 +2321,7 @@ function attachRecorder(input) {
     if (recorderState.extraMods.size === 0 && !recorderState.chorded) {
       e.preventDefault();
       input.value = e.code;
-      delete input.closest('tr').dataset.key;
+      markHotkeyEdited(input.closest('tr'));
       exitRecording(input);
       refreshDuplicateWarnings();
       autoSave(0);
@@ -2355,7 +2359,7 @@ function attachRecorder(input) {
     if ((e.code === 'Backspace' || e.code === 'Delete') && noMods) {
       e.preventDefault();
       input.value = '';
-      delete input.closest('tr').dataset.key;
+      markHotkeyEdited(input.closest('tr'));
       exitRecording(input);
       refreshDuplicateWarnings();
       autoSave(0);
@@ -2367,7 +2371,7 @@ function attachRecorder(input) {
     e.stopPropagation();
     recorderState.chorded = true;
     input.value = chordParts(mods).concat(fnModList(recorderState.extraMods)).concat(token).join('+');
-    delete input.closest('tr').dataset.key;
+    markHotkeyEdited(input.closest('tr'));
     exitRecording(input);
     var wb = document.getElementById('hotkey-warn-bar');
     if (wb) wb.hidden = true; /* the warning is snapshot-stale once a bind is fixed */
@@ -2376,11 +2380,12 @@ function attachRecorder(input) {
   });
 }
 
-function addHotkeyRow(key, cmd, extra, category) {
+function addHotkeyRow(key, cmd, extra, category, implicit) {
   var tbody = document.getElementById('hotkeys-body');
   var tr = document.createElement('tr');
   tr.dataset.cmd = cmd;
   tr.dataset.key = key;
+  if (implicit) tr.dataset.implicit = '1';
   tr.dataset.category = category;
   tr.hidden = hotkeyCollapsed[category];
   if (extra) tr.dataset.extra = '1';
@@ -2446,7 +2451,7 @@ function defaultKeyForCmd(cmd) {
 
 function resetHotkeyRow(tr) {
   var defKey = tr.dataset.extra ? '' : defaultKeyForCmd(tr.dataset.cmd);
-  if (defKey || tr.dataset.extra) { tr.querySelector('.hk-key').value = defKey; delete tr.dataset.key; refreshDuplicateWarnings(); autoSave(0); }
+  if (defKey || tr.dataset.extra) { tr.querySelector('.hk-key').value = defKey; markHotkeyEdited(tr); refreshDuplicateWarnings(); autoSave(0); }
 }
 
 /* Show a dismissible warning for binds Windows reserves below the keyboard
@@ -2491,7 +2496,11 @@ function loadHotkeysSorted(bindings, scrollModifier, disabled) {
   tbody.innerHTML = '';
   var disabledSet = disabled || [];
   var cmdToKeys = Object.create(null);
-  Object.entries(bindings).forEach(function(e) { (cmdToKeys[e[1]] = cmdToKeys[e[1]] || []).push(e[0]); });
+  var boundChords = new Set();
+  Object.entries(bindings).forEach(function(e) {
+    (cmdToKeys[e[1]] = cmdToKeys[e[1]] || []).push(e[0]);
+    boundChords.add(normalizeCombo(humanizeKey(e[0])));
+  });
   HOTKEY_CATEGORIES.forEach(function(category) {
     addHotkeyGroup(category.id, 'hotkeys.category.' + category.id, category.label);
     if (category.id === 'leopardwm') {
@@ -2510,8 +2519,10 @@ function loadHotkeysSorted(bindings, scrollModifier, disabled) {
       tr.querySelector('.hk-key').addEventListener('input', function() { updateScrollLabels(); autoSave(500); });
     }
     HOTKEY_CATALOG.filter(function(action) { return action.category === category.id; }).forEach(function(action) {
-      var keys = cmdToKeys[action.id] || [disabledSet.indexOf(action.id) !== -1 ? '' : defaultKeyForCmd(action.id)];
-      keys.forEach(function(key, index) { addHotkeyRow(key, action.id, index > 0, category.id); });
+      var defKey = defaultKeyForCmd(action.id);
+      var implicit = !cmdToKeys[action.id] && disabledSet.indexOf(action.id) === -1 && defKey && boundChords.has(normalizeCombo(humanizeKey(defKey)));
+      var keys = cmdToKeys[action.id] || [disabledSet.indexOf(action.id) !== -1 || implicit ? '' : defKey];
+      keys.forEach(function(key, index) { addHotkeyRow(key, action.id, index > 0, category.id, implicit); });
     });
   });
   var custom = Object.entries(bindings).filter(function(e) { return CMD_ORDER.indexOf(e[1]) === -1; });
@@ -2984,13 +2995,16 @@ function readWorkspaceNames() {
   return names;
 }
 
+function hotkeyRowKey(tr) {
+  return tr.dataset.key !== undefined ? tr.dataset.key : tr.querySelector('.hk-key').value.trim();
+}
+
 function readHotkeys() {
   var b = {};
   document.querySelectorAll('#hotkeys-body tr[data-cmd]').forEach(function(tr) {
-    var value = tr.querySelector('.hk-key').value;
-    var k = tr.dataset.key !== undefined && value === humanizeKey(tr.dataset.key) ? tr.dataset.key : value.trim();
+    var k = hotkeyRowKey(tr);
     var c = tr.dataset.cmd;
-    if (value.trim() && c) b[k] = c;
+    if (k.trim() && c) b[k] = c;
   });
   return b;
 }
@@ -3000,9 +3014,10 @@ function readHotkeys() {
 function readDisabledHotkeys() {
   var bound = Object.create(null);
   document.querySelectorAll('#hotkeys-body tr[data-cmd]').forEach(function(tr) {
-    var k = tr.querySelector('.hk-key').value.trim();
+    if (tr.dataset.implicit) return;
+    var k = hotkeyRowKey(tr);
     var c = tr.dataset.cmd;
-    if (c) bound[c] = bound[c] || Boolean(k);
+    if (c) bound[c] = bound[c] || Boolean(k.trim());
   });
   return Object.keys(bound).filter(function(c) { return !bound[c] && defaultKeyForCmd(c); });
 }
@@ -3651,7 +3666,8 @@ trigger.disabled=true; trigger.emit('keydown',{key:'ArrowDown'}); assert.equal(t
 
         let script = r#"
 const assert = require('assert');
-const html = require('fs').readFileSync(0, 'utf8');
+const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const html = payload.html;
 function section(start, end) {
   const a = html.indexOf(start), b = html.indexOf(end, a);
   assert(a >= 0 && b > a);
@@ -3665,28 +3681,30 @@ global.document = {
   querySelectorAll(selector) { return selector === '#hotkeys-body tr[data-cmd]' ? rows.filter(row => row.dataset.cmd) : []; },
   querySelector() { return null; },
   createElement() {
-    const input = {value:''}, note = {textContent:''}, button = {addEventListener(){}};
-    return {dataset:{}, set innerHTML(markup) {
-      const match = markup.match(/class="hk-key hk-record" value="([^"]*)"/);
+    const classes = new Set(), listeners = {};
+    const input = {value:'', dataset:{}, classList:{add: v => classes.add(v), remove: v => classes.delete(v), contains: v => classes.has(v)},
+      addEventListener(type, fn) { listeners[type] = fn; }, emit(type, event) { listeners[type](event); }};
+    const note = {textContent:''}, button = {addEventListener(){}};
+    const row = {dataset:{}, set innerHTML(markup) {
+      const match = markup.match(/class="hk-key(?: hk-record)?" value="([^"]*)"/);
       if (match) input.value = match[1];
     }, querySelector(selector) { return selector === '.hk-key' ? input : selector === '.hk-dup-note' ? note : button; }};
+    input.closest = () => row;
+    return row;
   }
 };
-global.window = {_hotkeyCatalog:[
-  {id:'focus_left', category:'focus', label:'Focus left'},
-  {id:'focus_right', category:'focus', label:'Focus right'}
-], _hotkeyCategories:[{id:'focus', label:'Focus', collapsed:false}]};
+global.window = {_hotkeyCatalog:payload.hotkeyCatalog, _hotkeyCategories:payload.hotkeyCategories, ipc:{postMessage(){}}};
 global.t = key => key;
 global.escAttr = global.escHtml = s => String(s || '');
-global.wrapAllInputs = global.attachRecorder = () => {};
+global.wrapAllInputs = global.autoSave = () => {};
 eval(section('var HOTKEY_CATALOG =', 'function cmdLabel('));
-eval(section('var KEY_SYMBOLS =', '/* Click-to-record hotkey capture'));
+eval(section('var KEY_SYMBOLS =', 'function addHotkeyRow('));
 global.cmdLabel = global.cmdShortLabel = cmd => cmd;
 global.resetIcon = '';
 eval(section('function addHotkeyRow(', 'function escHtml('));
-eval(section('function defaultKeyForCmd(', 'function resetHotkeyRow('));
+eval(section('function defaultKeyForCmd(', 'function renderFailedHotkeys('));
 eval(section('function addHotkeyGroup(', 'function resetHotkeys()'));
-eval(section('function readHotkeys()', 'function readRules()'));
+eval(section('function hotkeyRowKey(', 'function readRules()'));
 eval(section('function readConfig(', 'function readWorkspaceNames()'));
 global.readPresets = () => [0.5];
 global.lastValidDefaultWidthPreset = 1;
@@ -3695,10 +3713,57 @@ global.num = () => 0; global.cbVal = global.val = () => ''; global.checked = () 
 global.inputToHex = () => ''; global.readWorkspaceRows = global.readRules = global.readWorkspaceNames = () => [];
 global.readRowSplit = () => ['100%']; global.gestureCaptureSecs = 0; global.configSnapshot = {};
 const bindings = {'Ctrl+Alt+Bracket_Left':'focus_left', 'Ctrl+Alt+[':'focus_right'};
+const failures = [];
+function check(name, fn) { try { fn(); } catch (e) { failures.push(name + ': ' + e.message); } }
 loadHotkeysSorted(bindings, 'Ctrl+Alt', []);
-assert.deepStrictEqual(readConfig().hotkeys, {...bindings, scroll_modifier:'Ctrl+Alt', disabled:[]});
-rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key').value = 'Ctrl+Alt+H';
-assert.deepStrictEqual(readConfig().hotkeys, {'Ctrl+Alt+H':'focus_left', 'Ctrl+Alt+[':'focus_right', scroll_modifier:'Ctrl+Alt', disabled:[]});
+const left = rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key');
+check('alias collision', () => {
+  const saved = readConfig().hotkeys;
+  assert.equal(saved['Ctrl+Alt+Bracket_Left'], 'focus_left');
+  assert.equal(saved['Ctrl+Alt+['], 'focus_right');
+  assert(!Object.values(saved).includes('move_window_left'));
+  assert.deepStrictEqual(saved.disabled, []);
+});
+left.emit('mousedown', {button:0});
+check('autosave while recording', () => {
+  const saved = readConfig().hotkeys;
+  assert.equal(saved['Ctrl+Alt+Bracket_Left'], 'focus_left');
+  assert(!saved.disabled.includes('focus_left'));
+});
+onRecordedChord('Ctrl+Alt+H');
+check('changed recording', () => {
+  const saved = readConfig().hotkeys;
+  assert.equal(saved['Ctrl+Alt+H'], 'focus_left');
+  assert.equal(saved['Ctrl+Alt+['], 'focus_right');
+  assert(!Object.hasOwn(saved, 'Ctrl+Alt+Bracket_Left'));
+});
+loadHotkeysSorted({'Ctrl+Alt+Bracket_Left':'focus_left'}, 'Ctrl+Alt', []);
+const same = rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key');
+same.emit('mousedown', {button:0});
+onRecordedChord('Ctrl+Alt+[');
+check('same chord recording', () => {
+  const saved = readConfig().hotkeys;
+  assert.equal(saved['Ctrl+Alt+['], 'focus_left');
+  assert(!Object.hasOwn(saved, 'Ctrl+Alt+Bracket_Left'));
+});
+function implicitRow() {
+  loadHotkeysSorted({'Ctrl+Alt+Bracket_Left':'focus_left'}, 'Ctrl+Alt', []);
+  return rows.find(row => row.dataset.cmd === 'move_window_left');
+}
+let implicit = implicitRow();
+let implicitInput = implicit.querySelector('.hk-key');
+implicitInput.emit('mousedown', {button:0});
+implicitInput.emit('keydown', {code:'Backspace', preventDefault(){}});
+check('cleared implicit default', () => assert(readConfig().hotkeys.disabled.includes('move_window_left')));
+implicit = implicitRow();
+resetHotkeyRow(implicit);
+check('reset implicit default', () => assert.equal(readConfig().hotkeys['Ctrl+Alt+['], 'move_window_left'));
+implicit = implicitRow();
+implicitInput = implicit.querySelector('.hk-key');
+implicitInput.emit('mousedown', {button:0});
+onRecordedChord('Ctrl+Alt+F24');
+check('recorded implicit default', () => assert.equal(readConfig().hotkeys['Ctrl+Alt+F24'], 'move_window_left'));
+assert.deepStrictEqual(failures, []);
 "#;
         let mut child = Command::new("node")
             .args(["-e", script])
@@ -3707,11 +3772,16 @@ assert.deepStrictEqual(readConfig().hotkeys, {'Ctrl+Alt+H':'focus_left', 'Ctrl+A
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let payload = serde_json::json!({
+            "html": SETTINGS_HTML,
+            "hotkeyCatalog": leopardwm_ipc::hotkeys::hotkey_catalog(),
+            "hotkeyCategories": leopardwm_ipc::hotkeys::hotkey_categories(),
+        });
         child
             .stdin
             .take()
             .unwrap()
-            .write_all(SETTINGS_HTML.as_bytes())
+            .write_all(payload.to_string().as_bytes())
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(
