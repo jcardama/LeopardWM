@@ -982,10 +982,12 @@ impl AppState {
     /// without waiting for another command/event. If resume reapply fails,
     /// paused state is restored to avoid claiming a healthy resumed mode.
     pub(crate) fn toggle_pause(&mut self, source: &str) -> Result<()> {
-        // Paused layout application is a no-op and animation frames stop.
-        // Abort first so ghost sources cannot remain cloaked indefinitely.
-        self.abort_active_ghost_transition();
         let was_paused = self.paused;
+        if was_paused {
+            self.abort_active_ghost_transition();
+        } else {
+            self.release_ghost_sources_on_pause();
+        }
         self.paused = !was_paused;
         info!(
             "Tiling {} via {}",

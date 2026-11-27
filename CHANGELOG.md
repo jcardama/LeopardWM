@@ -11,6 +11,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Fixes
 
 - **Opening a window on a floating-only workspace or dismissing a launcher on an empty workspace no longer jumps back to the previous workspace.** Thanks to @Daiivy for the report. (#179)
+- **Pausing tiling now releases windows cloaked for a smooth app animation.** Before, a window whose landing could not be confirmed stayed cloaked until tiling resumed.
 - **Closing a stashed scratchpad window no longer brings it back as a tiled window on the next stash.**
 - **Saving Settings no longer drops a hotkey when one shortcut is bound under two spellings.** Untouched bindings retain their original config keys and commands.
 - **App windows built on the standard dialog class now open floating and appear in the overview.** This applies to ownerless windows on the taskbar; real dialogs remain unmanaged. Thanks to @gczark for the report. (#192)

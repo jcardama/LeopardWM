@@ -362,6 +362,22 @@ impl AppState {
         self.abort_active_crossfade();
     }
 
+    /// Release every ghost source as tiling pauses. Paused layout application
+    /// is a no-op and animation frames stop, so a source left waiting for a
+    /// confirmed landing would stay cloaked until tiling resumes.
+    pub(crate) fn release_ghost_sources_on_pause(&mut self) {
+        self.abort_active_ghost_transition();
+        let pending: Vec<u64> = self
+            .ghost_sources_pending_safe_landing
+            .iter()
+            .copied()
+            .collect();
+        for hwnd in pending {
+            self.stop_ghosting_window_visuals(hwnd);
+            tracing::warn!("Released ghost source {hwnd} on pause; its landing was not confirmed");
+        }
+    }
+
     pub(crate) fn invalidate_physical_display_change(&mut self) {
         self.abort_active_crossfade();
         self.bump_physical_invalidation();

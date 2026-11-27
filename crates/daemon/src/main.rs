@@ -3682,7 +3682,8 @@ async fn handle_animation_frame_applied(
             // Expose a source only after a successful current landing. A
             // failed, parked, or invalidated landing remains blocked rather
             // than briefly revealing the stale live HWND when its thumbnail
-            // is removed.
+            // is removed. A landing that timed out has paused tiling, which
+            // already released every source, so none is blocked again.
             let mut exposed_ghosts = Vec::with_capacity(surviving.len());
             if landing_ok {
                 for wid in &surviving {
@@ -3710,7 +3711,7 @@ async fn handle_animation_frame_applied(
                         state.ghost_sources_pending_safe_landing.remove(&wid);
                     }
                 }
-            } else {
+            } else if !state.paused {
                 state
                     .ghost_sources_pending_safe_landing
                     .extend(surviving.iter().copied());

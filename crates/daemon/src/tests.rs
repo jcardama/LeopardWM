@@ -1650,6 +1650,16 @@ fn test_interrupted_animation_recovery_lands_after_barrier_release() {
     );
 }
 
+/// Clears a fake source's process-global ghost-cloak mark when a test ends,
+/// including when it fails before the code under test releases it.
+struct GhostCloakGuard(u64);
+
+impl Drop for GhostCloakGuard {
+    fn drop(&mut self) {
+        leopardwm_platform_win32::unmark_ghost_cloaked(self.0);
+    }
+}
+
 #[test]
 fn test_interrupted_recovery_settles_ghosts_scroll_nudge_and_focus_after_retry() {
     use crate::state::{
@@ -1658,12 +1668,6 @@ fn test_interrupted_recovery_settles_ghosts_scroll_nudge_and_focus_after_retry()
     };
 
     const WID: u64 = u64::MAX - 42;
-    struct GhostCloakGuard(u64);
-    impl Drop for GhostCloakGuard {
-        fn drop(&mut self) {
-            leopardwm_platform_win32::unmark_ghost_cloaked(self.0);
-        }
-    }
 
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
@@ -2119,12 +2123,6 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
 
     const SOURCE: u64 = u64::MAX - 60;
     const PEER: u64 = u64::MAX - 61;
-    struct GhostCloakGuard(u64);
-    impl Drop for GhostCloakGuard {
-        fn drop(&mut self) {
-            leopardwm_platform_win32::unmark_ghost_cloaked(self.0);
-        }
-    }
 
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
@@ -2284,12 +2282,6 @@ fn test_filtered_empty_apply_releases_only_safe_pending_ghost_sources() {
     const SAFE: u64 = u64::MAX - 70;
     const PARKED: u64 = u64::MAX - 71;
     const UNCONFIRMED: u64 = u64::MAX - 72;
-    struct GhostCloakGuard(u64);
-    impl Drop for GhostCloakGuard {
-        fn drop(&mut self) {
-            leopardwm_platform_win32::unmark_ghost_cloaked(self.0);
-        }
-    }
 
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
@@ -2543,12 +2535,6 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
     };
 
     const WID: u64 = 0xFFFF_FFFF_FFFF_FF32;
-    struct GhostCloakGuard(u64);
-    impl Drop for GhostCloakGuard {
-        fn drop(&mut self) {
-            leopardwm_platform_win32::unmark_ghost_cloaked(self.0);
-        }
-    }
 
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
@@ -3340,6 +3326,43 @@ fn test_departing_pending_ghost_releases_ghost_cloak_after_thumbnail_drop() {
         !leopardwm_platform_win32::is_placement_cloaked(wid),
         "pending safe-landing membership remains cloak ownership after its thumbnail has been dropped"
     );
+}
+
+#[test]
+fn test_toggle_pause_releases_unconfirmed_ghost_sources() {
+    const PENDING: u64 = u64::MAX - 80;
+    const ANIMATING: u64 = u64::MAX - 81;
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let _pending_cloak = GhostCloakGuard(PENDING);
+    let _animating_cloak = GhostCloakGuard(ANIMATING);
+    for source in [PENDING, ANIMATING] {
+        leopardwm_platform_win32::mark_ghost_cloaked(source);
+    }
+    state.ghost_sources_pending_safe_landing.insert(PENDING);
+    state.ghost_handles.insert(
+        ANIMATING,
+        GhostEntry::new(0, "GhostClass".to_string(), Rect::new(0, 0, 800, 600)),
+    );
+
+    assert_eq!(
+        state.handle_command(IpcCommand::TogglePause),
+        IpcResponse::Ok
+    );
+
+    assert!(state.paused);
+    assert!(state.ghost_handles.is_empty());
+    assert!(
+        state.ghost_sources_pending_safe_landing.is_empty(),
+        "no landing is confirmed while paused, so no source may wait for one"
+    );
+    for source in [PENDING, ANIMATING] {
+        assert!(
+            !leopardwm_platform_win32::is_placement_cloaked(source),
+            "pausing must release ghost source {source}"
+        );
+    }
 }
 
 #[test]
@@ -15073,6 +15096,48 @@ fn test_focused_event_updates_previous_focused_hwnd_for_tiled() {
     assert_eq!(state.previous_focused_hwnd, Some(200));
 }
 
+/// Event-loop context for a handler test, with every optional subsystem off.
+/// A macro because the context borrows temporaries that must outlive the call.
+macro_rules! test_event_loop_ctx {
+    ($quit:expr, $state:expr, $event_tx:expr, $settings_tx:expr, $worker:expr, $animation_active:expr) => {
+        EventLoopCtx {
+            quit_fallback: $quit,
+            state: $state,
+            event_tx: $event_tx,
+            glazewm_compat: &mut glazewm_compat::Server::default(),
+            hotkey_state: &mut HotkeyState {
+                handle: None,
+                hook: None,
+                mapping: HashMap::new(),
+                requested_count: 0,
+                registered_count: 0,
+                failed_binds: Vec::new(),
+                recording: false,
+            },
+            tray_manager: &None,
+            snap_hint_overlay: &None,
+            settings_sync_tx: $settings_tx,
+            settings_handle: &mut None,
+            animation_worker: $worker,
+            animation_active: &mut $animation_active,
+            last_frame_instant: &mut None,
+            snap_hint_timer_handle: &mut None,
+            focus_follows_mouse_timer: &mut None,
+            display_change_timer: &mut None,
+            idle_layout_reapply_timer: &mut None,
+            display_change_apply_retry_timer: &mut None,
+            mouse_hook_handle: &mut None,
+            keep_awake: &keep_awake::KeepAwake::new(|_| {}),
+            gestures: &mut GestureRuntime {
+                startup_raw_input: false,
+                handle: None,
+                cancel: None,
+                retry_install: true,
+            },
+        }
+    };
+}
+
 #[tokio::test]
 async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
@@ -15102,41 +15167,7 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
         |_| {},
         quit_fallback::QuitTiming::default(),
     );
-    let mut ctx = EventLoopCtx {
-        quit_fallback: &quit,
-        state: &state,
-        event_tx: &event_tx,
-        glazewm_compat: &mut glazewm_compat::Server::default(),
-        hotkey_state: &mut HotkeyState {
-            handle: None,
-            hook: None,
-            mapping: HashMap::new(),
-            requested_count: 0,
-            registered_count: 0,
-            failed_binds: Vec::new(),
-            recording: false,
-        },
-        tray_manager: &None,
-        snap_hint_overlay: &None,
-        settings_sync_tx: &settings_tx,
-        settings_handle: &mut None,
-        animation_worker: &worker,
-        animation_active: &mut false,
-        last_frame_instant: &mut None,
-        snap_hint_timer_handle: &mut None,
-        focus_follows_mouse_timer: &mut None,
-        display_change_timer: &mut None,
-        idle_layout_reapply_timer: &mut None,
-        display_change_apply_retry_timer: &mut None,
-        mouse_hook_handle: &mut None,
-        keep_awake: &keep_awake::KeepAwake::new(|_| {}),
-        gestures: &mut GestureRuntime {
-            startup_raw_input: false,
-            handle: None,
-            cancel: None,
-            retry_install: true,
-        },
-    };
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
     process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
     assert!(ctx.focus_follows_mouse_timer.is_some());
     process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
@@ -15489,6 +15520,53 @@ fn test_apply_layout_timeout_auto_pauses_and_records_batch() {
 }
 
 #[test]
+fn test_apply_layout_timeout_pause_releases_unconfirmed_ghost_sources() {
+    const PENDING: u64 = u64::MAX - 82;
+    const ANIMATING: u64 = u64::MAX - 83;
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.layout_apply_timeout = Duration::from_millis(10);
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(800))
+        .unwrap();
+    state
+        .injected_window_info
+        .insert(100, make_test_window_info(100));
+    let _pending_cloak = GhostCloakGuard(PENDING);
+    let _animating_cloak = GhostCloakGuard(ANIMATING);
+    for source in [PENDING, ANIMATING] {
+        leopardwm_platform_win32::mark_ghost_cloaked(source);
+    }
+    state.ghost_sources_pending_safe_landing.insert(PENDING);
+    state.ghost_handles.insert(
+        ANIMATING,
+        GhostEntry::new(0, "GhostClass".to_string(), Rect::new(0, 0, 800, 600)),
+    );
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::SleepAndSucceed(
+        Duration::from_millis(40),
+    ));
+
+    state
+        .apply_layout()
+        .expect_err("the injected placement outlasts the timeout");
+
+    assert!(state.paused, "the timeout must auto-pause tiling");
+    assert!(state.ghost_handles.is_empty());
+    assert!(
+        state.ghost_sources_pending_safe_landing.is_empty(),
+        "no landing is confirmed while paused, so no source may wait for one"
+    );
+    for source in [PENDING, ANIMATING] {
+        assert!(
+            !leopardwm_platform_win32::is_placement_cloaked(source),
+            "the timeout pause must release ghost source {source}"
+        );
+    }
+    join_pending_test_apply_workers(&mut state);
+}
+
+#[test]
 fn test_apply_layout_injected_failure_does_not_auto_pause() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
@@ -15711,41 +15789,7 @@ async fn test_animation_frame_handler_updates_border_once() {
         |_| {},
         quit_fallback::QuitTiming::default(),
     );
-    let mut ctx = EventLoopCtx {
-        quit_fallback: &quit,
-        state: &state,
-        event_tx: &event_tx,
-        glazewm_compat: &mut glazewm_compat::Server::default(),
-        hotkey_state: &mut HotkeyState {
-            handle: None,
-            hook: None,
-            mapping: HashMap::new(),
-            requested_count: 0,
-            registered_count: 0,
-            failed_binds: Vec::new(),
-            recording: false,
-        },
-        tray_manager: &None,
-        snap_hint_overlay: &None,
-        settings_sync_tx: &settings_tx,
-        settings_handle: &mut None,
-        animation_worker: &worker,
-        animation_active: &mut true,
-        last_frame_instant: &mut None,
-        snap_hint_timer_handle: &mut None,
-        focus_follows_mouse_timer: &mut None,
-        display_change_timer: &mut None,
-        idle_layout_reapply_timer: &mut None,
-        display_change_apply_retry_timer: &mut None,
-        mouse_hook_handle: &mut None,
-        keep_awake: &keep_awake::KeepAwake::new(|_| {}),
-        gestures: &mut GestureRuntime {
-            startup_raw_input: false,
-            handle: None,
-            cancel: None,
-            retry_install: true,
-        },
-    };
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, true);
     handle_animation_frame_applied(&mut ctx, frame).await;
     assert!(
         *ctx.animation_active,
@@ -15755,6 +15799,74 @@ async fn test_animation_frame_handler_updates_border_once() {
         state.lock().await.border_show_count.load(Ordering::Relaxed),
         1
     );
+}
+
+#[tokio::test]
+async fn test_timed_out_final_landing_leaves_no_ghost_source_blocked() {
+    const SOURCE: u64 = u64::MAX - 84;
+
+    let mut app = AppState::new_with_config(test_config(), test_monitors());
+    app.paused = false;
+    app.layout_apply_timeout = Duration::from_millis(10);
+    app.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(800))
+        .unwrap();
+    app.injected_window_info
+        .insert(100, make_test_window_info(100));
+    let _source_cloak = GhostCloakGuard(SOURCE);
+    leopardwm_platform_win32::mark_ghost_cloaked(SOURCE);
+    // The landing pass keeps a source only while its window class still reads
+    // as it did at registration; a window that does not exist reads as empty.
+    app.ghost_handles.insert(
+        SOURCE,
+        GhostEntry::new(0, String::new(), Rect::new(0, 0, 800, 600)),
+    );
+    app.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::SleepAndSucceed(
+        Duration::from_millis(40),
+    ));
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, true);
+    // The last frame of an animation reports in with nothing left to animate,
+    // so the handler runs its final landing, which times out and pauses tiling.
+    let last_frame = animation_worker::FrameResult {
+        apply_result: Ok(()),
+        frame_time: Duration::ZERO,
+        width_violations: Vec::new(),
+        height_violations: Vec::new(),
+        maximized_skipped_window_ids: Vec::new(),
+        physical_request_id: 0,
+        physical_invalidation_id: 0,
+        landings: Vec::new(),
+    };
+
+    handle_animation_frame_applied(&mut ctx, last_frame).await;
+
+    let mut state = state.lock().await;
+    assert!(state.paused, "the timed-out landing must auto-pause tiling");
+    assert!(state.ghost_handles.is_empty());
+    assert!(
+        state.ghost_sources_pending_safe_landing.is_empty(),
+        "the handler must not block a source the pause already released"
+    );
+    assert!(!leopardwm_platform_win32::is_placement_cloaked(SOURCE));
+    join_pending_test_apply_workers(&mut state);
 }
 
 #[tokio::test]
@@ -27305,41 +27417,7 @@ async fn test_taskbar_buttons_paused_tray_selection_keeps_buttons_shown_until_re
         |_| {},
         quit_fallback::QuitTiming::default(),
     );
-    let mut ctx = EventLoopCtx {
-        quit_fallback: &quit,
-        state: &state,
-        event_tx: &event_tx,
-        glazewm_compat: &mut glazewm_compat::Server::default(),
-        hotkey_state: &mut HotkeyState {
-            handle: None,
-            hook: None,
-            mapping: HashMap::new(),
-            requested_count: 0,
-            registered_count: 0,
-            failed_binds: Vec::new(),
-            recording: false,
-        },
-        tray_manager: &None,
-        snap_hint_overlay: &None,
-        settings_sync_tx: &settings_tx,
-        settings_handle: &mut None,
-        animation_worker: &worker,
-        animation_active: &mut false,
-        last_frame_instant: &mut None,
-        snap_hint_timer_handle: &mut None,
-        focus_follows_mouse_timer: &mut None,
-        display_change_timer: &mut None,
-        idle_layout_reapply_timer: &mut None,
-        display_change_apply_retry_timer: &mut None,
-        mouse_hook_handle: &mut None,
-        keep_awake: &keep_awake::KeepAwake::new(|_| {}),
-        gestures: &mut GestureRuntime {
-            startup_raw_input: false,
-            handle: None,
-            cancel: None,
-            retry_install: true,
-        },
-    };
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
     for mode in [
         HideInactiveWorkspaces,
         HideOffscreen,

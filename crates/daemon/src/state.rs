@@ -702,6 +702,7 @@ pub(crate) struct AppState {
     pub(crate) ghost_handles: HashMap<u64, GhostEntry>,
     /// Ghost sources kept cloaked after their thumbnail is revoked until a
     /// current synchronous physical landing proves their live HWND is safe.
+    /// Pausing tiling releases them all, because no landing follows.
     pub(crate) ghost_sources_pending_safe_landing: HashSet<u64>,
     /// Set when a crossfade is in flight on the animation worker. The
     /// `epoch` lets us discriminate stale `CrossfadeComplete` events
