@@ -294,7 +294,9 @@ impl AppState {
             return None;
         }
         let (row, column, _) = workspace.find_window_location_rc(hwnd)?;
-        Some(workspace.rows().get(row)?.focused_column() != column)
+        Some(
+            workspace.focused_row() != row || workspace.rows().get(row)?.focused_column() != column,
+        )
     }
 
     fn revoke_ineligible_defocused_restores(&mut self) {
@@ -389,7 +391,10 @@ impl AppState {
                             },
                             &mut leopardwm_platform_win32::is_window_maximized,
                         );
-                        if queued && !self.pending_maximized_admission_restores.contains(&hwnd) {
+                        if !queued {
+                            intent.revoke();
+                            self.defocused_maximized_restore_intents.remove(&hwnd);
+                        } else if !self.pending_maximized_admission_restores.contains(&hwnd) {
                             self.defocused_maximized_restore_attempts.remove(&hwnd);
                             self.defocused_maximized_restore_intents.remove(&hwnd);
                         }
