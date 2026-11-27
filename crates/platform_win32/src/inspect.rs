@@ -119,7 +119,8 @@ fn classify_startup(hwnd: HWND) -> Result<(), SkipReason> {
     if ex_style & WS_EX_NOACTIVATE.0 != 0 {
         return Err(SkipReason::NoActivate);
     }
-    if owner_is_present(hwnd) {
+    let has_owner = owner_is_present(hwnd);
+    if has_owner {
         return Err(SkipReason::Owned);
     }
     if is_excluded_topmost_popup(style, ex_style) {
@@ -133,7 +134,7 @@ fn classify_startup(hwnd: HWND) -> Result<(), SkipReason> {
         return Err(SkipReason::SkipTitle);
     }
     let class_name = read_class_name(hwnd);
-    if should_skip_window_class(&class_name, ex_style, false) {
+    if should_skip_window_class(&class_name, ex_style, has_owner) {
         return Err(SkipReason::SkipClass);
     }
     let _ = read_rect(hwnd)?;
@@ -167,14 +168,15 @@ fn classify_live_create(hwnd: HWND) -> Result<(), SkipReason> {
     if ex_style & WS_EX_NOACTIVATE.0 != 0 {
         return Err(SkipReason::NoActivate);
     }
-    if owner_is_present(hwnd) {
+    let has_owner = owner_is_present(hwnd);
+    if has_owner {
         return Err(SkipReason::Owned);
     }
     // filter_cloaked=false: cloak not checked.
     // require_title=false: empty/skip title allowed.
 
     let class_name = read_class_name(hwnd);
-    if should_skip_window_class(&class_name, ex_style, false) {
+    if should_skip_window_class(&class_name, ex_style, has_owner) {
         return Err(SkipReason::SkipClass);
     }
 
@@ -272,8 +274,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skip_class_and_title_leaf_predicates() {
-        assert!(should_skip_window_class("#32770", 0, false));
+    fn skip_title_leaf_predicate() {
         assert!(should_skip_window_by_title("Program Manager"));
     }
 

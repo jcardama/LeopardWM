@@ -127,10 +127,9 @@ pub fn get_window_info(hwnd_id: WindowId) -> Option<WindowInfo> {
             return None;
         }
 
-        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-            if !owner.is_invalid() {
-                return None;
-            }
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+        if has_owner {
+            return None;
         }
 
         // Get title (allow empty for UWP apps still loading)
@@ -144,7 +143,7 @@ pub fn get_window_info(hwnd_id: WindowId) -> Option<WindowInfo> {
             String::new()
         };
 
-        if should_skip_window_class(&class_name, ex_style, false) {
+        if should_skip_window_class(&class_name, ex_style, has_owner) {
             return None;
         }
 
@@ -470,10 +469,9 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
         return TRUE;
     }
 
-    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-        if !owner.is_invalid() {
-            return TRUE;
-        }
+    let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+    if has_owner {
+        return TRUE;
     }
 
     if is_excluded_topmost_popup(style, ex_style) {
@@ -509,7 +507,7 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
         String::new()
     };
 
-    if should_skip_window_class(&class_name, ex_style, false) {
+    if should_skip_window_class(&class_name, ex_style, has_owner) {
         return TRUE;
     }
 
@@ -585,10 +583,9 @@ pub(crate) fn should_emit_window_event_with_policy(
         return false;
     }
 
-    if let Ok(owner) = unsafe { GetWindow(hwnd, GW_OWNER) } {
-        if !owner.is_invalid() {
-            return false;
-        }
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+    if has_owner {
+        return false;
     }
 
     if filter_cloaked && is_window_cloaked(hwnd) {
@@ -620,7 +617,7 @@ pub(crate) fn should_emit_window_event_with_policy(
         String::new()
     };
 
-    !should_skip_window_class(&class_name, ex_style, false)
+    !should_skip_window_class(&class_name, ex_style, has_owner)
 }
 
 pub(crate) fn should_emit_window_event(hwnd: HWND) -> bool {

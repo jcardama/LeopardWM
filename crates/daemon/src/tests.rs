@@ -25322,8 +25322,8 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SetWindowLongW, GWL_EXSTYLE, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WS_EX_APPWINDOW, WS_MINIMIZE,
+        CreateWindowExW, DestroyWindow, GetWindow, SetWindowLongW, GWL_EXSTYLE, GW_OWNER,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW, WS_MINIMIZE, WS_POPUP,
     };
 
     struct TestWindow(HWND);
@@ -25361,6 +25361,27 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
     let dialog = TestWindow::new(w!("#32770"), WINDOW_STYLE::default());
     let app_dialog = TestWindow::new(w!("#32770"), WINDOW_STYLE::default());
     unsafe { SetWindowLongW(app_dialog.0, GWL_EXSTYLE, WS_EX_APPWINDOW.0 as i32) };
+    let owned_dialog = TestWindow(unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW,
+            w!("#32770"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            200,
+            100,
+            Some(app_dialog.0),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        unsafe { GetWindow(owned_dialog.0, GW_OWNER) }.unwrap(),
+        app_dialog.0
+    );
     let hidden = TestWindow::new(w!("STATIC"), WINDOW_STYLE::default());
     let minimized = TestWindow::new(w!("STATIC"), WS_MINIMIZE);
     assert!(!leopardwm_platform_win32::is_window_visible(hidden.id()));
@@ -25369,7 +25390,7 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
         Some(true)
     );
     let mut workspace = leopardwm_core_layout::Workspace::default();
-    for window in [&dialog, &app_dialog, &hidden, &minimized] {
+    for window in [&dialog, &app_dialog, &owned_dialog, &hidden, &minimized] {
         workspace.insert_window(window.id(), Some(480)).unwrap();
     }
     let snapshot = crate::state::StateSnapshot {
@@ -25389,6 +25410,7 @@ fn test_restore_structure_rejects_excluded_classes_but_keeps_hidden_windows() {
     let &(monitor, index) = restored.iter().next().unwrap();
     let workspace = &state.workspaces[&monitor][index];
     assert!(!workspace.contains_window(dialog.id()));
+    assert!(!workspace.contains_window(owned_dialog.id()));
     assert!(workspace.contains_window(app_dialog.id()));
     assert!(workspace.contains_window(hidden.id()));
     assert!(workspace.contains_window(minimized.id()));
