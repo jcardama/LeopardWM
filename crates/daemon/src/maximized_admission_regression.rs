@@ -368,6 +368,31 @@ fn filter_maximized_fixture(state: &mut AppState, hwnd: u64, maximized: bool) {
 }
 
 #[test]
+fn test_defocused_maximized_tile_stays_maximized_without_completion_route() {
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let owner = MaximizedOwner::spawn();
+    let hwnd = owner.window_id;
+    let mut state = admitted_maximized_fixture(hwnd);
+    let _ = owner.release.send(());
+    filter_maximized_fixture(&mut state, hwnd, true);
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+    assert!(
+        unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() },
+        "without a completion route the window must remain maximized"
+    );
+    assert!(!state.defocused_maximized_restore_attempts.contains(&hwnd));
+    assert!(!state
+        .defocused_maximized_restore_intents
+        .contains_key(&hwnd));
+    assert!(!state.deferred_maximized_placements.contains(&hwnd));
+    assert!(!state.pending_maximized_admission_restores.contains(&hwnd));
+}
+
+#[test]
 fn test_defocus_restore_is_cancelled_when_column_regains_focus() {
     let _serial = REAL_WINDOW_STYLE_TEST_LOCK
         .lock()

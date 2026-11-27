@@ -490,6 +490,10 @@ pub fn queue_maximized_window_restore(window_id: WindowId) -> Result<bool, Win32
     queue_maximized_window_restore_with_intent(window_id, None)
 }
 
+pub fn maximized_restore_completion_available() -> bool {
+    crate::event_hooks::weak_event_sender().is_some()
+}
+
 pub fn queue_defocused_maximized_window_restore(
     window_id: WindowId,
     intent: Arc<DefocusRestoreIntent>,
@@ -511,6 +515,9 @@ fn queue_maximized_window_restore_with_intent(
     }
     let completion_sender = crate::event_hooks::weak_event_sender();
     let will_report = completion_sender.is_some();
+    if intent.is_some() && !will_report {
+        return Ok(false);
+    }
     window_style_worker()
         .send(WindowStyleRequest::RestoreMaximized {
             window_id,
