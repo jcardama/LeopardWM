@@ -19936,8 +19936,7 @@ fn test_empty_workspace_switch_releases_parked_float_but_not_other_foreground() 
     assert!(visible_elsewhere.foreground_release_requests.is_empty());
 }
 
-#[test]
-fn test_workspace_switch_focuses_float_without_history_before_new_window() {
+fn switch_between_float_only_workspaces_without_destination_focus() -> AppState {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let monitor = state.focused_monitor;
     state
@@ -19956,11 +19955,27 @@ fn test_workspace_switch_focuses_float_without_history_before_new_window() {
         state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
         IpcResponse::Ok
     ));
+    state
+}
+
+#[test]
+fn test_float_only_workspace_switch_releases_source_and_focuses_new_tile() {
+    let mut state = switch_between_float_only_workspaces_without_destination_focus();
+    let monitor = state.focused_monitor;
     assert_eq!(
-        state.previous_focused_hwnd,
-        Some(200),
-        "the destination float must be targeted even without remembered focus"
+        state.foreground_release_requests,
+        vec![(100, Rect::new(0, 0, 1920, 1040))],
+        "a destination float without focus history must not prevent the parked source handoff"
     );
+    assert_eq!(state.previous_focused_hwnd, None);
+    let intent = state
+        .pending_workspace_switch_focus
+        .expect("switch without a focus target must arm the source-event guard");
+    assert_eq!(intent.source_hwnd, 100);
+
+    state.handle_window_event(WindowEvent::Focused(100, intent.armed_at_event_time_ms));
+    assert_eq!(state.active_workspace_idx(monitor), 1);
+    assert_eq!(state.previous_focused_hwnd, None);
 
     state
         .injected_window_info
@@ -19968,6 +19983,30 @@ fn test_workspace_switch_focuses_float_without_history_before_new_window() {
     state.handle_window_event(WindowEvent::Created(300, 0));
     assert_eq!(state.find_window_workspace(300), Some((monitor, 1)));
     assert_eq!(state.active_workspace_idx(monitor), 1);
+    assert_eq!(state.previous_focused_hwnd, Some(300));
+}
+
+#[test]
+fn test_float_only_workspace_landing_does_not_retake_focus_from_unmanaged_window() {
+    let mut state = switch_between_float_only_workspaces_without_destination_focus();
+    let launcher = 300;
+    state
+        .injected_window_info
+        .insert(launcher, make_test_window_info(launcher));
+    state.injected_visible_hwnds.insert(launcher);
+    state.injected_foreground_hwnd = Some(Some(launcher));
+    state.handle_window_event(WindowEvent::Focused(
+        launcher,
+        leopardwm_platform_win32::current_event_time_ms(),
+    ));
+    assert_eq!(state.previous_focused_hwnd, None);
+
+    state.paused = false;
+    state.sync_foreground_after_animation_landing();
+    assert_eq!(
+        state.previous_focused_hwnd, None,
+        "landing must not pull forward a float after the launcher takes focus"
+    );
 }
 
 #[test]
