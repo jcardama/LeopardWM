@@ -617,7 +617,7 @@ impl AppState {
         leopardwm_platform_win32::user_press_count()
     }
 
-    fn queue_maximized_admission_restore(
+    pub(crate) fn queue_maximized_admission_restore(
         &mut self,
         hwnd: u64,
         now: std::time::Instant,
@@ -3655,6 +3655,35 @@ impl AppState {
     }
 
     pub(crate) fn recheck_deferred_window_moves(&mut self) -> bool {
+        if !self.paused
+            && !self.applying_layout
+            && !self.display_change_pending
+            && self.layout_transition.is_none()
+            && !self.pending_idle_layout_reapply
+            && self.pending_apply_workers.is_empty()
+        {
+            let now = std::time::Instant::now();
+            let ready = self.deferred_maximized_placements.iter().any(|hwnd| {
+                !defer_snapback_while_settling(
+                    self.window_managed_at.get(hwnd).copied(),
+                    self.window_last_maximized_at.get(hwnd).copied(),
+                    now,
+                )
+            });
+            if ready {
+                self.deferred_maximized_placements.retain(|hwnd| {
+                    defer_snapback_while_settling(
+                        self.window_managed_at.get(hwnd).copied(),
+                        self.window_last_maximized_at.get(hwnd).copied(),
+                        now,
+                    )
+                });
+                if let Err(error) = self.apply_layout() {
+                    warn!("Failed to apply layout after maximized settling: {}", error);
+                }
+                return true;
+            }
+        }
         let mut checked = false;
         let mut deferred = std::mem::take(&mut self.deferred_moved_or_resized);
         deferred.extend(

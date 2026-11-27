@@ -145,6 +145,8 @@ impl AppState {
         self.deferred_physical_landings.remove(&hwnd);
         self.size_ignored_windows.remove(&hwnd);
         self.pending_maximized_admission_restores.remove(&hwnd);
+        self.defocused_maximized_restore_attempts.remove(&hwnd);
+        self.deferred_maximized_placements.remove(&hwnd);
         self.post_admission_maximize_restore_eligible.remove(&hwnd);
         self.forget_recreated_window_lifetime(hwnd);
         self.managed_lifetime_admitted_at_event_ms.remove(&hwnd);

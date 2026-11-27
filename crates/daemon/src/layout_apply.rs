@@ -310,11 +310,59 @@ impl AppState {
                         now,
                     );
                 let maximized = maximized.contains(&placement.window_id);
-                if !should_dispatch_visible_tiled_placement(
-                    maximized,
-                    settling,
-                    is_placement_parked(placement.window_id),
-                ) {
+                let parked = is_placement_parked(placement.window_id);
+                if !maximized {
+                    self.defocused_maximized_restore_attempts
+                        .remove(&placement.window_id);
+                    self.deferred_maximized_placements
+                        .remove(&placement.window_id);
+                }
+                if maximized && !parked && !self.is_application_fullscreen(placement.window_id) {
+                    let other_column_focused = self
+                        .find_window_workspace(placement.window_id)
+                        .and_then(|(monitor, index)| {
+                            if index != self.active_workspace_idx(monitor) {
+                                return None;
+                            }
+                            let workspace = self.workspaces.get(&monitor)?.get(index)?;
+                            if workspace.fullscreen_window_id() == Some(placement.window_id) {
+                                return None;
+                            }
+                            let (row, column, _) =
+                                workspace.find_window_location_rc(placement.window_id)?;
+                            Some(workspace.rows().get(row)?.focused_column() != column)
+                        })
+                        .unwrap_or(false);
+                    if !other_column_focused {
+                        self.defocused_maximized_restore_attempts
+                            .remove(&placement.window_id);
+                        self.deferred_maximized_placements
+                            .remove(&placement.window_id);
+                    } else if settling {
+                        if !self
+                            .pending_maximized_admission_restores
+                            .contains(&placement.window_id)
+                        {
+                            self.deferred_maximized_placements
+                                .insert(placement.window_id);
+                        }
+                    } else if self
+                        .defocused_maximized_restore_attempts
+                        .insert(placement.window_id)
+                    {
+                        self.deferred_maximized_placements
+                            .remove(&placement.window_id);
+                        self.post_admission_maximize_restore_eligible
+                            .remove(&placement.window_id);
+                        self.queue_maximized_admission_restore(
+                            placement.window_id,
+                            now,
+                            &mut leopardwm_platform_win32::queue_maximized_window_restore,
+                            &mut leopardwm_platform_win32::is_window_maximized,
+                        );
+                    }
+                }
+                if !should_dispatch_visible_tiled_placement(maximized, settling, parked) {
                     return false;
                 }
                 self.window_last_maximized_at.remove(&placement.window_id);
@@ -638,6 +686,13 @@ impl AppState {
             && !self.pending_idle_layout_reapply
             && !bypass_fast_path
         {
+            let placements = self.filter_application_fullscreen_placements(all_placements);
+            let maximized = self.observe_maximized_placements(&placements);
+            self.filter_physical_placements_with_parked(
+                placements,
+                &maximized,
+                leopardwm_platform_win32::is_placement_parked,
+            );
             self.applying_layout = false;
             self.display_change_apply_retry_used = false;
             self.display_change_apply_retry = None;
