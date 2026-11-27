@@ -13471,6 +13471,7 @@ fn test_stashed_scratchpad_summoned_on_another_monitor_stays_there() {
     state.workspaces.get_mut(&1).unwrap()[0]
         .focus_window(0)
         .unwrap();
+    state.injected_live_hwnds.insert(0);
     state.scratchpad_stash();
     state.focused_monitor = 3;
     state.scratchpad_toggle();
@@ -13482,6 +13483,7 @@ fn test_stashed_scratchpad_summoned_on_another_monitor_stays_there() {
 
 fn scratchpad_on_disconnected_monitor() -> AppState {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.injected_live_hwnds.insert(0);
     state.injected_apply_placements_behavior =
         Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
     state.focused_monitor = 2;
@@ -20241,6 +20243,7 @@ fn follow_window_fullscreen_destination(
 
 fn shown_scratchpad_destination() -> AppState {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(300);
     assert_eq!(
         state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
         IpcResponse::Ok
@@ -22692,6 +22695,7 @@ fn test_scratchpad_default_dimensions_follow_work_area() {
 #[test]
 fn test_scratchpad_toggle_summons_then_hides() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -22724,6 +22728,7 @@ fn test_scratchpad_toggle_restores_saved_geometry() {
         .unwrap()
         .insert_window(100, Some(800))
         .unwrap();
+    state.injected_live_hwnds.insert(100);
     state.scratchpad_stash();
     state.scratchpad_toggle();
 
@@ -22765,6 +22770,7 @@ fn test_scratchpad_toggle_restores_saved_geometry() {
 #[test]
 fn test_scratchpad_paused_summon_restores_saved_geometry() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -22796,6 +22802,7 @@ fn test_scratchpad_rapid_toggles_keep_workspace_geometry() {
         .unwrap()
         .insert_window(100, Some(800))
         .unwrap();
+    state.injected_live_hwnds.insert(100);
     state.scratchpad_stash();
     state.scratchpad_toggle();
 
@@ -22825,6 +22832,7 @@ fn test_scratchpad_rapid_toggles_keep_workspace_geometry() {
 #[test]
 fn test_scratchpad_saved_small_geometry_is_preserved() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -22862,6 +22870,7 @@ fn test_scratchpad_saved_small_geometry_is_preserved() {
 #[test]
 fn test_scratchpad_nonpositive_saved_geometry_uses_safe_size() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -22885,6 +22894,7 @@ fn test_scratchpad_nonpositive_saved_geometry_uses_safe_size() {
 #[test]
 fn test_scratchpad_saved_geometry_clamps_to_work_area() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -22908,6 +22918,7 @@ fn test_scratchpad_saved_geometry_clamps_to_work_area() {
 #[test]
 fn test_scratchpad_saved_geometry_shrinks_after_work_area_change() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -22963,6 +22974,7 @@ fn test_scratchpad_release_clears_saved_geometry_and_returns_to_tiling() {
         .unwrap()
         .insert_window(100, Some(800))
         .unwrap();
+    state.injected_live_hwnds.insert(100);
     state.scratchpad_stash();
     state.scratchpad_toggle();
     assert!(state.focused_workspace().unwrap().is_floating(100));
@@ -22984,6 +22996,7 @@ fn test_scratchpad_release_clears_saved_geometry_and_returns_to_tiling() {
 #[test]
 fn test_scratchpad_designating_new_releases_old() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     {
         let ws = state.focused_workspace_mut().unwrap();
         ws.insert_window(100, Some(800)).unwrap();
@@ -23019,6 +23032,7 @@ fn test_scratchpad_release_rejoins_original_column() {
     // A window stashed from a stacked column should rejoin that column on
     // release, not land in its own new column.
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(200);
     {
         let ws = state.focused_workspace_mut().unwrap();
         ws.insert_window(100, Some(400)).unwrap();
@@ -23058,6 +23072,7 @@ fn test_scratchpad_release_rejoins_original_column() {
 #[test]
 fn test_scratchpad_solo_window_releases_to_new_column() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(100);
     let ws = state.focused_workspace_mut().unwrap();
     for hwnd in [10, 100, 200] {
         ws.insert_window(hwnd, Some(400)).unwrap();
@@ -23117,6 +23132,7 @@ fn test_scratchpad_stash_uses_tiled_focus_over_stale_foreground() {
 #[test]
 fn test_scratchpad_multi_row_release_rejoins_original_row_and_column() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.insert(300);
     {
         let ws = state.focused_workspace_mut().unwrap();
         ws.set_row_layout(&[0.5, 0.5]);

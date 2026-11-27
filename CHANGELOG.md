@@ -10,6 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Closing a stashed scratchpad window no longer brings it back as a tiled window on the next stash.**
 - **Saving Settings no longer drops a hotkey when one shortcut is bound under two spellings.** Untouched bindings retain their original config keys and commands.
 - **App windows built on the standard dialog class now open floating and appear in the overview.** This applies to ownerless windows on the taskbar; real dialogs remain unmanaged. Thanks to @gczark for the report. (#192)
 - **Maximized windows now scroll with the strip.** Focusing another column restores a maximized tiled window to its column instead of leaving it on top. Thanks to @gczark for the report. (#194)

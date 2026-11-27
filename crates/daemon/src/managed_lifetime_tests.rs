@@ -776,6 +776,105 @@ fn stash_admitted_scratchpad(state: &mut AppState, hwnd: u64) {
     assert!(state.managed_lifetime_tokens.contains_key(&hwnd));
 }
 
+fn scratchpad_after_live_destroy_event() -> AppState {
+    let mut state = state();
+    admit(&mut state, 10);
+    state.injected_live_hwnds.insert(10);
+    stash_admitted_scratchpad(&mut state, 10);
+    state.handle_window_event(WindowEvent::Destroyed(10));
+    assert_eq!(state.scratchpad.map(|pad| pad.window_id), Some(10));
+    state
+}
+
+#[test]
+fn stashed_scratchpad_departed_before_next_stash_is_not_retiled() {
+    for recycled in [false, true] {
+        let mut state = scratchpad_after_live_destroy_event();
+        if recycled {
+            simulate_missing_managed_token(&mut state, 10);
+        } else {
+            state.injected_live_hwnds.remove(&10);
+        }
+        admit(&mut state, 20);
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .focus_window(20)
+            .unwrap();
+
+        state.scratchpad_stash();
+
+        assert!(
+            state.find_window_workspace(10).is_none(),
+            "recycled: {recycled}"
+        );
+        assert!(!state.managed_lifetime_tokens.contains_key(&10));
+        assert_eq!(
+            state.scratchpad.map(|pad| (pad.window_id, pad.shown)),
+            Some((20, false))
+        );
+        assert!(state.find_window_workspace(20).is_none());
+    }
+}
+
+#[test]
+fn stashed_scratchpad_departed_before_toggle_is_not_summoned() {
+    for recycled in [false, true] {
+        let mut state = scratchpad_after_live_destroy_event();
+        if recycled {
+            simulate_missing_managed_token(&mut state, 10);
+        } else {
+            state.injected_live_hwnds.remove(&10);
+        }
+
+        state.scratchpad_toggle();
+
+        assert!(state.scratchpad.is_none(), "recycled: {recycled}");
+        assert!(state.find_window_workspace(10).is_none());
+        assert!(!state.managed_lifetime_tokens.contains_key(&10));
+    }
+}
+
+#[test]
+fn stashed_scratchpad_transient_identity_read_still_releases_on_next_stash() {
+    let mut state = scratchpad_after_live_destroy_event();
+    let token = state.managed_lifetime_tokens[&10];
+    admit(&mut state, 20);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(20)
+        .unwrap();
+    state.injected_identity_read_error =
+        Some(IdentityReadError::Transient("identity api failed".into()));
+
+    state.scratchpad_stash();
+
+    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+    assert_eq!(
+        state.scratchpad.map(|pad| (pad.window_id, pad.shown)),
+        Some((20, false))
+    );
+    assert_eq!(state.managed_lifetime_tokens.get(&10), Some(&token));
+}
+
+#[test]
+fn stashed_scratchpad_transient_identity_read_still_summons() {
+    let mut state = scratchpad_after_live_destroy_event();
+    let token = state.managed_lifetime_tokens[&10];
+    state.injected_identity_read_error =
+        Some(IdentityReadError::Transient("identity api failed".into()));
+
+    state.scratchpad_toggle();
+
+    assert_eq!(
+        state.scratchpad.map(|pad| (pad.window_id, pad.shown)),
+        Some((10, true))
+    );
+    assert!(state.focused_workspace().unwrap().is_floating(10));
+    assert_eq!(state.managed_lifetime_tokens.get(&10), Some(&token));
+}
+
 #[test]
 fn stashed_scratchpad_destroyed_before_create_admits_replacement() {
     let mut state = state();
@@ -1000,6 +1099,7 @@ fn rapid_recycles_are_not_transient_suppressed_by_the_departed_lifetime() {
 fn shown_scratchpad_hidden_then_created_readmits() {
     let mut state = state();
     let old_token = admit(&mut state, 10);
+    state.injected_live_hwnds.insert(10);
     stash_admitted_scratchpad(&mut state, 10);
     state.scratchpad_toggle();
     let shown = state.scratchpad.expect("shown scratchpad stays designated");

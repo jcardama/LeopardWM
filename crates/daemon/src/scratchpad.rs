@@ -95,6 +95,19 @@ where
 }
 
 impl AppState {
+    fn depart_stale_stashed_scratchpad(&mut self) {
+        if let Some(pad) = self.scratchpad.filter(|pad| !pad.shown) {
+            if !self.destroyed_names_current_lifetime(pad.window_id) {
+                // The foreground HWND may already belong to a replacement.
+                self.depart_destroyed_or_hidden_window(
+                    pad.window_id,
+                    false,
+                    crate::ui_sync::DepartureCause::ReplacedLifetime,
+                );
+            }
+        }
+    }
+
     fn detach_window_from_workspace(&mut self, wid: u64) -> bool {
         let Some((mon, ws_idx)) = self.find_window_workspace(wid) else {
             return false;
@@ -235,6 +248,7 @@ impl AppState {
     /// different scratchpad is already stashed, summon it back first so it
     /// is not stranded hidden.
     pub(crate) fn scratchpad_stash(&mut self) {
+        self.depart_stale_stashed_scratchpad();
         // A late foreground event can overwrite previous_focused_hwnd, so
         // prefer tiled focus. A focused floating window (including a summoned
         // scratchpad) takes precedence because floating windows are absent
@@ -409,14 +423,9 @@ impl AppState {
 
     /// Add `wid` as a floating window on the active workspace, uncloak it,
     /// position it, and let the OS foreground event drive focus + the border.
-    /// Returns `false` if the window is gone or could not be floated, so the
-    /// caller can drop the designation.
+    /// Returns `false` if the window could not be floated, so the caller can
+    /// drop the designation.
     fn scratchpad_show(&mut self, wid: u64, rect: Rect, frame_insets: Option<FrameInsets>) -> bool {
-        #[cfg(not(test))]
-        if !leopardwm_platform_win32::is_window_valid(wid) {
-            warn!("Scratchpad: cannot summon window {}; it is gone", wid);
-            return false;
-        }
         self.detach_window_from_workspace(wid);
         #[cfg(not(test))]
         leopardwm_platform_win32::dwm_uncloak_window(wid);
@@ -466,6 +475,7 @@ impl AppState {
     }
 
     pub(crate) fn scratchpad_toggle(&mut self) {
+        self.depart_stale_stashed_scratchpad();
         let Some(state) = self.scratchpad else {
             info!("Scratchpad toggle: none designated");
             return;
