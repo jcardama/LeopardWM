@@ -81,17 +81,6 @@ fn is_app_dialog(class_name: &str, ex_style: u32, has_owner: bool) -> bool {
     class_name == "#32770" && ex_style & WS_EX_APPWINDOW.0 != 0 && !has_owner
 }
 
-/// Identifies an ownerless taskbar application built on the standard dialog class.
-pub fn is_app_dialog_hwnd(hwnd: WindowId) -> bool {
-    let hwnd = HWND(hwnd as *mut c_void);
-    let mut class_buf = [0u16; 256];
-    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
-    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
-    is_app_dialog(&class_name, ex_style, has_owner)
-}
-
 pub(crate) fn should_skip_window_class(class_name: &str, ex_style: u32, has_owner: bool) -> bool {
     should_skip_window_by_class(class_name) && !is_app_dialog(class_name, ex_style, has_owner)
 }

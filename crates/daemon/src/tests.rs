@@ -17931,8 +17931,8 @@ fn app_dialog_admission_defaults_to_float_and_respects_rules() {
     use windows::core::w;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP,
-        WS_THICKFRAME,
+        CreateWindowExW, DestroyWindow, GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_CAPTION,
+        WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
     };
 
     struct TestWindow(HWND);
@@ -17943,13 +17943,14 @@ fn app_dialog_admission_defaults_to_float_and_respects_rules() {
     }
 
     for enumerate in [false, true] {
-        for (rule, dialog_like, expected) in [
-            (None, false, Some(true)),
-            (Some(WindowAction::Tile), false, Some(false)),
-            (Some(WindowAction::Float), false, Some(true)),
-            (Some(WindowAction::Ignore), false, None),
-            (None, true, None),
-            (Some(WindowAction::Tile), true, Some(false)),
+        for (rule, dialog_like, clear_app_style, expected) in [
+            (None, false, false, Some(true)),
+            (None, false, true, Some(true)),
+            (Some(WindowAction::Tile), false, false, Some(false)),
+            (Some(WindowAction::Float), false, false, Some(true)),
+            (Some(WindowAction::Ignore), false, false, None),
+            (None, true, false, None),
+            (Some(WindowAction::Tile), true, false, Some(false)),
         ] {
             let window = TestWindow(unsafe {
                 CreateWindowExW(
@@ -17989,6 +17990,21 @@ fn app_dialog_admission_defaults_to_float_and_respects_rules() {
             let mut state = AppState::new_with_config(config, test_monitors());
             let mut info = make_test_window_info(hwnd);
             info.class_name = "#32770".to_string();
+            if clear_app_style {
+                let ex_style = unsafe { GetWindowLongW(window.0, GWL_EXSTYLE) };
+                assert_ne!(ex_style as u32 & WS_EX_APPWINDOW.0, 0);
+                unsafe {
+                    SetWindowLongW(
+                        window.0,
+                        GWL_EXSTYLE,
+                        ex_style & !(WS_EX_APPWINDOW.0 as i32),
+                    )
+                };
+                assert_eq!(
+                    unsafe { GetWindowLongW(window.0, GWL_EXSTYLE) } as u32 & WS_EX_APPWINDOW.0,
+                    0
+                );
+            }
             if enumerate {
                 state.injected_enumerated_windows = Some(vec![info]);
                 assert_eq!(

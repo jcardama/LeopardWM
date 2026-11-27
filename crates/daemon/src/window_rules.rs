@@ -407,9 +407,9 @@ impl AppState {
         rule_matched: bool,
         policy: config::FixedSizeWindows,
     ) -> config::WindowAction {
+        // A #32770 WindowInfo passed the owner and app-window class filter already.
         if !rule_matched
-            && ((window.class_name == "#32770"
-                && leopardwm_platform_win32::is_app_dialog_hwnd(window.hwnd))
+            && (window.class_name == "#32770"
                 || (policy == config::FixedSizeWindows::Float
                     && leopardwm_platform_win32::is_fixed_caption_window(window.hwnd)))
         {
