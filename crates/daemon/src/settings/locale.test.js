@@ -422,6 +422,7 @@ function commandFixture({ saving = false } = {}) {
     button.setAttribute = (name, value) => button[name] = value;
     const row = { dataset: {}, label, input, note, button, querySelectorAll: () => [],
       querySelector: selector => ({ '.hk-cmd-label': label, '.hk-key': input, '.hk-dup-note': note, button })[selector] };
+    input.closest = selector => selector === 'tr' ? row : null;
     Object.defineProperty(row, 'innerHTML', { set(markup) {
       if (row.className === 'hk-group') {
         button['aria-expanded'] = markup.match(/aria-expanded="([^"]*)"/)[1];
