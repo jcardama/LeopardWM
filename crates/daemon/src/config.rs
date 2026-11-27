@@ -3268,6 +3268,44 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_merge_skips_occupied_bracket_default_and_fallback_keeps_defaults() {
+        for spelling in [
+            "Ctrl+Alt+Bracket_Left",
+            "ctrl+alt+Bracket_Left",
+            "Control+Alt+bracket_left",
+            " Ctrl + Alt + [ ",
+            "Alt+Ctrl+[",
+        ] {
+            let mut hotkeys = HotkeyConfig {
+                scroll_modifier: default_scroll_modifier(),
+                disabled: Vec::new(),
+                bindings: BTreeMap::from([(spelling.to_string(), "focus_left".to_string())]),
+            };
+            Config::merge_default_hotkeys(&mut hotkeys);
+            assert_eq!(
+                hotkeys.bindings.get(spelling).map(String::as_str),
+                Some("focus_left")
+            );
+            assert!(
+                !hotkeys
+                    .bindings
+                    .values()
+                    .any(|cmd| cmd == "move_window_left"),
+                "default must be skipped for {spelling:?}"
+            );
+            assert!(hotkeys.disabled.is_empty());
+        }
+
+        let fallback = Config::default().hotkeys;
+        assert!(fallback.disabled.is_empty());
+        for action in leopardwm_ipc::hotkeys::hotkey_catalog() {
+            if let Some(key) = action.default_key {
+                assert_eq!(fallback.bindings.get(&key), Some(&action.id));
+            }
+        }
+    }
+
+    #[test]
     fn test_merge_skips_disabled_commands() {
         let mut hk = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),

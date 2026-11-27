@@ -2496,11 +2496,7 @@ function loadHotkeysSorted(bindings, scrollModifier, disabled) {
   tbody.innerHTML = '';
   var disabledSet = disabled || [];
   var cmdToKeys = Object.create(null);
-  var boundChords = new Set();
-  Object.entries(bindings).forEach(function(e) {
-    (cmdToKeys[e[1]] = cmdToKeys[e[1]] || []).push(e[0]);
-    boundChords.add(normalizeCombo(humanizeKey(e[0])));
-  });
+  Object.entries(bindings).forEach(function(e) { (cmdToKeys[e[1]] = cmdToKeys[e[1]] || []).push(e[0]); });
   HOTKEY_CATEGORIES.forEach(function(category) {
     addHotkeyGroup(category.id, 'hotkeys.category.' + category.id, category.label);
     if (category.id === 'leopardwm') {
@@ -2520,7 +2516,8 @@ function loadHotkeysSorted(bindings, scrollModifier, disabled) {
     }
     HOTKEY_CATALOG.filter(function(action) { return action.category === category.id; }).forEach(function(action) {
       var defKey = defaultKeyForCmd(action.id);
-      var implicit = !cmdToKeys[action.id] && disabledSet.indexOf(action.id) === -1 && defKey && boundChords.has(normalizeCombo(humanizeKey(defKey)));
+      /* Loaded configs already include every default not blocked by a binding or disabled command. */
+      var implicit = !cmdToKeys[action.id] && disabledSet.indexOf(action.id) === -1 && defKey;
       var keys = cmdToKeys[action.id] || [disabledSet.indexOf(action.id) !== -1 || implicit ? '' : defKey];
       keys.forEach(function(key, index) { addHotkeyRow(key, action.id, index > 0, category.id, implicit); });
     });
@@ -3715,7 +3712,27 @@ global.readRowSplit = () => ['100%']; global.gestureCaptureSecs = 0; global.conf
 const bindings = {'Ctrl+Alt+Bracket_Left':'focus_left', 'Ctrl+Alt+[':'focus_right'};
 const failures = [];
 function check(name, fn) { try { fn(); } catch (e) { failures.push(name + ': ' + e.message); } }
-loadHotkeysSorted(bindings, 'Ctrl+Alt', []);
+function mergedBindings(user) {
+  const commands = new Set([...Object.values(user), 'move_window_left']);
+  const merged = Object.fromEntries(Object.entries(DEFAULT_HOTKEYS).filter(([, cmd]) => !commands.has(cmd)));
+  return Object.assign(merged, user);
+}
+for (const spelling of ['Ctrl+Alt+Bracket_Left', 'ctrl+alt+Bracket_Left',
+  'Control+Alt+bracket_left', ' Ctrl + Alt + [ ', 'Alt+Ctrl+[']) {
+  loadHotkeysSorted(mergedBindings({[spelling]:'focus_left'}), 'Ctrl+Alt', []);
+  check('occupied default ' + spelling, () => {
+    const saved = readConfig().hotkeys;
+    assert.equal(saved[spelling], 'focus_left');
+    assert(!Object.values(saved).includes('move_window_left'));
+    assert.deepStrictEqual(saved.disabled, []);
+  });
+}
+loadHotkeysSorted(DEFAULT_HOTKEYS, 'Ctrl+Alt', []);
+check('full defaults', () => {
+  assert(!rows.some(row => row.dataset.implicit));
+  assert.deepStrictEqual(readConfig().hotkeys, {...DEFAULT_HOTKEYS, scroll_modifier:'Ctrl+Alt', disabled:[]});
+});
+loadHotkeysSorted(mergedBindings(bindings), 'Ctrl+Alt', []);
 const left = rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key');
 check('alias collision', () => {
   const saved = readConfig().hotkeys;
@@ -3737,7 +3754,7 @@ check('changed recording', () => {
   assert.equal(saved['Ctrl+Alt+['], 'focus_right');
   assert(!Object.hasOwn(saved, 'Ctrl+Alt+Bracket_Left'));
 });
-loadHotkeysSorted({'Ctrl+Alt+Bracket_Left':'focus_left'}, 'Ctrl+Alt', []);
+loadHotkeysSorted(mergedBindings({'Ctrl+Alt+Bracket_Left':'focus_left'}), 'Ctrl+Alt', []);
 const same = rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key');
 same.emit('mousedown', {button:0});
 onRecordedChord('Ctrl+Alt+[');
@@ -3747,7 +3764,7 @@ check('same chord recording', () => {
   assert(!Object.hasOwn(saved, 'Ctrl+Alt+Bracket_Left'));
 });
 function implicitRow() {
-  loadHotkeysSorted({'Ctrl+Alt+Bracket_Left':'focus_left'}, 'Ctrl+Alt', []);
+  loadHotkeysSorted(mergedBindings({'Ctrl+Alt+Bracket_Left':'focus_left'}), 'Ctrl+Alt', []);
   return rows.find(row => row.dataset.cmd === 'move_window_left');
 }
 let implicit = implicitRow();

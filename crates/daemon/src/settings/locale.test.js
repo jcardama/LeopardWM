@@ -546,6 +546,7 @@ const configuredShortcuts = {
   'Ctrl+Alt+N': 'focus_next', 'Ctrl+Alt+B': 'focus_next',
   'Ctrl+Alt+F21': 'focus_prev', 'Ctrl+Alt+F22': 'focus_prev',
   'Ctrl+Alt+H': 'focus_left', 'Ctrl+Alt+F23': 'focus_left',
+  'Ctrl+Alt+Win+,': 'focus_monitor_left',
   'Ctrl+Alt+F24': 'custom_command', 'Ctrl+Alt+G': 'custom_command'
 };
 shortcuts.ctx.loadHotkeysSorted(configuredShortcuts, 'Ctrl+Shift');
