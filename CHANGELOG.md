@@ -17,6 +17,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **LeopardWM now starts without the Microsoft Visual C++ Redistributable.**
 - **`lwm` now prints help when run without arguments.** It exits successfully instead of reporting a usage error.
 - **Scrolling between columns now animates in park mode on multi-monitor setups.** Columns are parked when the layout settles.
+- **Saving the config no longer reorders `[hotkeys]` bindings.** Bindings are now written in a stable, sorted order, so an unchanged config saves identically.
 
 ## 0.4.0
 

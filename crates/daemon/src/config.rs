@@ -7,7 +7,7 @@ use leopardwm_core_layout::CenteringMode;
 use leopardwm_ipc::log_text;
 use leopardwm_platform_win32::parse_hotkey_string;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -1220,7 +1220,7 @@ pub struct HotkeyConfig {
 
     /// Map of hotkey string to command name.
     #[serde(flatten)]
-    pub bindings: HashMap<String, String>,
+    pub bindings: BTreeMap<String, String>,
 }
 
 impl Default for HotkeyConfig {
@@ -1228,7 +1228,9 @@ impl Default for HotkeyConfig {
         Self {
             scroll_modifier: default_scroll_modifier(),
             disabled: Vec::new(),
-            bindings: leopardwm_ipc::hotkeys::default_bindings_map(),
+            bindings: leopardwm_ipc::hotkeys::default_bindings_map()
+                .into_iter()
+                .collect(),
         }
     }
 }
@@ -1602,7 +1604,7 @@ const HOTKEY_COMMAND_RENAMES: &[(&str, &str)] = &[
 ];
 
 impl Config {
-    fn migrate_hotkey_bindings(bindings: &mut HashMap<String, String>) {
+    fn migrate_hotkey_bindings(bindings: &mut BTreeMap<String, String>) {
         for (old, new) in HOTKEY_COMMAND_RENAMES {
             for value in bindings.values_mut() {
                 if value == old {
@@ -3003,7 +3005,7 @@ mod tests {
         let mut saved = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),
             disabled: Vec::new(),
-            bindings: HashMap::from([("Ctrl+Alt+X".to_string(), "focus_left".to_string())]),
+            bindings: BTreeMap::from([("Ctrl+Alt+X".to_string(), "focus_left".to_string())]),
         };
         Config::merge_default_hotkeys(&mut saved);
         let row_actions = [
@@ -3187,11 +3189,28 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_serialization_is_stable_across_insertion_orders() {
+        let mut first = Config::default();
+        let mut second = Config::default();
+        let mut bindings: Vec<_> = first.hotkeys.bindings.clone().into_iter().collect();
+        bindings.sort();
+        first.hotkeys.bindings.clear();
+        second.hotkeys.bindings.clear();
+        first.hotkeys.bindings.extend(bindings.iter().cloned());
+        second.hotkeys.bindings.extend(bindings.into_iter().rev());
+
+        assert_eq!(
+            toml::to_string_pretty(&first).unwrap(),
+            toml::to_string_pretty(&second).unwrap()
+        );
+    }
+
+    #[test]
     fn test_hotkey_merge_adds_missing_defaults() {
         let mut user = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),
             disabled: Vec::new(),
-            bindings: HashMap::new(),
+            bindings: BTreeMap::new(),
         };
         user.bindings
             .insert("Ctrl+Alt+X".to_string(), "focus_left".to_string());
@@ -3219,7 +3238,7 @@ mod tests {
         let mut user = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),
             disabled: Vec::new(),
-            bindings: HashMap::from([("Ctrl+Alt+H".to_string(), "focus_right".to_string())]),
+            bindings: BTreeMap::from([("Ctrl+Alt+H".to_string(), "focus_right".to_string())]),
         };
 
         Config::merge_default_hotkeys(&mut user);
@@ -3236,7 +3255,7 @@ mod tests {
         let mut user = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),
             disabled: Vec::new(),
-            bindings: HashMap::from([("alt+ctrl+h".to_string(), "focus_right".to_string())]),
+            bindings: BTreeMap::from([("alt+ctrl+h".to_string(), "focus_right".to_string())]),
         };
 
         Config::merge_default_hotkeys(&mut user);
@@ -3253,7 +3272,7 @@ mod tests {
         let mut hk = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),
             disabled: vec!["consume_from_right".to_string()],
-            bindings: HashMap::new(),
+            bindings: BTreeMap::new(),
         };
         Config::merge_default_hotkeys(&mut hk);
 
@@ -3269,7 +3288,7 @@ mod tests {
         let mut hk = HotkeyConfig {
             scroll_modifier: default_scroll_modifier(),
             disabled: Vec::new(),
-            bindings: HashMap::new(),
+            bindings: BTreeMap::new(),
         };
         // User bound Ctrl+Alt+Shift+PageUp (the default for move_to_workspace_prev) to move_window_to_row_up.
         hk.bindings.insert(
