@@ -19879,19 +19879,41 @@ fn test_empty_workspace_switch_releases_only_transient_visible_console_foregroun
 }
 
 #[test]
-fn test_empty_workspace_switch_does_not_release_other_foreground() {
-    let mut floating = AppState::new_with_config(test_config(), test_monitors());
-    floating
-        .workspaces
-        .get_mut(&floating.focused_monitor)
-        .unwrap()[0]
-        .insert_window(100, Some(800))
-        .unwrap();
-    float_focused_window(&mut floating, 100);
-    floating.previous_focused_hwnd = Some(100);
-    floating.injected_foreground_hwnd = Some(Some(100));
-    floating.handle_command(IpcCommand::SwitchWorkspace { index: 2 });
-    assert!(floating.foreground_release_requests.is_empty());
+fn test_empty_workspace_switch_releases_parked_float_but_not_other_foreground() {
+    for application_fullscreen in [false, true] {
+        let mut floating = AppState::new_with_config(test_config(), test_monitors());
+        let monitor = floating.focused_monitor;
+        floating
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(100, Some(800))
+            .unwrap();
+        float_focused_window(&mut floating, 100);
+        if application_fullscreen {
+            floating.application_fullscreen.insert(
+                100,
+                ApplicationFullscreenState {
+                    monitor_id: monitor,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                },
+            );
+        }
+        floating.injected_foreground_hwnd = Some(Some(100));
+        assert!(matches!(
+            floating.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+            IpcResponse::Ok
+        ));
+        assert_eq!(floating.active_workspace_idx(monitor), 1);
+        if application_fullscreen {
+            assert!(floating.foreground_release_requests.is_empty());
+        } else {
+            assert_eq!(
+                floating.foreground_release_requests,
+                vec![(100, Rect::new(0, 0, 1920, 1040))],
+                "the parked float must hand foreground to the placeholder"
+            );
+        }
+    }
 
     let mut unmanaged = AppState::new_with_config(test_config(), test_monitors());
     unmanaged
@@ -19912,6 +19934,40 @@ fn test_empty_workspace_switch_does_not_release_other_foreground() {
     visible_elsewhere.injected_foreground_hwnd = Some(Some(200));
     visible_elsewhere.handle_command(IpcCommand::SwitchWorkspace { index: 2 });
     assert!(visible_elsewhere.foreground_release_requests.is_empty());
+}
+
+#[test]
+fn test_workspace_switch_focuses_float_without_history_before_new_window() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let monitor = state.focused_monitor;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(800))
+        .unwrap();
+    float_focused_window(&mut state, 100);
+    state.injected_foreground_hwnd = Some(Some(100));
+    state.ensure_workspace_exists(monitor, 1);
+    state.workspaces.get_mut(&monitor).unwrap()[1]
+        .add_floating(200, Rect::new(100, 100, 800, 600))
+        .unwrap();
+
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    ));
+    assert_eq!(
+        state.previous_focused_hwnd,
+        Some(200),
+        "the destination float must be targeted even without remembered focus"
+    );
+
+    state
+        .injected_window_info
+        .insert(300, make_test_window_info(300));
+    state.handle_window_event(WindowEvent::Created(300, 0));
+    assert_eq!(state.find_window_workspace(300), Some((monitor, 1)));
+    assert_eq!(state.active_workspace_idx(monitor), 1);
 }
 
 #[test]

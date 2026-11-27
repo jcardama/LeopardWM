@@ -2216,12 +2216,10 @@ impl AppState {
             return;
         };
         let reason = if let Some((monitor, workspace_idx)) = self.find_window_workspace(hwnd) {
+            // Application-fullscreen floats stay on screen across workspace switches.
             if self.active_workspace_idx(monitor) == workspace_idx
-                || self
-                    .workspaces
-                    .get(&monitor)
-                    .and_then(|workspaces| workspaces.get(workspace_idx))
-                    .is_some_and(|workspace| workspace.is_floating(hwnd))
+                || (self.is_application_fullscreen(hwnd)
+                    && self.workspaces[&monitor][workspace_idx].is_floating(hwnd))
             {
                 return;
             }

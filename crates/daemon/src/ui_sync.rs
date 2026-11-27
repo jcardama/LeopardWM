@@ -611,12 +611,15 @@ impl AppState {
         })
     }
 
-    /// Preserve floating focus on the active workspace instead of replacing it
-    /// with the workspace's tiled focus.
     pub(crate) fn sync_foreground_window(&mut self) {
         let focused_hwnd = self.focused_floating_window().or_else(|| {
-            self.focused_workspace()
-                .and_then(|ws| ws.focused_visible_window())
+            let ws = self.focused_workspace()?;
+            ws.focused_visible_window().or_else(|| {
+                ws.floating_windows()
+                    .iter()
+                    .rfind(|window| !ws.is_minimized(window.id))
+                    .map(|window| window.id)
+            })
         });
 
         if let Some(hwnd) = focused_hwnd {
