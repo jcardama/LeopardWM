@@ -66,33 +66,6 @@ impl<'a> MonitorIdentities<'a> {
             .then_some(path)
     }
 
-    fn pair_monitors(
-        &self,
-        old: &[&MonitorInfo],
-        other_set: &Self,
-        new: &[&MonitorInfo],
-    ) -> HashMap<MonitorId, MonitorId> {
-        assign_pairs(
-            old.len(),
-            new.len(),
-            |i, j| {
-                self.usable_path(old[i])
-                    .zip(other_set.usable_path(new[j]))
-                    .is_some_and(|(a, b)| a == b)
-            },
-            |i, j| {
-                old[i].device_name == new[j].device_name
-                    && !self
-                        .usable_path(old[i])
-                        .zip(other_set.usable_path(new[j]))
-                        .is_some_and(|(a, b)| a != b)
-            },
-        )
-        .into_iter()
-        .map(|(i, j)| (old[i].id, new[j].id))
-        .collect()
-    }
-
     fn identity<'b>(&self, monitor: &'b MonitorInfo) -> MonitorIdentity<'b> {
         MonitorIdentity {
             name: Some(&monitor.device_name),
@@ -365,15 +338,32 @@ impl AppState {
             })
             .collect();
 
+        let added: Vec<_> = new_monitors
+            .iter()
+            .filter(|m| !old_ids.contains(&m.id))
+            .collect();
+        let assignments = old_identities.assign_added(
+            &new_identities,
+            &added,
+            &new_ids,
+            &self.stashed_monitor_layouts,
+        );
+
         // Re-key live layouts when only monitor handles or names changed.
         if new_ids != old_ids && new_monitors.len() == self.monitors.len() {
-            let remap = old_identities.pair_monitors(
-                &old_monitors.iter().collect::<Vec<_>>(),
-                &new_identities,
-                &new_monitors.iter().collect::<Vec<_>>(),
-            );
+            let mut remap: HashMap<_, _> =
+                old_ids.intersection(&new_ids).map(|&id| (id, id)).collect();
+            for (&new_id, source) in &assignments {
+                if let AssignedSource::Live(old_id) = source {
+                    remap.insert(*old_id, new_id);
+                }
+            }
 
-            if remap.len() == self.monitors.len() {
+            if remap.len() == self.monitors.len()
+                && assignments
+                    .values()
+                    .all(|source| matches!(source, AssignedSource::Live(_)))
+            {
                 info!(
                     "Monitor handles changed without topology change — re-keying {} workspace(s)",
                     remap.len()
@@ -435,17 +425,6 @@ impl AppState {
             .find(|m| m.is_primary)
             .or_else(|| new_monitors.first())
             .map(|m| m.id);
-
-        let added: Vec<_> = new_monitors
-            .iter()
-            .filter(|m| !old_ids.contains(&m.id))
-            .collect();
-        let assignments = old_identities.assign_added(
-            &new_identities,
-            &added,
-            &new_ids,
-            &self.stashed_monitor_layouts,
-        );
 
         // Handle added monitors - create new workspaces FIRST so migration
         // targets exist even when all old monitors are replaced with new ones.

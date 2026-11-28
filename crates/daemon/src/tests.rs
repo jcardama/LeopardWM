@@ -13463,6 +13463,49 @@ fn test_dead_same_name_stash_does_not_block_live_restore() {
 }
 
 #[test]
+fn test_equal_count_returning_stash_beats_live_name_match() {
+    for reverse in [false, true] {
+        let mut monitors = two_monitors();
+        monitors[1].monitor_path = Some("path-p".into());
+        let mut third = monitors[1].clone();
+        third.id = 3;
+        third.device_name = "DISPLAY3".into();
+        third.monitor_path = None;
+        monitors.push(third);
+        let mut state = AppState::new_with_config(test_config(), monitors.clone());
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        state.workspaces.get_mut(&3).unwrap()[0]
+            .insert_window(200, Some(500))
+            .unwrap();
+        state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+        assert!(state.stashed_monitor_layouts.contains_key("path-p"));
+        let mut returned = monitors[2].clone();
+        returned.id = 9;
+        returned.monitor_path = Some("path-p".into());
+        let mut next = vec![monitors[0].clone(), returned];
+        if reverse {
+            next.reverse();
+        }
+        state.reconcile_monitors(next);
+        assert!(
+            state.workspaces[&9][0].contains_window(100),
+            "reverse={reverse}"
+        );
+        assert!(
+            !state.workspaces[&9][0].contains_window(200),
+            "reverse={reverse}"
+        );
+        assert!(
+            state.workspaces[&1][0].contains_window(200),
+            "reverse={reverse}"
+        );
+        assert!(!state.stashed_monitor_layouts.contains_key("path-p"));
+    }
+}
+
+#[test]
 fn test_live_path_beats_stash_name_in_reconcile() {
     for reverse in [false, true] {
         let mut old = two_monitors();
