@@ -6,6 +6,43 @@ use leopardwm_platform_win32::{MonitorId, MonitorInfo};
 use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
 
+#[derive(Clone, Copy)]
+struct MonitorIdentity<'a> {
+    name: Option<&'a str>,
+    path: Option<&'a str>,
+}
+
+enum AssignedSource {
+    Live(MonitorId),
+    Stash(String),
+}
+
+#[derive(Clone, Copy)]
+enum LayoutSource<'a> {
+    Live(MonitorId, MonitorIdentity<'a>),
+    Stash(&'a str, MonitorIdentity<'a>),
+}
+
+impl<'a> LayoutSource<'a> {
+    fn identity(self) -> MonitorIdentity<'a> {
+        match self {
+            Self::Live(_, identity) | Self::Stash(_, identity) => identity,
+        }
+    }
+
+    fn stash(key: &'a str, stash: &'a StashedMonitorLayout) -> Self {
+        let path = stash
+            .monitor_path
+            .as_deref()
+            .filter(|path| !path.is_empty());
+        let name = stash
+            .device_name
+            .as_deref()
+            .or_else(|| path.is_none().then_some(key));
+        Self::Stash(key, MonitorIdentity { name, path })
+    }
+}
+
 pub(crate) struct MonitorIdentities<'a> {
     monitors: &'a [MonitorInfo],
 }
@@ -56,37 +93,127 @@ impl<'a> MonitorIdentities<'a> {
         .collect()
     }
 
+    fn identity<'b>(&self, monitor: &'b MonitorInfo) -> MonitorIdentity<'b> {
+        MonitorIdentity {
+            name: Some(&monitor.device_name),
+            path: self.usable_path(monitor),
+        }
+    }
+
+    fn assign_sources<'b>(
+        &self,
+        candidates: &[&MonitorInfo],
+        sources: &[LayoutSource<'b>],
+    ) -> HashMap<MonitorId, LayoutSource<'b>> {
+        let targets: Vec<_> = candidates
+            .iter()
+            .map(|monitor| self.identity(monitor))
+            .collect();
+        assign_monitor_sources(&targets, sources)
+            .into_iter()
+            .map(|(target, source)| (candidates[target].id, sources[source]))
+            .collect()
+    }
+
+    fn assign_added(
+        &self,
+        new_identities: &Self,
+        added: &[&MonitorInfo],
+        new_ids: &HashSet<MonitorId>,
+        stashes: &HashMap<String, StashedMonitorLayout>,
+    ) -> HashMap<MonitorId, AssignedSource> {
+        let sources: Vec<_> = self
+            .monitors
+            .iter()
+            .filter(|m| !new_ids.contains(&m.id))
+            .map(|m| LayoutSource::Live(m.id, self.identity(m)))
+            .chain(
+                stashes
+                    .iter()
+                    .map(|(key, stash)| LayoutSource::stash(key, stash)),
+            )
+            .collect();
+        new_identities
+            .assign_sources(added, &sources)
+            .into_iter()
+            .map(|(id, source)| {
+                let source = match source {
+                    LayoutSource::Live(old_id, _) => AssignedSource::Live(old_id),
+                    LayoutSource::Stash(key, _) => AssignedSource::Stash(key.to_owned()),
+                };
+                (id, source)
+            })
+            .collect()
+    }
+
     pub(crate) fn assign_stashes(
         &self,
         candidates: &[&MonitorInfo],
         stashes: &HashMap<String, StashedMonitorLayout>,
     ) -> HashMap<MonitorId, String> {
-        let entries: Vec<_> = stashes.iter().collect();
-        assign_pairs(
-            candidates.len(),
-            entries.len(),
-            |i, j| {
-                self.usable_path(candidates[i])
-                    .is_some_and(|path| entries[j].1.monitor_path.as_deref() == Some(path))
-            },
-            |i, j| {
-                let (key, stash) = entries[j];
-                let stash_path = stash
-                    .monitor_path
-                    .as_deref()
-                    .filter(|path| !path.is_empty());
-                let name = stash
-                    .device_name
-                    .as_deref()
-                    .or_else(|| stash_path.is_none().then_some(key.as_str()));
-                name == Some(candidates[i].device_name.as_str())
-                    && (self.usable_path(candidates[i]).is_none() || stash_path.is_none())
-            },
-        )
-        .into_iter()
-        .map(|(i, j)| (candidates[i].id, entries[j].0.clone()))
-        .collect()
+        let sources: Vec<_> = stashes
+            .iter()
+            .map(|(key, stash)| LayoutSource::stash(key, stash))
+            .collect();
+        self.assign_sources(candidates, &sources)
+            .into_iter()
+            .map(|(id, source)| {
+                let LayoutSource::Stash(key, _) = source else {
+                    unreachable!()
+                };
+                (id, key.to_owned())
+            })
+            .collect()
     }
+}
+
+fn assign_monitor_sources(
+    targets: &[MonitorIdentity<'_>],
+    sources: &[LayoutSource<'_>],
+) -> Vec<(usize, usize)> {
+    let target_path = |i: usize| {
+        let path = targets[i].path.filter(|path| !path.is_empty())?;
+        (targets
+            .iter()
+            .filter(|target| target.path == Some(path))
+            .count()
+            == 1)
+            .then_some(path)
+    };
+    let source_path = |j: usize| {
+        let path = sources[j].identity().path.filter(|path| !path.is_empty())?;
+        match sources[j] {
+            LayoutSource::Live(..) => (sources
+                .iter()
+                .filter(|source| {
+                    matches!(source, LayoutSource::Live(..)) && source.identity().path == Some(path)
+                })
+                .count()
+                == 1)
+                .then_some(path),
+            LayoutSource::Stash(..) => Some(path),
+        }
+    };
+    assign_pairs(
+        targets.len(),
+        sources.len(),
+        |i, j| {
+            target_path(i)
+                .zip(source_path(j))
+                .is_some_and(|(a, b)| a == b)
+        },
+        |i, j| {
+            let source = sources[j].identity();
+            if targets[i].name.is_none() || targets[i].name != source.name {
+                return false;
+            }
+            match (target_path(i), source_path(j), sources[j]) {
+                (Some(a), Some(b), LayoutSource::Live(..)) => a == b,
+                (Some(_), Some(_), LayoutSource::Stash(..)) => false,
+                _ => true,
+            }
+        },
+    )
 }
 
 fn assign_pairs(
@@ -313,25 +440,23 @@ impl AppState {
             .iter()
             .filter(|m| !old_ids.contains(&m.id))
             .collect();
-        let stash_assignments =
-            new_identities.assign_stashes(&added, &self.stashed_monitor_layouts);
-        let removed: Vec<_> = old_monitors
-            .iter()
-            .filter(|m| !new_ids.contains(&m.id))
-            .collect();
-        let adopt_assignments: HashMap<_, _> = old_identities
-            .pair_monitors(&removed, &new_identities, &added)
-            .into_iter()
-            .map(|(old, new)| (new, old))
-            .collect();
+        let assignments = old_identities.assign_added(
+            &new_identities,
+            &added,
+            &new_ids,
+            &self.stashed_monitor_layouts,
+        );
 
         // Handle added monitors - create new workspaces FIRST so migration
         // targets exist even when all old monitors are replaced with new ones.
         for monitor in &new_monitors {
             if !old_ids.contains(&monitor.id) {
-                if let Some(stash) = stash_assignments
+                if let Some(stash) = assignments
                     .get(&monitor.id)
-                    .and_then(|key| self.stashed_monitor_layouts.remove(key))
+                    .and_then(|source| match source {
+                        AssignedSource::Stash(key) => self.stashed_monitor_layouts.remove(key),
+                        AssignedSource::Live(_) => None,
+                    })
                 {
                     let source_width = self.restore_stashed_monitor_layout(monitor, stash);
                     source_viewport_widths.insert(monitor.id, source_width);
@@ -343,7 +468,8 @@ impl AppState {
                 // recreating it, generalizing the count-unchanged re-key branch to
                 // the count-changed case (e.g. a dock event that also adds a
                 // monitor). The removed loop then finds nothing to migrate for it.
-                if let Some(&old_id) = adopt_assignments.get(&monitor.id) {
+                if let Some(AssignedSource::Live(old_id)) = assignments.get(&monitor.id) {
+                    let old_id = *old_id;
                     if let Some(ws) = self.workspaces.remove(&old_id) {
                         if let Some(&source_width) = old_viewport_widths.get(&old_id) {
                             source_viewport_widths.insert(monitor.id, source_width);
@@ -814,5 +940,138 @@ impl AppState {
             .get(&monitor_id)
             .map(|m| m.work_area)
             .unwrap_or_else(|| Rect::new(0, 0, FALLBACK_VIEWPORT_WIDTH, FALLBACK_VIEWPORT_HEIGHT))
+    }
+}
+
+#[cfg(test)]
+mod identity_assignment_tests {
+    use super::{assign_monitor_sources, LayoutSource, MonitorIdentity};
+
+    fn permutations(size: usize) -> Vec<Vec<usize>> {
+        fn visit(values: &mut [usize], index: usize, result: &mut Vec<Vec<usize>>) {
+            if index == values.len() {
+                result.push(values.to_vec());
+                return;
+            }
+            for next in index..values.len() {
+                values.swap(index, next);
+                visit(values, index + 1, result);
+                values.swap(index, next);
+            }
+        }
+        let mut result = Vec::new();
+        visit(&mut (0..size).collect::<Vec<_>>(), 0, &mut result);
+        result
+    }
+
+    fn identity(name: &'static str, path: Option<&'static str>) -> MonitorIdentity<'static> {
+        MonitorIdentity {
+            name: Some(name),
+            path,
+        }
+    }
+
+    #[test]
+    fn assignment_is_invariant_under_all_input_permutations() {
+        let cases = [
+            (
+                "live path beats stash name",
+                vec![identity("DISPLAY9", Some("p")), identity("other", None)],
+                vec![
+                    LayoutSource::Stash("legacy", identity("DISPLAY9", None)),
+                    LayoutSource::Live(2, identity("DISPLAY2", Some("p"))),
+                ],
+                vec![(0, 1)],
+            ),
+            (
+                "stash path beats live name",
+                vec![identity("DISPLAY9", Some("p")), identity("other", None)],
+                vec![
+                    LayoutSource::Live(2, identity("DISPLAY9", None)),
+                    LayoutSource::Stash("p", identity("DISPLAY2", Some("p"))),
+                ],
+                vec![(0, 1)],
+            ),
+            (
+                "two same-name stashes",
+                vec![identity("DISPLAY2", None), identity("other", None)],
+                vec![
+                    LayoutSource::Stash("p", identity("DISPLAY2", Some("p"))),
+                    LayoutSource::Stash("q", identity("DISPLAY2", Some("q"))),
+                ],
+                vec![],
+            ),
+            (
+                "same-name stash and live",
+                vec![identity("DISPLAY2", None), identity("other", None)],
+                vec![
+                    LayoutSource::Live(2, identity("DISPLAY2", Some("p"))),
+                    LayoutSource::Stash("q", identity("DISPLAY2", Some("q"))),
+                ],
+                vec![],
+            ),
+            (
+                "different known paths",
+                vec![identity("DISPLAY2", Some("p")), identity("other", None)],
+                vec![
+                    LayoutSource::Live(2, identity("DISPLAY2", Some("q"))),
+                    LayoutSource::Stash("r", identity("DISPLAY2", Some("r"))),
+                ],
+                vec![],
+            ),
+            (
+                "legacy stash name",
+                vec![identity("DISPLAY2", Some("p")), identity("other", None)],
+                vec![
+                    LayoutSource::Stash("DISPLAY2", identity("DISPLAY2", None)),
+                    LayoutSource::Live(3, identity("unrelated", None)),
+                ],
+                vec![(0, 0)],
+            ),
+            (
+                "shared target path uses names",
+                vec![
+                    identity("DISPLAY2", Some("shared")),
+                    identity("DISPLAY3", Some("shared")),
+                ],
+                vec![
+                    LayoutSource::Stash("p", identity("DISPLAY2", Some("p"))),
+                    LayoutSource::Stash("q", identity("DISPLAY3", Some("q"))),
+                ],
+                vec![(0, 0), (1, 1)],
+            ),
+            (
+                "shared live path uses names",
+                vec![
+                    identity("DISPLAY2", Some("p")),
+                    identity("DISPLAY3", Some("q")),
+                ],
+                vec![
+                    LayoutSource::Live(2, identity("DISPLAY2", Some("shared"))),
+                    LayoutSource::Live(3, identity("DISPLAY3", Some("shared"))),
+                ],
+                vec![(0, 0), (1, 1)],
+            ),
+        ];
+        for (label, targets, sources, expected) in cases {
+            for target_order in permutations(targets.len()) {
+                for source_order in permutations(sources.len()) {
+                    let ordered_targets: Vec<_> =
+                        target_order.iter().map(|&i| targets[i]).collect();
+                    let ordered_sources: Vec<_> =
+                        source_order.iter().map(|&i| sources[i]).collect();
+                    let mut actual: Vec<_> =
+                        assign_monitor_sources(&ordered_targets, &ordered_sources)
+                            .into_iter()
+                            .map(|(i, j)| (target_order[i], source_order[j]))
+                            .collect();
+                    actual.sort_unstable();
+                    assert_eq!(
+                        actual, expected,
+                        "case={label}, targets={target_order:?}, sources={source_order:?}"
+                    );
+                }
+            }
+        }
     }
 }

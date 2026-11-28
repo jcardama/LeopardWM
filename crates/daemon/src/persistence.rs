@@ -362,28 +362,15 @@ impl AppState {
 
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let identities = crate::monitors::MonitorIdentities::new(&monitors);
-        let assignments = identities.assign_stashes(
-            &monitors.iter().collect::<Vec<_>>(),
-            &snapshot.stashed_monitor_layouts,
-        );
+        let mut surviving_stashes = HashMap::new();
         for (name, saved) in &snapshot.stashed_monitor_layouts {
             let mut stash = saved.clone();
             if stash.device_name.is_none() && stash.monitor_path.is_none() {
                 stash.device_name = Some(name.clone());
             }
             stash.workspaces.truncate(MAX_SAVED_WORKSPACES);
-            let connected = monitors
-                .iter()
-                .find(|m| assignments.get(&m.id) == Some(name));
-            let scale = connected.as_ref().map_or(1.0, |m| m.scale_factor);
-            let params = ScaledLayoutParams::from_config(
-                &self.config.layout,
-                &self.config.appearance,
-                scale,
-                stash.source_viewport_width,
-            );
             let mut dropped = 0;
-            for (idx, ws) in stash.workspaces.iter_mut().enumerate() {
+            for ws in &mut stash.workspaces {
                 for wid in ws.all_window_ids() {
                     if !keep(wid) {
                         if ws.is_floating(wid) {
@@ -394,11 +381,6 @@ impl AppState {
                         dropped += 1;
                     }
                 }
-                let gap = ws.gap();
-                let (left, right, top, bottom) = ws.outer_gaps();
-                self.apply_saved_workspace_params(ws, idx, &params);
-                ws.set_gap(gap);
-                ws.set_outer_gaps(left, right, top, bottom);
             }
             if dropped > 0 {
                 info!(
@@ -414,7 +396,30 @@ impl AppState {
             {
                 continue;
             }
-            self.stashed_monitor_layouts.insert(name.clone(), stash);
+            surviving_stashes.insert(name.clone(), stash);
+        }
+
+        let assignments =
+            identities.assign_stashes(&monitors.iter().collect::<Vec<_>>(), &surviving_stashes);
+        for (name, mut stash) in surviving_stashes {
+            let scale = monitors
+                .iter()
+                .find(|m| assignments.get(&m.id) == Some(&name))
+                .map_or(1.0, |m| m.scale_factor);
+            let params = ScaledLayoutParams::from_config(
+                &self.config.layout,
+                &self.config.appearance,
+                scale,
+                stash.source_viewport_width,
+            );
+            for (idx, ws) in stash.workspaces.iter_mut().enumerate() {
+                let gap = ws.gap();
+                let (left, right, top, bottom) = ws.outer_gaps();
+                self.apply_saved_workspace_params(ws, idx, &params);
+                ws.set_gap(gap);
+                ws.set_outer_gaps(left, right, top, bottom);
+            }
+            self.stashed_monitor_layouts.insert(name, stash);
         }
 
         for monitor in &monitors {

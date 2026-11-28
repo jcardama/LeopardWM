@@ -13409,41 +13409,96 @@ fn test_count_changed_adoption_prioritizes_path_in_both_orders() {
     }
 }
 
+fn persisted_stashes_with_dead_competitor(
+    legacy_survivor: bool,
+) -> (StateSnapshot, Vec<MonitorInfo>) {
+    let mut monitors = two_monitors();
+    monitors[1].monitor_path = Some("path-p".into());
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window(200, Some(500)).unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    let mut snapshot: StateSnapshot =
+        serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+    let mut dead = snapshot.stashed_monitor_layouts.remove("path-p").unwrap();
+    let mut live = dead.clone();
+    dead.workspaces[0].remove_window(100).unwrap();
+    live.workspaces[0].remove_window(200).unwrap();
+    if legacy_survivor {
+        live.device_name = None;
+        live.monitor_path = None;
+        snapshot
+            .stashed_monitor_layouts
+            .insert("DISPLAY2".into(), live);
+    } else {
+        live.monitor_path = Some("path-q".into());
+        snapshot
+            .stashed_monitor_layouts
+            .insert("path-q".into(), live);
+        monitors[1].monitor_path = None;
+    }
+    snapshot
+        .stashed_monitor_layouts
+        .insert("path-p".into(), dead);
+    (snapshot, monitors)
+}
+
 #[test]
-fn test_persisted_stash_prioritizes_path_over_name_in_both_orders() {
+fn test_dead_path_stash_does_not_block_legacy_restore() {
+    let (snapshot, monitors) = persisted_stashes_with_dead_competitor(true);
+    let mut restarted = AppState::new_with_config(test_config(), monitors);
+    restarted.restore_workspace_structure_with(&snapshot, Some(0), |id| id == 100);
+    assert!(restarted.workspaces[&2][0].contains_window(100));
+    assert!(!restarted.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
+fn test_dead_same_name_stash_does_not_block_live_restore() {
+    let (snapshot, monitors) = persisted_stashes_with_dead_competitor(false);
+    let mut restarted = AppState::new_with_config(test_config(), monitors);
+    restarted.restore_workspace_structure_with(&snapshot, Some(0), |id| id == 100);
+    assert!(restarted.workspaces[&2][0].contains_window(100));
+    assert!(!restarted.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
+fn test_live_path_beats_stash_name_in_reconcile() {
     for reverse in [false, true] {
-        for offset in 0..16 {
-            let mut old = two_monitors();
-            old[1].monitor_path = Some("path-p".into());
-            let mut state = AppState::new_with_config(test_config(), old.clone());
-            state.workspaces.get_mut(&2).unwrap()[0]
-                .insert_window(100, Some(500))
-                .unwrap();
-            state.reconcile_monitors(vec![old[0].clone()]);
-            let snapshot: StateSnapshot =
-                serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
-            let mut named = old[1].clone();
-            named.id = 10 + offset * 2;
-            named.monitor_path = None;
-            let mut matched = old[1].clone();
-            matched.id = named.id + 1;
-            matched.device_name = "DISPLAY9".into();
-            let (named_id, matched_id) = (named.id, matched.id);
-            let mut added = vec![named, matched];
-            if reverse {
-                added.reverse();
-            }
-            let mut restarted = AppState::new_with_config(
-                test_config(),
-                std::iter::once(old[0].clone()).chain(added).collect(),
-            );
-            restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
-            assert!(
-                restarted.workspaces[&matched_id][0].contains_window(100),
-                "reverse={reverse}, offset={offset}"
-            );
-            assert!(!restarted.workspaces[&named_id][0].contains_window(100));
+        let mut old = two_monitors();
+        old[1].monitor_path = Some("path-p".into());
+        let mut state = AppState::new_with_config(test_config(), old.clone());
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(300, Some(500))
+            .unwrap();
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        let stash = StashedMonitorLayout {
+            device_name: Some("DISPLAY9".into()),
+            monitor_path: None,
+            workspaces: vec![state.workspaces[&1][0].clone()],
+            active_workspace: 0,
+            source_viewport_width: 1920,
+        };
+        state
+            .stashed_monitor_layouts
+            .insert("DISPLAY9".into(), stash);
+        let mut returning = old[1].clone();
+        returning.id = 9;
+        returning.device_name = "DISPLAY9".into();
+        let mut extra = old[1].clone();
+        extra.id = 3;
+        extra.device_name = "DISPLAY3".into();
+        extra.monitor_path = None;
+        let mut added = vec![returning, extra];
+        if reverse {
+            added.reverse();
         }
+        state.reconcile_monitors(std::iter::once(old[0].clone()).chain(added).collect());
+        assert!(state.workspaces[&9][0].contains_window(100));
+        assert!(!state.workspaces[&9][0].contains_window(300));
+        assert!(state.stashed_monitor_layouts.contains_key("DISPLAY9"));
     }
 }
 
