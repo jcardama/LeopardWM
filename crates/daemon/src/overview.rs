@@ -767,6 +767,7 @@ mod tests {
         let mut state = AppState::new_with_config(
             Config::default(),
             vec![MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -2114,6 +2115,7 @@ mod tests {
             Config::default(),
             vec![
                 MonitorInfo {
+                    monitor_path: None,
                     id: 1,
                     rect: Rect::new(0, 0, 1920, 1080),
                     work_area: Rect::new(0, 0, 1920, 1040),
@@ -2122,6 +2124,7 @@ mod tests {
                     scale_factor: 1.0,
                 },
                 MonitorInfo {
+                    monitor_path: None,
                     id: 2,
                     rect: Rect::new(1920, 0, 1920, 1080),
                     work_area: Rect::new(1920, 0, 1920, 1040),

@@ -10,6 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Returning monitors get their windows back even when Windows gives them a new display name.**
 - **Opening a window on a floating-only workspace or dismissing a launcher on an empty workspace no longer jumps back to the previous workspace.** Thanks to @Daiivy for the report. (#179)
 - **Pausing tiling now releases windows cloaked for a smooth app animation.** Before, a window whose landing could not be confirmed, or one caught by a layout change made while tiling was paused, stayed cloaked until tiling resumed.
 - **Closing a stashed scratchpad window no longer brings it back as a tiled window on the next stash.**

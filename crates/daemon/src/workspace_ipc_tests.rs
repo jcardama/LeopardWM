@@ -4,6 +4,7 @@ use leopardwm_ipc::EventKind;
 #[tokio::test]
 async fn workspace_subscription_starts_with_complete_state() {
     let monitor = MonitorInfo {
+        monitor_path: None,
         id: 1,
         rect: Rect::new(0, 0, 1920, 1080),
         work_area: Rect::new(0, 0, 1920, 1040),
@@ -43,6 +44,7 @@ fn fixture() -> AppState {
     let monitors = [1, 2]
         .into_iter()
         .map(|id| MonitorInfo {
+            monitor_path: None,
             id,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),

@@ -383,6 +383,7 @@ fn current_identity() -> Result<(u32, u64, String), String> {
 
 fn synthetic_monitor() -> Vec<MonitorInfo> {
     vec![MonitorInfo {
+        monitor_path: None,
         id: 1,
         rect: Rect::new(0, 0, 1920, 1080),
         work_area: Rect::new(0, 0, 1920, 1040),

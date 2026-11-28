@@ -161,6 +161,7 @@ fn test_config() -> Config {
 
 fn test_monitors() -> Vec<MonitorInfo> {
     vec![MonitorInfo {
+        monitor_path: None,
         id: 1,
         rect: Rect::new(0, 0, 1920, 1080),
         work_area: Rect::new(0, 0, 1920, 1040),
@@ -215,6 +216,7 @@ fn test_application_fullscreen_detector_uses_monitor_rect_tolerance() {
     use crate::event_handler::detect_application_fullscreen;
 
     let monitor = MonitorInfo {
+        monitor_path: None,
         id: 9,
         rect: Rect::new(-2560, -80, 2560, 1440),
         work_area: Rect::new(-2560, -80, 2560, 1400),
@@ -3107,6 +3109,7 @@ fn test_focus_border_corner_radius_scales_with_monitor_dpi() {
 fn test_app_state_startup_reduce_motion_matches_all_workspaces() {
     let mut monitors = test_monitors();
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 2,
         rect: Rect::new(1920, 0, 1920, 1080),
         work_area: Rect::new(1920, 0, 1920, 1040),
@@ -4060,6 +4063,7 @@ fn swapped_plain_reorder_hint_reaches_other_monitor() {
     state.monitors.insert(
         2,
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -4166,6 +4170,7 @@ fn test_body_preview_shift_transition_restores_before_reorder() {
     state.monitors.insert(
         2,
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -4364,6 +4369,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
     state.monitors.insert(
         2,
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -4740,6 +4746,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
     state.monitors.insert(
         2,
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -5515,6 +5522,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
     let hwnd = fixture.window_id;
     let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
     let make_monitor = |id, x, primary, name: &str| MonitorInfo {
+        monitor_path: None,
         id,
         rect: Rect::new(x, start.y - 300, 1800, 1200),
         work_area: Rect::new(x, start.y - 300, 1800, 1200),
@@ -12618,6 +12626,7 @@ fn test_cmd_move_to_monitor_left_rollback_on_insert_failure() {
 fn two_monitors() -> Vec<MonitorInfo> {
     vec![
         MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -12626,6 +12635,7 @@ fn two_monitors() -> Vec<MonitorInfo> {
             scale_factor: 1.0,
         },
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -13138,6 +13148,131 @@ fn test_reconcile_restores_stashed_layout_on_monitor_return() {
 }
 
 #[test]
+fn test_stashed_monitor_returns_with_new_display_name() {
+    let mut monitors = two_monitors();
+    monitors[1].monitor_path = Some("physical-secondary".into());
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(500))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    monitors[1].id = 99;
+    monitors[1].device_name = "DISPLAY9".into();
+    state.reconcile_monitors(monitors);
+    assert!(state.workspaces[&99][0].contains_window(100));
+    assert!(!state.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
+fn test_different_monitor_cannot_claim_stash_by_reused_name() {
+    let mut monitors = two_monitors();
+    monitors[1].monitor_path = Some("physical-secondary".into());
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(500))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    monitors[1].id = 99;
+    monitors[1].monitor_path = Some("different-monitor".into());
+    state.reconcile_monitors(monitors);
+    assert!(!state.workspaces[&99][0].contains_window(100));
+    assert!(state.workspaces[&1][0].contains_window(100));
+    assert!(state
+        .stashed_monitor_layouts
+        .contains_key("physical-secondary"));
+}
+
+#[test]
+fn test_shared_monitor_path_falls_back_to_name() {
+    let mut monitors = two_monitors();
+    monitors[1].monitor_path = Some("physical-secondary".into());
+    let mut third = monitors[1].clone();
+    third.id = 3;
+    third.device_name = "DISPLAY3".into();
+    third.monitor_path = Some("physical-third".into());
+    monitors.push(third);
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(500))
+        .unwrap();
+    state.workspaces.get_mut(&3).unwrap()[0]
+        .insert_window(200, Some(500))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    monitors[0].monitor_path = Some("physical-secondary".into());
+    monitors[2].id = 99;
+    monitors[2].monitor_path = Some("physical-secondary".into());
+    state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+    assert!(state.workspaces[&99][0].contains_window(200));
+    assert!(!state.workspaces[&99][0].contains_window(100));
+    assert!(state.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
+fn test_live_monitor_identity_survives_handle_and_name_change() {
+    for count_changed in [false, true] {
+        let mut monitors = two_monitors();
+        monitors[1].monitor_path = Some("physical-secondary".into());
+        let mut state = AppState::new_with_config(test_config(), monitors.clone());
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        monitors[1].id = 99;
+        monitors[1].device_name = "DISPLAY9".into();
+        if count_changed {
+            let mut third = monitors[1].clone();
+            third.id = 3;
+            third.device_name = "DISPLAY3".into();
+            third.monitor_path = None;
+            monitors.push(third);
+        }
+        state.reconcile_monitors(monitors);
+        assert!(state.workspaces[&99][0].contains_window(100));
+        assert!(!state.workspaces[&1][0].contains_window(100));
+    }
+}
+
+#[test]
+fn test_persisted_stash_restores_by_path_with_new_name() {
+    let mut monitors = two_monitors();
+    monitors[1].monitor_path = Some("physical-secondary".into());
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(500))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    let snapshot: StateSnapshot = serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+    monitors[1].id = 99;
+    monitors[1].device_name = "DISPLAY9".into();
+    let mut restarted = AppState::new_with_config(test_config(), monitors);
+    restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+    assert!(restarted.workspaces[&99][0].contains_window(100));
+    assert!(!restarted.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
+fn test_legacy_name_keyed_stash_restores_from_json() {
+    let monitors = two_monitors();
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(500))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+    let stash = json["stashed_monitor_layouts"]["DISPLAY2"]
+        .as_object_mut()
+        .unwrap();
+    stash.remove("device_name");
+    stash.remove("monitor_path");
+    let snapshot: StateSnapshot = serde_json::from_value(json).unwrap();
+    let mut restarted = AppState::new_with_config(test_config(), monitors);
+    restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+    assert!(restarted.workspaces[&2][0].contains_window(100));
+    assert!(!restarted.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
 fn test_forgetting_minimized_tiled_window_preserves_stashed_edge_alignment() {
     use crate::config::{CenterColumnsConfig, CenteringModeConfig};
     use leopardwm_core_layout::ColumnAlignment;
@@ -13308,6 +13443,7 @@ fn test_stashed_layout_monitor_migration_orderings() {
         for restart_after in 0..=5 {
             let mut monitors = two_monitors();
             monitors.push(MonitorInfo {
+                monitor_path: None,
                 id: 3,
                 rect: Rect::new(3840, 0, 1920, 1080),
                 work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13398,6 +13534,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
             for target_absent in [false, true] {
                 let mut monitors = two_monitors();
                 monitors.push(MonitorInfo {
+                    monitor_path: None,
                     id: 3,
                     rect: Rect::new(3840, 0, 1920, 1080),
                     work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13531,6 +13668,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
 fn test_stashed_user_move_survives_automatic_migration_back() {
     let mut monitors = two_monitors();
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3840, 0, 1920, 1080),
         work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13559,6 +13697,7 @@ fn test_stashed_user_move_survives_automatic_migration_back() {
 fn test_stashed_scratchpad_summoned_on_another_monitor_stays_there() {
     let mut monitors = two_monitors();
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3840, 0, 1920, 1080),
         work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13648,6 +13787,7 @@ fn test_scratchpad_released_after_disconnect_stays_on_connected_monitor() {
 fn test_stashed_edit_config_pull_moves_window_without_reclaiming_it() {
     let mut monitors = two_monitors();
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3840, 0, 1920, 1080),
         work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13676,6 +13816,7 @@ fn test_stashed_edit_config_pull_moves_window_without_reclaiming_it() {
 fn test_stashed_monitors_return_together_during_restart() {
     let mut monitors = two_monitors();
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3840, 0, 1920, 1080),
         work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13907,6 +14048,7 @@ fn test_reconcile_adopts_layout_on_same_pass_handle_change() {
     let mut next = two_monitors();
     next[1].id = 99;
     next.push(MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3840, 0, 1920, 1080),
         work_area: Rect::new(3840, 0, 1920, 1040),
@@ -13944,6 +14086,7 @@ fn test_reconcile_adoption_maps_source_width_to_new_monitor_id() {
     next[1].rect.width = 1280;
     next[1].work_area.width = 1280;
     next.push(MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3200, 0, 1920, 1080),
         work_area: Rect::new(3200, 0, 1920, 1040),
@@ -14020,6 +14163,7 @@ fn test_reconcile_full_monitor_churn() {
 
     let new_monitors = vec![
         MonitorInfo {
+            monitor_path: None,
             id: 3,
             rect: Rect::new(0, 0, 2560, 1440),
             work_area: Rect::new(0, 0, 2560, 1400),
@@ -14028,6 +14172,7 @@ fn test_reconcile_full_monitor_churn() {
             scale_factor: 1.0,
         },
         MonitorInfo {
+            monitor_path: None,
             id: 4,
             rect: Rect::new(2560, 0, 1920, 1080),
             work_area: Rect::new(2560, 0, 1920, 1040),
@@ -14302,6 +14447,7 @@ fn test_all_managed_window_ids_with_windows() {
 fn test_all_managed_window_ids_multi_monitor() {
     let monitors = vec![
         MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -14310,6 +14456,7 @@ fn test_all_managed_window_ids_multi_monitor() {
             scale_factor: 1.0,
         },
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -14987,6 +15134,7 @@ fn test_restore_state_on_empty_workspace_safe() {
 fn test_restore_state_returns_restored_monitor_ids() {
     let monitors = vec![
         MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -14995,6 +15143,7 @@ fn test_restore_state_returns_restored_monitor_ids() {
             scale_factor: 1.0,
         },
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),
@@ -17224,6 +17373,7 @@ fn test_suppressed_offscreen_resize_is_rechecked_without_retiling_hidden_windows
     let mut state = AppState::new_with_config(
         config,
         vec![MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 800, 600),
             work_area,
@@ -17323,6 +17473,7 @@ fn test_offscreen_recheck_accepts_hidden_tab_on_neighbor_monitor() {
     monitors[0].rect = Rect::new(0, 0, 800, 600);
     monitors[0].work_area = Rect::new(0, 0, 800, 560);
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 2,
         rect: Rect::new(-1920, 0, 1920, 600),
         work_area: Rect::new(-1920, 0, 1920, 560),
@@ -22029,6 +22180,7 @@ fn test_cmd_health_check_elevation_records_sorted_with_daemon_integrity() {
 fn two_monitors_mixed_dpi() -> Vec<MonitorInfo> {
     vec![
         MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -22037,6 +22189,7 @@ fn two_monitors_mixed_dpi() -> Vec<MonitorInfo> {
             scale_factor: 1.0,
         },
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 3840, 2160),
             work_area: Rect::new(1920, 0, 3840, 2120),
@@ -22136,6 +22289,7 @@ fn test_reconcile_monitors_new_monitor_gets_scaled_gaps() {
 
     let new_monitors = vec![
         MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -22144,6 +22298,7 @@ fn test_reconcile_monitors_new_monitor_gets_scaled_gaps() {
             scale_factor: 1.0,
         },
         MonitorInfo {
+            monitor_path: None,
             id: 5,
             rect: Rect::new(1920, 0, 3840, 2160),
             work_area: Rect::new(1920, 0, 3840, 2120),
@@ -25031,6 +25186,7 @@ fn test_matched_rule_returns_first_match_extras() {
 fn structure_restore_state() -> AppState {
     let mut monitors = test_monitors();
     monitors.push(MonitorInfo {
+        monitor_path: None,
         id: 2,
         rect: Rect::new(1920, 0, 1920, 1080),
         work_area: Rect::new(1920, 0, 1920, 1040),
@@ -27877,6 +28033,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
     state.monitors.insert(
         2,
         MonitorInfo {
+            monitor_path: None,
             id: 2,
             rect: Rect::new(1920, 0, 1920, 1080),
             work_area: Rect::new(1920, 0, 1920, 1040),

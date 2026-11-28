@@ -2729,6 +2729,7 @@ mod floating_policy_tests {
 
     fn monitor(id: MonitorId, x: i32) -> MonitorInfo {
         MonitorInfo {
+            monitor_path: None,
             id,
             rect: Rect::new(x, 0, 1920, 1080),
             work_area: Rect::new(x, 0, 1920, 1040),
@@ -3796,6 +3797,7 @@ mod set_active_tab_tests {
         let mut state = AppState::new_with_config(
             Config::default(),
             vec![MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -3986,6 +3988,7 @@ mod wrap_cycle_tests {
         let mut state = AppState::new_with_config(
             config,
             vec![MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1000, 1000),
                 work_area: Rect::new(0, 0, 1000, 1000),

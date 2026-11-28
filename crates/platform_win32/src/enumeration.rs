@@ -13,15 +13,17 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ACTIVE, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::System::ProcessStatus::K32GetModuleFileNameExW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME, WS_VISIBLE,
+    IsWindowVisible, EDD_GET_DEVICE_INTERFACE_NAME, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 /// Whether a tool window (`WS_EX_TOOLWINDOW`) should be excluded from tiling.
@@ -395,6 +397,39 @@ unsafe extern "system" fn enum_monitors_callback(
             .position(|&c| c == 0)
             .unwrap_or(info.szDevice.len());
         let device_name = String::from_utf16_lossy(&info.szDevice[..device_name_len]);
+        let mut first_device = None;
+        let mut active_device = None;
+        for index in 0.. {
+            let mut device = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(
+                windows::core::PCWSTR(info.szDevice.as_ptr()),
+                index,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+            .as_bool()
+            {
+                break;
+            }
+            if index == 0 {
+                first_device = Some(device);
+            }
+            if device.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0 != 0 {
+                active_device = Some(device);
+                break;
+            }
+        }
+        let monitor_path = active_device.or(first_device).and_then(|device| {
+            let len = device
+                .DeviceID
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(device.DeviceID.len());
+            (len != 0).then(|| String::from_utf16_lossy(&device.DeviceID[..len]))
+        });
 
         // Bound gap/border scaling and fall back to 1.0 for an invalid DPI reading.
         let scale_factor = {
@@ -411,6 +446,7 @@ unsafe extern "system" fn enum_monitors_callback(
         };
 
         monitors.push(MonitorInfo {
+            monitor_path,
             id: hmonitor.0 as MonitorId,
             rect: Rect::new(
                 mon_rect.left,
@@ -925,6 +961,7 @@ mod tests {
     fn test_find_monitor_for_rect() {
         let monitors = vec![
             MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -933,6 +970,7 @@ mod tests {
                 scale_factor: 1.0,
             },
             MonitorInfo {
+                monitor_path: None,
                 id: 2,
                 rect: Rect::new(1920, 0, 1920, 1080),
                 work_area: Rect::new(1920, 0, 1920, 1080),
@@ -955,6 +993,7 @@ mod tests {
     fn test_monitors_by_position() {
         let monitors = vec![
             MonitorInfo {
+                monitor_path: None,
                 id: 2,
                 rect: Rect::new(1920, 0, 1920, 1080),
                 work_area: Rect::new(1920, 0, 1920, 1080),
@@ -963,6 +1002,7 @@ mod tests {
                 scale_factor: 1.0,
             },
             MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -981,6 +1021,7 @@ mod tests {
     fn test_monitor_to_left_right() {
         let monitors = vec![
             MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -989,6 +1030,7 @@ mod tests {
                 scale_factor: 1.0,
             },
             MonitorInfo {
+                monitor_path: None,
                 id: 2,
                 rect: Rect::new(1920, 0, 1920, 1080),
                 work_area: Rect::new(1920, 0, 1920, 1080),
@@ -1085,6 +1127,7 @@ mod tests {
             let monitors: Vec<_> = (1_isize..)
                 .zip(rects)
                 .map(|(id, rect)| MonitorInfo {
+                    monitor_path: None,
                     id,
                     rect,
                     work_area: rect,
@@ -1115,6 +1158,7 @@ mod tests {
         // Monitor 1 stacked directly above monitor 2.
         let monitors = vec![
             MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -1123,6 +1167,7 @@ mod tests {
                 scale_factor: 1.0,
             },
             MonitorInfo {
+                monitor_path: None,
                 id: 2,
                 rect: Rect::new(0, 1080, 1920, 1080),
                 work_area: Rect::new(0, 1080, 1920, 1080),
@@ -1140,6 +1185,7 @@ mod tests {
         // Side-by-side monitors have nothing above or below each other.
         let side = vec![
             MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -1148,6 +1194,7 @@ mod tests {
                 scale_factor: 1.0,
             },
             MonitorInfo {
+                monitor_path: None,
                 id: 2,
                 rect: Rect::new(1920, 0, 1920, 1080),
                 work_area: Rect::new(1920, 0, 1920, 1080),

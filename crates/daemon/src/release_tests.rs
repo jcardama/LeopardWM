@@ -18,6 +18,7 @@ fn state() -> AppState {
     AppState::new_with_config(
         Config::default(),
         vec![MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),

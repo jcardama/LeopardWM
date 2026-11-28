@@ -1119,6 +1119,7 @@ fn detect_monitors() -> Vec<MonitorInfo> {
                 FALLBACK_VIEWPORT_WIDTH, FALLBACK_VIEWPORT_HEIGHT
             );
             vec![MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, FALLBACK_VIEWPORT_WIDTH, FALLBACK_VIEWPORT_HEIGHT),
                 work_area: Rect::new(0, 0, FALLBACK_VIEWPORT_WIDTH, FALLBACK_WORK_AREA_HEIGHT),
@@ -3118,6 +3119,7 @@ mod tab_action_tests {
 
     fn monitor(id: isize, primary: bool) -> MonitorInfo {
         MonitorInfo {
+            monitor_path: None,
             id,
             rect: Rect::new((id - 1) as i32 * 1920, 0, 1920, 1080),
             work_area: Rect::new((id - 1) as i32 * 1920, 0, 1920, 1040),

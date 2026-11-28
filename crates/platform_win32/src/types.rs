@@ -58,6 +58,8 @@ pub struct MonitorInfo {
     pub is_primary: bool,
     /// Device name (e.g., `\\.\DISPLAY1`).
     pub device_name: String,
+    /// Monitor device interface path, when available.
+    pub monitor_path: Option<String>,
     /// DPI scale factor relative to 96 DPI (e.g., 1.0 for 100%, 2.0 for 200%).
     pub scale_factor: f64,
 }
@@ -92,6 +94,7 @@ mod tests {
     #[test]
     fn test_monitor_contains_point() {
         let monitor = MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -110,6 +113,7 @@ mod tests {
     #[test]
     fn test_monitor_contains_rect_center() {
         let monitor = MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),

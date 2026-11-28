@@ -6,6 +6,65 @@ use leopardwm_platform_win32::{MonitorId, MonitorInfo};
 use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
 
+pub(crate) struct MonitorIdentities<'a> {
+    monitors: &'a [MonitorInfo],
+}
+
+impl<'a> MonitorIdentities<'a> {
+    pub(crate) fn new(monitors: &'a [MonitorInfo]) -> Self {
+        Self { monitors }
+    }
+
+    pub(crate) fn usable_path<'b>(&self, monitor: &'b MonitorInfo) -> Option<&'b str> {
+        let path = monitor
+            .monitor_path
+            .as_deref()
+            .filter(|path| !path.is_empty())?;
+        (self
+            .monitors
+            .iter()
+            .filter(|m| m.monitor_path.as_deref() == Some(path))
+            .count()
+            == 1)
+            .then_some(path)
+    }
+
+    fn same_monitor(&self, monitor: &MonitorInfo, other_set: &Self, other: &MonitorInfo) -> bool {
+        match (self.usable_path(monitor), other_set.usable_path(other)) {
+            (Some(a), Some(b)) => a == b,
+            _ => monitor.device_name == other.device_name,
+        }
+    }
+
+    pub(crate) fn stash_key<'b>(
+        &self,
+        monitor: &MonitorInfo,
+        stashes: &'b HashMap<String, StashedMonitorLayout>,
+    ) -> Option<&'b str> {
+        let path = self.usable_path(monitor);
+        if let Some(path) = path {
+            if let Some((key, _)) = stashes
+                .iter()
+                .find(|(_, stash)| stash.monitor_path.as_deref() == Some(path))
+            {
+                return Some(key);
+            }
+        }
+        stashes.iter().find_map(|(key, stash)| {
+            let stash_path = stash
+                .monitor_path
+                .as_deref()
+                .filter(|path| !path.is_empty());
+            let name = stash
+                .device_name
+                .as_deref()
+                .or_else(|| stash_path.is_none().then_some(key.as_str()));
+            (name == Some(monitor.device_name.as_str()) && (path.is_none() || stash_path.is_none()))
+                .then_some(key.as_str())
+        })
+    }
+}
+
 pub(crate) fn apply_reconciled_geometry(
     workspaces: &mut [Workspace],
     params: &ScaledLayoutParams,
@@ -100,6 +159,9 @@ impl AppState {
     }
 
     pub(crate) fn reconcile_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
+        let old_monitors: Vec<_> = self.monitors.values().cloned().collect();
+        let old_identities = MonitorIdentities::new(&old_monitors);
+        let new_identities = MonitorIdentities::new(&new_monitors);
         let new_ids: HashSet<MonitorId> = new_monitors.iter().map(|m| m.id).collect();
         let old_ids: HashSet<MonitorId> = self.monitors.keys().copied().collect();
         let old_viewport_widths: HashMap<MonitorId, i32> = self
@@ -116,45 +178,41 @@ impl AppState {
             })
             .collect();
 
-        // Detect HMONITOR handle changes without physical topology change
-        // (e.g., contrast theme switch). Match old→new by device_name and
-        // re-key workspace data instead of destroying and recreating it.
+        // Re-key live layouts when only monitor handles or names changed.
         if new_ids != old_ids && new_monitors.len() == self.monitors.len() {
-            let old_by_name: HashMap<&str, MonitorId> = self
-                .monitors
-                .values()
-                .map(|m| (m.device_name.as_str(), m.id))
-                .collect();
-            let new_by_name: HashMap<&str, MonitorId> = new_monitors
+            let remap: HashMap<MonitorId, MonitorId> = old_monitors
                 .iter()
-                .map(|m| (m.device_name.as_str(), m.id))
+                .filter_map(|old| {
+                    new_monitors
+                        .iter()
+                        .find(|new| old_identities.same_monitor(old, &new_identities, new))
+                        .map(|new| (old.id, new.id))
+                })
                 .collect();
+            let targets: HashSet<_> = remap.values().copied().collect();
 
-            let remap: HashMap<MonitorId, MonitorId> = old_by_name
-                .iter()
-                .filter_map(|(name, &old_id)| new_by_name.get(name).map(|&new_id| (old_id, new_id)))
-                .collect();
-
-            if remap.len() == self.monitors.len() {
+            if remap.len() == self.monitors.len() && targets.len() == remap.len() {
                 info!(
                     "Monitor handles changed without topology change — re-keying {} workspace(s)",
                     remap.len()
                 );
+                let mut workspaces = HashMap::new();
+                let mut active = HashMap::new();
                 for (&old_id, &new_id) in &remap {
                     if let Some(&source_width) = old_viewport_widths.get(&old_id) {
                         source_viewport_widths.insert(new_id, source_width);
                     }
-                    if old_id != new_id {
-                        if let Some(ws) = self.workspaces.remove(&old_id) {
-                            self.workspaces.insert(new_id, ws);
-                        }
-                        if let Some(idx) = self.active_workspace.remove(&old_id) {
-                            self.active_workspace.insert(new_id, idx);
-                        }
-                        if self.focused_monitor == old_id {
-                            self.focused_monitor = new_id;
-                        }
+                    if let Some(ws) = self.workspaces.remove(&old_id) {
+                        workspaces.insert(new_id, ws);
                     }
+                    if let Some(idx) = self.active_workspace.remove(&old_id) {
+                        active.insert(new_id, idx);
+                    }
+                }
+                self.workspaces.extend(workspaces);
+                self.active_workspace.extend(active);
+                if let Some(&new_id) = remap.get(&self.focused_monitor) {
+                    self.focused_monitor = new_id;
                 }
                 self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
                 // Re-apply scaled gaps in case DPI or work area changed
@@ -200,23 +258,27 @@ impl AppState {
         // targets exist even when all old monitors are replaced with new ones.
         for monitor in &new_monitors {
             if !old_ids.contains(&monitor.id) {
-                if let Some(stash) = self.stashed_monitor_layouts.remove(&monitor.device_name) {
+                let stash_key = new_identities
+                    .stash_key(monitor, &self.stashed_monitor_layouts)
+                    .map(str::to_owned);
+                if let Some(stash) =
+                    stash_key.and_then(|key| self.stashed_monitor_layouts.remove(&key))
+                {
                     let source_width = self.restore_stashed_monitor_layout(monitor, stash);
                     source_viewport_widths.insert(monitor.id, source_width);
                     continue;
                 }
-                // Same-pass handle change: the same physical monitor (matched by
-                // device_name) is being removed elsewhere in this reconcile with a
+                // Same-pass handle change: the same physical monitor is being
+                // removed elsewhere in this reconcile with a
                 // different HMONITOR. Adopt its live layout directly instead of
                 // recreating it, generalizing the count-unchanged re-key branch to
                 // the count-changed case (e.g. a dock event that also adds a
                 // monitor). The removed loop then finds nothing to migrate for it.
                 let adopt_from = old_ids.iter().copied().find(|&oid| {
                     !new_ids.contains(&oid)
-                        && self
-                            .monitors
-                            .get(&oid)
-                            .is_some_and(|m| m.device_name == monitor.device_name)
+                        && self.monitors.get(&oid).is_some_and(|m| {
+                            old_identities.same_monitor(m, &new_identities, monitor)
+                        })
                 });
                 if let Some(old_id) = adopt_from {
                     if let Some(ws) = self.workspaces.remove(&old_id) {
@@ -270,9 +332,12 @@ impl AppState {
         }
 
         for removed_id in old_ids.difference(&new_ids) {
-            // The stable device_name and active index, captured before the
-            // monitor info is dropped, so a reconnect can restore this layout.
-            let device_name = self.monitors.get(removed_id).map(|m| m.device_name.clone());
+            let identity = self.monitors.get(removed_id).map(|m| {
+                (
+                    m.device_name.clone(),
+                    old_identities.usable_path(m).map(str::to_owned),
+                )
+            });
             let source_viewport_width = old_viewport_widths[removed_id];
             let active_idx = self.active_workspace.get(removed_id).copied().unwrap_or(0);
             if let Some(old_ws_vec) = self.workspaces.remove(removed_id) {
@@ -342,10 +407,8 @@ impl AppState {
                         );
                     }
                 }
-                // Stash this monitor's layout by stable device_name so a
-                // reconnect restores it; the windows migrated above stay on
-                // primary meanwhile and are pulled back when it returns.
-                if let Some(name) = device_name {
+                // Migrated windows stay on primary until this monitor returns.
+                if let Some((name, path)) = identity {
                     let owned: HashSet<u64> = self
                         .stashed_monitor_layouts
                         .values()
@@ -363,8 +426,10 @@ impl AppState {
                     }
                     if stashed_ws.iter().any(|ws| !ws.all_window_ids().is_empty()) {
                         self.stashed_monitor_layouts.insert(
-                            name,
+                            path.clone().unwrap_or_else(|| name.clone()),
                             StashedMonitorLayout {
+                                device_name: Some(name),
+                                monitor_path: path,
                                 workspaces: stashed_ws,
                                 active_workspace: active_idx,
                                 source_viewport_width,

@@ -5,6 +5,7 @@ fn two_monitor_state() -> AppState {
         Config::default(),
         vec![
             MonitorInfo {
+                monitor_path: None,
                 id: 1,
                 rect: Rect::new(0, 0, 1920, 1080),
                 work_area: Rect::new(0, 0, 1920, 1040),
@@ -13,6 +14,7 @@ fn two_monitor_state() -> AppState {
                 scale_factor: 1.0,
             },
             MonitorInfo {
+                monitor_path: None,
                 id: 2,
                 rect: Rect::new(1920, 0, 1920, 1080),
                 work_area: Rect::new(1920, 0, 1920, 1040),

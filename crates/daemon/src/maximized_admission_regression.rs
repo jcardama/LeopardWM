@@ -88,6 +88,7 @@ impl Drop for MaximizedOwner {
 // so lay it out on a monitor that fits there.
 fn desktop_fitting_monitors() -> Vec<MonitorInfo> {
     vec![MonitorInfo {
+        monitor_path: None,
         id: 1,
         rect: Rect::new(0, 0, 800, 600),
         work_area: Rect::new(0, 0, 800, 560),

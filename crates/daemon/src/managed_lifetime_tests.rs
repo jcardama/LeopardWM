@@ -13,6 +13,7 @@ fn state() -> AppState {
     AppState::new_with_config(
         crate::config::Config::default(),
         vec![MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -136,6 +137,8 @@ fn seed_recycled_lifetime_caches(state: &mut AppState, hwnd: u64) {
     state.stashed_monitor_layouts.insert(
         "STALE".into(),
         StashedMonitorLayout {
+            device_name: None,
+            monitor_path: None,
             workspaces: vec![stale_workspace],
             active_workspace: 0,
             source_viewport_width: 1920,

@@ -4820,6 +4820,7 @@ mod failed_drop_lookup_tests {
 
     fn state_after_preview(hwnd: u64, peers: [u64; 2], target: u64) -> AppState {
         let monitor = MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),

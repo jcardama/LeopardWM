@@ -20,6 +20,7 @@ fn state() -> AppState {
     AppState::new_with_config(
         Config::default(),
         vec![MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
@@ -215,6 +216,8 @@ fn seed_recycled_lifetime_caches(state: &mut AppState, hwnd: u64) {
     state.stashed_monitor_layouts.insert(
         "STALE".into(),
         StashedMonitorLayout {
+            device_name: None,
+            monitor_path: None,
             workspaces: vec![stale_workspace],
             active_workspace: 0,
             source_viewport_width: 1920,
@@ -293,6 +296,7 @@ fn tiled_and_floating_toggle_out_and_back() {
 fn disconnected_monitor_with_ignored_window() -> (AppState, Vec<MonitorInfo>) {
     let primary = state().monitors[&1].clone();
     let secondary = MonitorInfo {
+        monitor_path: None,
         id: 2,
         rect: Rect::new(1920, 0, 1920, 1080),
         work_area: Rect::new(1920, 0, 1920, 1040),
@@ -301,6 +305,7 @@ fn disconnected_monitor_with_ignored_window() -> (AppState, Vec<MonitorInfo>) {
         scale_factor: 1.0,
     };
     let third = MonitorInfo {
+        monitor_path: None,
         id: 3,
         rect: Rect::new(3840, 0, 1920, 1080),
         work_area: Rect::new(3840, 0, 1920, 1040),
@@ -545,6 +550,7 @@ fn explicit_readmit_overrides_workspace_routing_without_focus_switch() {
     let mut state = AppState::new_with_config(
         config,
         vec![MonitorInfo {
+            monitor_path: None,
             id: 1,
             rect: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),

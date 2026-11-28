@@ -490,6 +490,7 @@ impl Drop for PlacementOwner {
 
 fn placement_state(window_ids: &[u64]) -> AppState {
     let monitors = vec![MonitorInfo {
+        monitor_path: None,
         id: 1,
         rect: Rect::new(0, 0, 800, 600),
         work_area: Rect::new(0, 0, 800, 560),

@@ -1029,6 +1029,7 @@ mod tests {
 
     fn monitor(id: MonitorId, x: i32, y: i32, w: i32, h: i32) -> MonitorInfo {
         MonitorInfo {
+            monitor_path: None,
             id,
             rect: Rect::new(x, y, w, h),
             work_area: Rect::new(x, y, w, h),

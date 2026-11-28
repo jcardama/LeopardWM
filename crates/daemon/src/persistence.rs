@@ -360,14 +360,17 @@ impl AppState {
             return restored_slots;
         }
 
+        let monitors: Vec<_> = self.monitors.values().cloned().collect();
+        let identities = crate::monitors::MonitorIdentities::new(&monitors);
         for (name, saved) in &snapshot.stashed_monitor_layouts {
             let mut stash = saved.clone();
+            if stash.device_name.is_none() && stash.monitor_path.is_none() {
+                stash.device_name = Some(name.clone());
+            }
             stash.workspaces.truncate(MAX_SAVED_WORKSPACES);
-            let connected = self
-                .monitors
-                .values()
-                .find(|m| &m.device_name == name)
-                .cloned();
+            let connected = monitors.iter().find(|m| {
+                identities.stash_key(m, &snapshot.stashed_monitor_layouts) == Some(name.as_str())
+            });
             let scale = connected.as_ref().map_or(1.0, |m| m.scale_factor);
             let params = ScaledLayoutParams::from_config(
                 &self.config.layout,
@@ -410,10 +413,13 @@ impl AppState {
             self.stashed_monitor_layouts.insert(name.clone(), stash);
         }
 
-        let monitors: Vec<_> = self.monitors.values().cloned().collect();
-        for monitor in monitors {
-            if let Some(stash) = self.stashed_monitor_layouts.remove(&monitor.device_name) {
-                let source_width = self.restore_stashed_monitor_layout(&monitor, stash);
+        for monitor in &monitors {
+            let stash_key = identities
+                .stash_key(monitor, &self.stashed_monitor_layouts)
+                .map(str::to_owned);
+            if let Some(stash) = stash_key.and_then(|key| self.stashed_monitor_layouts.remove(&key))
+            {
+                let source_width = self.restore_stashed_monitor_layout(monitor, stash);
                 let params = ScaledLayoutParams::from_config(
                     &self.config.layout,
                     &self.config.appearance,

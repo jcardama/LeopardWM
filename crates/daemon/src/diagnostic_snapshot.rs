@@ -195,7 +195,12 @@ fn write_diagnostic_snapshot(
     }
     for (name, layout) in &state.stashed_monitor_layouts {
         for (index, workspace) in layout.workspaces.iter().enumerate() {
-            workspaces.push(collect_workspace(name, index, workspace, &mut ids));
+            workspaces.push(collect_workspace(
+                layout.device_name.as_deref().unwrap_or(name),
+                index,
+                workspace,
+                &mut ids,
+            ));
         }
     }
     workspaces.sort_by(|a, b| a.monitor.cmp(&b.monitor).then(a.index.cmp(&b.index)));

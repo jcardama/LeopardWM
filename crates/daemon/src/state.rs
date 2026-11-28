@@ -428,6 +428,10 @@ impl LayoutTransition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StashedMonitorLayout {
+    #[serde(default)]
+    pub(crate) device_name: Option<String>,
+    #[serde(default)]
+    pub(crate) monitor_path: Option<String>,
     pub(crate) workspaces: Vec<Workspace>,
     pub(crate) active_workspace: usize,
     pub(crate) source_viewport_width: i32,
