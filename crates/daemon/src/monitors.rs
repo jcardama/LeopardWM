@@ -29,40 +29,100 @@ impl<'a> MonitorIdentities<'a> {
             .then_some(path)
     }
 
-    fn same_monitor(&self, monitor: &MonitorInfo, other_set: &Self, other: &MonitorInfo) -> bool {
-        match (self.usable_path(monitor), other_set.usable_path(other)) {
-            (Some(a), Some(b)) => a == b,
-            _ => monitor.device_name == other.device_name,
-        }
+    fn pair_monitors(
+        &self,
+        old: &[&MonitorInfo],
+        other_set: &Self,
+        new: &[&MonitorInfo],
+    ) -> HashMap<MonitorId, MonitorId> {
+        assign_pairs(
+            old.len(),
+            new.len(),
+            |i, j| {
+                self.usable_path(old[i])
+                    .zip(other_set.usable_path(new[j]))
+                    .is_some_and(|(a, b)| a == b)
+            },
+            |i, j| {
+                old[i].device_name == new[j].device_name
+                    && !self
+                        .usable_path(old[i])
+                        .zip(other_set.usable_path(new[j]))
+                        .is_some_and(|(a, b)| a != b)
+            },
+        )
+        .into_iter()
+        .map(|(i, j)| (old[i].id, new[j].id))
+        .collect()
     }
 
-    pub(crate) fn stash_key<'b>(
+    pub(crate) fn assign_stashes(
         &self,
-        monitor: &MonitorInfo,
-        stashes: &'b HashMap<String, StashedMonitorLayout>,
-    ) -> Option<&'b str> {
-        let path = self.usable_path(monitor);
-        if let Some(path) = path {
-            if let Some((key, _)) = stashes
-                .iter()
-                .find(|(_, stash)| stash.monitor_path.as_deref() == Some(path))
-            {
-                return Some(key);
+        candidates: &[&MonitorInfo],
+        stashes: &HashMap<String, StashedMonitorLayout>,
+    ) -> HashMap<MonitorId, String> {
+        let entries: Vec<_> = stashes.iter().collect();
+        assign_pairs(
+            candidates.len(),
+            entries.len(),
+            |i, j| {
+                self.usable_path(candidates[i])
+                    .is_some_and(|path| entries[j].1.monitor_path.as_deref() == Some(path))
+            },
+            |i, j| {
+                let (key, stash) = entries[j];
+                let stash_path = stash
+                    .monitor_path
+                    .as_deref()
+                    .filter(|path| !path.is_empty());
+                let name = stash
+                    .device_name
+                    .as_deref()
+                    .or_else(|| stash_path.is_none().then_some(key.as_str()));
+                name == Some(candidates[i].device_name.as_str())
+                    && (self.usable_path(candidates[i]).is_none() || stash_path.is_none())
+            },
+        )
+        .into_iter()
+        .map(|(i, j)| (candidates[i].id, entries[j].0.clone()))
+        .collect()
+    }
+}
+
+fn assign_pairs(
+    left_len: usize,
+    right_len: usize,
+    path_match: impl Fn(usize, usize) -> bool,
+    name_match: impl Fn(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut used_left = vec![false; left_len];
+    let mut used_right = vec![false; right_len];
+    let mut pairs = Vec::new();
+    for matches in [&path_match as &dyn Fn(usize, usize) -> bool, &name_match] {
+        let mut edges = Vec::new();
+        let mut left_counts = vec![0; left_len];
+        let mut right_counts = vec![0; right_len];
+        for (i, used) in used_left.iter().enumerate() {
+            if *used {
+                continue;
+            }
+            for (j, used) in used_right.iter().enumerate() {
+                if !used && matches(i, j) {
+                    edges.push((i, j));
+                    left_counts[i] += 1;
+                    right_counts[j] += 1;
+                }
             }
         }
-        stashes.iter().find_map(|(key, stash)| {
-            let stash_path = stash
-                .monitor_path
-                .as_deref()
-                .filter(|path| !path.is_empty());
-            let name = stash
-                .device_name
-                .as_deref()
-                .or_else(|| stash_path.is_none().then_some(key.as_str()));
-            (name == Some(monitor.device_name.as_str()) && (path.is_none() || stash_path.is_none()))
-                .then_some(key.as_str())
-        })
+        for (i, j) in edges {
+            if left_counts[i] == 1 && right_counts[j] == 1 {
+                used_left[i] = true;
+                used_right[j] = true;
+                pairs.push((i, j));
+            }
+        }
     }
+    pairs
 }
 
 pub(crate) fn apply_reconciled_geometry(
@@ -180,18 +240,13 @@ impl AppState {
 
         // Re-key live layouts when only monitor handles or names changed.
         if new_ids != old_ids && new_monitors.len() == self.monitors.len() {
-            let remap: HashMap<MonitorId, MonitorId> = old_monitors
-                .iter()
-                .filter_map(|old| {
-                    new_monitors
-                        .iter()
-                        .find(|new| old_identities.same_monitor(old, &new_identities, new))
-                        .map(|new| (old.id, new.id))
-                })
-                .collect();
-            let targets: HashSet<_> = remap.values().copied().collect();
+            let remap = old_identities.pair_monitors(
+                &old_monitors.iter().collect::<Vec<_>>(),
+                &new_identities,
+                &new_monitors.iter().collect::<Vec<_>>(),
+            );
 
-            if remap.len() == self.monitors.len() && targets.len() == remap.len() {
+            if remap.len() == self.monitors.len() {
                 info!(
                     "Monitor handles changed without topology change — re-keying {} workspace(s)",
                     remap.len()
@@ -254,15 +309,29 @@ impl AppState {
             .or_else(|| new_monitors.first())
             .map(|m| m.id);
 
+        let added: Vec<_> = new_monitors
+            .iter()
+            .filter(|m| !old_ids.contains(&m.id))
+            .collect();
+        let stash_assignments =
+            new_identities.assign_stashes(&added, &self.stashed_monitor_layouts);
+        let removed: Vec<_> = old_monitors
+            .iter()
+            .filter(|m| !new_ids.contains(&m.id))
+            .collect();
+        let adopt_assignments: HashMap<_, _> = old_identities
+            .pair_monitors(&removed, &new_identities, &added)
+            .into_iter()
+            .map(|(old, new)| (new, old))
+            .collect();
+
         // Handle added monitors - create new workspaces FIRST so migration
         // targets exist even when all old monitors are replaced with new ones.
         for monitor in &new_monitors {
             if !old_ids.contains(&monitor.id) {
-                let stash_key = new_identities
-                    .stash_key(monitor, &self.stashed_monitor_layouts)
-                    .map(str::to_owned);
-                if let Some(stash) =
-                    stash_key.and_then(|key| self.stashed_monitor_layouts.remove(&key))
+                if let Some(stash) = stash_assignments
+                    .get(&monitor.id)
+                    .and_then(|key| self.stashed_monitor_layouts.remove(key))
                 {
                     let source_width = self.restore_stashed_monitor_layout(monitor, stash);
                     source_viewport_widths.insert(monitor.id, source_width);
@@ -274,13 +343,7 @@ impl AppState {
                 // recreating it, generalizing the count-unchanged re-key branch to
                 // the count-changed case (e.g. a dock event that also adds a
                 // monitor). The removed loop then finds nothing to migrate for it.
-                let adopt_from = old_ids.iter().copied().find(|&oid| {
-                    !new_ids.contains(&oid)
-                        && self.monitors.get(&oid).is_some_and(|m| {
-                            old_identities.same_monitor(m, &new_identities, monitor)
-                        })
-                });
-                if let Some(old_id) = adopt_from {
+                if let Some(&old_id) = adopt_assignments.get(&monitor.id) {
                     if let Some(ws) = self.workspaces.remove(&old_id) {
                         if let Some(&source_width) = old_viewport_widths.get(&old_id) {
                             source_viewport_widths.insert(monitor.id, source_width);

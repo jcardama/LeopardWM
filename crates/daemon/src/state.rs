@@ -667,9 +667,9 @@ pub(crate) struct AppState {
     /// original column instead of right of focus. Cleared when consumed or when
     /// the window dies. Session-only, never persisted.
     pub(crate) move_origins: HashMap<u64, MoveOrigin>,
-    /// Disconnected-monitor layouts use stable `device_name` keys rather than
-    /// volatile HMONITORs. Windows migrate to primary while disconnected and
-    /// return with their saved layout when the device reconnects. Session-only.
+    /// Disconnected-monitor layouts are keyed by usable monitor path, or device
+    /// name otherwise. Windows migrate to primary while disconnected and return
+    /// with their saved layout when the device reconnects.
     pub(crate) stashed_monitor_layouts: HashMap<String, StashedMonitorLayout>,
     /// Tracks when each managed window was added to a workspace. Used to
     /// distinguish transient popups (managed briefly) from real windows

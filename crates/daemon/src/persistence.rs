@@ -362,15 +362,19 @@ impl AppState {
 
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let identities = crate::monitors::MonitorIdentities::new(&monitors);
+        let assignments = identities.assign_stashes(
+            &monitors.iter().collect::<Vec<_>>(),
+            &snapshot.stashed_monitor_layouts,
+        );
         for (name, saved) in &snapshot.stashed_monitor_layouts {
             let mut stash = saved.clone();
             if stash.device_name.is_none() && stash.monitor_path.is_none() {
                 stash.device_name = Some(name.clone());
             }
             stash.workspaces.truncate(MAX_SAVED_WORKSPACES);
-            let connected = monitors.iter().find(|m| {
-                identities.stash_key(m, &snapshot.stashed_monitor_layouts) == Some(name.as_str())
-            });
+            let connected = monitors
+                .iter()
+                .find(|m| assignments.get(&m.id) == Some(name));
             let scale = connected.as_ref().map_or(1.0, |m| m.scale_factor);
             let params = ScaledLayoutParams::from_config(
                 &self.config.layout,
@@ -400,7 +404,7 @@ impl AppState {
                 info!(
                     "Dropped {} invalid window(s) from stashed monitor {}",
                     dropped,
-                    log_text::name(name)
+                    log_text::name(stash.device_name.as_deref().unwrap_or("unknown"))
                 );
             }
             if !stash
@@ -414,10 +418,9 @@ impl AppState {
         }
 
         for monitor in &monitors {
-            let stash_key = identities
-                .stash_key(monitor, &self.stashed_monitor_layouts)
-                .map(str::to_owned);
-            if let Some(stash) = stash_key.and_then(|key| self.stashed_monitor_layouts.remove(&key))
+            if let Some(stash) = assignments
+                .get(&monitor.id)
+                .and_then(|key| self.stashed_monitor_layouts.remove(key))
             {
                 let source_width = self.restore_stashed_monitor_layout(monitor, stash);
                 let params = ScaledLayoutParams::from_config(

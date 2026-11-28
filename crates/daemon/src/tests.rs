@@ -13273,6 +13273,181 @@ fn test_legacy_name_keyed_stash_restores_from_json() {
 }
 
 #[test]
+fn test_stash_assignment_prioritizes_path_over_name_in_both_orders() {
+    for reverse in [false, true] {
+        let mut monitors = two_monitors();
+        monitors[1].monitor_path = Some("path-p".into());
+        let mut state = AppState::new_with_config(test_config(), monitors.clone());
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        state.reconcile_monitors(vec![monitors[0].clone()]);
+        let mut named = monitors[1].clone();
+        named.id = 3;
+        named.monitor_path = None;
+        let mut matched = monitors[1].clone();
+        matched.id = 9;
+        matched.device_name = "DISPLAY9".into();
+        let mut added = vec![named, matched];
+        if reverse {
+            added.reverse();
+        }
+        state.reconcile_monitors(std::iter::once(monitors[0].clone()).chain(added).collect());
+        assert!(
+            state.workspaces[&9][0].contains_window(100),
+            "reverse={reverse}"
+        );
+        assert!(
+            !state.workspaces[&3][0].contains_window(100),
+            "reverse={reverse}"
+        );
+    }
+}
+
+#[test]
+fn test_ambiguous_stash_names_remain_unclaimed_in_both_orders() {
+    for reverse in [false, true] {
+        let mut monitors = two_monitors();
+        monitors[1].monitor_path = Some("path-p".into());
+        let mut state = AppState::new_with_config(test_config(), monitors.clone());
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        state.reconcile_monitors(vec![monitors[0].clone()]);
+        monitors[1].id = 3;
+        monitors[1].monitor_path = Some("path-q".into());
+        state.reconcile_monitors(monitors.clone());
+        state.workspaces.get_mut(&3).unwrap()[0]
+            .insert_window(200, Some(500))
+            .unwrap();
+        state.reconcile_monitors(vec![monitors[0].clone()]);
+        let mut named = monitors[1].clone();
+        named.id = 4;
+        named.monitor_path = None;
+        let mut other = named.clone();
+        other.id = 5;
+        other.device_name = "DISPLAY5".into();
+        let mut added = vec![named, other];
+        if reverse {
+            added.reverse();
+        }
+        state.reconcile_monitors(std::iter::once(monitors[0].clone()).chain(added).collect());
+        assert!(!state.workspaces[&4][0].contains_window(100));
+        assert!(!state.workspaces[&4][0].contains_window(200));
+        assert!(state.stashed_monitor_layouts.contains_key("path-p"));
+        assert!(state.stashed_monitor_layouts.contains_key("path-q"));
+    }
+}
+
+#[test]
+fn test_live_swapped_names_prioritize_path_in_both_orders() {
+    for reverse in [false, true] {
+        let mut old = two_monitors();
+        old[0].device_name = "DISPLAY9".into();
+        old[1].monitor_path = Some("path-p".into());
+        let mut state = AppState::new_with_config(test_config(), old.clone());
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(200, Some(500))
+            .unwrap();
+        let mut named = old[0].clone();
+        named.id = 11;
+        named.device_name = "DISPLAY2".into();
+        let mut matched = old[1].clone();
+        matched.id = 12;
+        matched.device_name = "DISPLAY9".into();
+        let mut next = vec![named, matched];
+        if reverse {
+            next.reverse();
+        }
+        state.reconcile_monitors(next);
+        assert!(
+            state.workspaces[&12][0].contains_window(200),
+            "reverse={reverse}"
+        );
+        assert!(
+            !state.workspaces[&12][0].contains_window(100),
+            "reverse={reverse}"
+        );
+        assert!(
+            state.workspaces[&11][0].contains_window(100),
+            "reverse={reverse}"
+        );
+    }
+}
+
+#[test]
+fn test_count_changed_adoption_prioritizes_path_in_both_orders() {
+    for reverse in [false, true] {
+        let mut old = two_monitors();
+        old[1].monitor_path = Some("path-p".into());
+        let mut state = AppState::new_with_config(test_config(), old.clone());
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        let mut named = old[1].clone();
+        named.id = 3;
+        named.monitor_path = None;
+        let mut matched = old[1].clone();
+        matched.id = 9;
+        matched.device_name = "DISPLAY9".into();
+        let mut added = vec![named, matched];
+        if reverse {
+            added.reverse();
+        }
+        state.reconcile_monitors(std::iter::once(old[0].clone()).chain(added).collect());
+        assert!(
+            state.workspaces[&9][0].contains_window(100),
+            "reverse={reverse}"
+        );
+        assert!(
+            !state.workspaces[&3][0].contains_window(100),
+            "reverse={reverse}"
+        );
+    }
+}
+
+#[test]
+fn test_persisted_stash_prioritizes_path_over_name_in_both_orders() {
+    for reverse in [false, true] {
+        for offset in 0..16 {
+            let mut old = two_monitors();
+            old[1].monitor_path = Some("path-p".into());
+            let mut state = AppState::new_with_config(test_config(), old.clone());
+            state.workspaces.get_mut(&2).unwrap()[0]
+                .insert_window(100, Some(500))
+                .unwrap();
+            state.reconcile_monitors(vec![old[0].clone()]);
+            let snapshot: StateSnapshot =
+                serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+            let mut named = old[1].clone();
+            named.id = 10 + offset * 2;
+            named.monitor_path = None;
+            let mut matched = old[1].clone();
+            matched.id = named.id + 1;
+            matched.device_name = "DISPLAY9".into();
+            let (named_id, matched_id) = (named.id, matched.id);
+            let mut added = vec![named, matched];
+            if reverse {
+                added.reverse();
+            }
+            let mut restarted = AppState::new_with_config(
+                test_config(),
+                std::iter::once(old[0].clone()).chain(added).collect(),
+            );
+            restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+            assert!(
+                restarted.workspaces[&matched_id][0].contains_window(100),
+                "reverse={reverse}, offset={offset}"
+            );
+            assert!(!restarted.workspaces[&named_id][0].contains_window(100));
+        }
+    }
+}
+
+#[test]
 fn test_forgetting_minimized_tiled_window_preserves_stashed_edge_alignment() {
     use crate::config::{CenterColumnsConfig, CenteringModeConfig};
     use leopardwm_core_layout::ColumnAlignment;
