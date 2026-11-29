@@ -6902,6 +6902,96 @@ fn floating_drag_without_target_or_cancel_stays_floating() {
     }
 }
 
+fn toggled_drag_release_state(hwnd: u64, peer: u64, target: u64) -> AppState {
+    let (cursor_x, cursor_y) = leopardwm_platform_win32::get_cursor_pos().unwrap_or((100, 250));
+    let mut monitor = test_monitors().remove(0);
+    monitor.rect = Rect::new(cursor_x - 100, cursor_y - 500, 1920, 1080);
+    monitor.work_area = Rect::new(cursor_x - 100, cursor_y - 500, 1920, 1040);
+    let mut config = test_config();
+    config.behavior.plain_drag_action = if leopardwm_platform_win32::is_shift_key_pressed() {
+        crate::config::DragAction::Reorder
+    } else {
+        crate::config::DragAction::Merge
+    };
+    let mut state = AppState::new_with_config(config, vec![monitor]);
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, peer, target] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    state.injected_window_info.get_mut(&hwnd).unwrap().rect =
+        Rect::new(cursor_x - 50, cursor_y - 50, 100, 100);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_reduce_motion(true);
+    ws.insert_window(target, Some(300)).unwrap();
+    ws.insert_window(peer, Some(420)).unwrap();
+    ws.insert_window_in_column_at(hwnd, 1, 1).unwrap();
+    ws.focus_window(hwnd).unwrap();
+    state.previous_focused_hwnd = Some(hwnd);
+    seed_drag_session(&mut state, hwnd);
+    state.drag_state.as_mut().unwrap().start_visible_rect =
+        leopardwm_platform_win32::get_window_visible_rect(hwnd);
+    state.toggle_drag_drop(hwnd);
+    let target_rect = state.snapshot_layout()[&target];
+    assert!(cursor_x >= target_rect.x && cursor_x < target_rect.x + target_rect.width);
+    assert!(cursor_y >= target_rect.y && cursor_y < target_rect.y + target_rect.height);
+    state.paused = true;
+    state
+}
+
+#[test]
+fn cancelled_toggled_drag_release_restores_source_instead_of_cursor_target() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let peer = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let target = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    for owner in [&dragged, &peer, &target] {
+        owner.resume();
+    }
+    let mut state = toggled_drag_release_state(dragged.window_id, peer.window_id, target.window_id);
+    state.handle_window_event(WindowEvent::MoveSizeEnd(dragged.window_id));
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(
+        ws.find_window_location_rc(dragged.window_id),
+        Some((0, 1, 1))
+    );
+    assert_eq!(ws.find_window_location_rc(peer.window_id), Some((0, 1, 0)));
+    assert_eq!(
+        ws.find_window_location_rc(target.window_id),
+        Some((0, 0, 0))
+    );
+    assert_eq!(ws.column(1).unwrap().width(), 420);
+    assert!(!ws.is_floating(dragged.window_id));
+}
+
+#[test]
+fn cancelled_toggled_drag_release_preserves_changed_focus() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let peer = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let target = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    for owner in [&dragged, &peer, &target] {
+        owner.resume();
+    }
+    let mut state = toggled_drag_release_state(dragged.window_id, peer.window_id, target.window_id);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(target.window_id)
+        .unwrap();
+    state.previous_focused_hwnd = Some(target.window_id);
+    state.handle_window_event(WindowEvent::MoveSizeEnd(dragged.window_id));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(target.window_id)
+    );
+    assert_eq!(state.previous_focused_hwnd, Some(target.window_id));
+}
+
 #[test]
 fn cancelled_float_drag_stays_tiled() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
