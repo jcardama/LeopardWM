@@ -373,6 +373,10 @@ impl AppState {
         origin_sibling: Option<u64>,
         frame_insets: Option<FrameInsets>,
     ) {
+        let was_minimized = self
+            .find_window_workspace(wid)
+            .and_then(|(monitor, index)| self.workspaces.get(&monitor)?.get(index))
+            .is_some_and(|ws| ws.is_minimized(wid));
         self.detach_window_from_workspace(wid);
         #[cfg(not(test))]
         leopardwm_platform_win32::dwm_uncloak_window(wid);
@@ -382,12 +386,16 @@ impl AppState {
                 let rejoin_loc = origin_sibling
                     .and_then(|s| ws.find_window_location_rc(s))
                     .map(|(r, col, _)| (r, col));
-                match rejoin_loc {
+                let reinserted = match rejoin_loc {
                     Some((r, col)) => ws.insert_window_in_row_column(wid, r, col).is_ok(),
                     None => ws
                         .insert_window_at_row_column(wid, origin_row, None, origin_column)
                         .is_ok(),
+                };
+                if reinserted && was_minimized {
+                    ws.mark_minimized(wid);
                 }
+                reinserted
             })
             .unwrap_or(false);
         if reinserted {

@@ -4256,6 +4256,39 @@ mod tests {
     }
 
     #[test]
+    fn test_removed_minimized_floating_window_returns_visible() {
+        let mut ws = Workspace::new();
+        let rect = Rect::new(100, 100, 400, 300);
+        let viewport = Rect::new(0, 0, 1920, 1080);
+        ws.add_floating(1, rect).unwrap();
+        assert!(ws.mark_minimized(1));
+        assert!(ws.remove_floating(1));
+        ws.add_floating(1, rect).unwrap();
+
+        assert!(!ws.is_minimized(1));
+        let placements = ws.compute_placements(viewport);
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].window_id, 1);
+        assert_eq!(placements[0].rect, rect);
+        assert_eq!(placements[0].visibility, Visibility::Visible);
+    }
+
+    #[test]
+    fn test_unfloat_minimized_window_remains_minimized() {
+        let mut ws = Workspace::new();
+        ws.add_floating(1, Rect::new(0, 0, 100, 100)).unwrap();
+        assert!(ws.mark_minimized(1));
+        assert!(ws.unfloat_window(1));
+
+        assert!(!ws.is_floating(1));
+        assert!(ws.contains_window(1));
+        assert!(ws.is_minimized(1));
+        assert!(ws
+            .compute_placements(Rect::new(0, 0, 1920, 1080))
+            .is_empty());
+    }
+
+    #[test]
     fn test_mark_minimized_idempotent() {
         let mut ws = Workspace::new();
         ws.insert_window(1, Some(400)).unwrap();

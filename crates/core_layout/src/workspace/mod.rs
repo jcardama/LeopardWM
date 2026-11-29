@@ -411,6 +411,7 @@ impl Workspace {
     pub fn remove_floating(&mut self, window_id: WindowId) -> bool {
         if let Some(pos) = self.floating_windows.iter().position(|f| f.id == window_id) {
             self.floating_windows.remove(pos);
+            self.minimized_windows.remove(&window_id);
             self.window_min_widths.remove(&window_id);
             self.window_min_heights.remove(&window_id);
             self.pending_min_size_clears.remove(&window_id);

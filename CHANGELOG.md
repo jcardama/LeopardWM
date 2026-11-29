@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.2
+
+### Fixes
+
+- **Minimized floating windows no longer get skipped when they return to a workspace after being removed.**
+
 ## 0.4.1
 
 ### Features

@@ -23437,6 +23437,33 @@ fn test_scratchpad_stash_designates_and_removes_window() {
 }
 
 #[test]
+fn replacing_minimized_shown_scratchpad_keeps_it_minimized_when_tiled() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_live_hwnds.extend([100, 200]);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(800))
+        .unwrap();
+    state.scratchpad_stash();
+    state.scratchpad_toggle();
+    assert!(state.scratchpad.unwrap().shown);
+    let ws = state.focused_workspace_mut().unwrap();
+    assert!(ws.is_floating(100));
+    assert!(ws.mark_minimized(100));
+    ws.insert_window(200, Some(800)).unwrap();
+    state.previous_focused_hwnd = Some(200);
+
+    state.scratchpad_stash();
+
+    assert_eq!(state.scratchpad.unwrap().window_id, 200);
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.find_window_location_rc(100).is_some());
+    assert!(!ws.is_floating(100));
+    assert!(ws.is_minimized(100));
+}
+
+#[test]
 fn test_scratchpad_workspace_capture_short_circuits_native_queries() {
     let work_areas = [Rect::new(0, 0, 1920, 1040)];
     let workspace_rect = Rect::new(120, 100, 1000, 700);

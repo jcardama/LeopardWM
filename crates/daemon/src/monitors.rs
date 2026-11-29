@@ -318,9 +318,7 @@ impl AppState {
             for ws in &mut stash.workspaces {
                 for &wid in windows {
                     let _ = ws.remove_window(wid);
-                    if ws.remove_floating(wid) {
-                        ws.mark_restored(wid);
-                    }
+                    ws.remove_floating(wid);
                 }
             }
         }

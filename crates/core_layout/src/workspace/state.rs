@@ -214,6 +214,7 @@ impl Workspace {
     /// Move a floating window back to the tiling layout.
     pub fn unfloat_window(&mut self, window_id: WindowId) -> bool {
         let origin = self.float_origin_column.remove(&window_id);
+        let was_minimized = self.is_minimized(window_id);
         if self.remove_floating(window_id) {
             if let Some((left_neighbor, fallback_col, fallback_row)) = origin {
                 let (target_row, target_col) = if let Some(neighbor_id) = left_neighbor {
@@ -236,6 +237,9 @@ impl Workspace {
                 self.rows[target_row].focused_window_in_column = 0;
             } else {
                 let _ = self.insert_window(window_id, None);
+            }
+            if was_minimized {
+                self.minimized_windows.insert(window_id);
             }
             true
         } else {
