@@ -56,23 +56,38 @@ impl AppState {
                     .and_then(|r| r.column(col))
                     .map(|c| c.len())
                     .unwrap_or(0);
+                let previous_weights = ws.rows()[row]
+                    .column(col)
+                    .unwrap()
+                    .height_weights()
+                    .to_vec();
+                let slot = drag.source_window_slot.min(len);
                 let inserted = ws
-                    .insert_window_in_row_column_at(
-                        drag.hwnd,
-                        row,
-                        col,
-                        drag.source_window_slot.min(len),
-                    )
+                    .insert_window_in_row_column_at(drag.hwnd, row, col, slot)
                     .is_ok();
                 if inserted {
                     if restore_focus {
                         let _ = ws.focus_window(drag.hwnd);
                     }
-                    if let (Some(column), Some(snapshot)) = (
-                        ws.column_mut_for_row(row, col),
-                        drag.source_column_snapshot.as_ref(),
-                    ) {
-                        column.restore_presentation(snapshot);
+                    let column = ws.column_mut_for_row(row, col).unwrap();
+                    let restored = drag
+                        .source_column_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| column.restore_presentation(snapshot));
+                    if !restored && previous_weights.len() == len {
+                        let total: f64 = previous_weights.iter().sum();
+                        if total.is_finite() && total > 0.0 {
+                            let share = 1.0 / (len + 1) as f64;
+                            let mut weights: Vec<_> = previous_weights
+                                .iter()
+                                .map(|weight| weight / total * (1.0 - share))
+                                .collect();
+                            weights.insert(slot, share);
+                            column.set_height_weights(weights);
+                        }
+                    }
+                    if let Some(active) = column.active_tab_idx() {
+                        let _ = ws.set_active_tab_in_row(row, col, active);
                     }
                 }
                 inserted

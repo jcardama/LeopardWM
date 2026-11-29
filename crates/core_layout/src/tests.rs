@@ -5383,6 +5383,23 @@ mod tests {
     }
 
     #[test]
+    fn column_set_height_weights_validates_and_normalizes() {
+        let mut column = Column::new(1, 800);
+        column.add_window(2);
+        for invalid in [
+            vec![1.0],
+            vec![0.0, 0.0],
+            vec![f64::NAN, 1.0],
+            vec![-1.0, 2.0],
+        ] {
+            assert!(!column.set_height_weights(invalid));
+            assert_eq!(column.height_weights(), &[0.5, 0.5]);
+        }
+        assert!(column.set_height_weights(vec![7.0, 1.0]));
+        assert_eq!(column.height_weights(), &[0.875, 0.125]);
+    }
+
+    #[test]
     fn test_column_height_weights_on_add() {
         let mut col = Column::new(1, 800);
         assert_eq!(col.height_weights(), &[1.0]);

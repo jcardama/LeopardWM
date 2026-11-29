@@ -134,6 +134,26 @@ impl Column {
         &self.height_weights
     }
 
+    /// Replace height weights when they match this column and have a finite positive sum.
+    pub fn set_height_weights(&mut self, mut weights: Vec<f64>) -> bool {
+        if weights.len() != self.windows.len()
+            || weights
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0)
+        {
+            return false;
+        }
+        let sum: f64 = weights.iter().sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return false;
+        }
+        for weight in &mut weights {
+            *weight /= sum;
+        }
+        self.height_weights = weights;
+        true
+    }
+
     pub fn mode(&self) -> &ColumnMode {
         &self.mode
     }

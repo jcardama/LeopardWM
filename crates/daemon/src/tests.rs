@@ -6035,6 +6035,92 @@ fn detached_drag_landing_preserves_dragged_focus() {
 }
 
 #[test]
+fn non_detached_floating_drag_landing_resyncs_focus() {
+    let mut state = tiled_preview_regression_state(false);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .add_floating(400, Rect::new(100, 100, 300, 300))
+        .unwrap();
+    state.drag_state.as_mut().unwrap().hwnd = 400;
+    state.drag_state.as_mut().unwrap().is_tiled = false;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(200)
+        .unwrap();
+    state.previous_focused_hwnd = Some(100);
+    state.sync_foreground_after_animation_landing();
+    assert_eq!(state.previous_focused_hwnd, Some(200));
+}
+
+#[test]
+fn tabbed_drag_restore_keeps_floating_focus_and_active_tiled_slot() {
+    let mut state = tiled_preview_regression_state(true);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.focus_window(101).unwrap();
+    ws.toggle_focused_column_tabbed_mode();
+    ws.add_floating(400, Rect::new(100, 100, 300, 300)).unwrap();
+    state
+        .injected_window_info
+        .insert(400, make_test_window_info(400));
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.hwnd = 101;
+    drag.source_window_slot = 1;
+    state.previous_focused_hwnd = Some(101);
+    state.toggle_drag_drop(101);
+    state.handle_command(IpcCommand::FocusFloating);
+    assert_eq!(state.focused_floating_window(), Some(400));
+    state.toggle_drag_drop(101);
+    let row = &state.focused_workspace().unwrap().rows()[0];
+    assert_eq!(row.column(1).unwrap().active_tab_idx(), Some(1));
+    assert_eq!(row.focused_window(), Some(101));
+    assert_eq!(state.focused_floating_window(), Some(400));
+}
+
+#[test]
+fn float_drop_after_peer_closes_preserves_survivor_weights() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let owners: Vec<_> = (0..4)
+        .map(|_| display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500)))
+        .collect();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for owner in &owners {
+        owner.resume();
+        state
+            .injected_window_info
+            .insert(owner.window_id, make_test_window_info(owner.window_id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(owners[0].window_id, Some(500)).unwrap();
+    for owner in &owners[1..] {
+        ws.insert_window_in_column(owner.window_id, 0).unwrap();
+    }
+    ws.column_mut(0).unwrap().set_height_weight(0, 0.7);
+    let hwnd = owners[1].window_id;
+    seed_drag_session(&mut state, hwnd);
+    state.toggle_drag_drop(hwnd);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .remove_window(owners[2].window_id)
+        .unwrap();
+    let drag = state.drag_state.take().unwrap();
+    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500)));
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.is_floating(hwnd));
+    let column = ws.column(0).unwrap();
+    assert_eq!(
+        column.windows(),
+        &[owners[0].window_id, owners[3].window_id]
+    );
+    assert!((column.height_weights()[0] - 0.875).abs() < 1e-9);
+    assert!((column.height_weights()[1] - 0.125).abs() < 1e-9);
+}
+
+#[test]
 fn tiled_float_double_toggle_preserves_stack_weights() {
     let mut state = tiled_preview_regression_state(true);
     state
