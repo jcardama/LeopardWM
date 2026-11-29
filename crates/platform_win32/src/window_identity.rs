@@ -190,7 +190,18 @@ pub fn read_window_lifetime_token(window_id: WindowId) -> Result<Option<u64>, Wi
 /// Stamp a unique managed-lifetime token on `window_id`. Does not touch the
 /// ignore property. The OS clears the property when that window is destroyed.
 pub fn stamp_managed_lifetime_token(window_id: WindowId) -> Result<u64, Win32Error> {
-    stamp_lifetime_token(window_id, MANAGED_TOKEN_PROPERTY)
+    let hwnd = require_live_hwnd(window_id)?;
+    let previous = capture_window_identity(hwnd);
+    let token = stamp_lifetime_token(window_id, MANAGED_TOKEN_PROPERTY)?;
+    if let (Some(previous), Some(current)) = (previous, capture_window_identity(hwnd)) {
+        if current.process_id == previous.process_id
+            && current.thread_id == previous.thread_id
+            && current.managed_lifetime_token == Some(token)
+        {
+            crate::window_style::rebind_snap_owner(window_id, previous, current);
+        }
+    }
+    Ok(token)
 }
 
 /// Read the managed-lifetime token currently stored on `window_id`, if any.

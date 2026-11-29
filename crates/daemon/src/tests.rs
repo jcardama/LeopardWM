@@ -5762,6 +5762,9 @@ fn assert_detached_departure_snap_style(
     expect_restore: bool,
     identity: SnapTestIdentity,
 ) {
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,

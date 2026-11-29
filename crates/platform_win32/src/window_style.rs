@@ -191,6 +191,35 @@ fn lock_snap_disabled() -> std::sync::MutexGuard<'static, Option<HashMap<WindowI
         .unwrap_or_else(crate::recover_poisoned_mutex)
 }
 
+pub(crate) fn rebind_snap_owner(
+    window_id: WindowId,
+    previous: WindowIdentity,
+    current: WindowIdentity,
+) {
+    if let Some(owner) = lock_snap_disabled()
+        .as_mut()
+        .and_then(|tracking| tracking.get_mut(&window_id))
+    {
+        if *owner == previous {
+            *owner = current;
+        }
+    }
+}
+
+fn snap_owner_matches_request(window_id: WindowId, identity: WindowIdentity) -> bool {
+    lock_snap_disabled()
+        .as_ref()
+        .and_then(|tracking| tracking.get(&window_id))
+        .is_some_and(|&tracked| {
+            tracked == identity
+                || (identity.managed_lifetime_token.is_none()
+                    && tracked.process_id == identity.process_id
+                    && tracked.thread_id == identity.thread_id
+                    && window_id_to_hwnd(window_id)
+                        .is_ok_and(|hwnd| window_identity_matches(hwnd, tracked)))
+        })
+}
+
 fn lock_pending_restores(
 ) -> std::sync::MutexGuard<'static, HashMap<(WindowId, WindowIdentity), usize>> {
     PENDING_RESTORES
@@ -225,10 +254,7 @@ impl InFlightStyleRequestGuard {
 
     fn retire_if_tracked(&mut self) -> bool {
         let mut published = lock_in_flight_style_request();
-        let remains_tracked = lock_snap_disabled()
-            .as_ref()
-            .and_then(|set| set.get(&self.request.0))
-            == Some(&self.request.1);
+        let remains_tracked = snap_owner_matches_request(self.request.0, self.request.1);
         #[cfg(test)]
         tests::pause_after_remove_tracking_decision();
 
@@ -696,10 +722,7 @@ fn apply_window_style_inner(
         return false;
     }
     if matches!(operation, WindowStyleOperation::Remove)
-        && lock_snap_disabled()
-            .as_ref()
-            .and_then(|set| set.get(&window_id))
-            != Some(&identity)
+        && !snap_owner_matches_request(window_id, identity)
     {
         return false;
     }
@@ -2084,9 +2107,36 @@ mod tests {
     }
 
     #[test]
-    fn restore_rejects_replaced_tracked_owner() {
+    fn restore_survives_same_owner_token_stamp() {
         use crate::window_identity::stamp_managed_lifetime_token;
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
+
+        let _guard = lock_snap_tracking_fixture();
+        for preexisting_token in [true, false] {
+            let fixture = HiddenFramedFixture::create();
+            let id = fixture.window_id();
+            if preexisting_token {
+                stamp_managed_lifetime_token(id).unwrap();
+            }
+            assert!(remove_maximizebox(id).unwrap());
+            pump_until_window_style_idle();
+            let token = stamp_managed_lifetime_token(id).unwrap();
+            let recorded = *lock_snap_disabled().as_ref().unwrap().get(&id).unwrap();
+            assert!(restore_maximizebox(id).unwrap());
+            pump_until_window_style_idle();
+            assert_ne!(
+                unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
+                0
+            );
+            assert_eq!(recorded.managed_lifetime_token, Some(token));
+        }
+    }
+
+    #[test]
+    fn restore_rejects_replaced_tracked_owner() {
+        use crate::window_identity::stamp_managed_lifetime_token;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, RemovePropW, GWL_STYLE};
 
         let _guard = lock_snap_tracking_fixture();
         for bulk in [false, true] {
@@ -2099,6 +2149,7 @@ mod tests {
                 unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
                 0
             );
+            unsafe { RemovePropW(fixture.hwnd(), w!("LeopardWMManagedToken")) }.unwrap();
             stamp_managed_lifetime_token(id).unwrap();
             if bulk {
                 restore_maximizebox_all(&[id]);
@@ -2120,20 +2171,30 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
 
         let _guard = lock_snap_tracking_fixture();
-        let fixture = HiddenFramedFixture::create();
-        let id = fixture.window_id();
-        assert!(remove_maximizebox(id).unwrap());
-        pump_until_window_style_idle();
-        stamp_managed_lifetime_token(id).unwrap();
-        let blocker = block_style_worker("LeopardWMLateTokenPendingRestore");
-        assert!(restore_maximizebox(id).unwrap());
-        assert!(remove_maximizebox(id).unwrap());
-        blocker.0.release();
-        pump_until_window_style_idle();
-        assert_eq!(
-            unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
-            0
-        );
+        for (stamp_before_restore, class_name) in [
+            (true, "LeopardWMLateTokenBeforeRestore"),
+            (false, "LeopardWMLateTokenAfterRestore"),
+        ] {
+            let fixture = HiddenFramedFixture::create();
+            let id = fixture.window_id();
+            assert!(remove_maximizebox(id).unwrap());
+            pump_until_window_style_idle();
+            if stamp_before_restore {
+                stamp_managed_lifetime_token(id).unwrap();
+            }
+            let blocker = block_style_worker(class_name);
+            assert!(restore_maximizebox(id).unwrap());
+            if !stamp_before_restore {
+                stamp_managed_lifetime_token(id).unwrap();
+            }
+            assert!(remove_maximizebox(id).unwrap());
+            blocker.0.release();
+            pump_until_window_style_idle();
+            assert_eq!(
+                unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
+                0
+            );
+        }
     }
 
     #[test]
@@ -2167,6 +2228,7 @@ mod tests {
             if missing {
                 unsafe { RemovePropW(hwnd, w!("LeopardWMManagedToken")) }.unwrap();
             } else {
+                unsafe { RemovePropW(hwnd, w!("LeopardWMManagedToken")) }.unwrap();
                 assert_ne!(stamp_managed_lifetime_token(window_id).unwrap(), token);
             }
             blocker.0.release();
