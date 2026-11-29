@@ -50,6 +50,9 @@ impl AppState {
         };
         match resolved_col {
             Some(col) => {
+                let selected_peer = ws.focused_window().filter(|hwnd| {
+                    peers.contains(hwnd) && Some(*hwnd) != drag.source_focus_after_detach
+                });
                 let len = ws
                     .rows()
                     .get(row)
@@ -87,7 +90,13 @@ impl AppState {
                         }
                     }
                     if let Some(active) = column.active_tab_idx() {
+                        let active = selected_peer
+                            .and_then(|hwnd| column.windows().iter().position(|&id| id == hwnd))
+                            .unwrap_or(active);
                         let _ = ws.set_active_tab_in_row(row, col, active);
+                    }
+                    if let Some(hwnd) = selected_peer {
+                        let _ = ws.focus_window(hwnd);
                     }
                 }
                 inserted
@@ -105,9 +114,17 @@ impl AppState {
                     })
                     .unwrap_or(drag.current_column_index)
                     .min(source_row.column_count());
-                let inserted = ws
-                    .insert_window_at_row_column(drag.hwnd, row, drag.source_column_width, index)
-                    .is_ok();
+                let inserted = if restore_focus {
+                    ws.insert_window_at_row_column(drag.hwnd, row, drag.source_column_width, index)
+                } else {
+                    ws.insert_window_at_row_column_no_focus(
+                        drag.hwnd,
+                        row,
+                        drag.source_column_width,
+                        index,
+                    )
+                }
+                .is_ok();
                 if inserted {
                     if let Some((state, width)) = &drag.source_maximized_column {
                         ws.row_mut(row)
@@ -210,6 +227,7 @@ impl AppState {
                         current.source_left_neighbor = if peers.is_empty() { anchor } else { None };
                         current.source_column_peers = peers;
                         current.source_column_snapshot = source_snapshot;
+                        current.source_focus_after_detach = ws.focused_window();
                         current.source_maximized_column = maximized;
                     }
                 }
@@ -351,6 +369,7 @@ impl AppState {
             return false;
         }
         self.clear_drag_placeholder();
+        let target_focus = self.workspaces[&target.monitor][target_idx].focused_window();
         let viewport_width = self.layout_viewport(target.monitor).width;
         let source =
             &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()[drag.source_workspace_idx];
@@ -359,7 +378,9 @@ impl AppState {
             return false;
         }
         let target_workspace = &mut self.workspaces.get_mut(&target.monitor).unwrap()[target_idx];
-        let inserted = if new_column {
+        let inserted = if new_column && was_minimized {
+            target_workspace.insert_window_at_row_column_no_focus(drag.hwnd, row, None, column)
+        } else if new_column {
             target_workspace.insert_window_at_row_column(drag.hwnd, row, None, column)
         } else {
             target_workspace.insert_window_in_row_column_at(drag.hwnd, row, column, slot)
@@ -375,14 +396,20 @@ impl AppState {
         }
         if was_minimized {
             target_workspace.carry_minimized(drag.hwnd);
+            if let Some(hwnd) = target_focus {
+                let _ = target_workspace.focus_window(hwnd);
+            }
+        } else {
+            let _ = target_workspace.focus_window(drag.hwnd);
+            target_workspace.ensure_focused_visible_animated(viewport_width);
         }
-        let _ = target_workspace.focus_window(drag.hwnd);
-        target_workspace.ensure_focused_visible_animated(viewport_width);
         if target.monitor != drag.source_monitor {
             self.forget_stashed_windows(&[drag.hwnd]);
         }
-        self.focused_monitor = target.monitor;
-        self.previous_focused_hwnd = Some(drag.hwnd);
+        if !was_minimized {
+            self.focused_monitor = target.monitor;
+            self.previous_focused_hwnd = Some(drag.hwnd);
+        }
         self.release_departing_hwnd_ghost(drag.hwnd);
         self.disable_snap_for_window(drag.hwnd);
         if let Err(e) = self.apply_layout() {
@@ -1110,14 +1137,16 @@ impl AppState {
                     })
                 });
             if let Some((current_slot, peers, source_snapshot)) = removal {
-                if let Some(ws) = self
+                let focus_after_detach = self
                     .workspaces
                     .get_mut(&source_monitor)
                     .and_then(|v| v.get_mut(source_ws_idx))
-                {
-                    let _ = ws.remove_window(hwnd);
-                }
+                    .and_then(|ws| {
+                        let _ = ws.remove_window(hwnd);
+                        ws.focused_window()
+                    });
                 if let Some(ref mut drag) = self.drag_state {
+                    drag.source_focus_after_detach = focus_after_detach;
                     drag.removed_from_source = true;
                     drag.source_window_slot = current_slot;
                     drag.source_column_peers = peers;
