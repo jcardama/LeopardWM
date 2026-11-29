@@ -206,18 +206,30 @@ pub(crate) fn rebind_snap_owner(
     }
 }
 
+fn same_snap_owner(request: WindowIdentity, tracked: WindowIdentity) -> bool {
+    request == tracked
+        || (request.managed_lifetime_token.is_none()
+            && tracked.process_id == request.process_id
+            && tracked.thread_id == request.thread_id)
+}
+
 fn snap_owner_matches_request(window_id: WindowId, identity: WindowIdentity) -> bool {
     lock_snap_disabled()
         .as_ref()
         .and_then(|tracking| tracking.get(&window_id))
         .is_some_and(|&tracked| {
-            tracked == identity
-                || (identity.managed_lifetime_token.is_none()
-                    && tracked.process_id == identity.process_id
-                    && tracked.thread_id == identity.thread_id
-                    && window_id_to_hwnd(window_id)
+            same_snap_owner(identity, tracked)
+                && (identity == tracked
+                    || window_id_to_hwnd(window_id)
                         .is_ok_and(|hwnd| window_identity_matches(hwnd, tracked)))
         })
+}
+
+fn snap_entry_is_in_flight(
+    entry: (WindowId, WindowIdentity),
+    in_flight: Option<(WindowId, WindowIdentity)>,
+) -> bool {
+    in_flight.is_some_and(|(id, request)| id == entry.0 && same_snap_owner(request, entry.1))
 }
 
 fn lock_pending_restores(
@@ -960,7 +972,9 @@ pub(crate) fn emergency_restore_maximizebox(window_ids: &[WindowId], deadline: s
                 }
             }
         }
-        entries.retain(|entry| Some(*entry) != *in_flight && window_ids.contains(&entry.0));
+        entries.retain(|entry| {
+            !snap_entry_is_in_flight(*entry, *in_flight) && window_ids.contains(&entry.0)
+        });
         entries
     };
     let mut entries = entries;
@@ -1000,7 +1014,7 @@ pub fn restore_maximizebox_panic_recovery() {
     };
     let mut window_ids: Vec<_> = window_ids
         .into_iter()
-        .filter(|entry| Some(*entry) != in_flight)
+        .filter(|entry| !snap_entry_is_in_flight(*entry, in_flight))
         .collect();
     window_ids.sort_by_key(|&(id, _)| crate::placement::is_marked_placement_owner(id));
 
@@ -2104,6 +2118,132 @@ mod tests {
                 .any(|(id, _)| *id == window_id));
             assert!(lock_in_flight_style_request().is_none());
         }
+    }
+
+    #[test]
+    fn rebound_owner_comparisons_cover_worker_and_recovery() {
+        use crate::window_identity::stamp_managed_lifetime_token;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_STYLE};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Site {
+            Remove,
+            Retire,
+            PanicTracked,
+            EmergencyTracked,
+            PanicPending,
+            EmergencyPending,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Request {
+            Tokenless,
+            Equal,
+            DifferentToken,
+            DifferentThread,
+            DifferentWindow,
+        }
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = lock_snap_tracking_fixture();
+        let mut failures = Vec::new();
+        for site in [
+            Site::Remove,
+            Site::Retire,
+            Site::PanicTracked,
+            Site::EmergencyTracked,
+            Site::PanicPending,
+            Site::EmergencyPending,
+        ] {
+            for case in [
+                Request::Tokenless,
+                Request::Equal,
+                Request::DifferentToken,
+                Request::DifferentThread,
+                Request::DifferentWindow,
+            ] {
+                if matches!(case, Request::DifferentWindow)
+                    && matches!(site, Site::Remove | Site::Retire)
+                {
+                    continue;
+                }
+                let fixture = HiddenFramedFixture::create();
+                let id = fixture.window_id();
+                let hwnd = fixture.hwnd();
+                let tokenless = capture_window_identity(hwnd).unwrap();
+                assert!(remove_maximizebox(id).unwrap());
+                pump_until_window_style_idle();
+                let token = stamp_managed_lifetime_token(id).unwrap();
+                let current = capture_window_identity(hwnd).unwrap();
+                let request = match case {
+                    Request::Tokenless | Request::DifferentWindow => tokenless,
+                    Request::Equal => current,
+                    Request::DifferentToken => WindowIdentity {
+                        managed_lifetime_token: Some(token.wrapping_add(1)),
+                        ..current
+                    },
+                    Request::DifferentThread => WindowIdentity {
+                        thread_id: current.thread_id.wrapping_add(1),
+                        ..current
+                    },
+                };
+                let matches = matches!(case, Request::Tokenless | Request::Equal);
+                let observed = match site {
+                    Site::Remove => {
+                        unsafe {
+                            let style = GetWindowLongW(hwnd, GWL_STYLE);
+                            SetWindowLongW(hwnd, GWL_STYLE, style | WS_MAXIMIZEBOX_BIT);
+                        }
+                        apply_window_style_inner(
+                            id,
+                            hwnd.0 as usize,
+                            request,
+                            WindowStyleOperation::Remove,
+                            0,
+                        )
+                    }
+                    Site::Retire => {
+                        let mut in_flight = InFlightStyleRequestGuard::publish(id, request);
+                        in_flight.retire_if_tracked()
+                    }
+                    _ => {
+                        if matches!(site, Site::PanicPending | Site::EmergencyPending) {
+                            lock_snap_disabled().as_mut().unwrap().remove(&id);
+                            lock_pending_restores().insert((id, current), 1);
+                        }
+                        let in_flight_id = if matches!(case, Request::DifferentWindow) {
+                            0
+                        } else {
+                            id
+                        };
+                        let in_flight = InFlightStyleRequestGuard::publish(in_flight_id, request);
+                        match site {
+                            Site::PanicTracked | Site::PanicPending => {
+                                restore_maximizebox_panic_recovery()
+                            }
+                            Site::EmergencyTracked | Site::EmergencyPending => {
+                                emergency_restore_maximizebox(
+                                    &[id],
+                                    std::time::Instant::now() + Duration::from_secs(5),
+                                )
+                            }
+                            _ => unreachable!(),
+                        }
+                        let skipped =
+                            unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & WS_MAXIMIZEBOX_BIT == 0;
+                        drop(in_flight);
+                        lock_pending_restores().remove(&(id, current));
+                        skipped
+                    }
+                };
+                if observed != matches {
+                    failures.push(format!(
+                        "{site:?}/{case:?}: observed {observed}, expected {matches}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join(", "));
     }
 
     #[test]
