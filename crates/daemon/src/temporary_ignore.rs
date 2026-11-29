@@ -4,6 +4,7 @@ use crate::monitors::MonitorIdentities;
 use crate::state::AppState;
 use leopardwm_ipc::log_text;
 use leopardwm_ipc::IpcResponse;
+use leopardwm_platform_win32::MonitorId;
 #[cfg(not(test))]
 use leopardwm_platform_win32::Win32Error;
 use tracing::{debug, info, warn};
@@ -18,6 +19,7 @@ pub(crate) struct TemporaryIgnoreEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IgnoreMonitorIdentity {
+    id: MonitorId,
     name: String,
     path: Option<String>,
     learned_path: Option<String>,
@@ -324,6 +326,7 @@ impl AppState {
         let monitor = self.monitors.get(&monitor_id)?;
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         Some(IgnoreMonitorIdentity {
+            id: monitor_id,
             name: monitor.device_name.clone(),
             path: MonitorIdentities::new(&monitors)
                 .usable_path(monitor)
@@ -345,16 +348,10 @@ impl AppState {
             else {
                 continue;
             };
-            if let Some(path) = self
-                .monitors
-                .values()
-                .filter(|old| old.device_name == identity.name)
-                .find_map(|old| {
-                    new_monitors
-                        .iter()
-                        .find(|new| new.id == old.id && new.device_name == identity.name)
-                        .and_then(|new| identities.usable_path(new))
-                })
+            if let Some(path) = new_monitors
+                .iter()
+                .find(|monitor| monitor.id == identity.id && monitor.device_name == identity.name)
+                .and_then(|monitor| identities.usable_path(monitor))
             {
                 identity.learned_path = Some(path.to_owned());
             }

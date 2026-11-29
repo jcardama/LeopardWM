@@ -419,6 +419,11 @@ enum Case {
     OriginPathReturnsOnRetainedHandle,
     LatestPathBeatsOldName,
     PathlessRenameThenRekey,
+    RekeyBeforePath,
+    RekeyBeforePathRepeated,
+    LearnedPathConflictsWithNameOnName,
+    LearnedPathConflictsWithNameOnPath,
+    LatestLearnedPathReturnsAlone,
 }
 
 fn setup_history_case(
@@ -427,6 +432,47 @@ fn setup_history_case(
     case: Case,
 ) -> (leopardwm_platform_win32::MonitorId, Option<MonitorInfo>) {
     match case {
+        Case::RekeyBeforePath | Case::RekeyBeforePathRepeated => {
+            monitors[0].id = 2;
+            monitors[0].monitor_path = Some("path-p".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            if matches!(case, Case::RekeyBeforePathRepeated) {
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            }
+            monitors[0].id = 5;
+            monitors[0].device_name = "DISPLAY5".into();
+            (5, None)
+        }
+        Case::LearnedPathConflictsWithNameOnName | Case::LearnedPathConflictsWithNameOnPath => {
+            monitors[0].monitor_path = Some("path-p".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            let mut old_name = monitors[0].clone();
+            old_name.id = 6;
+            old_name.monitor_path = Some("path-q".into());
+            old_name.rect = Rect::new(5760, 0, 1920, 1080);
+            old_name.work_area = Rect::new(5760, 0, 1920, 1040);
+            old_name.is_primary = false;
+            monitors[0].id = 5;
+            monitors[0].device_name = "DISPLAY5".into();
+            let target = if matches!(case, Case::LearnedPathConflictsWithNameOnName) {
+                state.injected_window_info.get_mut(&10).unwrap().rect =
+                    Rect::new(5860, 100, 800, 600);
+                6
+            } else {
+                5
+            };
+            (target, Some(old_name))
+        }
+        Case::LatestLearnedPathReturnsAlone => {
+            for path in ["path-b", "path-c"] {
+                monitors[0].monitor_path = Some(path.into());
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            }
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+            monitors[0].id = 6;
+            monitors[0].device_name = "DISPLAY6".into();
+            (6, None)
+        }
         Case::TransientRenameOnRetainedHandle | Case::PathlessReusedHandle => {
             monitors[0].device_name = "DISPLAY5".into();
             monitors[0].monitor_path = None;
@@ -599,6 +645,27 @@ const READMISSION_CASES: &[(&str, Case, bool)] = &[
         Case::PathlessRenameThenRekey,
         false,
     ),
+    ("RekeyBeforePath", Case::RekeyBeforePath, false),
+    (
+        "RekeyBeforePathRepeated",
+        Case::RekeyBeforePathRepeated,
+        false,
+    ),
+    (
+        "LearnedPathConflictsWithNameOnName",
+        Case::LearnedPathConflictsWithNameOnName,
+        true,
+    ),
+    (
+        "LearnedPathConflictsWithNameOnPath",
+        Case::LearnedPathConflictsWithNameOnPath,
+        false,
+    ),
+    (
+        "LatestLearnedPathReturnsAlone",
+        Case::LatestLearnedPathReturnsAlone,
+        true,
+    ),
 ];
 
 #[test]
@@ -619,6 +686,11 @@ fn readmission_uses_monitor_identity_across_display_changes() {
                 | Case::ClaimedPathSurvivor
                 | Case::ClaimedPathOriginal
                 | Case::AbandonedPathReused
+                | Case::RekeyBeforePath
+                | Case::RekeyBeforePathRepeated
+                | Case::LearnedPathConflictsWithNameOnName
+                | Case::LearnedPathConflictsWithNameOnPath
+                | Case::LatestLearnedPathReturnsAlone
         ) {
             None
         } else if matches!(case, Case::StashClaimsReplacement) {
@@ -775,7 +847,12 @@ fn readmission_uses_monitor_identity_across_display_changes() {
             | Case::LearnedPathThenRename
             | Case::OriginPathReturnsOnRetainedHandle
             | Case::LatestPathBeatsOldName
-            | Case::PathlessRenameThenRekey => {
+            | Case::PathlessRenameThenRekey
+            | Case::RekeyBeforePath
+            | Case::RekeyBeforePathRepeated
+            | Case::LearnedPathConflictsWithNameOnName
+            | Case::LearnedPathConflictsWithNameOnPath
+            | Case::LatestLearnedPathReturnsAlone => {
                 (expected_monitor, extra_monitor) =
                     setup_history_case(&mut state, &mut monitors, case);
             }
