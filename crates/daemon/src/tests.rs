@@ -5487,6 +5487,109 @@ fn detached_hidden_drag_retains_source_width() {
 }
 
 #[test]
+fn detached_maximized_singleton_hidden_retains_live_column_width() {
+    let mut widths = Vec::new();
+    for detached in [false, true] {
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(0, Some(420)).unwrap();
+        assert!(ws.toggle_maximize_column(1920));
+        let actual_width = ws.column(0).unwrap().width();
+        assert_ne!(actual_width, 420);
+        if detached {
+            seed_drag_session(&mut state, 0);
+            state.drag_state.as_mut().unwrap().source_column_width = Some(420);
+            state.toggle_drag_drop(0);
+            assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        }
+        state.depart_destroyed_or_hidden_window(0, true, crate::ui_sync::DepartureCause::Event);
+        let width = state.hidden_column_widths[&0].width;
+        assert_eq!(width, actual_width);
+        widths.push(width);
+    }
+    assert_eq!(widths[0], widths[1]);
+}
+
+fn assert_detached_departure_snap_style(
+    hidden: bool,
+    cause: crate::ui_sync::DepartureCause,
+    expect_restore: bool,
+    replaced_token: bool,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX};
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged = display_change_regression::PlacementOwner::spawn_at(Rect::new(0, 0, 200, 100));
+    dragged.resume();
+    let hwnd = HWND(dragged.window_id as *mut _);
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(dragged.window_id, Some(420))
+        .unwrap();
+    seed_removed_from_source_drag(&mut state, dragged.window_id);
+    state.injected_live_hwnds.insert(dragged.window_id);
+    state.record_managed_lifetime(dragged.window_id, None);
+    if replaced_token {
+        *state
+            .injected_managed_tokens
+            .get_mut(&dragged.window_id)
+            .unwrap() += 1;
+    }
+    state.snap_disabled_hwnds.insert(dragged.window_id);
+    assert_eq!(
+        unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+        0
+    );
+    state.depart_destroyed_or_hidden_window(dragged.window_id, hidden, cause);
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+    assert!(!state.snap_disabled_hwnds.contains(&dragged.window_id));
+    assert_eq!(
+        unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32 != 0,
+        expect_restore
+    );
+}
+
+#[test]
+fn detached_destroy_does_not_restore_replacement_style() {
+    assert_detached_departure_snap_style(
+        false,
+        crate::ui_sync::DepartureCause::Event,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn detached_replaced_lifetime_does_not_restore_replacement_style() {
+    assert_detached_departure_snap_style(
+        false,
+        crate::ui_sync::DepartureCause::ReplacedLifetime,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn detached_hidden_live_window_restores_snap_style() {
+    assert_detached_departure_snap_style(true, crate::ui_sync::DepartureCause::Event, true, false);
+}
+
+#[test]
+fn detached_hidden_replaced_token_does_not_restore_style() {
+    assert_detached_departure_snap_style(true, crate::ui_sync::DepartureCause::Event, false, true);
+}
+
+#[test]
 fn test_unmatched_peer_resize_and_drag_sessions_survive_departure() {
     let mut state = two_managed_windows();
     seed_resize_session(&mut state, 200);
@@ -17047,6 +17150,52 @@ macro_rules! test_event_loop_ctx {
             },
         }
     };
+}
+
+async fn settled_detached_drag_cleanup() -> (bool, bool) {
+    let mut app = AppState::new_with_config(test_config(), test_monitors());
+    app.focused_workspace_mut()
+        .unwrap()
+        .insert_window(0, Some(420))
+        .unwrap();
+    seed_removed_from_source_drag(&mut app, 0);
+    app.snap_disabled_hwnds.insert(0);
+    app.injected_display_monitors = Some(test_monitors());
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    handle_display_change_settled(&mut ctx).await;
+    let state = state.lock().await;
+    (
+        state.pending_drag_hint.is_none(),
+        !state.snap_disabled_hwnds.contains(&0),
+    )
+}
+
+#[tokio::test]
+async fn settled_display_change_flushes_cancelled_drag_hint() {
+    assert!(settled_detached_drag_cleanup().await.0);
+}
+
+#[tokio::test]
+async fn settled_display_change_forgets_dead_drag_snap_tracking() {
+    assert!(settled_detached_drag_cleanup().await.1);
 }
 
 #[tokio::test]

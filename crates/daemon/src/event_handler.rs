@@ -1632,6 +1632,11 @@ impl AppState {
                             .as_ref()
                             .map(|column| column.width())
                     })
+                    .or_else(|| {
+                        drag.source_maximized_column
+                            .as_ref()
+                            .map(|(_, width)| *width)
+                    })
                     .or(drag.source_column_width)
             });
         let layout_home = self.find_window_workspace(hwnd).or(drag_source);
@@ -1793,7 +1798,16 @@ impl AppState {
             }
             self.hidden_column_widths
                 .retain(|_, entry| entry.hidden_at.elapsed() < RECENTLY_HIDDEN_TTL);
-            self.restore_snap_for_window(hwnd);
+            if is_hidden_event
+                && cause == DepartureCause::Event
+                && leopardwm_platform_win32::is_valid_window(hwnd)
+                && recorded_lifetime
+                    .is_some_and(|token| self.readable_managed_token(hwnd) == Some(token))
+            {
+                self.restore_snap_for_window(hwnd);
+            } else {
+                self.forget_snap_for_window(hwnd);
+            }
             if let Some((monitor_id, ws_idx)) = drag_source {
                 let viewport_width = self.viewport_width_for(monitor_id);
                 if let Some(workspace) = self
@@ -4401,6 +4415,10 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|drag| drag.is_tiled && drag.removed_from_source)
                 {
+                    let hwnd = self.drag_state.as_ref().unwrap().hwnd;
+                    if !leopardwm_platform_win32::is_valid_window(hwnd) {
+                        self.forget_snap_for_window(hwnd);
+                    }
                     self.cancel_drag_for_workspace_switch();
                     self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
                 }

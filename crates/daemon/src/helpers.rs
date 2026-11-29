@@ -932,6 +932,11 @@ impl AppState {
         }
     }
 
+    pub(crate) fn forget_snap_for_window(&mut self, hwnd: u64) {
+        self.snap_disabled_hwnds.remove(&hwnd);
+        leopardwm_platform_win32::forget_maximizebox(hwnd);
+    }
+
     pub(crate) fn restore_snap_for_window(&mut self, hwnd: u64) {
         if !self.snap_disabled_hwnds.remove(&hwnd) {
             return;

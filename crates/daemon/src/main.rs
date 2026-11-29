@@ -2027,6 +2027,17 @@ fn schedule_mouse_focus(
     }));
 }
 
+fn flush_drag_hint(state: &mut AppState, overlay: &Option<OverlayWindow>) {
+    if let Some(hint) = state.pending_drag_hint.take() {
+        if let Some(overlay) = overlay {
+            match hint {
+                crate::state::DragHintAction::ShowGhost { rect } => overlay.show_snap_target(rect),
+                crate::state::DragHintAction::Hide => overlay.hide(),
+            }
+        }
+    }
+}
+
 async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent) {
     // Debounce DisplayChange / WorkAreaChanged into a single reconcile.
     // Contrast/DPI changes fire multiple WM_DISPLAYCHANGE messages with
@@ -2128,25 +2139,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
                 }
             }
 
-            // Process drag hint overlay requests from event handler.
-            // Drag ghost always shows regardless of snap_hints.enabled.
-            if let Some(hint) = state.pending_drag_hint.take() {
-                if let Some(ref overlay) = ctx.snap_hint_overlay {
-                    match hint {
-                        crate::state::DragHintAction::ShowGhost { rect } => {
-                            overlay.show_snap_target(leopardwm_core_layout::Rect::new(
-                                rect.x,
-                                rect.y,
-                                rect.width,
-                                rect.height,
-                            ));
-                        }
-                        crate::state::DragHintAction::Hide => {
-                            overlay.hide();
-                        }
-                    }
-                }
-            }
+            flush_drag_hint(&mut state, ctx.snap_hint_overlay);
 
             if let Some(ref mgr) = ctx.tray_manager {
                 let wc = state.all_managed_window_ids().len();
@@ -3872,6 +3865,7 @@ async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>) {
     state.invalidate_display_change_constraints(needs_full);
     state.display_change_needs_full = false;
     state.handle_window_event(WindowEvent::DisplayChange);
+    flush_drag_hint(&mut state, ctx.snap_hint_overlay);
     state.refresh_reduce_motion();
 
     if state.is_animating() && !*ctx.animation_active {

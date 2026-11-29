@@ -789,6 +789,13 @@ pub fn remove_maximizebox(window_id: WindowId) -> Result<bool, Win32Error> {
     Ok(true)
 }
 
+/// Forget snap-suppression recovery for a window without changing its style.
+pub fn forget_maximizebox(window_id: WindowId) {
+    if let Some(ref mut tracked) = *lock_snap_disabled() {
+        tracked.remove(&window_id);
+    }
+}
+
 /// Restore `WS_MAXIMIZEBOX` on a window, re-enabling Windows 11 Snap Layouts.
 ///
 /// Removes the window from the global tracking set and queues the restore.
@@ -1201,6 +1208,27 @@ mod tests {
         crate::stamp_managed_lifetime_token(id).unwrap();
         mark_frame_refresh(id, hwnd, capture_window_identity(hwnd).unwrap());
         frame_refresh(id, hwnd).unwrap()
+    }
+
+    #[test]
+    fn forgetting_snap_suppression_retires_recovery_without_style_write() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX};
+        let _guard = lock_snap_tracking_fixture();
+        let fixture = HiddenFramedFixture::create();
+        let id = fixture.window_id();
+        assert!(remove_maximizebox(id).unwrap());
+        pump_until_window_style_idle();
+        assert_eq!(
+            unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
+        assert!(lock_snap_disabled().as_ref().unwrap().contains_key(&id));
+        forget_maximizebox(id);
+        assert!(!lock_snap_disabled().as_ref().unwrap().contains_key(&id));
+        assert_eq!(
+            unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
     }
 
     #[test]

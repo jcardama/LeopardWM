@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **A detached drag survives monitor and work-area changes, and hiding or closing the window cleans up like a normal departure.**
+- **A monitor or work-area change cancels a detached drag and returns the window to its stack; hiding or closing it mid-drag cleans up like a normal departure.**
 - **Stack heights stay unchanged when a drag preview leaves a column or a dragged window returns to its own stack.**
 - **Drag cancellation preserves focus changes, and windows minimized during a drag no longer take focus when tiled.**
 - **Minimized floating windows no longer get skipped when they return to a workspace after being removed.**
