@@ -393,7 +393,7 @@ impl AppState {
                         .is_ok(),
                 };
                 if reinserted && was_minimized {
-                    ws.mark_minimized(wid);
+                    ws.carry_minimized(wid);
                 }
                 reinserted
             })

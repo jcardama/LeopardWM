@@ -231,6 +231,7 @@ impl AppState {
         let viewport_width = self.layout_viewport(target.monitor).width;
         let source =
             &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()[drag.source_workspace_idx];
+        let was_minimized = source.is_minimized(drag.hwnd);
         if !source.remove_floating(drag.hwnd) {
             return false;
         }
@@ -244,7 +245,13 @@ impl AppState {
             let source = &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()
                 [drag.source_workspace_idx];
             let _ = source.add_floating(drag.hwnd, rect);
+            if was_minimized {
+                source.carry_minimized(drag.hwnd);
+            }
             return false;
+        }
+        if was_minimized {
+            target_workspace.carry_minimized(drag.hwnd);
         }
         let _ = target_workspace.focus_window(drag.hwnd);
         target_workspace.ensure_focused_visible_animated(viewport_width);

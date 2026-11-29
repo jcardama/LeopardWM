@@ -55,6 +55,11 @@ impl Workspace {
         }
     }
 
+    /// Carry an existing minimize across a move without replaying `mark_minimized` side effects.
+    pub fn carry_minimized(&mut self, window_id: WindowId) -> bool {
+        self.contains_window(window_id) && self.minimized_windows.insert(window_id)
+    }
+
     /// Mark a window as restored (no longer minimized).
     pub fn mark_restored(&mut self, window_id: WindowId) -> bool {
         self.window_min_widths.remove(&window_id);
@@ -239,7 +244,7 @@ impl Workspace {
                 let _ = self.insert_window(window_id, None);
             }
             if was_minimized {
-                self.minimized_windows.insert(window_id);
+                self.carry_minimized(window_id);
             }
             true
         } else {

@@ -5867,6 +5867,42 @@ fn floating_drag_double_toggle_restores_floating_drop() {
 }
 
 #[test]
+fn minimized_during_floating_drag_stays_minimized_after_tiled_drop() {
+    use crate::state::{DragPreviewMode, DropTarget};
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.injected_live_hwnds.extend([0, 200]);
+    let rect = Rect::new(100, 100, 400, 300);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(200, Some(500)).unwrap();
+    ws.add_floating(0, rect).unwrap();
+    seed_drag_session(&mut state, 0);
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.is_tiled = false;
+    drag.drop_toggled = true;
+    drag.preview_mode = DragPreviewMode::Body;
+    drag.last_drop_target = Some(DropTarget {
+        monitor: 1,
+        target_row: 0,
+        insert_index: 1,
+        window_slot: None,
+    });
+
+    state.handle_window_event(WindowEvent::Minimized(0, 0));
+    assert!(state.focused_workspace().unwrap().is_minimized(0));
+    let drag = state.drag_state.take().unwrap();
+    assert!(state.finalize_floating_tiled_drop(&drag, rect));
+
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.find_window_location_rc(0).is_some());
+    assert!(!ws.is_floating(0));
+    assert!(ws.is_minimized(0));
+}
+
+#[test]
 fn floating_drag_tiles_at_previewed_slot() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
@@ -23438,8 +23474,11 @@ fn test_scratchpad_stash_designates_and_removes_window() {
 
 #[test]
 fn replacing_minimized_shown_scratchpad_keeps_it_minimized_when_tiled() {
+    use leopardwm_core_layout::{CenterColumns, ColumnAlignment};
+
     let mut state = AppState::new_with_config(test_config(), test_monitors());
-    state.injected_live_hwnds.extend([100, 200]);
+    state.injected_live_hwnds.extend([100, 200, 300]);
+    let viewport_width = state.viewport_width_for(1);
     state
         .focused_workspace_mut()
         .unwrap()
@@ -23451,16 +23490,23 @@ fn replacing_minimized_shown_scratchpad_keeps_it_minimized_when_tiled() {
     let ws = state.focused_workspace_mut().unwrap();
     assert!(ws.is_floating(100));
     assert!(ws.mark_minimized(100));
-    ws.insert_window(200, Some(800)).unwrap();
+    ws.insert_window(300, Some(400)).unwrap();
+    ws.add_floating(200, Rect::new(100, 100, 400, 300)).unwrap();
+    ws.set_center_columns(CenterColumns::Fit);
+    ws.align_focused_column_animated(ColumnAlignment::Right, viewport_width);
+    ws.stop_animation();
+    let aligned_offset = ws.scroll_offset();
     state.previous_focused_hwnd = Some(200);
 
     state.scratchpad_stash();
 
     assert_eq!(state.scratchpad.unwrap().window_id, 200);
-    let ws = state.focused_workspace().unwrap();
+    let ws = state.focused_workspace_mut().unwrap();
     assert!(ws.find_window_location_rc(100).is_some());
     assert!(!ws.is_floating(100));
     assert!(ws.is_minimized(100));
+    ws.reconcile_scroll_bounds(viewport_width);
+    assert_eq!(ws.scroll_offset(), aligned_offset);
 }
 
 #[test]
