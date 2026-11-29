@@ -5749,11 +5749,18 @@ fn detached_maximized_singleton_hidden_retains_live_column_width() {
     assert_eq!(widths[0], widths[1]);
 }
 
+enum SnapTestIdentity {
+    Matched,
+    Replaced,
+    Unstamped,
+    Transient,
+}
+
 fn assert_detached_departure_snap_style(
     hidden: bool,
     cause: crate::ui_sync::DepartureCause,
     expect_restore: bool,
-    replaced_token: bool,
+    identity: SnapTestIdentity,
 ) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX};
@@ -5771,12 +5778,22 @@ fn assert_detached_departure_snap_style(
         .unwrap();
     seed_removed_from_source_drag(&mut state, dragged.window_id);
     state.injected_live_hwnds.insert(dragged.window_id);
-    state.record_managed_lifetime(dragged.window_id, None);
-    if replaced_token {
-        *state
-            .injected_managed_tokens
-            .get_mut(&dragged.window_id)
-            .unwrap() += 1;
+    if !matches!(identity, SnapTestIdentity::Unstamped) {
+        state.record_managed_lifetime(dragged.window_id, None);
+    }
+    match identity {
+        SnapTestIdentity::Replaced => {
+            *state
+                .injected_managed_tokens
+                .get_mut(&dragged.window_id)
+                .unwrap() += 1;
+        }
+        SnapTestIdentity::Transient => {
+            state.injected_identity_read_error = Some(
+                crate::temporary_ignore::IdentityReadError::Transient("identity api failed".into()),
+            );
+        }
+        SnapTestIdentity::Matched | SnapTestIdentity::Unstamped => {}
     }
     state.snap_disabled_hwnds.insert(dragged.window_id);
     assert_eq!(
@@ -5800,7 +5817,7 @@ fn detached_destroy_does_not_restore_replacement_style() {
         false,
         crate::ui_sync::DepartureCause::Event,
         false,
-        false,
+        SnapTestIdentity::Matched,
     );
 }
 
@@ -5810,18 +5827,48 @@ fn detached_replaced_lifetime_does_not_restore_replacement_style() {
         false,
         crate::ui_sync::DepartureCause::ReplacedLifetime,
         false,
-        false,
+        SnapTestIdentity::Matched,
     );
 }
 
 #[test]
 fn detached_hidden_live_window_restores_snap_style() {
-    assert_detached_departure_snap_style(true, crate::ui_sync::DepartureCause::Event, true, false);
+    assert_detached_departure_snap_style(
+        true,
+        crate::ui_sync::DepartureCause::Event,
+        true,
+        SnapTestIdentity::Matched,
+    );
 }
 
 #[test]
 fn detached_hidden_replaced_token_does_not_restore_style() {
-    assert_detached_departure_snap_style(true, crate::ui_sync::DepartureCause::Event, false, true);
+    assert_detached_departure_snap_style(
+        true,
+        crate::ui_sync::DepartureCause::Event,
+        false,
+        SnapTestIdentity::Replaced,
+    );
+}
+
+#[test]
+fn detached_hidden_transient_identity_restores_snap_style() {
+    assert_detached_departure_snap_style(
+        true,
+        crate::ui_sync::DepartureCause::Event,
+        true,
+        SnapTestIdentity::Transient,
+    );
+}
+
+#[test]
+fn detached_hidden_unstamped_window_restores_snap_style() {
+    assert_detached_departure_snap_style(
+        true,
+        crate::ui_sync::DepartureCause::Event,
+        true,
+        SnapTestIdentity::Unstamped,
+    );
 }
 
 #[test]

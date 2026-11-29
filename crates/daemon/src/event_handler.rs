@@ -1801,8 +1801,7 @@ impl AppState {
             if is_hidden_event
                 && cause == DepartureCause::Event
                 && leopardwm_platform_win32::is_valid_window(hwnd)
-                && recorded_lifetime
-                    .is_some_and(|token| self.readable_managed_token(hwnd) == Some(token))
+                && !self.lifetime_replaced_since(hwnd, recorded_lifetime)
             {
                 self.restore_snap_for_window(hwnd);
             } else {

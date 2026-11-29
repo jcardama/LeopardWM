@@ -58,7 +58,11 @@ impl AppState {
     /// use synthetic HWNDs that are not live, and a dead read must not drop
     /// membership on Created. Transient reads are not proof either.
     pub(crate) fn managed_lifetime_replaced(&self, hwnd: u64) -> bool {
-        let Some(&recorded) = self.managed_lifetime_tokens.get(&hwnd) else {
+        self.lifetime_replaced_since(hwnd, self.managed_lifetime_tokens.get(&hwnd).copied())
+    }
+
+    pub(crate) fn lifetime_replaced_since(&self, hwnd: u64, recorded: Option<u64>) -> bool {
+        let Some(recorded) = recorded else {
             return false;
         };
         match self.read_managed_identity(hwnd) {
