@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **A layout saved while a window is being dragged out of its stack keeps that window in its place.**
 - **A monitor or work-area change cancels a detached drag and returns the window to its stack; hiding or closing it mid-drag cleans up like a normal departure.**
 - **Stack heights stay unchanged when a drag preview leaves a column or a dragged window returns to its own stack.**
 - **Drag cancellation preserves focus changes, and windows minimized during a drag no longer take focus when tiled.**

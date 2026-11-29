@@ -4,6 +4,7 @@ use anyhow::Result;
 use leopardwm_core_layout::Workspace;
 use leopardwm_ipc::log_text;
 use leopardwm_platform_win32::MonitorId;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, info, warn};
 
@@ -66,6 +67,33 @@ impl AppState {
         Ok(())
     }
 
+    fn committed_workspace<'a>(
+        &self,
+        monitor: MonitorId,
+        index: usize,
+        workspace: &'a Workspace,
+    ) -> Cow<'a, Workspace> {
+        let drag = self.drag_state.as_ref().filter(|drag| {
+            drag.is_tiled
+                && drag.removed_from_source
+                && drag.source_monitor == monitor
+                && drag.source_workspace_idx == index
+        });
+        if drag.is_none() && !workspace.contains_window(DRAG_PLACEHOLDER_HWND) {
+            return Cow::Borrowed(workspace);
+        }
+        let mut committed = workspace.clone();
+        let _ = committed.remove_window(DRAG_PLACEHOLDER_HWND);
+        if let Some(drag) = drag {
+            Self::restore_drag_source_in_workspace(
+                &mut committed,
+                drag,
+                self.previous_focused_hwnd,
+            );
+        }
+        Cow::Owned(committed)
+    }
+
     /// Build under the state lock so the background task can write outside it.
     pub(crate) fn build_state_json(&self) -> Result<String> {
         let mut snapshots: Vec<WorkspaceSnapshot> = Vec::new();
@@ -73,11 +101,12 @@ impl AppState {
             let active_idx = self.active_workspace_idx(*monitor_id);
             if let Some(monitor) = self.monitors.get(monitor_id) {
                 for (idx, workspace) in ws_vec.iter().enumerate() {
+                    let workspace = self.committed_workspace(*monitor_id, idx, workspace);
                     if !workspace.all_window_ids().is_empty() || idx == active_idx {
                         snapshots.push(WorkspaceSnapshot {
                             monitor_device_name: monitor.device_name.clone(),
                             workspace_index: idx,
-                            workspace: workspace.clone(),
+                            workspace: workspace.into_owned(),
                         });
                     }
                 }
@@ -140,7 +169,8 @@ impl AppState {
             monitor_id.hash(&mut hasher);
             self.active_workspace_idx(monitor_id).hash(&mut hasher);
             if let Some(ws_vec) = self.workspaces.get(&monitor_id) {
-                for workspace in ws_vec {
+                for (index, workspace) in ws_vec.iter().enumerate() {
+                    let workspace = self.committed_workspace(monitor_id, index, workspace);
                     workspace.rows().len().hash(&mut hasher);
                     workspace.focused_row().hash(&mut hasher);
                     for row in workspace.rows() {

@@ -5360,6 +5360,79 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
     assert!(!drag.removed_from_source);
 }
 
+#[test]
+fn saved_layout_restores_detached_source_without_mutating_live_workspace() {
+    for stacked in [true, false] {
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(50, Some(300)).unwrap();
+        ws.insert_window(100, Some(420)).unwrap();
+        if stacked {
+            ws.insert_window_in_column_at(101, 1, 0).unwrap();
+            ws.insert_window_in_column_at(102, 1, 2).unwrap();
+            ws.column_mut(1)
+                .unwrap()
+                .set_height_weights(vec![0.6, 0.3, 0.1]);
+            ws.column_mut(1).unwrap().set_tabbed(1);
+        }
+        ws.insert_window(200, Some(500)).unwrap();
+        let signature = state.persisted_signature();
+        seed_drag_session(&mut state, 100);
+        state.drag_state.as_mut().unwrap().source_column_width = Some(420);
+        state.toggle_drag_drop(100);
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        assert_eq!(signature, state.persisted_signature());
+        let ws = state.focused_workspace_mut().unwrap();
+        let target = ws.find_window_location_rc(200).unwrap().1;
+        ws.insert_window_in_column_at(DRAG_PLACEHOLDER_HWND, target, 0)
+            .unwrap();
+        let before = serde_json::to_value(state.focused_workspace().unwrap()).unwrap();
+        let snapshot: StateSnapshot =
+            serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+        let saved = &snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_index == 0)
+            .unwrap()
+            .workspace;
+        let (row, col, slot) = saved.find_window_location_rc(100).unwrap();
+        assert_eq!((row, col, slot), (0, 1, usize::from(stacked)));
+        let source = saved.rows()[row].column(col).unwrap();
+        assert_eq!(source.width(), 420);
+        if stacked {
+            assert_eq!(source.windows(), &[101, 100, 102]);
+            for (actual, expected) in source.height_weights().iter().zip([0.6, 0.3, 0.1]) {
+                assert!((actual - expected).abs() < 1e-9);
+            }
+            assert_eq!(source.active_tab_idx(), Some(1));
+        }
+        assert!(!saved.contains_window(DRAG_PLACEHOLDER_HWND));
+        assert_eq!(
+            before,
+            serde_json::to_value(state.focused_workspace().unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn persisted_signature_ignores_placeholder_repositioning() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(400)).unwrap();
+    ws.insert_window(200, Some(500)).unwrap();
+    ws.insert_window_in_column_at(DRAG_PLACEHOLDER_HWND, 0, 0)
+        .unwrap();
+    let before = state.persisted_signature();
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(DRAG_PLACEHOLDER_HWND).unwrap();
+    ws.insert_window_in_column_at(DRAG_PLACEHOLDER_HWND, 1, 0)
+        .unwrap();
+    assert_eq!(before, state.persisted_signature());
+}
+
 fn seed_removed_from_source_drag(state: &mut AppState, hwnd: u64) {
     seed_drag_session(state, hwnd);
     if let Some((monitor, ws_idx)) = state.find_window_workspace(hwnd) {

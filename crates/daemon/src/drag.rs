@@ -4,7 +4,7 @@ use crate::state::{
     AppState, DragHintAction, DragPreviewMode, DragState, DropTarget, DRAG_PLACEHOLDER_HWND,
     FALLBACK_VIEWPORT_WIDTH,
 };
-use leopardwm_core_layout::{Rect, Visibility};
+use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_platform_win32::{find_monitor_for_rect, is_shift_key_pressed, MonitorId};
 use tracing::{debug, info, warn};
 
@@ -24,7 +24,6 @@ impl AppState {
 
     pub(crate) fn restore_drag_source(&mut self, drag: &DragState) -> bool {
         let tracked_focus = self.previous_focused_hwnd;
-        let restore_focus = tracked_focus == Some(drag.hwnd);
         let Some(ws) = self
             .workspaces
             .get_mut(&drag.source_monitor)
@@ -32,6 +31,15 @@ impl AppState {
         else {
             return false;
         };
+        Self::restore_drag_source_in_workspace(ws, drag, tracked_focus)
+    }
+
+    pub(crate) fn restore_drag_source_in_workspace(
+        ws: &mut Workspace,
+        drag: &DragState,
+        tracked_focus: Option<u64>,
+    ) -> bool {
+        let restore_focus = tracked_focus == Some(drag.hwnd);
         let row = drag.source_row;
         let peers = &drag.source_column_peers;
         let cached_col = drag.current_column_index;
