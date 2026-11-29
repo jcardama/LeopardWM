@@ -23,6 +23,7 @@ struct IgnoreMonitorIdentity {
     name: String,
     path: Option<String>,
     learned_path: Option<String>,
+    handle_observed_absent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +333,7 @@ impl AppState {
                 .usable_path(monitor)
                 .map(str::to_owned),
             learned_path: None,
+            handle_observed_absent: false,
         })
     }
 
@@ -348,12 +350,20 @@ impl AppState {
             else {
                 continue;
             };
-            if let Some(path) = new_monitors
+            if identity.handle_observed_absent {
+                continue;
+            }
+            match new_monitors
                 .iter()
-                .find(|monitor| monitor.id == identity.id && monitor.device_name == identity.name)
-                .and_then(|monitor| identities.usable_path(monitor))
+                .find(|monitor| monitor.id == identity.id)
             {
-                identity.learned_path = Some(path.to_owned());
+                Some(monitor) if monitor.device_name == identity.name => {
+                    if let Some(path) = identities.usable_path(monitor) {
+                        identity.learned_path = Some(path.to_owned());
+                    }
+                }
+                Some(_) => {}
+                None => identity.handle_observed_absent = true,
             }
         }
     }

@@ -424,6 +424,7 @@ enum Case {
     LearnedPathConflictsWithNameOnName,
     LearnedPathConflictsWithNameOnPath,
     LatestLearnedPathReturnsAlone,
+    ReusedHandleAfterAbsenceThenRename,
 }
 
 fn setup_history_case(
@@ -666,6 +667,11 @@ const READMISSION_CASES: &[(&str, Case, bool)] = &[
         Case::LatestLearnedPathReturnsAlone,
         true,
     ),
+    (
+        "ReusedHandleAfterAbsenceThenRename",
+        Case::ReusedHandleAfterAbsenceThenRename,
+        false,
+    ),
 ];
 
 #[test]
@@ -691,6 +697,7 @@ fn readmission_uses_monitor_identity_across_display_changes() {
                 | Case::LearnedPathConflictsWithNameOnName
                 | Case::LearnedPathConflictsWithNameOnPath
                 | Case::LatestLearnedPathReturnsAlone
+                | Case::ReusedHandleAfterAbsenceThenRename
         ) {
             None
         } else if matches!(case, Case::StashClaimsReplacement) {
@@ -742,6 +749,18 @@ fn readmission_uses_monitor_identity_across_display_changes() {
                 }
                 monitors[0].monitor_path = Some("replacement-path".into());
                 expected_monitor = monitors[0].id;
+            }
+            Case::ReusedHandleAfterAbsenceThenRename => {
+                state.reconcile_monitors(vec![monitors[2].clone()]);
+                monitors[0].monitor_path = Some("replacement-path".into());
+                let mut reappeared = vec![monitors[0].clone(), monitors[2].clone()];
+                if reverse {
+                    reappeared.reverse();
+                }
+                state.reconcile_monitors(reappeared);
+                monitors[0].id = 5;
+                monitors[0].device_name = "DISPLAY5".into();
+                expected_monitor = 5;
             }
             Case::PathAppearsThenRename | Case::PathDropsThenRename => {
                 monitors[0].monitor_path = if matches!(case, Case::PathAppearsThenRename) {
@@ -909,6 +928,75 @@ fn readmission_uses_monitor_identity_across_display_changes() {
             failures.push(format!(
                 "{name} reverse={reverse}: expected returned={expected_kept}, got {returned}"
             ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+#[test]
+fn readmission_path_learning_input_combinations() {
+    let mut failures = Vec::new();
+    for same_handle in [false, true] {
+        for same_name in [false, true] {
+            for path_kind in ["missing", "duplicate", "usable"] {
+                for previously_absent in [false, true] {
+                    let (mut state, mut monitors) = disconnected_monitor_with_primary_path(None);
+                    if previously_absent {
+                        state.reconcile_monitors(vec![monitors[2].clone()]);
+                    }
+                    let mut candidate = monitors[0].clone();
+                    candidate.id = if same_handle { 1 } else { 4 };
+                    candidate.device_name = if same_name { "DISPLAY1" } else { "DISPLAY4" }.into();
+                    candidate.monitor_path = (path_kind != "missing").then(|| "path-q".into());
+                    let mut other = monitors[2].clone();
+                    if path_kind == "duplicate" {
+                        other.monitor_path = Some("path-q".into());
+                    }
+                    let mut appearing = vec![candidate.clone(), other];
+                    if !same_handle && !previously_absent {
+                        let mut retained = monitors[0].clone();
+                        retained.device_name = "DISPLAY6".into();
+                        retained.rect = Rect::new(5760, 0, 1920, 1080);
+                        retained.work_area = Rect::new(5760, 0, 1920, 1040);
+                        retained.is_primary = false;
+                        appearing.push(retained);
+                    }
+                    state.reconcile_monitors(appearing);
+                    candidate.id = 5;
+                    candidate.device_name = "DISPLAY5".into();
+                    candidate.monitor_path = Some("path-q".into());
+                    state.reconcile_monitors(vec![candidate.clone(), monitors[2].clone()]);
+                    let label = format!(
+                        "same_handle={same_handle} same_name={same_name} path={path_kind} previously_absent={previously_absent}"
+                    );
+                    assert!(
+                        matches!(
+                            state.handle_command(IpcCommand::ToggleIgnore),
+                            IpcResponse::Ok
+                        ),
+                        "{label}"
+                    );
+                    assert_eq!(state.find_window_workspace(10), Some((5, 0)), "{label}");
+                    let expected_kept =
+                        same_handle && same_name && path_kind == "usable" && !previously_absent;
+                    let kept =
+                        state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10);
+                    monitors[1].id = 99;
+                    state.reconcile_monitors(vec![
+                        candidate,
+                        monitors[2].clone(),
+                        monitors[1].clone(),
+                    ]);
+                    let returned = state.workspaces[&99]
+                        .iter()
+                        .any(|ws| ws.contains_window(10));
+                    if kept != expected_kept || returned != expected_kept {
+                        failures.push(format!(
+                            "{label}: expected={expected_kept} kept={kept} returned={returned}"
+                        ));
+                    }
+                }
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
