@@ -1247,9 +1247,7 @@ impl AppState {
         } else {
             DRAG_PLACEHOLDER_HWND
         };
-        if let Some((ghost_row, ghost_col, ghost_slot)) =
-            workspace.find_window_location_rc(ghost_id)
-        {
+        if let Some((ghost_row, ghost_col, _)) = workspace.find_window_location_rc(ghost_id) {
             if let Some(ghost_col_rect) =
                 compute_column_rect(workspace, viewport, ghost_row, ghost_col)
             {
@@ -1268,34 +1266,15 @@ impl AppState {
                     // land.
                     ghost_col_rect
                 } else {
-                    // Count only visible (non-minimized) windows and
-                    // convert the raw slot index to a visible-window
-                    // index so the ghost position is correct when
-                    // minimized windows precede it.
-                    let (ghost_n, visible_slot) = workspace
-                        .rows()
-                        .get(ghost_row)
-                        .and_then(|r| r.column(ghost_col))
-                        .map(|c| {
-                            let mut vis_count = 0usize;
-                            let mut vis_slot = 0usize;
-                            for (i, w) in c.windows().iter().enumerate() {
-                                if !workspace.is_minimized(*w) {
-                                    if i < ghost_slot {
-                                        vis_slot += 1;
-                                    }
-                                    vis_count += 1;
-                                }
-                            }
-                            (vis_count, vis_slot)
-                        })
-                        .unwrap_or((1, 0));
-                    let gap = workspace.gap();
-                    let total_gaps = (ghost_n as i32 - 1) * gap;
-                    let usable_height = ghost_col_rect.height - total_gaps;
-                    let slot_height = usable_height / ghost_n as i32;
-                    let slot_y = ghost_col_rect.y + visible_slot as i32 * (slot_height + gap);
-                    Rect::new(ghost_col_rect.x, slot_y, ghost_col_rect.width, slot_height)
+                    let Some(placement) = workspace
+                        .compute_placements_animated(viewport)
+                        .into_iter()
+                        .find(|p| p.window_id == ghost_id && p.visibility == Visibility::Visible)
+                    else {
+                        self.pending_drag_hint = Some(DragHintAction::Hide);
+                        return;
+                    };
+                    placement.rect
                 };
                 self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect: ghost });
             } else if is_new_column {
@@ -1551,6 +1530,7 @@ impl AppState {
 
         // Add window to the target column at the computed slot.
         let tgt_mut_idx = self.active_workspace_idx(target_monitor);
+        let live_peers = self.live_drag_source_peers(drag);
         if let Some(workspace) = self
             .workspaces
             .get_mut(&target_monitor)
@@ -1609,7 +1589,7 @@ impl AppState {
                 }
             }
             if already_removed && target_monitor == source_monitor && tgt_mut_idx == src_ws_idx {
-                restore_returned_source_weights(workspace, drag, hwnd);
+                restore_returned_source_weights(workspace, drag, hwnd, &live_peers);
             }
             // Drop activates the inserted window in both Vertical and
             // Tabbed targets — matches the Chrome-tab mental model
@@ -1751,6 +1731,7 @@ impl AppState {
             };
 
             // Insert real window at the placeholder's former position.
+            let live_peers = self.live_drag_source_peers(drag);
             if let Some(ws) = self
                 .workspaces
                 .get_mut(&target_monitor)
@@ -1800,7 +1781,7 @@ impl AppState {
                     && target_monitor == source_monitor
                     && tgt_idx == src_ws_idx
                 {
-                    restore_returned_source_weights(ws, drag, hwnd);
+                    restore_returned_source_weights(ws, drag, hwnd, &live_peers);
                 }
                 // Drop activates the inserted window for both Vertical
                 // and Tabbed targets — Chrome-tab semantics. Mirrors
@@ -2007,6 +1988,19 @@ impl AppState {
         self.sync_foreground_window();
     }
 
+    fn live_drag_source_peers(&self, drag: &DragState) -> Vec<u64> {
+        drag.source_column_peers
+            .iter()
+            .copied()
+            .filter(|&peer| {
+                self.workspaces
+                    .values()
+                    .flatten()
+                    .any(|ws| ws.contains_window(peer))
+            })
+            .collect()
+    }
+
     fn reconcile_drag_source_scroll(
         &mut self,
         source_monitor: MonitorId,
@@ -2078,6 +2072,7 @@ fn restore_returned_source_weights(
     ws: &mut leopardwm_core_layout::Workspace,
     drag: &DragState,
     hwnd: u64,
+    live_peers: &[u64],
 ) {
     let Some(snapshot) = &drag.source_column_snapshot else {
         return;
@@ -2086,11 +2081,7 @@ fn restore_returned_source_weights(
         return;
     };
     let column = ws.column_mut_for_row(row, col).unwrap();
-    if !drag
-        .source_column_peers
-        .iter()
-        .any(|&peer| column.contains(peer))
-    {
+    if live_peers.is_empty() || !live_peers.iter().all(|&peer| column.contains(peer)) {
         return;
     }
     let weights: Option<Vec<_>> = column

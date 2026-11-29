@@ -6320,6 +6320,92 @@ fn detached_drag_return_restores_weights_by_window() {
 }
 
 #[test]
+fn detached_drag_onto_expelled_peer_keeps_target_weights() {
+    for fallback in [false, true] {
+        let mut state = tiled_preview_regression_state(true);
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window_in_column_at(102, 1, 2).unwrap();
+        ws.column_mut(1)
+            .unwrap()
+            .set_height_weights(vec![0.6, 0.3, 0.1]);
+        let p = state.snapshot_layout()[&300];
+        state.update_drag_hint_at(100, p.x + 10, p.y + p.height - 5, 1, false);
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .focus_window(101)
+            .unwrap();
+        assert_eq!(
+            state.handle_command(IpcCommand::ExpelToRight),
+            IpcResponse::Ok
+        );
+        let ws = state.focused_workspace().unwrap();
+        assert_ne!(
+            ws.find_window_location_rc(101).unwrap().1,
+            ws.find_window_location_rc(102).unwrap().1
+        );
+        let p = state.snapshot_layout()[&101];
+        state.update_drag_hint_at(100, p.x + 10, p.y + p.height - 5, 1, false);
+        if fallback {
+            state.clear_drag_placeholder();
+        }
+        let drag = state.drag_state.take().unwrap();
+        state.finalize_drag_merge(100, &drag, 1, &p);
+        let ws = state.focused_workspace().unwrap();
+        let (row, col, _) = ws.find_window_location_rc(101).unwrap();
+        let column = ws.rows()[row].column(col).unwrap();
+        assert!(column.contains(100));
+        assert_eq!(column.height_weights(), &[0.5, 0.5], "fallback={fallback}");
+    }
+}
+
+#[test]
+fn drag_ghost_matches_weighted_placeholder_and_tabbed_column() {
+    for tabbed in [false, true] {
+        for slot in 0..3 {
+            let mut state = tiled_preview_regression_state(false);
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window_in_column_at(201, 0, 1).unwrap();
+            ws.column_mut(0).unwrap().set_height_weights(vec![0.8, 0.2]);
+            if tabbed {
+                ws.column_mut(0).unwrap().set_tabbed(0);
+            }
+            ws.remove_window(100).unwrap();
+            ws.add_floating(100, Rect::new(100, 100, 400, 300)).unwrap();
+            let drag = state.drag_state.as_mut().unwrap();
+            drag.is_tiled = false;
+            drag.drop_toggled = true;
+            let p = state.snapshot_layout()[&200];
+            let y = if tabbed {
+                p.y + 1
+            } else {
+                p.y + ((2 * slot + 1) as i32
+                    * (state.layout_viewport(1).height
+                        - 2 * state.focused_workspace().unwrap().gap())
+                    / 6)
+            };
+            state.update_drag_hint_at(100, p.x + 10, y, 1, false);
+            let ws = state.focused_workspace().unwrap();
+            let (_, _, actual_slot) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+            assert_eq!(actual_slot, if tabbed { 2 } else { slot });
+            let placements = ws.compute_placements_animated(state.layout_viewport(1));
+            let expected_id = if tabbed { 200 } else { DRAG_PLACEHOLDER_HWND };
+            let expected = placements
+                .iter()
+                .find(|placement| placement.window_id == expected_id)
+                .unwrap()
+                .rect;
+            assert_eq!(
+                pending_show_ghost_rect(&state),
+                Some(expected),
+                "tabbed={tabbed} slot={slot}"
+            );
+        }
+    }
+}
+
+#[test]
 fn tiled_float_double_toggle_preserves_stack_weights() {
     let mut state = tiled_preview_regression_state(true);
     state
