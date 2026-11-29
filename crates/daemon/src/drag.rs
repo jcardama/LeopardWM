@@ -14,7 +14,7 @@ impl AppState {
         let mut removed = false;
         for ws_vec in self.workspaces.values_mut() {
             for ws in ws_vec.iter_mut() {
-                if ws.remove_window(DRAG_PLACEHOLDER_HWND).is_ok() {
+                if remove_window_preserving_weights(ws, DRAG_PLACEHOLDER_HWND) {
                     removed = true;
                 }
             }
@@ -81,9 +81,12 @@ impl AppState {
                     .height_weights()
                     .to_vec();
                 let slot = drag.source_window_slot.min(len);
-                let inserted = ws
-                    .insert_window_in_row_column_at(drag.hwnd, row, col, slot)
-                    .is_ok();
+                let inserted = if restore_focus {
+                    ws.insert_window_in_row_column_at(drag.hwnd, row, col, slot)
+                } else {
+                    ws.insert_window_in_row_column_at_no_focus(drag.hwnd, row, col, slot)
+                }
+                .is_ok();
                 if inserted {
                     if restore_focus {
                         let _ = ws.focus_window(drag.hwnd);
@@ -1155,7 +1158,7 @@ impl AppState {
                     .get_mut(&source_monitor)
                     .and_then(|v| v.get_mut(source_ws_idx))
                     .and_then(|ws| {
-                        let _ = ws.remove_window(hwnd);
+                        remove_window_preserving_weights(ws, hwnd);
                         active_column_tab(ws, row, col)
                     });
                 if let Some(ref mut drag) = self.drag_state {
@@ -1545,6 +1548,7 @@ impl AppState {
             .and_then(|v| v.get_mut(tgt_mut_idx))
         {
             let source_col_width = drag.source_column_width;
+            let peer_weights = source_peer_weights(workspace, &live_peers);
             let row_col_count = workspace
                 .rows()
                 .get(target_row_idx)
@@ -1597,7 +1601,7 @@ impl AppState {
                 }
             }
             if already_removed && target_monitor == source_monitor && tgt_mut_idx == src_ws_idx {
-                restore_returned_source_weights(workspace, drag, hwnd, &live_peers);
+                restore_returned_source_weights(workspace, drag, hwnd, &live_peers, &peer_weights);
             }
             // Drop activates the inserted window in both Vertical and
             // Tabbed targets — matches the Chrome-tab mental model
@@ -1706,7 +1710,7 @@ impl AppState {
                 .get_mut(&target_monitor)
                 .and_then(|v| v.get_mut(tgt_idx))
             {
-                let _ = ws.remove_window(DRAG_PLACEHOLDER_HWND);
+                remove_window_preserving_weights(ws, DRAG_PLACEHOLDER_HWND);
             }
 
             // Remove real window from source (if not already removed during drag).
@@ -1746,6 +1750,7 @@ impl AppState {
                 .and_then(|v| v.get_mut(tgt_idx))
             {
                 let source_col_width = drag.source_column_width;
+                let peer_weights = source_peer_weights(ws, &live_peers);
                 let row_col_count = ws.rows().get(ph_row).map(|r| r.column_count()).unwrap_or(0);
                 if !was_in_existing_column || row_col_count == 0 {
                     if row_col_count == 0 {
@@ -1789,7 +1794,7 @@ impl AppState {
                     && target_monitor == source_monitor
                     && tgt_idx == src_ws_idx
                 {
-                    restore_returned_source_weights(ws, drag, hwnd, &live_peers);
+                    restore_returned_source_weights(ws, drag, hwnd, &live_peers, &peer_weights);
                 }
                 // Drop activates the inserted window for both Vertical
                 // and Tabbed targets — Chrome-tab semantics. Mirrors
@@ -2076,11 +2081,51 @@ fn insert_preview_in_column(
     }
 }
 
+fn remove_window_preserving_weights(ws: &mut Workspace, hwnd: u64) -> bool {
+    let saved = ws
+        .find_window_location_rc(hwnd)
+        .and_then(|(row, col, slot)| {
+            let column = ws.column_for_row(row, col)?;
+            let mut weights = column.height_weights().to_vec();
+            if weights.len() <= 1 {
+                return None;
+            }
+            weights.remove(slot);
+            Some((row, col, weights))
+        });
+    if ws.remove_window(hwnd).is_err() {
+        return false;
+    }
+    if let Some((row, col, weights)) = saved {
+        ws.column_mut_for_row(row, col)
+            .unwrap()
+            .set_height_weights(weights);
+    }
+    true
+}
+
+fn source_peer_weights(ws: &Workspace, live_peers: &[u64]) -> Vec<(u64, f64)> {
+    let Some((row, col, _)) = live_peers
+        .iter()
+        .find_map(|&id| ws.find_window_location_rc(id))
+    else {
+        return Vec::new();
+    };
+    let column = ws.column_for_row(row, col).unwrap();
+    column
+        .windows()
+        .iter()
+        .copied()
+        .zip(column.height_weights().iter().copied())
+        .collect()
+}
+
 fn restore_returned_source_weights(
     ws: &mut leopardwm_core_layout::Workspace,
     drag: &DragState,
     hwnd: u64,
     live_peers: &[u64],
+    peer_weights: &[(u64, f64)],
 ) {
     let Some(snapshot) = &drag.source_column_snapshot else {
         return;
@@ -2104,7 +2149,54 @@ fn restore_returned_source_weights(
         })
         .collect();
     if let Some(weights) = weights {
-        column.set_height_weights(weights);
+        let current: Option<Vec<_>> = live_peers
+            .iter()
+            .map(|peer| {
+                peer_weights
+                    .iter()
+                    .find(|(id, _)| id == peer)
+                    .map(|(_, weight)| *weight)
+            })
+            .collect();
+        let original: Vec<_> = live_peers
+            .iter()
+            .map(|peer| {
+                let index = column.windows().iter().position(|id| id == peer).unwrap();
+                weights[index]
+            })
+            .collect();
+        if let Some(current) = current {
+            let current_total: f64 = current.iter().sum();
+            let original_total: f64 = original.iter().sum();
+            if current_total > 0.0
+                && original_total > 0.0
+                && current
+                    .iter()
+                    .zip(&original)
+                    .all(|(a, b)| (a / current_total - b / original_total).abs() < 1e-6)
+            {
+                column.set_height_weights(weights);
+            } else {
+                let share = 1.0 / column.len() as f64;
+                let current: Option<Vec<_>> = column
+                    .windows()
+                    .iter()
+                    .map(|id| {
+                        if *id == hwnd {
+                            Some(share)
+                        } else {
+                            peer_weights
+                                .iter()
+                                .find(|(peer, _)| peer == id)
+                                .map(|(_, weight)| weight * (1.0 - share))
+                        }
+                    })
+                    .collect();
+                if let Some(current) = current {
+                    column.set_height_weights(current);
+                }
+            }
+        }
     }
 }
 

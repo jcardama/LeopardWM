@@ -4416,8 +4416,11 @@ impl AppState {
                     .is_some_and(|drag| drag.is_tiled && drag.removed_from_source)
                 {
                     let hwnd = self.drag_state.as_ref().unwrap().hwnd;
-                    if !leopardwm_platform_win32::is_valid_window(hwnd) {
+                    if !leopardwm_platform_win32::is_valid_window(hwnd)
+                        || self.managed_lifetime_replaced(hwnd)
+                    {
                         self.forget_snap_for_window(hwnd);
+                        self.drag_state.as_mut().unwrap().removed_from_source = false;
                     }
                     self.cancel_drag_for_workspace_switch();
                     self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
@@ -5023,6 +5026,66 @@ mod failed_drop_lookup_tests {
     #[test]
     fn detached_singleton_survives_work_area_resize() {
         assert_detached_drag_survives_display_change(true, true);
+    }
+
+    #[test]
+    fn display_cancel_restores_drag_when_identity_read_is_transient() {
+        let dragged = TestWindow::new();
+        let first = TestWindow::new();
+        let last = TestWindow::new();
+        let target = TestWindow::new();
+        let hwnd = dragged.id();
+        let mut state = state_after_preview(hwnd, [first.id(), last.id()], target.id());
+        state.injected_live_hwnds.insert(hwnd);
+        state.record_managed_lifetime(hwnd, None);
+        state.injected_identity_read_error = Some(
+            crate::temporary_ignore::IdentityReadError::Transient("identity api failed".into()),
+        );
+        state.injected_display_monitors = Some(vec![state.monitors[&1].clone()]);
+        state.handle_window_event(WindowEvent::WorkAreaChanged);
+        assert!(state.drag_state.is_none());
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(ws.columns()[0].windows(), &[first.id(), hwnd, last.id()]);
+        assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+
+    #[test]
+    fn display_cancel_does_not_restore_replaced_drag_lifetime() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX};
+        let dragged = TestWindow::new();
+        let first = TestWindow::new();
+        let last = TestWindow::new();
+        let target = TestWindow::new();
+        let hwnd = dragged.id();
+        let mut state = state_after_preview(hwnd, [first.id(), last.id()], target.id());
+        state.injected_live_hwnds.insert(hwnd);
+        state.record_managed_lifetime(hwnd, None);
+        *state.injected_managed_tokens.get_mut(&hwnd).unwrap() += 1;
+        state.snap_disabled_hwnds.insert(hwnd);
+        state.injected_display_monitors = Some(vec![state.monitors[&1].clone()]);
+        assert_eq!(
+            unsafe { GetWindowLongW(dragged.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
+        state.handle_window_event(WindowEvent::WorkAreaChanged);
+        assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+            Duration::from_secs(5)
+        ));
+        assert!(state.drag_state.is_none());
+        assert!(matches!(
+            state.pending_drag_hint,
+            Some(DragHintAction::Hide)
+        ));
+        assert!(!state.focused_workspace().unwrap().contains_window(hwnd));
+        assert!(!state
+            .focused_workspace()
+            .unwrap()
+            .contains_window(DRAG_PLACEHOLDER_HWND));
+        assert!(!state.snap_disabled_hwnds.contains(&hwnd));
+        assert_eq!(
+            unsafe { GetWindowLongW(dragged.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
     }
 
     #[test]

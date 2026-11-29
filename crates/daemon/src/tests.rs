@@ -5418,6 +5418,65 @@ fn saved_layout_restores_detached_source_without_mutating_live_workspace() {
 }
 
 #[test]
+fn detached_source_restore_and_save_preserve_row_selection() {
+    for owns_focus in [false, true] {
+        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(420)).unwrap();
+        ws.insert_window_in_column_at(101, 0, 1).unwrap();
+        ws.insert_window_in_column_at(102, 0, 2).unwrap();
+        ws.focus_window(100).unwrap();
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(200, Some(420))
+            .unwrap();
+        for id in [100, 101, 102, 200] {
+            state
+                .injected_window_info
+                .insert(id, make_test_window_info(id));
+        }
+        seed_drag_session(&mut state, 100);
+        state.previous_focused_hwnd = Some(100);
+        state.toggle_drag_drop(100);
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(
+            state.workspaces[&1][0].rows()[0].focused_window(),
+            Some(102)
+        );
+        if owns_focus {
+            state.previous_focused_hwnd = Some(100);
+        } else {
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusMonitorRight),
+                IpcResponse::Ok
+            );
+            assert_eq!(state.previous_focused_hwnd, Some(200));
+        }
+
+        let snapshot: StateSnapshot =
+            serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+        let saved = &snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.monitor_device_name == "DISPLAY1" && w.workspace_index == 0)
+            .unwrap()
+            .workspace;
+        let expected = if owns_focus { 100 } else { 102 };
+        assert_eq!(saved.rows()[0].focused_window(), Some(expected));
+        let drag = state.drag_state.take().unwrap();
+        state.clear_drag_placeholder();
+        assert!(state.restore_drag_source(&drag));
+        assert_eq!(
+            state.workspaces[&1][0].rows()[0].focused_window(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn persisted_signature_ignores_placeholder_repositioning() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let ws = state.focused_workspace_mut().unwrap();
@@ -6638,6 +6697,64 @@ fn detached_drag_return_restores_weights_by_window() {
                 "slot={slot} fallback={fallback} hwnd={hwnd} weights={:?}",
                 col.height_weights()
             );
+        }
+    }
+}
+
+#[test]
+fn detached_drag_return_preserves_edited_peer_weights() {
+    for fallback in [false, true] {
+        for equalize in [true, false] {
+            let mut state = tiled_preview_regression_state(true);
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window_in_column_at(102, 1, 2).unwrap();
+            ws.column_mut(1)
+                .unwrap()
+                .set_height_weights(vec![0.6, 0.3, 0.1]);
+            ws.focus_window(100).unwrap();
+            let target = state.snapshot_layout()[&300];
+            state.update_drag_hint_at(
+                100,
+                target.x + target.width / 2,
+                target.y + target.height - 5,
+                1,
+                false,
+            );
+            assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+            if equalize {
+                assert_eq!(
+                    state.handle_command(IpcCommand::EqualizeColumnHeights),
+                    IpcResponse::Ok
+                );
+            } else {
+                state
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .column_mut(1)
+                    .unwrap()
+                    .set_height_weights(vec![0.7, 0.3]);
+            }
+            let first = state.snapshot_layout()[&101];
+            state.update_drag_hint_at(100, first.x + 10, first.y + 1, 1, false);
+            if fallback {
+                state.clear_drag_placeholder();
+            }
+            let drag = state.drag_state.take().unwrap();
+            state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, first.y + 1, 400, 300));
+            let col = state.focused_workspace().unwrap().column(1).unwrap();
+            assert_eq!(col.windows(), &[100, 101, 102]);
+            let expected = if equalize {
+                [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+            } else {
+                [1.0 / 3.0, 0.7 * 2.0 / 3.0, 0.3 * 2.0 / 3.0]
+            };
+            for (actual, expected) in col.height_weights().iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-9,
+                    "fallback={fallback} equalize={equalize}: {:?}",
+                    col.height_weights()
+                );
+            }
         }
     }
 }
