@@ -111,6 +111,32 @@ impl WorkspaceRow {
         )
     }
 
+    /// Capture maximization state for the specified column.
+    pub fn maximized_column_state(&self, index: usize) -> Option<MaximizedColumnState> {
+        let column = self.columns.get(index)?;
+        self.maximized_column
+            .as_ref()
+            .filter(|state| column.contains(state.sentinel_window))
+            .cloned()
+    }
+
+    /// Restore a captured maximized column if the row has no other maximization.
+    pub fn restore_maximized_column(&mut self, state: MaximizedColumnState, width: i32) -> bool {
+        if self.maximized_column.is_some() {
+            return false;
+        }
+        let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.contains(state.sentinel_window))
+        else {
+            return false;
+        };
+        column.set_width(width);
+        self.maximized_column = Some(state);
+        true
+    }
+
     /// Get a mutable reference to a column by index.
     pub fn column_mut(&mut self, index: usize) -> Option<&mut Column> {
         self.columns.get_mut(index)

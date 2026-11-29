@@ -3317,6 +3317,7 @@ impl AppState {
             target_column_peers: Vec::new(),
             source_column_peers: Vec::new(),
             source_column_snapshot: None,
+            source_maximized_column: None,
             source_left_neighbor: None,
             source_column_width,
         });
@@ -4874,6 +4875,7 @@ mod failed_drop_lookup_tests {
             target_column_peers: vec![target],
             source_column_peers: peers.to_vec(),
             source_column_snapshot: None,
+            source_maximized_column: None,
             source_left_neighbor: None,
         });
         state

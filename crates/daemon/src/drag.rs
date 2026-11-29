@@ -105,8 +105,17 @@ impl AppState {
                     })
                     .unwrap_or(drag.current_column_index)
                     .min(source_row.column_count());
-                ws.insert_window_at_row_column(drag.hwnd, row, drag.source_column_width, index)
-                    .is_ok()
+                let inserted = ws
+                    .insert_window_at_row_column(drag.hwnd, row, drag.source_column_width, index)
+                    .is_ok();
+                if inserted {
+                    if let Some((state, width)) = &drag.source_maximized_column {
+                        ws.row_mut(row)
+                            .unwrap()
+                            .restore_maximized_column(state.clone(), *width);
+                    }
+                }
+                inserted
             }
         }
     }
@@ -183,9 +192,13 @@ impl AppState {
                             .and_then(|column| column.windows().first())
                             .copied();
                         let source_snapshot = (column.len() > 1).then(|| column.clone());
-                        Some((row, col, slot, peers, anchor, source_snapshot))
+                        let maximized = (column.len() == 1)
+                            .then(|| ws.rows()[row].maximized_column_state(col))
+                            .flatten()
+                            .map(|state| (state, column.width()));
+                        Some((row, col, slot, peers, anchor, source_snapshot, maximized))
                     });
-                if let Some((row, col, slot, peers, anchor, source_snapshot)) = removal {
+                if let Some((row, col, slot, peers, anchor, source_snapshot, maximized)) = removal {
                     let ws = &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()
                         [drag.source_workspace_idx];
                     if ws.remove_window(hwnd).is_ok() {
@@ -197,6 +210,7 @@ impl AppState {
                         current.source_left_neighbor = if peers.is_empty() { anchor } else { None };
                         current.source_column_peers = peers;
                         current.source_column_snapshot = source_snapshot;
+                        current.source_maximized_column = maximized;
                     }
                 }
             }
@@ -1108,6 +1122,7 @@ impl AppState {
                     drag.source_window_slot = current_slot;
                     drag.source_column_peers = peers;
                     drag.source_column_snapshot = Some(source_snapshot);
+                    drag.source_maximized_column = None;
                     drag.source_left_neighbor = None;
                 }
             }

@@ -7051,6 +7051,32 @@ mod tests {
     }
 
     #[test]
+    fn restoring_maximized_column_requires_sentinel_and_no_other_maximization() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(450)).unwrap();
+        assert!(ws.toggle_maximize_column(1920));
+        let saved = ws.rows()[0].maximized_column_state(0).unwrap();
+        ws.remove_window(1).unwrap();
+        assert!(!ws
+            .row_mut(0)
+            .unwrap()
+            .restore_maximized_column(saved.clone(), 1920));
+        ws.insert_window(2, Some(500)).unwrap();
+        assert!(ws.toggle_maximize_column(1920));
+        ws.insert_window(1, Some(450)).unwrap();
+        assert!(!ws
+            .row_mut(0)
+            .unwrap()
+            .restore_maximized_column(saved.clone(), 1920));
+        assert!(!ws.toggle_maximize_column(1920));
+        assert_eq!(ws.column(0).unwrap().width(), 500);
+        assert!(ws.row_mut(0).unwrap().restore_maximized_column(saved, 1920));
+        assert_eq!(ws.column(1).unwrap().width(), 1920);
+        assert!(!ws.toggle_maximize_column(1920));
+        assert_eq!(ws.column(1).unwrap().width(), 450);
+    }
+
+    #[test]
     fn test_removing_first_window_of_maximized_column_preserves_restore() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(450)).unwrap();
