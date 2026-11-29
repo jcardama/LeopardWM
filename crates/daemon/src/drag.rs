@@ -14,7 +14,7 @@ impl AppState {
         let mut removed = false;
         for ws_vec in self.workspaces.values_mut() {
             for ws in ws_vec.iter_mut() {
-                if remove_window_preserving_weights(ws, DRAG_PLACEHOLDER_HWND) {
+                if ws.remove_window(DRAG_PLACEHOLDER_HWND).is_ok() {
                     removed = true;
                 }
             }
@@ -1158,7 +1158,7 @@ impl AppState {
                     .get_mut(&source_monitor)
                     .and_then(|v| v.get_mut(source_ws_idx))
                     .and_then(|ws| {
-                        remove_window_preserving_weights(ws, hwnd);
+                        let _ = ws.remove_window(hwnd);
                         active_column_tab(ws, row, col)
                     });
                 if let Some(ref mut drag) = self.drag_state {
@@ -1710,7 +1710,7 @@ impl AppState {
                 .get_mut(&target_monitor)
                 .and_then(|v| v.get_mut(tgt_idx))
             {
-                remove_window_preserving_weights(ws, DRAG_PLACEHOLDER_HWND);
+                let _ = ws.remove_window(DRAG_PLACEHOLDER_HWND);
             }
 
             // Remove real window from source (if not already removed during drag).
@@ -2079,29 +2079,6 @@ fn insert_preview_in_column(
             .unwrap()
             .set_height_weights(weights);
     }
-}
-
-fn remove_window_preserving_weights(ws: &mut Workspace, hwnd: u64) -> bool {
-    let saved = ws
-        .find_window_location_rc(hwnd)
-        .and_then(|(row, col, slot)| {
-            let column = ws.column_for_row(row, col)?;
-            let mut weights = column.height_weights().to_vec();
-            if weights.len() <= 1 {
-                return None;
-            }
-            weights.remove(slot);
-            Some((row, col, weights))
-        });
-    if ws.remove_window(hwnd).is_err() {
-        return false;
-    }
-    if let Some((row, col, weights)) = saved {
-        ws.column_mut_for_row(row, col)
-            .unwrap()
-            .set_height_weights(weights);
-    }
-    true
 }
 
 fn source_peer_weights(ws: &Workspace, live_peers: &[u64]) -> Vec<(u64, f64)> {
