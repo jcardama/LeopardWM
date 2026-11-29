@@ -20,6 +20,7 @@ pub(crate) struct TemporaryIgnoreEntry {
 struct IgnoreMonitorIdentity {
     name: String,
     path: Option<String>,
+    learned_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,7 +328,37 @@ impl AppState {
             path: MonitorIdentities::new(&monitors)
                 .usable_path(monitor)
                 .map(str::to_owned),
+            learned_path: None,
         })
+    }
+
+    pub(crate) fn learn_ignore_monitor_paths(
+        &mut self,
+        new_monitors: &[leopardwm_platform_win32::MonitorInfo],
+    ) {
+        let identities = MonitorIdentities::new(new_monitors);
+        for entry in self.temporary_ignores.values_mut() {
+            let Some(identity) = entry
+                .monitor_identity
+                .as_mut()
+                .filter(|identity| identity.path.is_none())
+            else {
+                continue;
+            };
+            if let Some(path) = self
+                .monitors
+                .values()
+                .filter(|old| old.device_name == identity.name)
+                .find_map(|old| {
+                    new_monitors
+                        .iter()
+                        .find(|new| new.id == old.id && new.device_name == identity.name)
+                        .and_then(|new| identities.usable_path(new))
+                })
+            {
+                identity.learned_path = Some(path.to_owned());
+            }
+        }
     }
 
     fn commit_readmit(&mut self, hwnd: u64) {
@@ -337,8 +368,15 @@ impl AppState {
             .and_then(|entry| entry.monitor_identity.as_ref());
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let matched_monitor = original_monitor.and_then(|original| {
-            MonitorIdentities::new(&monitors)
+            let identities = MonitorIdentities::new(&monitors);
+            identities
                 .match_live_identity(&original.name, original.path.as_deref())
+                .or_else(|| {
+                    original
+                        .learned_path
+                        .as_deref()
+                        .and_then(|path| identities.match_live_identity(&original.name, Some(path)))
+                })
         });
         let current_monitor = self.find_window_workspace(hwnd).map(|(id, _)| id);
         if !matched_monitor

@@ -349,6 +349,7 @@ impl AppState {
     }
 
     pub(crate) fn reconcile_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
+        self.learn_ignore_monitor_paths(&new_monitors);
         let old_monitors: Vec<_> = self.monitors.values().cloned().collect();
         let old_identities = MonitorIdentities::new(&old_monitors);
         let new_identities = MonitorIdentities::new(&new_monitors);
@@ -477,8 +478,7 @@ impl AppState {
                 // recreating it, generalizing the count-unchanged re-key branch to
                 // the count-changed case (e.g. a dock event that also adds a
                 // monitor). The removed loop then finds nothing to migrate for it.
-                if let Some(AssignedSource::Live(old_id)) = assignments.get(&monitor.id) {
-                    let old_id = *old_id;
+                if let Some(&AssignedSource::Live(old_id)) = assignments.get(&monitor.id) {
                     if let Some(ws) = self.workspaces.remove(&old_id) {
                         if let Some(&source_width) = old_viewport_widths.get(&old_id) {
                             source_viewport_widths.insert(monitor.id, source_width);

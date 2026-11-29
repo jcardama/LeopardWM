@@ -387,33 +387,242 @@ fn readmitted_in_place_returns_to_disconnected_monitor() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Case {
+    Rename,
+    RenameAndAdd,
+    DisconnectAndReturn,
+    ReusedHandle,
+    ChangedPath,
+    SwappedNames,
+    Moved,
+    Pathless,
+    ReplacementAfterDisconnect,
+    ReplacementOnReusedHandle,
+    PathAppearsThenRename,
+    PathDropsThenRename,
+    RetainedStashRekeyed,
+    PathlessThenSplitOriginal,
+    PathlessThenSplitReplacement,
+    TwoPathsDetachedOriginal,
+    TwoPathsDetachedReplacement,
+    ClaimedPathSurvivor,
+    ClaimedPathOriginal,
+    SameHandleChangedPath,
+    StashClaimsReplacement,
+    TransientRenameOnRetainedHandle,
+    PathlessReusedHandle,
+    TwoLearnedPathsDetachedOld,
+    TwoLearnedPathsDetachedLatest,
+    AbandonedPathReused,
+    LearnedPathThenRename,
+    OriginPathReturnsOnRetainedHandle,
+    LatestPathBeatsOldName,
+    PathlessRenameThenRekey,
+}
+
+fn setup_history_case(
+    state: &mut AppState,
+    monitors: &mut [MonitorInfo],
+    case: Case,
+) -> (leopardwm_platform_win32::MonitorId, Option<MonitorInfo>) {
+    match case {
+        Case::TransientRenameOnRetainedHandle | Case::PathlessReusedHandle => {
+            monitors[0].device_name = "DISPLAY5".into();
+            monitors[0].monitor_path = None;
+            if matches!(case, Case::TransientRenameOnRetainedHandle) {
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+                monitors[0].device_name = "DISPLAY1".into();
+                monitors[0].monitor_path = Some("replacement-path".into());
+            }
+            (1, None)
+        }
+        Case::TwoLearnedPathsDetachedOld | Case::TwoLearnedPathsDetachedLatest => {
+            monitors[0].monitor_path = Some("path-b".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            monitors[0].monitor_path = Some("path-c".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+            let mut latest = monitors[0].clone();
+            latest.id = 6;
+            latest.device_name = "DISPLAY6".into();
+            latest.rect = Rect::new(5760, 0, 1920, 1080);
+            latest.work_area = Rect::new(5760, 0, 1920, 1040);
+            latest.is_primary = false;
+            monitors[0].id = 5;
+            monitors[0].device_name = "DISPLAY5".into();
+            monitors[0].monitor_path = Some("path-b".into());
+            let target = if matches!(case, Case::TwoLearnedPathsDetachedLatest) {
+                state.injected_window_info.get_mut(&10).unwrap().rect =
+                    Rect::new(5860, 100, 800, 600);
+                6
+            } else {
+                5
+            };
+            (target, Some(latest))
+        }
+        Case::AbandonedPathReused => {
+            monitors[0].monitor_path = Some("path-p".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            monitors[0].monitor_path = Some("path-q".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+            monitors[0].id = 9;
+            monitors[0].device_name = "DISPLAY9".into();
+            monitors[0].monitor_path = Some("path-p".into());
+            (9, None)
+        }
+        Case::LearnedPathThenRename => {
+            monitors[0].monitor_path = Some("path-b".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            monitors[0].id = 11;
+            monitors[0].device_name = "DISPLAY5".into();
+            (11, None)
+        }
+        Case::OriginPathReturnsOnRetainedHandle => {
+            for (name, path) in [
+                ("DISPLAY1", "path-b"),
+                ("DISPLAY5", "primary-path"),
+                ("DISPLAY5", "path-c"),
+            ] {
+                monitors[0].device_name = name.into();
+                monitors[0].monitor_path = Some(path.into());
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            }
+            monitors[0].device_name = "DISPLAY1".into();
+            (1, None)
+        }
+        Case::LatestPathBeatsOldName => {
+            monitors[0].monitor_path = Some("path-b".into());
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            monitors[0].device_name = "DISPLAY5".into();
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+            let mut old_name = monitors[0].clone();
+            old_name.id = 6;
+            old_name.monitor_path = None;
+            old_name.rect = Rect::new(5760, 0, 1920, 1080);
+            old_name.work_area = Rect::new(5760, 0, 1920, 1040);
+            old_name.is_primary = false;
+            monitors[0].id = 5;
+            monitors[0].device_name = "DISPLAY6".into();
+            state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(5860, 100, 800, 600);
+            (6, Some(old_name))
+        }
+        Case::PathlessRenameThenRekey => {
+            monitors[0].device_name = "DISPLAY5".into();
+            monitors[0].monitor_path = None;
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+            monitors[0].id = 11;
+            (11, None)
+        }
+        _ => unreachable!(),
+    }
+}
+
+const READMISSION_CASES: &[(&str, Case, bool)] = &[
+    ("rename, same path", Case::Rename, true),
+    ("rename and added monitor", Case::RenameAndAdd, true),
+    ("disconnect and return", Case::DisconnectAndReturn, true),
+    ("reused handle", Case::ReusedHandle, false),
+    ("changed unclaimed path", Case::ChangedPath, true),
+    ("swapped names", Case::SwappedNames, false),
+    ("moved to another monitor", Case::Moved, false),
+    ("pathless same name", Case::Pathless, true),
+    (
+        "ReplacementAfterDisconnect",
+        Case::ReplacementAfterDisconnect,
+        true,
+    ),
+    (
+        "ReplacementOnReusedHandle",
+        Case::ReplacementOnReusedHandle,
+        true,
+    ),
+    ("PathAppearsThenRename", Case::PathAppearsThenRename, true),
+    ("PathDropsThenRename", Case::PathDropsThenRename, true),
+    ("RetainedStashRekeyed", Case::RetainedStashRekeyed, true),
+    (
+        "PathlessThenSplit on 5",
+        Case::PathlessThenSplitOriginal,
+        true,
+    ),
+    (
+        "PathlessThenSplit on 6",
+        Case::PathlessThenSplitReplacement,
+        false,
+    ),
+    (
+        "TwoPathsDetached on 5",
+        Case::TwoPathsDetachedOriginal,
+        true,
+    ),
+    (
+        "TwoPathsDetached on 6",
+        Case::TwoPathsDetachedReplacement,
+        false,
+    ),
+    ("ClaimedPathSurvivor", Case::ClaimedPathSurvivor, true),
+    ("ClaimedPathOriginal", Case::ClaimedPathOriginal, false),
+    ("SameHandleChangedPath", Case::SameHandleChangedPath, true),
+    ("StashClaimsReplacement", Case::StashClaimsReplacement, true),
+    (
+        "TransientRenameOnRetainedHandle",
+        Case::TransientRenameOnRetainedHandle,
+        true,
+    ),
+    ("PathlessReusedHandle", Case::PathlessReusedHandle, false),
+    (
+        "TwoLearnedPathsDetached on 5",
+        Case::TwoLearnedPathsDetachedOld,
+        false,
+    ),
+    (
+        "TwoLearnedPathsDetached on 6",
+        Case::TwoLearnedPathsDetachedLatest,
+        false,
+    ),
+    ("AbandonedPathReused", Case::AbandonedPathReused, false),
+    ("LearnedPathThenRename", Case::LearnedPathThenRename, false),
+    (
+        "OriginPathReturnsOnRetainedHandle",
+        Case::OriginPathReturnsOnRetainedHandle,
+        true,
+    ),
+    (
+        "LatestPathBeatsOldName",
+        Case::LatestPathBeatsOldName,
+        false,
+    ),
+    (
+        "PathlessRenameThenRekey",
+        Case::PathlessRenameThenRekey,
+        false,
+    ),
+];
+
 #[test]
 fn readmission_uses_monitor_identity_across_display_changes() {
-    #[derive(Clone, Copy)]
-    enum Case {
-        Rename,
-        RenameAndAdd,
-        DisconnectAndReturn,
-        ReusedHandle,
-        ChangedPath,
-        SwappedNames,
-        Moved,
-        Pathless,
-    }
-    let cases = [
-        ("rename, same path", Case::Rename, true),
-        ("rename and added monitor", Case::RenameAndAdd, true),
-        ("disconnect and return", Case::DisconnectAndReturn, true),
-        ("reused handle", Case::ReusedHandle, false),
-        ("changed unclaimed path", Case::ChangedPath, true),
-        ("swapped names", Case::SwappedNames, false),
-        ("moved to another monitor", Case::Moved, false),
-        ("pathless same name", Case::Pathless, true),
-    ];
     let mut failures = Vec::new();
-    for (name, case, expected_kept) in cases {
-        let path = if matches!(case, Case::Pathless) {
+    for (name, case, expected_kept, reverse) in
+        READMISSION_CASES
+            .iter()
+            .copied()
+            .flat_map(|(name, case, expected)| {
+                [false, true].map(|reverse| (name, case, expected, reverse))
+            })
+    {
+        let path = if matches!(
+            case,
+            Case::Pathless
+                | Case::PathAppearsThenRename
+                | Case::ClaimedPathSurvivor
+                | Case::ClaimedPathOriginal
+                | Case::AbandonedPathReused
+        ) {
             None
+        } else if matches!(case, Case::StashClaimsReplacement) {
+            Some("replacement-path")
         } else {
             Some("primary-path")
         };
@@ -422,6 +631,7 @@ fn readmission_uses_monitor_identity_across_display_changes() {
             state.reconcile_monitors(vec![monitors[2].clone()]);
         }
         let mut expected_monitor = 1;
+        let mut extra_monitor = None;
         match case {
             Case::Rename | Case::RenameAndAdd | Case::DisconnectAndReturn => {
                 monitors[0].id = 11;
@@ -453,6 +663,122 @@ fn readmission_uses_monitor_identity_across_display_changes() {
                 monitors[0].id = 11;
                 expected_monitor = 11;
             }
+            Case::ReplacementAfterDisconnect | Case::ReplacementOnReusedHandle => {
+                state.reconcile_monitors(vec![monitors[2].clone()]);
+                if matches!(case, Case::ReplacementAfterDisconnect) {
+                    monitors[0].id = 11;
+                }
+                monitors[0].monitor_path = Some("replacement-path".into());
+                expected_monitor = monitors[0].id;
+            }
+            Case::PathAppearsThenRename | Case::PathDropsThenRename => {
+                monitors[0].monitor_path = if matches!(case, Case::PathAppearsThenRename) {
+                    Some("new-primary-path".into())
+                } else {
+                    None
+                };
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+                monitors[0].monitor_path = Some(
+                    if matches!(case, Case::PathAppearsThenRename) {
+                        "new-primary-path"
+                    } else {
+                        "primary-path"
+                    }
+                    .into(),
+                );
+                monitors[0].id = 11;
+                monitors[0].device_name = "DISPLAY5".into();
+                expected_monitor = 11;
+            }
+            Case::RetainedStashRekeyed | Case::StashClaimsReplacement => {
+                let mut stash = state.stashed_monitor_layouts["DISPLAY2"].clone();
+                stash.device_name = Some("DISPLAY5".into());
+                stash.monitor_path = Some("primary-path".into());
+                for workspace in &mut stash.workspaces {
+                    let _ = workspace.remove_window(10);
+                    let _ = workspace.remove_window(20);
+                    workspace.insert_window(30, None).unwrap();
+                }
+                state
+                    .stashed_monitor_layouts
+                    .insert("primary-path".into(), stash);
+                monitors[0].id = 11;
+                monitors[0].monitor_path = Some("primary-path".into());
+                if matches!(case, Case::RetainedStashRekeyed) {
+                    monitors[0].device_name = "DISPLAY5".into();
+                }
+                expected_monitor = 11;
+            }
+            Case::PathlessThenSplitOriginal
+            | Case::PathlessThenSplitReplacement
+            | Case::TwoPathsDetachedOriginal
+            | Case::TwoPathsDetachedReplacement => {
+                let detached = matches!(
+                    case,
+                    Case::TwoPathsDetachedOriginal | Case::TwoPathsDetachedReplacement
+                );
+                monitors[0].monitor_path = detached.then(|| "replacement-path".into());
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+                if detached {
+                    state.reconcile_monitors(vec![monitors[2].clone()]);
+                }
+                let mut replacement = monitors[0].clone();
+                replacement.id = 6;
+                replacement.monitor_path = if detached {
+                    None
+                } else {
+                    Some("other-path".into())
+                };
+                replacement.rect = Rect::new(5760, 0, 1920, 1080);
+                replacement.work_area = Rect::new(5760, 0, 1920, 1040);
+                replacement.is_primary = false;
+                monitors[0].id = 5;
+                monitors[0].device_name = "DISPLAY5".into();
+                monitors[0].monitor_path = Some("primary-path".into());
+                if matches!(
+                    case,
+                    Case::PathlessThenSplitReplacement | Case::TwoPathsDetachedReplacement
+                ) {
+                    state.injected_window_info.get_mut(&10).unwrap().rect =
+                        Rect::new(5860, 100, 800, 600);
+                    expected_monitor = 6;
+                } else {
+                    expected_monitor = 5;
+                }
+                extra_monitor = Some(replacement);
+            }
+            Case::ClaimedPathSurvivor | Case::ClaimedPathOriginal => {
+                monitors[0].monitor_path = Some("primary-path".into());
+                state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+                let mut original = monitors[0].clone();
+                original.id = 11;
+                original.device_name = "DISPLAY5".into();
+                original.rect = Rect::new(5760, 0, 1920, 1080);
+                original.work_area = Rect::new(5760, 0, 1920, 1040);
+                original.is_primary = false;
+                monitors[0].monitor_path = Some("replacement-path".into());
+                if matches!(case, Case::ClaimedPathOriginal) {
+                    state.injected_window_info.get_mut(&10).unwrap().rect =
+                        Rect::new(5860, 100, 800, 600);
+                    expected_monitor = 11;
+                }
+                extra_monitor = Some(original);
+            }
+            Case::SameHandleChangedPath => {
+                monitors[0].monitor_path = Some("replacement-path".into());
+            }
+            Case::TransientRenameOnRetainedHandle
+            | Case::PathlessReusedHandle
+            | Case::TwoLearnedPathsDetachedOld
+            | Case::TwoLearnedPathsDetachedLatest
+            | Case::AbandonedPathReused
+            | Case::LearnedPathThenRename
+            | Case::OriginPathReturnsOnRetainedHandle
+            | Case::LatestPathBeatsOldName
+            | Case::PathlessRenameThenRekey => {
+                (expected_monitor, extra_monitor) =
+                    setup_history_case(&mut state, &mut monitors, case);
+            }
         }
         let mut connected = vec![monitors[0].clone(), monitors[2].clone()];
         if matches!(case, Case::RenameAndAdd) {
@@ -460,6 +786,12 @@ fn readmission_uses_monitor_identity_across_display_changes() {
             fourth.id = 4;
             fourth.device_name = "DISPLAY4".into();
             connected.push(fourth);
+        }
+        if let Some(monitor) = extra_monitor {
+            connected.push(monitor);
+        }
+        if reverse {
+            connected.reverse();
         }
         state.reconcile_monitors(connected.clone());
         assert!(
@@ -475,8 +807,20 @@ fn readmission_uses_monitor_identity_across_display_changes() {
             "{name}"
         );
         let kept = state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10);
+        if matches!(case, Case::RetainedStashRekeyed)
+            && !state
+                .stashed_monitor_layouts
+                .get("primary-path")
+                .is_some_and(|stash| stash.workspaces.iter().any(|ws| ws.contains_window(30)))
+        {
+            failures.push(format!(
+                "{name} reverse={reverse}: retained stash was dropped"
+            ));
+        }
         if kept != expected_kept {
-            failures.push(format!("{name}: expected kept={expected_kept}, got {kept}"));
+            failures.push(format!(
+                "{name} reverse={reverse}: expected kept={expected_kept}, got {kept}"
+            ));
         }
         monitors[1].id = 99;
         connected.push(monitors[1].clone());
@@ -486,11 +830,45 @@ fn readmission_uses_monitor_identity_across_display_changes() {
             .any(|ws| ws.contains_window(10));
         if returned != expected_kept {
             failures.push(format!(
-                "{name}: expected returned={expected_kept}, got {returned}"
+                "{name} reverse={reverse}: expected returned={expected_kept}, got {returned}"
             ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+#[test]
+fn readmission_uses_latest_learned_path_after_path_disappears() {
+    for (path, expected_kept) in [("path-b", false), ("path-c", true)] {
+        let (mut state, mut monitors) = disconnected_monitor_with_primary_path(None);
+        for next_path in [Some("path-b"), Some("path-c"), None] {
+            monitors[0].monitor_path = next_path.map(str::to_owned);
+            state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+        }
+        monitors[0].id = 11;
+        monitors[0].device_name = "DISPLAY5".into();
+        monitors[0].monitor_path = Some(path.into());
+        state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+        assert!(matches!(
+            state.handle_command(IpcCommand::ToggleIgnore),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.find_window_workspace(10), Some((11, 0)));
+        assert_eq!(
+            state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10),
+            expected_kept,
+            "path {path}"
+        );
+        monitors[1].id = 99;
+        state.reconcile_monitors(monitors);
+        assert_eq!(
+            state.workspaces[&99]
+                .iter()
+                .any(|ws| ws.contains_window(10)),
+            expected_kept,
+            "path {path}"
+        );
+    }
 }
 
 #[test]
