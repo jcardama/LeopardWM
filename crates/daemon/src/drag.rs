@@ -862,12 +862,7 @@ impl AppState {
                             );
                         }
                     } else {
-                        let _ = ws.insert_window_in_row_column_at_no_focus(
-                            DRAG_PLACEHOLDER_HWND,
-                            target_row,
-                            target_col,
-                            window_slot,
-                        );
+                        insert_preview_in_column(ws, target_row, target_col, window_slot);
                     }
                 }
                 return;
@@ -1213,12 +1208,7 @@ impl AppState {
                         .and_then(|r| r.column(target_col))
                         .is_some_and(|c| c.is_tabbed());
                 if target_col < row_col_count {
-                    let _ = ws.insert_window_in_row_column_at_no_focus(
-                        DRAG_PLACEHOLDER_HWND,
-                        target_row,
-                        target_col,
-                        window_slot,
-                    );
+                    insert_preview_in_column(ws, target_row, target_col, window_slot);
                 } else {
                     let _ = ws.insert_window_in_row_no_focus(
                         DRAG_PLACEHOLDER_HWND,
@@ -1618,6 +1608,9 @@ impl AppState {
                     let _ = workspace.insert_window_in_row(hwnd, target_row_idx, source_col_width);
                 }
             }
+            if already_removed && target_monitor == source_monitor && tgt_mut_idx == src_ws_idx {
+                restore_returned_source_weights(workspace, drag, hwnd);
+            }
             // Drop activates the inserted window in both Vertical and
             // Tabbed targets — matches the Chrome-tab mental model
             // ("I just dropped this here, of course I want to see it").
@@ -1802,6 +1795,12 @@ impl AppState {
                         );
                         let _ = ws.insert_window_in_row(hwnd, ph_row, source_col_width);
                     }
+                }
+                if drag.removed_from_source
+                    && target_monitor == source_monitor
+                    && tgt_idx == src_ws_idx
+                {
+                    restore_returned_source_weights(ws, drag, hwnd);
                 }
                 // Drop activates the inserted window for both Vertical
                 // and Tabbed targets — Chrome-tab semantics. Mirrors
@@ -2045,6 +2044,68 @@ impl AppState {
         if let Err(e) = self.apply_layout() {
             warn!("Failed to snap back layout after drag: {}", e);
         }
+    }
+}
+
+fn insert_preview_in_column(
+    ws: &mut leopardwm_core_layout::Workspace,
+    row: usize,
+    col: usize,
+    slot: usize,
+) {
+    let Some(column) = ws.rows().get(row).and_then(|r| r.column(col)) else {
+        return;
+    };
+    let mut weights = column.height_weights().to_vec();
+    let count = column.len();
+    if ws
+        .insert_window_in_row_column_at_no_focus(DRAG_PLACEHOLDER_HWND, row, col, slot)
+        .is_ok()
+        && weights.len() == count
+    {
+        let share = 1.0 / (count + 1) as f64;
+        for weight in &mut weights {
+            *weight *= 1.0 - share;
+        }
+        weights.insert(slot.min(count), share);
+        ws.column_mut_for_row(row, col)
+            .unwrap()
+            .set_height_weights(weights);
+    }
+}
+
+fn restore_returned_source_weights(
+    ws: &mut leopardwm_core_layout::Workspace,
+    drag: &DragState,
+    hwnd: u64,
+) {
+    let Some(snapshot) = &drag.source_column_snapshot else {
+        return;
+    };
+    let Some((row, col, _)) = ws.find_window_location_rc(hwnd) else {
+        return;
+    };
+    let column = ws.column_mut_for_row(row, col).unwrap();
+    if !drag
+        .source_column_peers
+        .iter()
+        .any(|&peer| column.contains(peer))
+    {
+        return;
+    }
+    let weights: Option<Vec<_>> = column
+        .windows()
+        .iter()
+        .map(|id| {
+            snapshot
+                .windows()
+                .iter()
+                .position(|window| window == id)
+                .and_then(|index| snapshot.height_weights().get(index).copied())
+        })
+        .collect();
+    if let Some(weights) = weights {
+        column.set_height_weights(weights);
     }
 }
 

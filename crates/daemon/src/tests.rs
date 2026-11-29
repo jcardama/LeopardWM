@@ -6173,6 +6173,153 @@ fn float_drop_after_peer_closes_preserves_survivor_weights() {
 }
 
 #[test]
+fn drag_preview_preserves_target_stack_weights() {
+    for slot in 0..=3 {
+        for exit in ["clear", "move", "cancel", "drop"] {
+            let mut state = tiled_preview_regression_state(false);
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window_in_column_at(201, 0, 1).unwrap();
+            ws.insert_window_in_column_at(202, 0, 2).unwrap();
+            ws.column_mut(0)
+                .unwrap()
+                .set_height_weights(vec![0.6, 0.3, 0.1]);
+            ws.remove_window(100).unwrap();
+            ws.add_floating(100, Rect::new(100, 100, 400, 300)).unwrap();
+            let drag = state.drag_state.as_mut().unwrap();
+            drag.is_tiled = false;
+            drag.drop_toggled = true;
+            let positions = state.snapshot_layout();
+            let first = positions[&200];
+            let last = positions[&202];
+            let height = last.y + last.height - first.y;
+            let x = first.x + 10;
+            let y = first.y + ((2 * slot + 1) as i32 * height / 8);
+            let other_y = first.y + (((2 * ((slot + 1) % 4) + 1) as i32) * height / 8);
+            state.update_drag_hint_at(100, x, other_y, 1, false);
+            for _ in 0..3 {
+                state.update_drag_hint_at(100, x, y, 1, false);
+                assert_eq!(
+                    state
+                        .drag_state
+                        .as_ref()
+                        .unwrap()
+                        .last_drop_target
+                        .unwrap()
+                        .window_slot,
+                    Some(slot)
+                );
+                let column = state.focused_workspace().unwrap().column(0).unwrap();
+                let weights: Vec<_> = column
+                    .windows()
+                    .iter()
+                    .zip(column.height_weights())
+                    .filter_map(|(&id, &weight)| (id != DRAG_PLACEHOLDER_HWND).then_some(weight))
+                    .collect();
+                assert!((weights[0] / weights[1] - 2.0).abs() < 1e-9);
+                assert!((weights[1] / weights[2] - 3.0).abs() < 1e-9);
+            }
+            match exit {
+                "move" => {
+                    let p = state.snapshot_layout()[&300];
+                    state.update_drag_hint_at(100, p.x + 10, p.y + 1, 1, false);
+                }
+                "cancel" => state.reset_drag_preview_without_target(100),
+                "drop" => {
+                    let drag = state.drag_state.take().unwrap();
+                    assert!(state.finalize_floating_tiled_drop(&drag, Rect::new(x, y, 400, 300)));
+                }
+                _ => {
+                    state.clear_drag_placeholder();
+                }
+            }
+            let weights = state
+                .focused_workspace()
+                .unwrap()
+                .column(0)
+                .unwrap()
+                .height_weights();
+            let expected: &[f64] = if exit == "drop" {
+                &[0.25, 0.25, 0.25, 0.25]
+            } else {
+                &[0.6, 0.3, 0.1]
+            };
+            assert_eq!(weights.len(), expected.len());
+            for (actual, expected) in weights.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-9,
+                    "slot={slot} exit={exit}: {weights:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn detached_drag_return_restores_weights_by_window() {
+    for (slot, fallback) in [(0, false), (2, false), (0, true), (2, true)] {
+        let mut state = tiled_preview_regression_state(true);
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window_in_column_at(102, 1, 2).unwrap();
+        ws.column_mut(1)
+            .unwrap()
+            .set_height_weights(vec![0.6, 0.3, 0.1]);
+        let target = state.snapshot_layout()[&300];
+        state.update_drag_hint_at(
+            100,
+            target.x + target.width / 2,
+            target.y + target.height - 5,
+            1,
+            false,
+        );
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        let positions = state.snapshot_layout();
+        let first = positions[&101];
+        let last = positions[&102];
+        let y = if slot == 0 {
+            first.y + 1
+        } else {
+            last.y + last.height - 1
+        };
+        state.update_drag_hint_at(100, first.x + 10, y, 1, false);
+        assert_eq!(
+            state
+                .drag_state
+                .as_ref()
+                .unwrap()
+                .last_drop_target
+                .unwrap()
+                .window_slot,
+            Some(slot)
+        );
+        if fallback {
+            state.clear_drag_placeholder();
+        }
+        let drag = state.drag_state.take().unwrap();
+        state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, y, 400, 300));
+        let col = state.focused_workspace().unwrap().column(1).unwrap();
+        let expected = if slot == 0 {
+            vec![100, 101, 102]
+        } else {
+            vec![101, 102, 100]
+        };
+        assert_eq!(col.windows(), expected);
+        for (&hwnd, &weight) in col.windows().iter().zip(col.height_weights()) {
+            let expected = match hwnd {
+                100 => 0.6,
+                101 => 0.3,
+                102 => 0.1,
+                _ => unreachable!(),
+            };
+            assert!(
+                (weight - expected).abs() < 1e-9,
+                "slot={slot} fallback={fallback} hwnd={hwnd} weights={:?}",
+                col.height_weights()
+            );
+        }
+    }
+}
+
+#[test]
 fn tiled_float_double_toggle_preserves_stack_weights() {
     let mut state = tiled_preview_regression_state(true);
     state
