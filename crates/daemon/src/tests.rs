@@ -13528,20 +13528,29 @@ fn test_downgraded_path_keyed_stash_restores_from_json() {
         .insert_window(100, Some(500))
         .unwrap();
     state.reconcile_monitors(vec![monitors[0].clone()]);
-    let mut json: serde_json::Value =
-        serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
-    let stash = json["stashed_monitor_layouts"][path]
-        .as_object_mut()
-        .unwrap();
-    stash.remove("device_name");
-    stash.remove("monitor_path");
-    let snapshot: StateSnapshot = serde_json::from_value(json).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
     monitors[1].id = 99;
     monitors[1].device_name = "DISPLAY9".into();
-    let mut restarted = AppState::new_with_config(test_config(), monitors);
-    restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
-    assert!(restarted.workspaces[&99][0].contains_window(100));
-    assert!(!restarted.workspaces[&1][0].contains_window(100));
+    for rewritten in [false, true] {
+        let mut json = json.clone();
+        let stash = json["stashed_monitor_layouts"][path]
+            .as_object_mut()
+            .unwrap();
+        if rewritten {
+            stash.insert("device_name".into(), path.into());
+        } else {
+            stash.remove("device_name");
+        }
+        stash.remove("monitor_path");
+        let snapshot: StateSnapshot = serde_json::from_value(json).unwrap();
+        let mut restarted = AppState::new_with_config(test_config(), monitors.clone());
+        restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+        assert!(
+            restarted.workspaces[&99][0].contains_window(100),
+            "rewritten={rewritten}"
+        );
+        assert!(!restarted.workspaces[&1][0].contains_window(100));
+    }
 }
 
 #[test]

@@ -366,11 +366,15 @@ impl AppState {
         for (name, saved) in &snapshot.stashed_monitor_layouts {
             let mut stash = saved.clone();
             if stash.device_name.is_none() && stash.monitor_path.is_none() {
-                if name.starts_with(r"\\?\") {
-                    stash.monitor_path = Some(name.clone());
-                } else {
-                    stash.device_name = Some(name.clone());
-                }
+                stash.device_name = Some(name.clone());
+            }
+            if stash.monitor_path.is_none()
+                && stash
+                    .device_name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(r"\\?\"))
+            {
+                stash.monitor_path = stash.device_name.take();
             }
             stash.workspaces.truncate(MAX_SAVED_WORKSPACES);
             let mut dropped = 0;

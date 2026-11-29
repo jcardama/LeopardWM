@@ -294,7 +294,8 @@ fn tiled_and_floating_toggle_out_and_back() {
 }
 
 fn disconnected_monitor_with_ignored_window() -> (AppState, Vec<MonitorInfo>) {
-    let primary = state().monitors[&1].clone();
+    let mut primary = state().monitors[&1].clone();
+    primary.monitor_path = Some("primary-path".into());
     let secondary = MonitorInfo {
         monitor_path: None,
         id: 2,
@@ -382,8 +383,6 @@ fn readmitted_in_place_returns_to_disconnected_monitor() {
 fn readmitted_in_place_survives_monitor_rename() {
     for count_changed in [false, true] {
         let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
-        state.monitors.get_mut(&1).unwrap().monitor_path = Some("primary-path".into());
-        monitors[0].monitor_path = Some("primary-path".into());
         monitors[0].id = 11;
         monitors[0].device_name = "DISPLAY5".into();
         let mut connected = vec![monitors[0].clone(), monitors[2].clone()];
@@ -409,9 +408,23 @@ fn readmitted_in_place_survives_monitor_rename() {
 }
 
 #[test]
-fn readmitted_after_original_monitor_disappears_and_handle_is_reused() {
+fn readmitted_after_original_monitor_returns_with_new_handle() {
     let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
     state.reconcile_monitors(vec![monitors[2].clone()]);
+    monitors[0].id = 11;
+    monitors[0].device_name = "DISPLAY5".into();
+    state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+    assert!(matches!(
+        state.handle_command(IpcCommand::ToggleIgnore),
+        IpcResponse::Ok
+    ));
+    assert_eq!(state.find_window_workspace(10), Some((11, 0)));
+    assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+}
+
+#[test]
+fn readmitted_after_monitor_is_replaced_with_same_handle() {
+    let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
     monitors[0].monitor_path = Some("different-monitor".into());
     state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
     assert!(matches!(

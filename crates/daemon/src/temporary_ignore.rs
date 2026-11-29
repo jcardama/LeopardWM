@@ -1,9 +1,9 @@
 use crate::event_handler::{AdmissionKind, AdmitOutcome};
 use crate::layout_apply::LayoutApplyOutcome;
+use crate::monitors::MonitorIdentities;
 use crate::state::AppState;
 use leopardwm_ipc::log_text;
 use leopardwm_ipc::IpcResponse;
-use leopardwm_platform_win32::MonitorId;
 #[cfg(not(test))]
 use leopardwm_platform_win32::Win32Error;
 use tracing::{debug, info, warn};
@@ -13,7 +13,22 @@ pub(crate) struct TemporaryIgnoreEntry {
     pub token: u64,
     pub process_id: u32,
     pub class_name: String,
-    pub monitor_id: Option<MonitorId>,
+    monitor_identity: Option<IgnoreMonitorIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IgnoreMonitorIdentity {
+    name: String,
+    path: Option<String>,
+}
+
+impl IgnoreMonitorIdentity {
+    fn matches(&self, other: &Self) -> bool {
+        match (&self.path, &other.path) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name == other.name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,10 +251,7 @@ impl AppState {
         }
         self.cancel_matching_unfinished_move_size_ui(hwnd);
         let snapshot = self.snapshot_layout();
-        let monitor_id = self
-            .find_window_workspace(hwnd)
-            .map(|(monitor_id, _)| monitor_id)
-            .filter(|monitor_id| self.monitors.contains_key(monitor_id));
+        let monitor_identity = self.ignore_monitor_identity(hwnd);
         let was_tiled = self.remove_managed_membership(hwnd);
         self.release_unmanaged_native_state(hwnd);
         let (process_id, class_name) = self
@@ -252,7 +264,7 @@ impl AppState {
                 token,
                 process_id,
                 class_name: class_name.clone(),
-                monitor_id,
+                monitor_identity,
             },
         );
         match self.reflow_peers_after_unmanage(hwnd, was_tiled, snapshot) {
@@ -315,18 +327,27 @@ impl AppState {
         }
     }
 
+    fn ignore_monitor_identity(&self, hwnd: u64) -> Option<IgnoreMonitorIdentity> {
+        let (monitor_id, _) = self.find_window_workspace(hwnd)?;
+        let monitor = self.monitors.get(&monitor_id)?;
+        let monitors: Vec<_> = self.monitors.values().cloned().collect();
+        Some(IgnoreMonitorIdentity {
+            name: monitor.device_name.clone(),
+            path: MonitorIdentities::new(&monitors)
+                .usable_path(monitor)
+                .map(str::to_owned),
+        })
+    }
+
     fn commit_readmit(&mut self, hwnd: u64) {
         let original_monitor = self
             .temporary_ignores
             .get(&hwnd)
-            .and_then(|entry| entry.monitor_id);
-        let current_monitor = self
-            .find_window_workspace(hwnd)
-            .map(|(monitor_id, _)| monitor_id)
-            .filter(|monitor_id| self.monitors.contains_key(monitor_id));
+            .and_then(|entry| entry.monitor_identity.as_ref());
+        let current_monitor = self.ignore_monitor_identity(hwnd);
         if !original_monitor
-            .zip(current_monitor)
-            .is_some_and(|(original, current)| original == current)
+            .zip(current_monitor.as_ref())
+            .is_some_and(|(original, current)| original.matches(current))
         {
             self.forget_stashed_windows(&[hwnd]);
         }
