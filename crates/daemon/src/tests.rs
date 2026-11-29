@@ -3984,7 +3984,6 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4029,7 +4028,6 @@ fn safe_band_drag_fixture() -> AppState {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4264,7 +4262,6 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4338,7 +4335,6 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4418,7 +4414,6 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4674,7 +4669,6 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4803,7 +4797,6 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -4924,7 +4917,6 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -5085,7 +5077,6 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -5163,7 +5154,6 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -5229,7 +5219,6 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -5323,7 +5312,6 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -5619,7 +5607,6 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
@@ -5967,7 +5954,6 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(420),
@@ -6298,13 +6284,7 @@ fn floating_drag_double_toggle_restores_floating_drop() {
 
 #[test]
 fn drag_restore_preserves_focus_changed_to_source_peer() {
-    let mut state = tiled_preview_regression_state(true);
-    let ws = state.focused_workspace_mut().unwrap();
-    ws.insert_window_in_column_at(102, 1, 2).unwrap();
-    ws.focus_window(100).unwrap();
-    ws.toggle_focused_column_tabbed_mode();
-    state.previous_focused_hwnd = Some(100);
-    state.toggle_drag_drop(100);
+    let mut state = tabbed_restore_focus_fixture();
     assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
     assert_eq!(
         state.focused_workspace().unwrap().focused_window(),
@@ -6315,6 +6295,55 @@ fn drag_restore_preserves_focus_changed_to_source_peer() {
     let column = ws.rows()[0].column(1).unwrap();
     assert_eq!(ws.focused_window(), Some(102));
     assert_eq!(column.active_tab_idx(), Some(2));
+}
+
+fn tabbed_restore_focus_fixture() -> AppState {
+    let mut state = tiled_preview_regression_state(true);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window_in_column_at(102, 1, 2).unwrap();
+    ws.focus_window(100).unwrap();
+    ws.toggle_focused_column_tabbed_mode();
+    state.previous_focused_hwnd = Some(100);
+    state.toggle_drag_drop(100);
+    state
+}
+
+#[test]
+fn drag_restore_keeps_focus_after_peer_round_trip() {
+    let mut state = tabbed_restore_focus_fixture();
+    state.handle_command(IpcCommand::FocusDown);
+    state.handle_command(IpcCommand::FocusUp);
+    assert_eq!(state.previous_focused_hwnd, Some(101));
+    state.toggle_drag_drop(100);
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.focused_window(), Some(101));
+    assert_eq!(ws.column(1).unwrap().active_tab_idx(), Some(1));
+}
+
+#[test]
+fn drag_restore_keeps_dragged_focus_when_fallback_peer_closes() {
+    let mut state = tabbed_restore_focus_fixture();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .remove_window(101)
+        .unwrap();
+    assert_eq!(state.previous_focused_hwnd, Some(100));
+    state.toggle_drag_drop(100);
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.focused_window(), Some(100));
+}
+
+#[test]
+fn drag_restore_keeps_active_tab_after_focus_leaves_column() {
+    let mut state = tabbed_restore_focus_fixture();
+    state.handle_command(IpcCommand::FocusDown);
+    state.handle_command(IpcCommand::FocusRight);
+    assert_eq!(state.previous_focused_hwnd, Some(300));
+    state.toggle_drag_drop(100);
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.focused_window(), Some(300));
+    assert_eq!(ws.column(1).unwrap().active_tab_idx(), Some(2));
 }
 
 #[test]
@@ -6382,6 +6411,53 @@ fn minimized_during_floating_drag_stays_minimized_after_tiled_drop() {
     assert!(ws.is_minimized(0));
     assert_eq!(ws.focused_window(), Some(200));
     assert_eq!(state.previous_focused_hwnd, Some(200));
+}
+
+#[test]
+fn minimized_floating_drop_preserves_stack_focus_through_preview() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.injected_live_hwnds.extend([0, 200, 201]);
+    let rect = Rect::new(100, 100, 400, 300);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(200, Some(500)).unwrap();
+    ws.insert_window_in_column_at(201, 0, 1).unwrap();
+    ws.focus_window(201).unwrap();
+    ws.add_floating(0, rect).unwrap();
+    seed_drag_session(&mut state, 0);
+    state.clear_drag_placeholder();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(201)
+        .unwrap();
+    state.previous_focused_hwnd = Some(201);
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.is_tiled = false;
+    drag.drop_toggled = true;
+    state.handle_window_event(WindowEvent::Minimized(0, 0));
+    let target = state.snapshot_layout()[&200];
+    state.update_drag_hint_at(0, target.x + 10, target.y + 1, 1, false);
+    assert_eq!(
+        state
+            .drag_state
+            .as_ref()
+            .unwrap()
+            .last_drop_target
+            .unwrap()
+            .window_slot,
+        Some(0)
+    );
+    let drag = state.drag_state.take().unwrap();
+    assert!(state.finalize_floating_tiled_drop(&drag, rect));
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.column(0).unwrap().windows(), &[0, 200, 201]);
+    assert!(ws.is_minimized(0));
+    assert_eq!(ws.focused_window(), Some(201));
+    assert_eq!(state.previous_focused_hwnd, Some(201));
 }
 
 #[test]
@@ -14760,7 +14836,6 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             target_column_peers: Vec::new(),
                             source_column_peers: Vec::new(),
                             source_column_snapshot: None,
-                            source_focus_after_detach: None,
                             source_maximized_column: None,
                             source_left_neighbor: None,
                             source_column_width: Some(500),
@@ -17957,7 +18032,6 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     target_column_peers: Vec::new(),
                     source_column_peers: Vec::new(),
                     source_column_snapshot: None,
-                    source_focus_after_detach: None,
                     source_maximized_column: None,
                     source_left_neighbor: None,
                     source_column_width: None,
@@ -25453,7 +25527,6 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         target_column_peers: vec![],
         source_column_peers: vec![200, 202],
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(500),
@@ -25521,7 +25594,6 @@ fn test_drag_window_to_empty_row_creates_column() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
@@ -25574,7 +25646,6 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
@@ -25634,7 +25705,6 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
@@ -25700,7 +25770,6 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
@@ -25769,7 +25838,6 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(550),
@@ -29285,7 +29353,6 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
         source_column_snapshot: None,
-        source_focus_after_detach: None,
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(600),

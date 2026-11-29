@@ -23,7 +23,8 @@ impl AppState {
     }
 
     pub(crate) fn restore_drag_source(&mut self, drag: &DragState) -> bool {
-        let restore_focus = self.previous_focused_hwnd == Some(drag.hwnd);
+        let tracked_focus = self.previous_focused_hwnd;
+        let restore_focus = tracked_focus == Some(drag.hwnd);
         let Some(ws) = self
             .workspaces
             .get_mut(&drag.source_monitor)
@@ -50,9 +51,15 @@ impl AppState {
         };
         match resolved_col {
             Some(col) => {
-                let selected_peer = ws.focused_window().filter(|hwnd| {
-                    peers.contains(hwnd) && Some(*hwnd) != drag.source_focus_after_detach
-                });
+                let source_column = ws.rows()[row].column(col).unwrap();
+                let selected_peer = tracked_focus.filter(|&hwnd| source_column.contains(hwnd));
+                let live_active = (!restore_focus)
+                    .then(|| {
+                        source_column
+                            .active_tab_idx()
+                            .and_then(|idx| source_column.get(idx))
+                    })
+                    .flatten();
                 let len = ws
                     .rows()
                     .get(row)
@@ -91,6 +98,7 @@ impl AppState {
                     }
                     if let Some(active) = column.active_tab_idx() {
                         let active = selected_peer
+                            .or(live_active)
                             .and_then(|hwnd| column.windows().iter().position(|&id| id == hwnd))
                             .unwrap_or(active);
                         let _ = ws.set_active_tab_in_row(row, col, active);
@@ -227,7 +235,6 @@ impl AppState {
                         current.source_left_neighbor = if peers.is_empty() { anchor } else { None };
                         current.source_column_peers = peers;
                         current.source_column_snapshot = source_snapshot;
-                        current.source_focus_after_detach = ws.focused_window();
                         current.source_maximized_column = maximized;
                     }
                 }
@@ -852,12 +859,7 @@ impl AppState {
                             );
                         }
                     } else {
-                        let _ = ws.insert_window_in_row_column_at(
-                            DRAG_PLACEHOLDER_HWND,
-                            target_row,
-                            target_col,
-                            window_slot,
-                        );
+                        insert_drag_placeholder_in_column(ws, target_row, target_col, window_slot);
                     }
                 }
                 return;
@@ -1137,16 +1139,14 @@ impl AppState {
                     })
                 });
             if let Some((current_slot, peers, source_snapshot)) = removal {
-                let focus_after_detach = self
+                if let Some(ws) = self
                     .workspaces
                     .get_mut(&source_monitor)
                     .and_then(|v| v.get_mut(source_ws_idx))
-                    .and_then(|ws| {
-                        let _ = ws.remove_window(hwnd);
-                        ws.focused_window()
-                    });
+                {
+                    let _ = ws.remove_window(hwnd);
+                }
                 if let Some(ref mut drag) = self.drag_state {
-                    drag.source_focus_after_detach = focus_after_detach;
                     drag.removed_from_source = true;
                     drag.source_window_slot = current_slot;
                     drag.source_column_peers = peers;
@@ -1203,12 +1203,7 @@ impl AppState {
                         .and_then(|r| r.column(target_col))
                         .is_some_and(|c| c.is_tabbed());
                 if target_col < row_col_count {
-                    let _ = ws.insert_window_in_row_column_at(
-                        DRAG_PLACEHOLDER_HWND,
-                        target_row,
-                        target_col,
-                        window_slot,
-                    );
+                    insert_drag_placeholder_in_column(ws, target_row, target_col, window_slot);
                 } else {
                     let _ = ws.insert_window_in_row_no_focus(
                         DRAG_PLACEHOLDER_HWND,
@@ -2034,6 +2029,29 @@ impl AppState {
         self.start_layout_transition(snapshot);
         if let Err(e) = self.apply_layout() {
             warn!("Failed to snap back layout after drag: {}", e);
+        }
+    }
+}
+
+fn insert_drag_placeholder_in_column(
+    ws: &mut leopardwm_core_layout::Workspace,
+    row: usize,
+    column: usize,
+    slot: usize,
+) {
+    let focused = ws.focused_window();
+    let row_focus = ws.rows().get(row).and_then(|r| r.focused_window());
+    if ws
+        .insert_window_in_row_column_at(DRAG_PLACEHOLDER_HWND, row, column, slot)
+        .is_ok()
+    {
+        if let Some(hwnd) = row_focus
+            .filter(|&hwnd| ws.rows().get(row).and_then(|r| r.focused_window()) != Some(hwnd))
+        {
+            let _ = ws.focus_window(hwnd);
+            if let Some(hwnd) = focused.filter(|&focused| focused != hwnd) {
+                let _ = ws.focus_window(hwnd);
+            }
         }
     }
 }
