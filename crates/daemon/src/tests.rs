@@ -5763,11 +5763,21 @@ fn assert_detached_departure_snap_style(
     identity: SnapTestIdentity,
 ) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,
+    };
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged = display_change_regression::PlacementOwner::spawn_at(Rect::new(0, 0, 200, 100));
     dragged.resume();
     let hwnd = HWND(dragged.window_id as *mut _);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        SetWindowLongW(hwnd, GWL_STYLE, style | WS_MAXIMIZEBOX.0 as i32);
+    }
+    assert!(leopardwm_platform_win32::remove_maximizebox(dragged.window_id).unwrap());
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.injected_apply_placements_behavior =
         Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));

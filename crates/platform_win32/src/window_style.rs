@@ -768,7 +768,11 @@ pub fn remove_maximizebox(window_id: WindowId) -> Result<bool, Win32Error> {
     }
     const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-    if style & WS_MAXIMIZEBOX == 0 && !pending.contains_key(&(window_id, identity)) {
+    if style & WS_MAXIMIZEBOX == 0
+        && !pending
+            .keys()
+            .any(|&(id, owner)| id == window_id && window_identity_matches(hwnd, owner))
+    {
         return Ok(false);
     }
 
@@ -798,20 +802,21 @@ pub fn forget_maximizebox(window_id: WindowId) {
 
 /// Restore `WS_MAXIMIZEBOX` on a window, re-enabling Windows 11 Snap Layouts.
 ///
-/// Removes the window from the global tracking set and queues the restore.
-/// Returns `Ok(true)` when the restore request was queued.
+/// Removes the recorded owner from tracking and queues its restore.
+/// Returns `Ok(true)` when queued, or `Ok(false)` when no owner was recorded.
 pub fn restore_maximizebox(window_id: WindowId) -> Result<bool, Win32Error> {
-    // Always remove from tracking set, even if the Win32 call fails.
     let mut pending = lock_pending_restores();
-    if let Some(ref mut set) = *lock_snap_disabled() {
-        set.remove(&window_id);
-    }
+    let Some(identity) = lock_snap_disabled()
+        .as_mut()
+        .and_then(|set| set.remove(&window_id))
+    else {
+        return Ok(false);
+    };
 
     let hwnd = window_id_to_hwnd(window_id)?;
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return Err(Win32Error::WindowNotFound(window_id));
     }
-    let identity = capture_window_identity(hwnd).ok_or(Win32Error::WindowNotFound(window_id))?;
 
     let correlation_id = MAXIMIZEBOX_GEOMETRY_CORRELATION.fetch_add(1, Ordering::Relaxed);
     *pending.entry((window_id, identity)).or_default() += 1;
@@ -1126,20 +1131,8 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_maximizebox_zero_fails() {
-        let result = restore_maximizebox(0);
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), Win32Error::WindowNotFound(0)));
-    }
-
-    #[test]
-    fn test_restore_maximizebox_invalid_hwnd_fails() {
-        let result = restore_maximizebox(u64::MAX);
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            Win32Error::WindowNotFound(u64::MAX)
-        ));
+    fn test_restore_maximizebox_untracked_is_noop() {
+        assert!(!restore_maximizebox(0).unwrap());
     }
 
     const WS_MAXIMIZEBOX_BIT: i32 = 0x0001_0000;
@@ -1225,6 +1218,8 @@ mod tests {
         assert!(lock_snap_disabled().as_ref().unwrap().contains_key(&id));
         forget_maximizebox(id);
         assert!(!lock_snap_disabled().as_ref().unwrap().contains_key(&id));
+        assert!(!restore_maximizebox(id).unwrap());
+        pump_until_window_style_idle();
         assert_eq!(
             unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
             0
@@ -2089,12 +2084,63 @@ mod tests {
     }
 
     #[test]
+    fn restore_rejects_replaced_tracked_owner() {
+        use crate::window_identity::stamp_managed_lifetime_token;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
+
+        let _guard = lock_snap_tracking_fixture();
+        for bulk in [false, true] {
+            let fixture = HiddenFramedFixture::create();
+            let id = fixture.window_id();
+            stamp_managed_lifetime_token(id).unwrap();
+            assert!(remove_maximizebox(id).unwrap());
+            pump_until_window_style_idle();
+            assert_eq!(
+                unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
+                0
+            );
+            stamp_managed_lifetime_token(id).unwrap();
+            if bulk {
+                restore_maximizebox_all(&[id]);
+            } else {
+                restore_maximizebox(id).unwrap();
+            }
+            pump_until_window_style_idle();
+            assert_eq!(
+                unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
+                0
+            );
+            assert!(!lock_snap_disabled().as_ref().unwrap().contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn remove_detects_pending_restore_recorded_before_token_stamp() {
+        use crate::window_identity::stamp_managed_lifetime_token;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
+
+        let _guard = lock_snap_tracking_fixture();
+        let fixture = HiddenFramedFixture::create();
+        let id = fixture.window_id();
+        assert!(remove_maximizebox(id).unwrap());
+        pump_until_window_style_idle();
+        stamp_managed_lifetime_token(id).unwrap();
+        let blocker = block_style_worker("LeopardWMLateTokenPendingRestore");
+        assert!(restore_maximizebox(id).unwrap());
+        assert!(remove_maximizebox(id).unwrap());
+        blocker.0.release();
+        pump_until_window_style_idle();
+        assert_eq!(
+            unsafe { GetWindowLongW(fixture.hwnd(), GWL_STYLE) } & WS_MAXIMIZEBOX_BIT,
+            0
+        );
+    }
+
+    #[test]
     fn test_queued_style_changes_reject_changed_managed_token() {
         use crate::window_identity::stamp_managed_lifetime_token;
         use windows::core::w;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, RemovePropW, SetWindowLongW, GWL_STYLE,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, RemovePropW, GWL_STYLE};
 
         let _guard = lock_snap_tracking_fixture();
         for (class_name, restore, missing) in [
@@ -2109,10 +2155,8 @@ mod tests {
             let token = stamp_managed_lifetime_token(window_id).unwrap();
             let identity = capture_window_identity(hwnd).expect("live fixture identity");
             if restore {
-                unsafe {
-                    let style = GetWindowLongW(hwnd, GWL_STYLE);
-                    SetWindowLongW(hwnd, GWL_STYLE, style & !WS_MAXIMIZEBOX_BIT);
-                }
+                assert!(remove_maximizebox(window_id).unwrap());
+                pump_until_window_style_idle();
             }
             let blocker = block_style_worker(class_name);
             if restore {
@@ -2149,7 +2193,7 @@ mod tests {
     #[test]
     fn test_queued_style_changes_without_managed_token_use_pid_tid_fallback() {
         use crate::window_identity::{read_managed_lifetime_token, stamp_managed_lifetime_token};
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_STYLE};
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
 
         let _guard = lock_snap_tracking_fixture();
         for (class_name, restore, stamp_later) in [
@@ -2163,10 +2207,8 @@ mod tests {
             let window_id = fixture.window_id();
             assert_eq!(read_managed_lifetime_token(window_id).unwrap(), None);
             if restore {
-                unsafe {
-                    let style = GetWindowLongW(hwnd, GWL_STYLE);
-                    SetWindowLongW(hwnd, GWL_STYLE, style & !WS_MAXIMIZEBOX_BIT);
-                }
+                assert!(remove_maximizebox(window_id).unwrap());
+                pump_until_window_style_idle();
             }
             let blocker = block_style_worker(class_name);
             if restore {
@@ -2433,7 +2475,7 @@ mod tests {
         );
 
         assert!(restore_maximizebox(window_id).unwrap());
-        assert!(restore_maximizebox(window_id).unwrap());
+        assert!(!restore_maximizebox(window_id).unwrap());
         pump_until_window_style_idle();
         assert_eq!(
             capture_maximizebox_geometry(fixture.hwnd()).window_rect,
