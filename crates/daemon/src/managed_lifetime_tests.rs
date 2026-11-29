@@ -729,6 +729,7 @@ fn removed_tiled_drag(hwnd: u64) -> DragState {
         preview_mode: DragPreviewMode::None,
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
+        source_left_neighbor: None,
         source_column_width: None,
     }
 }

@@ -592,6 +592,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
         preview_mode: DragPreviewMode::Body,
         target_column_peers: Vec::new(),
         source_column_peers: Vec::new(),
+        source_left_neighbor: None,
         source_column_width: None,
     });
     state.publish_workspace_state_if_changed();

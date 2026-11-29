@@ -9,6 +9,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Minimized floating windows no longer get skipped when they return to a workspace after being removed.**
 - **Readmitted windows still return to a disconnected monitor when Windows renames their current display.**
 - **Disconnected-monitor layouts survive running version 0.4.0 in between.**
+- **Right-clicking while dragging a tiled window now resizes the other windows to preview the floating drop.** Hovering the original column also restores the other windows' layout. Thanks to @gczark for the report. (#193)
 
 ## 0.4.1
 

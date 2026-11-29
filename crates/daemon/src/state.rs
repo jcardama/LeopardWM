@@ -37,9 +37,7 @@ pub(crate) struct DragState {
     pub(crate) current_column_index: usize,
     pub(crate) last_drop_target: Option<DropTarget>,
     pub(crate) last_hint_update: Option<std::time::Instant>,
-    /// Whether the window was removed from its source column during drag
-    /// (multi-window columns only; single-window columns keep the window to
-    /// preserve column space).
+    /// Whether the tiled window was detached from its source during drag.
     pub(crate) removed_from_source: bool,
     pub(crate) preview_mode: DragPreviewMode,
     /// Other windows sharing the target column at the last computed drop
@@ -53,6 +51,8 @@ pub(crate) struct DragState {
     /// source column by membership instead of trusting `current_column_index`
     /// verbatim — mirrors `MoveOrigin.sibling`.
     pub(crate) source_column_peers: Vec<u64>,
+    /// Left neighbor of a detached single-window source column.
+    pub(crate) source_left_neighbor: Option<u64>,
     /// Column width of the dragged window at drag start, used to preserve
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,

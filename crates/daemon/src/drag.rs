@@ -64,10 +64,20 @@ impl AppState {
                 .is_ok()
             }
             None => {
-                let width = (ws.rows().len() > 1)
-                    .then_some(drag.source_column_width)
-                    .flatten();
-                ws.insert_window_in_row(drag.hwnd, row, width).is_ok()
+                let Some(source_row) = ws.rows().get(row) else {
+                    return false;
+                };
+                let index = drag
+                    .source_left_neighbor
+                    .and_then(|anchor| {
+                        ws.find_window_location_rc(anchor)
+                            .filter(|(r, _, _)| *r == row)
+                            .map(|(_, col, _)| col + 1)
+                    })
+                    .unwrap_or(drag.current_column_index)
+                    .min(source_row.column_count());
+                ws.insert_window_at_row_column(drag.hwnd, row, drag.source_column_width, index)
+                    .is_ok()
             }
         }
     }
@@ -121,9 +131,70 @@ impl AppState {
         else {
             return;
         };
+        if drag.is_tiled && !drag.drop_toggled {
+            let mut snapshot = self.snapshot_layout();
+            self.clear_drag_placeholder();
+            if !drag.removed_from_source {
+                let removal = self
+                    .workspaces
+                    .get(&drag.source_monitor)
+                    .and_then(|v| v.get(drag.source_workspace_idx))
+                    .and_then(|ws| {
+                        let (row, col, slot) = ws.find_window_location_rc(hwnd)?;
+                        let column = ws.rows().get(row)?.column(col)?;
+                        let peers: Vec<_> = column
+                            .windows()
+                            .iter()
+                            .copied()
+                            .filter(|&id| id != hwnd)
+                            .collect();
+                        let anchor = col
+                            .checked_sub(1)
+                            .and_then(|left| ws.rows()[row].column(left))
+                            .and_then(|column| column.windows().first())
+                            .copied();
+                        Some((row, col, slot, peers, anchor))
+                    });
+                if let Some((row, col, slot, peers, anchor)) = removal {
+                    let ws = &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()
+                        [drag.source_workspace_idx];
+                    if ws.remove_window(hwnd).is_ok() {
+                        let current = self.drag_state.as_mut().unwrap();
+                        current.removed_from_source = true;
+                        current.source_row = row;
+                        current.current_column_index = col;
+                        current.source_window_slot = slot;
+                        current.source_left_neighbor = if peers.is_empty() { anchor } else { None };
+                        current.source_column_peers = peers;
+                    }
+                }
+            }
+            if let Some(current) = self.drag_state.as_mut() {
+                current.drop_toggled = true;
+                current.last_hint_update = None;
+                current.last_drop_target = None;
+                current.preview_mode = DragPreviewMode::None;
+            }
+            snapshot.remove(&hwnd);
+            snapshot.remove(&DRAG_PLACEHOLDER_HWND);
+            self.start_layout_transition(snapshot);
+            if let Err(e) = self.apply_layout() {
+                warn!("Failed to apply floating drag preview: {}", e);
+            }
+            self.pending_drag_hint = Some(DragHintAction::Hide);
+            return;
+        }
+        let mut restoration_snapshot =
+            (drag.is_tiled && drag.removed_from_source).then(|| self.snapshot_layout());
         if drag.removed_from_source && self.restore_drag_source(&drag) {
             if let Some(current) = self.drag_state.as_mut() {
                 current.removed_from_source = false;
+                if let Some((_, col, _)) = self.workspaces[&drag.source_monitor]
+                    [drag.source_workspace_idx]
+                    .find_window_location_rc(hwnd)
+                {
+                    current.current_column_index = col;
+                }
             }
         }
         if let Some(current) = self.drag_state.as_mut() {
@@ -132,6 +203,13 @@ impl AppState {
         }
         if drag.is_tiled != drag.drop_toggled {
             self.reset_drag_preview_without_target(hwnd);
+        }
+        if let Some(mut snapshot) = restoration_snapshot.take() {
+            snapshot.remove(&hwnd);
+            self.start_layout_transition(snapshot);
+            if let Err(e) = self.apply_layout() {
+                warn!("Failed to restore tiled drag preview: {}", e);
+            }
         }
     }
 
@@ -358,78 +436,23 @@ impl AppState {
             .is_some_and(|drag| drag.removed_from_source);
         if preview_is_body || needs_source_restore {
             let mut snapshot = preview_is_body.then(|| self.snapshot_layout());
-            let restore = self.drag_state.as_ref().and_then(|drag| {
-                drag.removed_from_source.then(|| {
-                    (
-                        drag.source_monitor,
-                        drag.source_workspace_idx,
-                        drag.source_row,
-                        drag.current_column_index,
-                        drag.source_window_slot,
-                        drag.source_column_peers.clone(),
-                        drag.source_column_width,
-                    )
-                })
-            });
+            let restore = self
+                .drag_state
+                .as_ref()
+                .filter(|drag| drag.removed_from_source)
+                .cloned();
             let placeholder_removed = self.clear_drag_placeholder();
             let restore_happened = restore.is_some();
-            if let Some((
-                source_monitor,
-                source_ws_idx,
-                source_row,
-                cached_col,
-                source_slot,
-                peers,
-                source_col_width,
-            )) = restore
-            {
-                if let Some(ws) = self
-                    .workspaces
-                    .get_mut(&source_monitor)
-                    .and_then(|v| v.get_mut(source_ws_idx))
-                {
-                    let cached_col_intact = ws
-                        .rows()
-                        .get(source_row)
-                        .and_then(|r| r.column(cached_col))
-                        .is_some_and(|c| peers.iter().any(|&peer| c.contains(peer)));
-                    let resolved_col = if cached_col_intact {
-                        Some(cached_col)
-                    } else {
-                        peers.iter().find_map(|&peer| {
-                            ws.find_window_location_rc(peer)
-                                .filter(|(r, _, _)| *r == source_row)
-                                .map(|(_, col, _)| col)
-                        })
-                    };
-                    let inserted = match resolved_col {
-                        Some(col) => {
-                            let len = ws
-                                .rows()
-                                .get(source_row)
-                                .and_then(|r| r.column(col))
-                                .map(|c| c.len())
-                                .unwrap_or(0);
-                            ws.insert_window_in_row_column_at(
-                                hwnd,
-                                source_row,
-                                col,
-                                source_slot.min(len),
-                            )
-                            .is_ok()
-                        }
-                        None => {
-                            let width = (ws.rows().len() > 1).then_some(source_col_width).flatten();
-                            ws.insert_window_in_row(hwnd, source_row, width).is_ok()
-                        }
-                    };
-                    if inserted {
-                        let new_col_idx = ws.find_window_location_rc(hwnd).map(|(_, col, _)| col);
-                        if let Some(drag) = self.drag_state.as_mut() {
-                            drag.removed_from_source = false;
-                            if let Some(col) = new_col_idx {
-                                drag.current_column_index = col;
-                            }
+            if let Some(drag) = restore {
+                if self.restore_drag_source(&drag) {
+                    let new_col_idx = self.workspaces[&drag.source_monitor]
+                        [drag.source_workspace_idx]
+                        .find_window_location_rc(hwnd)
+                        .map(|(_, col, _)| col);
+                    if let Some(current) = self.drag_state.as_mut() {
+                        current.removed_from_source = false;
+                        if let Some(col) = new_col_idx {
+                            current.current_column_index = col;
                         }
                     }
                 }
@@ -719,8 +742,15 @@ impl AppState {
                 }
             }
 
-            // Remove any existing placeholder before recomputing the body preview.
-            self.clear_drag_placeholder();
+            // Preserve the pre-clear layout if returning to the source column.
+            let mut restoration_snapshot = is_same_column.then(|| self.snapshot_layout());
+            if !self.clear_drag_placeholder() {
+                restoration_snapshot = None;
+            }
+            if let Some(snapshot) = restoration_snapshot.as_mut() {
+                snapshot.remove(&hwnd);
+                snapshot.remove(&DRAG_PLACEHOLDER_HWND);
+            }
             if drop_target_unchanged && previous_mode == DragPreviewMode::Body {
                 if !is_same_column {
                     if let Some(ws) = self
@@ -777,6 +807,7 @@ impl AppState {
                     target_row,
                     target_col,
                     window_slot,
+                    restoration_snapshot,
                 );
             } else {
                 // Different column: remove window from multi-window source so
@@ -961,6 +992,7 @@ impl AppState {
         target_row: usize,
         target_col: usize,
         window_slot: usize,
+        restoration_snapshot: Option<std::collections::HashMap<u64, Rect>>,
     ) {
         let ws_idx = self.active_workspace_idx(target_monitor_id);
         let current_location = self
@@ -974,17 +1006,23 @@ impl AppState {
             }
             None => false,
         };
-        if needs_move {
-            let snapshot = self.snapshot_layout();
+        if needs_move || restoration_snapshot.is_some() {
+            let snapshot = restoration_snapshot.unwrap_or_else(|| self.snapshot_layout());
             let idx = self.active_workspace_idx(target_monitor_id);
-            if let Some(ws) = self
-                .workspaces
-                .get_mut(&target_monitor_id)
-                .and_then(|v| v.get_mut(idx))
-            {
-                let _ = ws.remove_window(hwnd);
-                let _ =
-                    ws.insert_window_in_row_column_at(hwnd, target_row, target_col, window_slot);
+            if needs_move {
+                if let Some(ws) = self
+                    .workspaces
+                    .get_mut(&target_monitor_id)
+                    .and_then(|v| v.get_mut(idx))
+                {
+                    let _ = ws.remove_window(hwnd);
+                    let _ = ws.insert_window_in_row_column_at(
+                        hwnd,
+                        target_row,
+                        target_col,
+                        window_slot,
+                    );
+                }
             }
             self.start_layout_transition(snapshot);
             if let Err(e) = self.apply_layout() {
@@ -1040,6 +1078,7 @@ impl AppState {
                     drag.removed_from_source = true;
                     drag.source_window_slot = current_slot;
                     drag.source_column_peers = peers;
+                    drag.source_left_neighbor = None;
                 }
             }
         }

@@ -3316,6 +3316,7 @@ impl AppState {
             preview_mode: crate::state::DragPreviewMode::None,
             target_column_peers: Vec::new(),
             source_column_peers: Vec::new(),
+            source_left_neighbor: None,
             source_column_width,
         });
         if !self.paused && self.find_window_workspace(hwnd).is_some() {
@@ -3428,6 +3429,14 @@ impl AppState {
                     && self.finalize_float_drag(&drag, rect)
             })
         {
+            leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+            return;
+        }
+
+        if drag.drop_toggled {
+            self.clear_drag_placeholder();
+            self.restore_removed_drag_source(&drag);
+            self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
             return;
         }
@@ -4856,6 +4865,7 @@ mod failed_drop_lookup_tests {
             preview_mode: DragPreviewMode::Body,
             target_column_peers: vec![target],
             source_column_peers: peers.to_vec(),
+            source_left_neighbor: None,
         });
         state
     }
