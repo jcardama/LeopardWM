@@ -78,13 +78,8 @@ impl AppState {
                 && drag.removed_from_source
                 && drag.source_monitor == monitor
                 && drag.source_workspace_idx == index
+                // Stashes record return slots, not current membership.
                 && self.find_window_workspace(drag.hwnd).is_none()
-                && !self.stashed_monitor_layouts.values().any(|stash| {
-                    stash
-                        .workspaces
-                        .iter()
-                        .any(|ws| ws.contains_window(drag.hwnd))
-                })
         });
         if drag.is_none() && !workspace.contains_window(DRAG_PLACEHOLDER_HWND) {
             return Cow::Borrowed(workspace);
