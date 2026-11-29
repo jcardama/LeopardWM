@@ -379,6 +379,50 @@ fn readmitted_in_place_returns_to_disconnected_monitor() {
 }
 
 #[test]
+fn readmitted_in_place_survives_monitor_rename() {
+    for count_changed in [false, true] {
+        let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
+        state.monitors.get_mut(&1).unwrap().monitor_path = Some("primary-path".into());
+        monitors[0].monitor_path = Some("primary-path".into());
+        monitors[0].id = 11;
+        monitors[0].device_name = "DISPLAY5".into();
+        let mut connected = vec![monitors[0].clone(), monitors[2].clone()];
+        if count_changed {
+            let mut fourth = monitors[2].clone();
+            fourth.id = 4;
+            fourth.device_name = "DISPLAY4".into();
+            connected.push(fourth);
+        }
+        state.reconcile_monitors(connected.clone());
+        assert!(matches!(
+            state.handle_command(IpcCommand::ToggleIgnore),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.find_window_workspace(10), Some((11, 0)));
+        assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+
+        monitors[1].id = 99;
+        connected.push(monitors[1].clone());
+        state.reconcile_monitors(connected);
+        assert!(state.workspaces[&99][0].contains_window(10));
+    }
+}
+
+#[test]
+fn readmitted_after_original_monitor_disappears_and_handle_is_reused() {
+    let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
+    state.reconcile_monitors(vec![monitors[2].clone()]);
+    monitors[0].monitor_path = Some("different-monitor".into());
+    state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
+    assert!(matches!(
+        state.handle_command(IpcCommand::ToggleIgnore),
+        IpcResponse::Ok
+    ));
+    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+    assert!(!state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+}
+
+#[test]
 fn moved_readmission_requests_save_after_forgetting_stash() {
     let (mut state, _) = disconnected_monitor_with_ignored_window();
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);

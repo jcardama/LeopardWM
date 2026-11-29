@@ -13519,6 +13519,32 @@ fn test_persisted_stash_restores_by_path_with_new_name() {
 }
 
 #[test]
+fn test_downgraded_path_keyed_stash_restores_from_json() {
+    let mut monitors = two_monitors();
+    let path = r"\\?\DISPLAY#physical-secondary";
+    monitors[1].monitor_path = Some(path.into());
+    let mut state = AppState::new_with_config(test_config(), monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(500))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+    let stash = json["stashed_monitor_layouts"][path]
+        .as_object_mut()
+        .unwrap();
+    stash.remove("device_name");
+    stash.remove("monitor_path");
+    let snapshot: StateSnapshot = serde_json::from_value(json).unwrap();
+    monitors[1].id = 99;
+    monitors[1].device_name = "DISPLAY9".into();
+    let mut restarted = AppState::new_with_config(test_config(), monitors);
+    restarted.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+    assert!(restarted.workspaces[&99][0].contains_window(100));
+    assert!(!restarted.workspaces[&1][0].contains_window(100));
+}
+
+#[test]
 fn test_legacy_name_keyed_stash_restores_from_json() {
     let monitors = two_monitors();
     let mut state = AppState::new_with_config(test_config(), monitors.clone());

@@ -398,36 +398,11 @@ impl AppState {
                 if let Some(&new_id) = remap.get(&self.focused_monitor) {
                     self.focused_monitor = new_id;
                 }
-                self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
-                // Re-apply scaled gaps in case DPI or work area changed
-                for (&monitor_id, ws_vec) in self.workspaces.iter_mut() {
-                    let scale = self
-                        .monitors
-                        .get(&monitor_id)
-                        .map(|m| m.scale_factor)
-                        .unwrap_or(1.0);
-                    let viewport_width = self
-                        .monitors
-                        .get(&monitor_id)
-                        .map(|m| m.work_area.width)
-                        .unwrap_or(FALLBACK_VIEWPORT_WIDTH);
-                    let params = ScaledLayoutParams::from_config(
-                        &self.config.layout,
-                        &self.config.appearance,
-                        scale,
-                        viewport_width,
-                    );
-                    let source_viewport_width = source_viewport_widths
-                        .get(&monitor_id)
-                        .copied()
-                        .unwrap_or(viewport_width);
-                    apply_reconciled_geometry(
-                        ws_vec,
-                        &params,
-                        source_viewport_width,
-                        viewport_width,
-                    );
+                for entry in self.temporary_ignores.values_mut() {
+                    entry.monitor_id = entry.monitor_id.and_then(|id| remap.get(&id).copied());
                 }
+                self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
+                self.apply_reconciled_monitor_geometry(&source_viewport_widths);
                 return;
             }
         }
@@ -469,6 +444,11 @@ impl AppState {
                         let clamped = idx.min(ws.len().saturating_sub(1));
                         if self.focused_monitor == old_id {
                             self.focused_monitor = monitor.id;
+                        }
+                        for entry in self.temporary_ignores.values_mut() {
+                            if entry.monitor_id == Some(old_id) {
+                                entry.monitor_id = Some(monitor.id);
+                            }
                         }
                         info!(
                             "Adopted live layout from monitor {} to {} ({}) across a handle change",
@@ -623,10 +603,21 @@ impl AppState {
         }
 
         self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
+        for entry in self.temporary_ignores.values_mut() {
+            entry.monitor_id = entry.monitor_id.filter(|id| new_ids.contains(id));
+        }
 
-        // Re-apply scaled gaps to ALL existing workspaces — monitor DPI or work
-        // area may have changed even if the monitor ID stayed the same (e.g.,
-        // Windows scaling change, or work area resize from taskbar move).
+        self.apply_reconciled_monitor_geometry(&source_viewport_widths);
+
+        if !self.monitors.contains_key(&self.focused_monitor) {
+            self.focused_monitor = primary_id.unwrap_or(0);
+        }
+    }
+
+    fn apply_reconciled_monitor_geometry(
+        &mut self,
+        source_viewport_widths: &HashMap<MonitorId, i32>,
+    ) {
         for (&monitor_id, ws_vec) in self.workspaces.iter_mut() {
             let scale = self
                 .monitors
@@ -650,10 +641,6 @@ impl AppState {
                 .copied()
                 .unwrap_or(viewport_width);
             apply_reconciled_geometry(ws_vec, &params, source_viewport_width, viewport_width);
-        }
-
-        if !self.monitors.contains_key(&self.focused_monitor) {
-            self.focused_monitor = primary_id.unwrap_or(0);
         }
     }
 

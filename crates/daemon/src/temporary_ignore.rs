@@ -3,6 +3,7 @@ use crate::layout_apply::LayoutApplyOutcome;
 use crate::state::AppState;
 use leopardwm_ipc::log_text;
 use leopardwm_ipc::IpcResponse;
+use leopardwm_platform_win32::MonitorId;
 #[cfg(not(test))]
 use leopardwm_platform_win32::Win32Error;
 use tracing::{debug, info, warn};
@@ -12,7 +13,7 @@ pub(crate) struct TemporaryIgnoreEntry {
     pub token: u64,
     pub process_id: u32,
     pub class_name: String,
-    pub monitor_name: Option<String>,
+    pub monitor_id: Option<MonitorId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,10 +236,10 @@ impl AppState {
         }
         self.cancel_matching_unfinished_move_size_ui(hwnd);
         let snapshot = self.snapshot_layout();
-        let monitor_name = self
+        let monitor_id = self
             .find_window_workspace(hwnd)
-            .and_then(|(monitor_id, _)| self.monitors.get(&monitor_id))
-            .map(|monitor| monitor.device_name.clone());
+            .map(|(monitor_id, _)| monitor_id)
+            .filter(|monitor_id| self.monitors.contains_key(monitor_id));
         let was_tiled = self.remove_managed_membership(hwnd);
         self.release_unmanaged_native_state(hwnd);
         let (process_id, class_name) = self
@@ -251,7 +252,7 @@ impl AppState {
                 token,
                 process_id,
                 class_name: class_name.clone(),
-                monitor_name,
+                monitor_id,
             },
         );
         match self.reflow_peers_after_unmanage(hwnd, was_tiled, snapshot) {
@@ -318,11 +319,11 @@ impl AppState {
         let original_monitor = self
             .temporary_ignores
             .get(&hwnd)
-            .and_then(|entry| entry.monitor_name.as_ref());
+            .and_then(|entry| entry.monitor_id);
         let current_monitor = self
             .find_window_workspace(hwnd)
-            .and_then(|(monitor_id, _)| self.monitors.get(&monitor_id))
-            .map(|monitor| &monitor.device_name);
+            .map(|(monitor_id, _)| monitor_id)
+            .filter(|monitor_id| self.monitors.contains_key(monitor_id));
         if !original_monitor
             .zip(current_monitor)
             .is_some_and(|(original, current)| original == current)
