@@ -294,8 +294,12 @@ fn tiled_and_floating_toggle_out_and_back() {
 }
 
 fn disconnected_monitor_with_ignored_window() -> (AppState, Vec<MonitorInfo>) {
+    disconnected_monitor_with_primary_path(Some("primary-path"))
+}
+
+fn disconnected_monitor_with_primary_path(path: Option<&str>) -> (AppState, Vec<MonitorInfo>) {
     let mut primary = state().monitors[&1].clone();
-    primary.monitor_path = Some("primary-path".into());
+    primary.monitor_path = path.map(str::to_owned);
     let secondary = MonitorInfo {
         monitor_path: None,
         id: 2,
@@ -380,59 +384,109 @@ fn readmitted_in_place_returns_to_disconnected_monitor() {
 }
 
 #[test]
-fn readmitted_in_place_survives_monitor_rename() {
-    for count_changed in [false, true] {
-        let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
-        monitors[0].id = 11;
-        monitors[0].device_name = "DISPLAY5".into();
+fn readmission_uses_monitor_identity_across_display_changes() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        Rename,
+        RenameAndAdd,
+        DisconnectAndReturn,
+        ReusedHandle,
+        ChangedPath,
+        SwappedNames,
+        Moved,
+        Pathless,
+    }
+    let cases = [
+        ("rename, same path", Case::Rename, true),
+        ("rename and added monitor", Case::RenameAndAdd, true),
+        ("disconnect and return", Case::DisconnectAndReturn, true),
+        ("reused handle", Case::ReusedHandle, false),
+        ("changed unclaimed path", Case::ChangedPath, true),
+        ("swapped names", Case::SwappedNames, false),
+        ("moved to another monitor", Case::Moved, false),
+        ("pathless same name", Case::Pathless, true),
+    ];
+    let mut failures = Vec::new();
+    for (name, case, expected_kept) in cases {
+        let path = if matches!(case, Case::Pathless) {
+            None
+        } else {
+            Some("primary-path")
+        };
+        let (mut state, mut monitors) = disconnected_monitor_with_primary_path(path);
+        if matches!(case, Case::DisconnectAndReturn) {
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+        }
+        let mut expected_monitor = 1;
+        match case {
+            Case::Rename | Case::RenameAndAdd | Case::DisconnectAndReturn => {
+                monitors[0].id = 11;
+                monitors[0].device_name = "DISPLAY5".into();
+                expected_monitor = 11;
+            }
+            Case::ReusedHandle => {
+                monitors[0].monitor_path = Some("different-monitor".into());
+                monitors[0].device_name = "DISPLAY5".into();
+            }
+            Case::ChangedPath => {
+                monitors[0].id = 11;
+                monitors[0].monitor_path = Some("new-primary-path".into());
+                expected_monitor = 11;
+            }
+            Case::SwappedNames => {
+                monitors[0].device_name = "DISPLAY3".into();
+                monitors[2].device_name = "DISPLAY1".into();
+                state.injected_window_info.get_mut(&10).unwrap().rect =
+                    Rect::new(3940, 100, 800, 600);
+                expected_monitor = 3;
+            }
+            Case::Moved => {
+                state.injected_window_info.get_mut(&10).unwrap().rect =
+                    Rect::new(3940, 100, 800, 600);
+                expected_monitor = 3;
+            }
+            Case::Pathless => {
+                monitors[0].id = 11;
+                expected_monitor = 11;
+            }
+        }
         let mut connected = vec![monitors[0].clone(), monitors[2].clone()];
-        if count_changed {
+        if matches!(case, Case::RenameAndAdd) {
             let mut fourth = monitors[2].clone();
             fourth.id = 4;
             fourth.device_name = "DISPLAY4".into();
             connected.push(fourth);
         }
         state.reconcile_monitors(connected.clone());
-        assert!(matches!(
-            state.handle_command(IpcCommand::ToggleIgnore),
-            IpcResponse::Ok
-        ));
-        assert_eq!(state.find_window_workspace(10), Some((11, 0)));
-        assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
-
+        assert!(
+            matches!(
+                state.handle_command(IpcCommand::ToggleIgnore),
+                IpcResponse::Ok
+            ),
+            "{name}"
+        );
+        assert_eq!(
+            state.find_window_workspace(10),
+            Some((expected_monitor, 0)),
+            "{name}"
+        );
+        let kept = state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10);
+        if kept != expected_kept {
+            failures.push(format!("{name}: expected kept={expected_kept}, got {kept}"));
+        }
         monitors[1].id = 99;
         connected.push(monitors[1].clone());
         state.reconcile_monitors(connected);
-        assert!(state.workspaces[&99][0].contains_window(10));
+        let returned = state.workspaces[&99]
+            .iter()
+            .any(|ws| ws.contains_window(10));
+        if returned != expected_kept {
+            failures.push(format!(
+                "{name}: expected returned={expected_kept}, got {returned}"
+            ));
+        }
     }
-}
-
-#[test]
-fn readmitted_after_original_monitor_returns_with_new_handle() {
-    let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
-    state.reconcile_monitors(vec![monitors[2].clone()]);
-    monitors[0].id = 11;
-    monitors[0].device_name = "DISPLAY5".into();
-    state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
-    assert!(matches!(
-        state.handle_command(IpcCommand::ToggleIgnore),
-        IpcResponse::Ok
-    ));
-    assert_eq!(state.find_window_workspace(10), Some((11, 0)));
-    assert!(state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
-}
-
-#[test]
-fn readmitted_after_monitor_is_replaced_with_same_handle() {
-    let (mut state, mut monitors) = disconnected_monitor_with_ignored_window();
-    monitors[0].monitor_path = Some("different-monitor".into());
-    state.reconcile_monitors(vec![monitors[0].clone(), monitors[2].clone()]);
-    assert!(matches!(
-        state.handle_command(IpcCommand::ToggleIgnore),
-        IpcResponse::Ok
-    ));
-    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
-    assert!(!state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10));
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 #[test]

@@ -73,6 +73,24 @@ impl<'a> MonitorIdentities<'a> {
         }
     }
 
+    pub(crate) fn match_live_identity(&self, name: &str, path: Option<&str>) -> Option<MonitorId> {
+        let targets: Vec<_> = self
+            .monitors
+            .iter()
+            .map(|monitor| self.identity(monitor))
+            .collect();
+        let sources = [LayoutSource::Live(
+            0,
+            MonitorIdentity {
+                name: Some(name),
+                path,
+            },
+        )];
+        assign_monitor_sources(&targets, &sources)
+            .first()
+            .map(|(target, _)| self.monitors[*target].id)
+    }
+
     fn assign_sources<'b>(
         &self,
         candidates: &[&MonitorInfo],

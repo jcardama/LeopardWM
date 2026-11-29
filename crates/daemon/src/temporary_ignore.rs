@@ -22,15 +22,6 @@ struct IgnoreMonitorIdentity {
     path: Option<String>,
 }
 
-impl IgnoreMonitorIdentity {
-    fn matches(&self, other: &Self) -> bool {
-        match (&self.path, &other.path) {
-            (Some(a), Some(b)) => a == b,
-            _ => self.name == other.name,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IgnoreGate {
     Allow,
@@ -344,10 +335,15 @@ impl AppState {
             .temporary_ignores
             .get(&hwnd)
             .and_then(|entry| entry.monitor_identity.as_ref());
-        let current_monitor = self.ignore_monitor_identity(hwnd);
-        if !original_monitor
-            .zip(current_monitor.as_ref())
-            .is_some_and(|(original, current)| original.matches(current))
+        let monitors: Vec<_> = self.monitors.values().cloned().collect();
+        let matched_monitor = original_monitor.and_then(|original| {
+            MonitorIdentities::new(&monitors)
+                .match_live_identity(&original.name, original.path.as_deref())
+        });
+        let current_monitor = self.find_window_workspace(hwnd).map(|(id, _)| id);
+        if !matched_monitor
+            .zip(current_monitor)
+            .is_some_and(|(original, current)| original == current)
         {
             self.forget_stashed_windows(&[hwnd]);
         }
