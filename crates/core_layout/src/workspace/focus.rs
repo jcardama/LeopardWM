@@ -334,6 +334,26 @@ impl Workspace {
         Ok(())
     }
 
+    /// Insert into a column while preserving the row's selected window.
+    pub fn insert_window_in_row_column_at_no_focus(
+        &mut self,
+        window_id: WindowId,
+        row_idx: usize,
+        column_index: usize,
+        window_index: usize,
+    ) -> Result<(), LayoutError> {
+        let shift = self.rows.get(row_idx).is_some_and(|row| {
+            row.focused_column == column_index
+                && row.focused_window().is_some()
+                && window_index <= row.focused_window_in_column
+        });
+        self.insert_window_in_row_column_at(window_id, row_idx, column_index, window_index)?;
+        if shift {
+            self.rows[row_idx].focused_window_in_column += 1;
+        }
+        Ok(())
+    }
+
     /// Remove a window from the workspace (searches all rows).
     /// If removing the last window from a column, the column is removed.
     pub fn remove_window(&mut self, window_id: WindowId) -> Result<(), LayoutError> {

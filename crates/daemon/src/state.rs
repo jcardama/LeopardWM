@@ -52,6 +52,7 @@ pub(crate) struct DragState {
     /// verbatim — mirrors `MoveOrigin.sibling`.
     pub(crate) source_column_peers: Vec<u64>,
     pub(crate) source_column_snapshot: Option<leopardwm_core_layout::Column>,
+    pub(crate) source_fallback_tab: Option<u64>,
     pub(crate) source_maximized_column: Option<(leopardwm_core_layout::MaximizedColumnState, i32)>,
     /// Left neighbor of a detached single-window source column.
     pub(crate) source_left_neighbor: Option<u64>,

@@ -1974,6 +1974,7 @@ mod tests {
             target_column_peers: Vec::new(),
             source_column_peers: Vec::new(),
             source_column_snapshot: None,
+            source_fallback_tab: None,
             source_maximized_column: None,
             source_left_neighbor: None,
             source_column_width: None,

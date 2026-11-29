@@ -6356,6 +6356,25 @@ mod tests {
     }
 
     #[test]
+    fn insert_in_unfocused_row_preserves_row_selection() {
+        for slot in [0, 2] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.set_row_layout(&[1.0, 1.0]);
+            ws.insert_window_in_row(1, 1, None).unwrap();
+            ws.insert_window_in_row_column_at(2, 1, 0, 1).unwrap();
+            ws.focus_window(2).unwrap();
+            ws.focus_row(0);
+            ws.insert_window_in_row_column_at_no_focus(3, 1, 0, slot)
+                .unwrap();
+            assert_eq!(ws.focused_row(), 0);
+            assert_eq!(ws.focused_window(), None);
+            assert_eq!(ws.rows()[1].focused_window(), Some(2));
+            ws.remove_window(3).unwrap();
+            assert_eq!(ws.rows()[1].focused_window(), Some(2));
+        }
+    }
+
+    #[test]
     fn test_multi_row_independent_scrolling() {
         let mut ws = Workspace::with_gaps(10, 10);
         ws.set_row_layout(&[1.0, 1.0]);

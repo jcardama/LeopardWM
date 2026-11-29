@@ -59,7 +59,8 @@ impl AppState {
                             .active_tab_idx()
                             .and_then(|idx| source_column.get(idx))
                     })
-                    .flatten();
+                    .flatten()
+                    .filter(|&hwnd| Some(hwnd) != drag.source_fallback_tab);
                 let len = ws
                     .rows()
                     .get(row)
@@ -227,7 +228,11 @@ impl AppState {
                     let ws = &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()
                         [drag.source_workspace_idx];
                     if ws.remove_window(hwnd).is_ok() {
+                        let fallback_tab = (!peers.is_empty())
+                            .then(|| active_column_tab(ws, row, col))
+                            .flatten();
                         let current = self.drag_state.as_mut().unwrap();
+                        current.source_fallback_tab = fallback_tab;
                         current.removed_from_source = true;
                         current.source_row = row;
                         current.current_column_index = col;
@@ -376,7 +381,6 @@ impl AppState {
             return false;
         }
         self.clear_drag_placeholder();
-        let target_focus = self.workspaces[&target.monitor][target_idx].focused_window();
         let viewport_width = self.layout_viewport(target.monitor).width;
         let source =
             &mut self.workspaces.get_mut(&drag.source_monitor).unwrap()[drag.source_workspace_idx];
@@ -389,6 +393,8 @@ impl AppState {
             target_workspace.insert_window_at_row_column_no_focus(drag.hwnd, row, None, column)
         } else if new_column {
             target_workspace.insert_window_at_row_column(drag.hwnd, row, None, column)
+        } else if was_minimized {
+            target_workspace.insert_window_in_row_column_at_no_focus(drag.hwnd, row, column, slot)
         } else {
             target_workspace.insert_window_in_row_column_at(drag.hwnd, row, column, slot)
         };
@@ -403,9 +409,6 @@ impl AppState {
         }
         if was_minimized {
             target_workspace.carry_minimized(drag.hwnd);
-            if let Some(hwnd) = target_focus {
-                let _ = target_workspace.focus_window(hwnd);
-            }
         } else {
             let _ = target_workspace.focus_window(drag.hwnd);
             target_workspace.ensure_focused_visible_animated(viewport_width);
@@ -859,7 +862,12 @@ impl AppState {
                             );
                         }
                     } else {
-                        insert_drag_placeholder_in_column(ws, target_row, target_col, window_slot);
+                        let _ = ws.insert_window_in_row_column_at_no_focus(
+                            DRAG_PLACEHOLDER_HWND,
+                            target_row,
+                            target_col,
+                            window_slot,
+                        );
                     }
                 }
                 return;
@@ -1135,18 +1143,20 @@ impl AppState {
                             .copied()
                             .filter(|&window| window != hwnd)
                             .collect();
-                        (slot, peers, column.clone())
+                        (row, col, slot, peers, column.clone())
                     })
                 });
-            if let Some((current_slot, peers, source_snapshot)) = removal {
-                if let Some(ws) = self
+            if let Some((row, col, current_slot, peers, source_snapshot)) = removal {
+                let fallback_tab = self
                     .workspaces
                     .get_mut(&source_monitor)
                     .and_then(|v| v.get_mut(source_ws_idx))
-                {
-                    let _ = ws.remove_window(hwnd);
-                }
+                    .and_then(|ws| {
+                        let _ = ws.remove_window(hwnd);
+                        active_column_tab(ws, row, col)
+                    });
                 if let Some(ref mut drag) = self.drag_state {
+                    drag.source_fallback_tab = fallback_tab;
                     drag.removed_from_source = true;
                     drag.source_window_slot = current_slot;
                     drag.source_column_peers = peers;
@@ -1203,7 +1213,12 @@ impl AppState {
                         .and_then(|r| r.column(target_col))
                         .is_some_and(|c| c.is_tabbed());
                 if target_col < row_col_count {
-                    insert_drag_placeholder_in_column(ws, target_row, target_col, window_slot);
+                    let _ = ws.insert_window_in_row_column_at_no_focus(
+                        DRAG_PLACEHOLDER_HWND,
+                        target_row,
+                        target_col,
+                        window_slot,
+                    );
                 } else {
                     let _ = ws.insert_window_in_row_no_focus(
                         DRAG_PLACEHOLDER_HWND,
@@ -2033,27 +2048,13 @@ impl AppState {
     }
 }
 
-fn insert_drag_placeholder_in_column(
-    ws: &mut leopardwm_core_layout::Workspace,
+fn active_column_tab(
+    ws: &leopardwm_core_layout::Workspace,
     row: usize,
     column: usize,
-    slot: usize,
-) {
-    let focused = ws.focused_window();
-    let row_focus = ws.rows().get(row).and_then(|r| r.focused_window());
-    if ws
-        .insert_window_in_row_column_at(DRAG_PLACEHOLDER_HWND, row, column, slot)
-        .is_ok()
-    {
-        if let Some(hwnd) = row_focus
-            .filter(|&hwnd| ws.rows().get(row).and_then(|r| r.focused_window()) != Some(hwnd))
-        {
-            let _ = ws.focus_window(hwnd);
-            if let Some(hwnd) = focused.filter(|&focused| focused != hwnd) {
-                let _ = ws.focus_window(hwnd);
-            }
-        }
-    }
+) -> Option<u64> {
+    let column = ws.rows().get(row)?.column(column)?;
+    column.active_tab_idx().and_then(|idx| column.get(idx))
 }
 
 /// Screen-space boundary of a single column.
