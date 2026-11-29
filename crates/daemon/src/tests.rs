@@ -5433,6 +5433,96 @@ fn persisted_signature_ignores_placeholder_repositioning() {
     assert_eq!(before, state.persisted_signature());
 }
 
+#[test]
+fn saved_detached_window_uses_existing_membership() {
+    for in_stash in [true, false] {
+        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(100, Some(420))
+            .unwrap();
+        seed_drag_session(&mut state, 100);
+        state.drag_state.as_mut().unwrap().source_column_width = Some(420);
+        state.toggle_drag_drop(100);
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        if in_stash {
+            let workspaces = state.workspaces.get(&2).unwrap().clone();
+            state.workspaces.get_mut(&2).unwrap()[0]
+                .remove_window(100)
+                .unwrap();
+            state.stashed_monitor_layouts.insert(
+                "saved".into(),
+                StashedMonitorLayout {
+                    device_name: Some("saved".into()),
+                    monitor_path: None,
+                    workspaces,
+                    active_workspace: 0,
+                    source_viewport_width: 1920,
+                },
+            );
+        }
+        let snapshot: StateSnapshot =
+            serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+        let occurrences = snapshot
+            .workspaces
+            .iter()
+            .map(|ws| &ws.workspace)
+            .chain(
+                snapshot
+                    .stashed_monitor_layouts
+                    .values()
+                    .flat_map(|stash| &stash.workspaces),
+            )
+            .filter(|ws| ws.contains_window(100))
+            .count();
+        assert_eq!(occurrences, 1, "in_stash={in_stash}");
+        if in_stash {
+            assert!(snapshot.stashed_monitor_layouts["saved"].workspaces[0].contains_window(100));
+        } else {
+            assert!(snapshot.workspaces.iter().any(|ws| {
+                ws.monitor_device_name == "DISPLAY2" && ws.workspace.contains_window(100)
+            }));
+        }
+        let with_drag = state.persisted_signature();
+        state.drag_state = None;
+        assert_eq!(
+            with_drag,
+            state.persisted_signature(),
+            "in_stash={in_stash}"
+        );
+    }
+}
+
+#[test]
+fn saved_stash_excludes_drag_placeholder_without_mutating_live_stash() {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(200, Some(500))
+        .unwrap();
+    state.reconcile_monitors(test_monitors());
+    let signature = state.persisted_signature();
+    let stash = state.stashed_monitor_layouts.get_mut("DISPLAY2").unwrap();
+    stash.workspaces[0]
+        .insert_window_in_row_column_at_no_focus(DRAG_PLACEHOLDER_HWND, 0, 0, 0)
+        .unwrap();
+    let live_before = serde_json::to_value(&state.stashed_monitor_layouts).unwrap();
+    let snapshot: StateSnapshot = serde_json::from_str(&state.build_state_json().unwrap()).unwrap();
+    assert!(snapshot.stashed_monitor_layouts["DISPLAY2"]
+        .workspaces
+        .iter()
+        .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+    assert_eq!(signature, state.persisted_signature());
+    assert_eq!(
+        live_before,
+        serde_json::to_value(&state.stashed_monitor_layouts).unwrap()
+    );
+}
+
 fn seed_removed_from_source_drag(state: &mut AppState, hwnd: u64) {
     seed_drag_session(state, hwnd);
     if let Some((monitor, ws_idx)) = state.find_window_workspace(hwnd) {

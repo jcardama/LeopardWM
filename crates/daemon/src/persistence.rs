@@ -78,6 +78,13 @@ impl AppState {
                 && drag.removed_from_source
                 && drag.source_monitor == monitor
                 && drag.source_workspace_idx == index
+                && self.find_window_workspace(drag.hwnd).is_none()
+                && !self.stashed_monitor_layouts.values().any(|stash| {
+                    stash
+                        .workspaces
+                        .iter()
+                        .any(|ws| ws.contains_window(drag.hwnd))
+                })
         });
         if drag.is_none() && !workspace.contains_window(DRAG_PLACEHOLDER_HWND) {
             return Cow::Borrowed(workspace);
@@ -90,6 +97,21 @@ impl AppState {
                 drag,
                 self.previous_focused_hwnd,
             );
+        }
+        Cow::Owned(committed)
+    }
+
+    fn committed_stash(stash: &StashedMonitorLayout) -> Cow<'_, StashedMonitorLayout> {
+        if !stash
+            .workspaces
+            .iter()
+            .any(|ws| ws.contains_window(DRAG_PLACEHOLDER_HWND))
+        {
+            return Cow::Borrowed(stash);
+        }
+        let mut committed = stash.clone();
+        for ws in &mut committed.workspaces {
+            let _ = ws.remove_window(DRAG_PLACEHOLDER_HWND);
         }
         Cow::Owned(committed)
     }
@@ -140,7 +162,11 @@ impl AppState {
             focused_monitor_name: focused_name,
             active_workspace: active_ws_map,
             tab_title_overrides: self.tab_title_overrides.clone(),
-            stashed_monitor_layouts: self.stashed_monitor_layouts.clone(),
+            stashed_monitor_layouts: self
+                .stashed_monitor_layouts
+                .iter()
+                .map(|(name, stash)| (name.clone(), Self::committed_stash(stash).into_owned()))
+                .collect(),
         };
 
         let json = serde_json::to_string_pretty(&snapshot)?;
@@ -199,7 +225,7 @@ impl AppState {
         stashes.sort_unstable_by_key(|(name, _)| *name);
         for (name, stash) in stashes {
             name.hash(&mut hasher);
-            serde_json::to_vec(stash)
+            serde_json::to_vec(&Self::committed_stash(stash))
                 .expect("stash serialization")
                 .hash(&mut hasher);
         }
