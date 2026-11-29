@@ -1,6 +1,6 @@
 # Placement-report triage (#104, #112)
 
-This is an evidence intake record for local ticket LWM-210-01.
+This is an evidence intake record for the placement reports below.
 
 **Original intake, 2026-09-16:** reviewed against published v0.2.9. It records reporter statements, log and code facts, and inferences for GitHub issues [#104](https://github.com/jcardama/LeopardWM/issues/104) and [#112](https://github.com/jcardama/LeopardWM/issues/112). Reporter status below is as of that intake.
 
@@ -115,7 +115,7 @@ Inference: with 150% DPI the logical viewport is about 853 px wide at 1280x720 a
 
 The reporter's statement that changing scaling made no difference contradicts a purely logical-width threshold. This stays a hypothesis.
 
-### Bounded next step (LWM-211-01)
+### Bounded next step (#104)
 
 1. Wait for the v0.2.9 retest. If it still fails, ask for one run with `behavior.log_level = "debug"` in the config and the full `%TEMP%\leopardwm-daemon.log` file (not `lwm collect-logs`, which only includes the last 100 lines), covering: set 1280x720, open Settings, then by minimizing and maximizing, or by clicking at an edge of the window (when mouse cursor indicates a resize action). That log will show the confirmed native-minimum record and the placement summary.
 2. In parallel, write a red/green daemon test for shrink to 1280 then insert a new window whose native minimum exceeds its requested width and assert it is fully visible, using existing seams.
@@ -161,7 +161,7 @@ Not covered: origin drift of 2 px or less, size-only mismatch, skipped landings,
 
 A useful capture still needs `behavior.log_level = "debug"`, the full daemon log file (not only `lwm collect-logs`, which still includes the last 100 daemon log lines via `format_file_section` in `crates/cli/src/doctor.rs`), and the last action before the displacement. Stale animation results remain debug (`handle_animation_placement_result` in `crates/daemon/src/layout_apply.rs`); the `InvalidatedCurrent` branch still logs nothing; confirmed native-minimum records remain debug-only. Those paths supply context the origin-drift warning does not.
 
-### Bounded next step (LWM-211-02)
+### Bounded next step (#112)
 
 1. Ask the reporter for that debug capture before restarting the app. The 2026-09-20 update does not refresh reporter status.
 2. The previously recommended v0.2.10 diagnostics-only candidate is already implemented: `landing_origin_drift` and `drift_warning` in `crates/daemon/src/physical_placement.rs`, logged from `consume_physical_landings`. It covers confirmed, non-skipped `PhysicalKind::Unchanged` visible/readable/non-failed landings whose origin differs by more than 2 px on either axis, and logs requested plus actual visible rectangles. It does not diagnose origin drift of 2 px or less, size-only mismatch, skipped landings, or other unobserved drift, and it is not a reproduction or repair of #112.
@@ -171,10 +171,10 @@ A useful capture still needs `behavior.log_level = "debug"`, the full daemon log
 
 ### Other reporter observations
 
-- **Task Scheduler UI stretching when focus alternates while the daemon runs elevated.** Reporter observation. Unverified and out of scope for LWM-211-01. In the attached log the daemon was not elevated at that time: Task Scheduler (`MMCMainFrame`) and SQL Server Installation Center were refused with "HigherIntegrity, leaving it floating" (verified).
-- **File Explorer showing half height during expel.** Reporter observation. Unverified and out of scope for LWM-211-01.
+- **Task Scheduler UI stretching when focus alternates while the daemon runs elevated.** Reporter observation. Unverified and out of scope for the #104 investigation. In the attached log the daemon was not elevated at that time: Task Scheduler (`MMCMainFrame`) and SQL Server Installation Center were refused with "HigherIntegrity, leaving it floating" (verified).
+- **File Explorer showing half height during expel.** Reporter observation. Unverified and out of scope for the #104 investigation.
 
-### LWM-210-02 candidate: Notion Command Search popup
+### Candidate: Notion Command Search popup
 
 Verified from the second #104 log: a window titled "Notion - Command Search" with class `Chrome_WidgetWin_1` was admitted as a tiled window twice (2026-09-04 05:34:41 and 05:34:46), each time removed again within seconds. Inference: it is Notion's quick-search palette rather than an application window.
 
