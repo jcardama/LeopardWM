@@ -5443,6 +5443,50 @@ fn test_matching_drag_departure_clears_session_and_placeholder() {
 }
 
 #[test]
+fn detached_drag_departure_cleans_snap_and_destroy_forgets_width() {
+    for hidden in [true, false] {
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(0, Some(420))
+            .unwrap();
+        seed_removed_from_source_drag(&mut state, 0);
+        state.drag_state.as_mut().unwrap().source_column_width = Some(420);
+        state.snap_disabled_hwnds.insert(0);
+
+        state.depart_destroyed_or_hidden_window(0, hidden, crate::ui_sync::DepartureCause::Event);
+
+        assert!(!state.snap_disabled_hwnds.contains(&0));
+        if !hidden {
+            assert!(!state.hidden_column_widths.contains_key(&0));
+        }
+        assert!(state.drag_state.is_none());
+        assert!(!state.focused_workspace().unwrap().contains_window(0));
+    }
+}
+
+#[test]
+fn detached_hidden_drag_retains_source_width() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(0, Some(420))
+        .unwrap();
+    seed_removed_from_source_drag(&mut state, 0);
+    state.drag_state.as_mut().unwrap().source_column_width = Some(420);
+
+    state.depart_destroyed_or_hidden_window(0, true, crate::ui_sync::DepartureCause::Event);
+
+    assert_eq!(
+        state.hidden_column_widths.get(&0).map(|entry| entry.width),
+        Some(420)
+    );
+    assert!(!state.focused_workspace().unwrap().contains_window(0));
+}
+
+#[test]
 fn test_unmatched_peer_resize_and_drag_sessions_survive_departure() {
     let mut state = two_managed_windows();
     seed_resize_session(&mut state, 200);

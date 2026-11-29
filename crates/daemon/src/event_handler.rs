@@ -1612,6 +1612,28 @@ impl AppState {
 
         let matching_drag = self.drag_state.as_ref().filter(|d| d.hwnd == hwnd);
         let drag_source = matching_drag.map(|d| (d.source_monitor, d.source_workspace_idx));
+        let detached_width = matching_drag
+            .filter(|d| d.is_tiled && d.removed_from_source)
+            .and_then(|drag| {
+                let source = self
+                    .workspaces
+                    .get(&drag.source_monitor)
+                    .and_then(|workspaces| workspaces.get(drag.source_workspace_idx));
+                drag.source_column_peers
+                    .iter()
+                    .find_map(|&peer| {
+                        let workspace = source?;
+                        let (row, col, _) = workspace.find_window_location_rc(peer)?;
+                        (row == drag.source_row)
+                            .then(|| workspace.column_for_row(row, col).unwrap().width())
+                    })
+                    .or_else(|| {
+                        drag.source_column_snapshot
+                            .as_ref()
+                            .map(|column| column.width())
+                    })
+                    .or(drag.source_column_width)
+            });
         let layout_home = self.find_window_workspace(hwnd).or(drag_source);
         let snapshot = layout_home.map(|_| self.snapshot_layout());
 
@@ -1756,6 +1778,22 @@ impl AppState {
             // Restore WS_MAXIMIZEBOX (no-op if not tracked)
             self.restore_snap_for_window(hwnd);
         } else if cancel.removed_from_source {
+            if is_hidden_event {
+                if let Some(width) = detached_width {
+                    self.hidden_column_widths.insert(
+                        hwnd,
+                        HiddenColumnWidth {
+                            hidden_at: std::time::Instant::now(),
+                            width,
+                            managed_token: self
+                                .managed_token_for_hidden_record(hwnd, recorded_lifetime),
+                        },
+                    );
+                }
+            }
+            self.hidden_column_widths
+                .retain(|_, entry| entry.hidden_at.elapsed() < RECENTLY_HIDDEN_TTL);
+            self.restore_snap_for_window(hwnd);
             if let Some((monitor_id, ws_idx)) = drag_source {
                 let viewport_width = self.viewport_width_for(monitor_id);
                 if let Some(workspace) = self
@@ -4358,6 +4396,14 @@ impl AppState {
                     );
                 }
 
+                if self
+                    .drag_state
+                    .as_ref()
+                    .is_some_and(|drag| drag.is_tiled && drag.removed_from_source)
+                {
+                    self.cancel_drag_for_workspace_switch();
+                    self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
+                }
                 self.reconcile_monitors(new_monitors);
                 self.reconcile_application_fullscreen_sessions();
 
@@ -4874,6 +4920,91 @@ mod failed_drop_lookup_tests {
             source_left_neighbor: None,
         });
         state
+    }
+
+    fn assert_detached_drag_survives_display_change(singleton: bool, resize: bool) {
+        let dragged = TestWindow::new();
+        let first = TestWindow::new();
+        let last = TestWindow::new();
+        let target = TestWindow::new();
+        let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        let first_monitor = state.monitors[&1].clone();
+        let mut second_monitor = first_monitor.clone();
+        second_monitor.id = 2;
+        second_monitor.device_name = "DISPLAY2".into();
+        second_monitor.is_primary = true;
+        second_monitor.rect.x = 1920;
+        second_monitor.work_area.x = 1920;
+        state.reconcile_monitors(vec![first_monitor.clone(), second_monitor.clone()]);
+        if singleton {
+            let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+            ws.remove_window(first.id()).unwrap();
+            ws.remove_window(last.id()).unwrap();
+            state.drag_state.as_mut().unwrap().current_column_index = 0;
+        }
+        let expected_monitor = if resize { 1 } else { 2 };
+        if resize {
+            let mut resized = first_monitor;
+            resized.work_area.width = 960;
+            state.injected_display_monitors = Some(vec![resized, second_monitor]);
+            state.handle_window_event(WindowEvent::WorkAreaChanged);
+        } else {
+            state.injected_display_monitors = Some(vec![second_monitor]);
+            state.handle_window_event(WindowEvent::DisplayChange);
+        }
+        assert!(state.drag_state.is_none());
+        assert!(matches!(
+            state.pending_drag_hint,
+            Some(DragHintAction::Hide)
+        ));
+        assert_eq!(
+            state.find_window_workspace(dragged.id()),
+            Some((expected_monitor, 0))
+        );
+        let ws = &state.workspaces[&expected_monitor][0];
+        assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+        let (row, col, _) = ws.find_window_location_rc(dragged.id()).unwrap();
+        let column = ws.column_for_row(row, col).unwrap();
+        if singleton {
+            assert_eq!(column.windows(), &[dragged.id()]);
+        } else if resize {
+            assert_eq!(column.windows(), &[first.id(), dragged.id(), last.id()]);
+        } else {
+            assert_eq!(column.windows(), &[dragged.id()]);
+            assert!(ws.contains_window(first.id()));
+            assert!(ws.contains_window(last.id()));
+            let stash = state.stashed_monitor_layouts.get("DISPLAY1").unwrap();
+            let source = &stash.workspaces[0];
+            let (row, col, _) = source.find_window_location_rc(dragged.id()).unwrap();
+            assert_eq!(
+                source.column_for_row(row, col).unwrap().windows(),
+                &[first.id(), dragged.id(), last.id()]
+            );
+        }
+        let before = state.snapshot_layout();
+        state.handle_window_event(WindowEvent::MoveSizeEnd(dragged.id()));
+        assert_eq!(state.snapshot_layout(), before);
+        assert!(state.drag_state.is_none());
+    }
+
+    #[test]
+    fn detached_stack_survives_source_monitor_removal() {
+        assert_detached_drag_survives_display_change(false, false);
+    }
+
+    #[test]
+    fn detached_singleton_survives_source_monitor_removal() {
+        assert_detached_drag_survives_display_change(true, false);
+    }
+
+    #[test]
+    fn detached_stack_survives_work_area_resize() {
+        assert_detached_drag_survives_display_change(false, true);
+    }
+
+    #[test]
+    fn detached_singleton_survives_work_area_resize() {
+        assert_detached_drag_survives_display_change(true, true);
     }
 
     #[test]
