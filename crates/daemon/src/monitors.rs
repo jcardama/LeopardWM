@@ -181,7 +181,11 @@ fn assign_monitor_sources(
                 return false;
             }
             match (target_path(i), source_path(j), sources[j]) {
-                (Some(a), Some(b), LayoutSource::Live(..)) => a == b,
+                (Some(a), Some(b), LayoutSource::Live(..)) => {
+                    a == b
+                        || (!(0..sources.len()).any(|other| source_path(other) == Some(a))
+                            && !(0..targets.len()).any(|other| target_path(other) == Some(b)))
+                }
                 (Some(_), Some(_), LayoutSource::Stash(..)) => false,
                 _ => true,
             }
@@ -990,13 +994,13 @@ mod identity_assignment_tests {
                 vec![],
             ),
             (
-                "different known paths",
+                "different known live paths fall back to name",
                 vec![identity("DISPLAY2", Some("p")), identity("other", None)],
                 vec![
                     LayoutSource::Live(2, identity("DISPLAY2", Some("q"))),
                     LayoutSource::Stash("r", identity("DISPLAY2", Some("r"))),
                 ],
-                vec![],
+                vec![(0, 0)],
             ),
             (
                 "legacy stash name",
