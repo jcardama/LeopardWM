@@ -170,39 +170,49 @@ fn assign_monitor_sources(
     assign_pairs(
         targets.len(),
         sources.len(),
-        |i, j| {
-            target_path(i)
-                .zip(source_path(j))
-                .is_some_and(|(a, b)| a == b)
-        },
-        |i, j| {
-            let source = sources[j].identity();
-            if targets[i].name.is_none() || targets[i].name != source.name {
-                return false;
-            }
-            match (target_path(i), source_path(j), sources[j]) {
-                (Some(a), Some(b), LayoutSource::Live(..)) => {
-                    a == b
-                        || (!(0..sources.len()).any(|other| source_path(other) == Some(a))
-                            && !(0..targets.len()).any(|other| target_path(other) == Some(b)))
+        &[
+            &|i, j| {
+                target_path(i)
+                    .zip(source_path(j))
+                    .is_some_and(|(a, b)| a == b)
+            },
+            &|i, j| {
+                let source = sources[j].identity();
+                if targets[i].name.is_none() || targets[i].name != source.name {
+                    return false;
                 }
-                (Some(_), Some(_), LayoutSource::Stash(..)) => false,
-                _ => true,
-            }
-        },
+                match (target_path(i), source_path(j), sources[j]) {
+                    (Some(a), Some(b), LayoutSource::Live(..)) => a == b,
+                    (Some(_), Some(_), LayoutSource::Stash(..)) => false,
+                    _ => true,
+                }
+            },
+            &|i, j| {
+                if !matches!(sources[j], LayoutSource::Live(..))
+                    || targets[i].name.is_none()
+                    || targets[i].name != sources[j].identity().name
+                {
+                    return false;
+                }
+                target_path(i).zip(source_path(j)).is_some_and(|(a, b)| {
+                    a != b
+                        && !(0..sources.len()).any(|other| source_path(other) == Some(a))
+                        && !(0..targets.len()).any(|other| target_path(other) == Some(b))
+                })
+            },
+        ],
     )
 }
 
 fn assign_pairs(
     left_len: usize,
     right_len: usize,
-    path_match: impl Fn(usize, usize) -> bool,
-    name_match: impl Fn(usize, usize) -> bool,
+    matchers: &[&dyn Fn(usize, usize) -> bool],
 ) -> Vec<(usize, usize)> {
     let mut used_left = vec![false; left_len];
     let mut used_right = vec![false; right_len];
     let mut pairs = Vec::new();
-    for matches in [&path_match as &dyn Fn(usize, usize) -> bool, &name_match] {
+    for matches in matchers {
         let mut edges = Vec::new();
         let mut left_counts = vec![0; left_len];
         let mut right_counts = vec![0; right_len];

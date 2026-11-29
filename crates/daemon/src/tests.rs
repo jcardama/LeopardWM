@@ -13210,28 +13210,93 @@ fn test_shared_monitor_path_falls_back_to_name() {
 
 #[test]
 fn test_live_monitor_same_name_changed_path_preserves_layout() {
+    let mut old = vec![two_monitors().remove(0)];
+    old[0].monitor_path = Some("path-a".into());
+    let mut state = AppState::new_with_config(test_config(), old.clone());
+    let mut inactive = state.workspaces[&1][0].clone();
+    inactive.insert_window(100, Some(500)).unwrap();
+    state.workspaces.get_mut(&1).unwrap().push(inactive);
+    let mut next = old;
+    next[0].id = 7;
+    next[0].monitor_path = Some("path-b".into());
+    state.reconcile_monitors(next);
+
+    assert!(state.workspaces[&7]
+        .get(1)
+        .is_some_and(|ws| ws.contains_window(100)));
+    assert!(!state.workspaces.contains_key(&1));
+    assert!(!state.stashed_monitor_layouts.contains_key("path-a"));
+}
+
+#[test]
+fn test_legacy_stash_name_wins_over_live_changed_path_fallback() {
     for reverse in [false, true] {
-        let mut old = vec![two_monitors().remove(0)];
-        old[0].monitor_path = Some("path-a".into());
+        let mut old = two_monitors();
+        old[1].monitor_path = Some("path-a".into());
+        let mut state = AppState::new_with_config(test_config(), old.clone());
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(50, Some(500))
+            .unwrap();
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(100, Some(500))
+            .unwrap();
+        state.stashed_monitor_layouts.insert(
+            "DISPLAY2".into(),
+            StashedMonitorLayout {
+                device_name: Some("DISPLAY2".into()),
+                monitor_path: None,
+                workspaces: vec![state.workspaces[&1][0].clone()],
+                active_workspace: 0,
+                source_viewport_width: 1920,
+            },
+        );
+        old[1].id = 9;
+        old[1].monitor_path = Some("path-b".into());
         if reverse {
             old.reverse();
         }
-        let mut state = AppState::new_with_config(test_config(), old.clone());
-        let mut inactive = state.workspaces[&1][0].clone();
-        inactive.insert_window(100, Some(500)).unwrap();
-        state.workspaces.get_mut(&1).unwrap().push(inactive);
-        let mut next = old;
-        next[0].id = 7;
-        next[0].monitor_path = Some("path-b".into());
-        state.reconcile_monitors(next);
+        state.reconcile_monitors(old);
 
         assert!(
-            state.workspaces[&7]
+            state.workspaces[&9][0].contains_window(50),
+            "reverse={reverse}"
+        );
+        assert!(!state.stashed_monitor_layouts.contains_key("DISPLAY2"));
+        assert!(
+            state.workspaces[&1][0].contains_window(100),
+            "reverse={reverse}"
+        );
+    }
+}
+
+#[test]
+fn test_live_monitor_changed_path_adopted_when_count_changes() {
+    for reverse in [false, true] {
+        let mut old = two_monitors();
+        old[1].monitor_path = Some("path-a".into());
+        let mut state = AppState::new_with_config(test_config(), old.clone());
+        let mut inactive = state.workspaces[&2][0].clone();
+        inactive.insert_window(100, Some(500)).unwrap();
+        state.workspaces.get_mut(&2).unwrap().push(inactive);
+        old[1].id = 9;
+        old[1].monitor_path = Some("path-b".into());
+        let mut extra = old[1].clone();
+        extra.id = 10;
+        extra.device_name = "DISPLAY10".into();
+        extra.monitor_path = Some("path-c".into());
+        old.push(extra);
+        if reverse {
+            old.reverse();
+        }
+        state.reconcile_monitors(old);
+
+        assert!(
+            state.workspaces[&9]
                 .get(1)
                 .is_some_and(|ws| ws.contains_window(100)),
             "reverse={reverse}"
         );
-        assert!(!state.workspaces.contains_key(&1));
+        assert!(!state.workspaces.contains_key(&2));
         assert!(!state.stashed_monitor_layouts.contains_key("path-a"));
     }
 }
