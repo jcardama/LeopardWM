@@ -5365,6 +5365,24 @@ mod tests {
     }
 
     #[test]
+    fn column_presentation_restore_requires_matching_window_order() {
+        let mut original = Column::new(1, 800);
+        original.add_window(2);
+        original.set_height_weight(0, 0.7);
+        original.set_tabbed(1);
+        let mut changed = original.clone();
+        changed.remove_window(1);
+        changed.add_window(1);
+        let reordered = changed.clone();
+        assert!(!changed.restore_presentation(&original));
+        assert_eq!(changed, reordered);
+        changed.swap_windows(0, 1);
+        assert!(changed.restore_presentation(&original));
+        assert_eq!(changed.height_weights(), original.height_weights());
+        assert_eq!(changed.mode(), original.mode());
+    }
+
+    #[test]
     fn test_column_height_weights_on_add() {
         let mut col = Column::new(1, 800);
         assert_eq!(col.height_weights(), &[1.0]);

@@ -682,7 +682,9 @@ impl AppState {
         suppress: bool,
     ) {
         self.pending_suppress_landing_focus_resync = false;
-        if should_sync_foreground_on_animation_landing(self.paused, suppress) {
+        if self.drag_state.is_none()
+            && should_sync_foreground_on_animation_landing(self.paused, suppress)
+        {
             self.sync_foreground_window();
         }
     }

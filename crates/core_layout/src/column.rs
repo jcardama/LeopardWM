@@ -138,6 +138,16 @@ impl Column {
         &self.mode
     }
 
+    /// Restore presentation only if the window order still matches the snapshot.
+    pub fn restore_presentation(&mut self, snapshot: &Column) -> bool {
+        if self.windows != snapshot.windows {
+            return false;
+        }
+        self.height_weights.clone_from(&snapshot.height_weights);
+        self.mode.clone_from(&snapshot.mode);
+        true
+    }
+
     pub fn is_tabbed(&self) -> bool {
         matches!(self.mode, ColumnMode::Tabbed { .. })
     }

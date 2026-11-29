@@ -51,6 +51,7 @@ pub(crate) struct DragState {
     /// source column by membership instead of trusting `current_column_index`
     /// verbatim — mirrors `MoveOrigin.sibling`.
     pub(crate) source_column_peers: Vec<u64>,
+    pub(crate) source_column_snapshot: Option<leopardwm_core_layout::Column>,
     /// Left neighbor of a detached single-window source column.
     pub(crate) source_left_neighbor: Option<u64>,
     /// Column width of the dragged window at drag start, used to preserve
