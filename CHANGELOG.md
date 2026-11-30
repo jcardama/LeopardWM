@@ -6,16 +6,20 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **Restoring the maximize button no longer touches a different window that reused a closed window's handle.**
-- **A layout saved while a window is being dragged out of its stack keeps that window in its place.**
-- **A monitor or work-area change cancels a detached drag and returns the window to its stack; hiding or closing it mid-drag cleans up like a normal departure.**
-- **Stack heights stay unchanged when a drag preview leaves a column or a dragged window returns to its own stack.**
+- **Right-clicking while dragging a tiled window now resizes the other windows to preview the floating drop.** Hovering the original column also restores the other windows' layout. Thanks to @gczark for the report. (#193)
 - **Drag cancellation preserves focus changes, and windows minimized during a drag no longer take focus when tiled.**
+- **Stack heights stay unchanged when a drag preview leaves a column or a dragged window returns to its own stack.**
+- **A monitor or work-area change cancels a detached drag and returns the window to its stack; hiding or closing it mid-drag cleans up like a normal departure.**
+- **A layout saved while a window is being dragged out of its stack keeps that window in its place.**
 - **Minimized floating windows no longer get skipped when they return to a workspace after being removed.**
+- **Restoring the maximize button no longer touches a different window that reused a closed window's handle.**
 - **Readmitted windows still return to a disconnected monitor when Windows renames their current display.**
 - **Readmitted windows keep their saved monitor layout when a display gains an identity before being renamed.**
 - **Disconnected-monitor layouts survive running version 0.4.0 in between.**
-- **Right-clicking while dragging a tiled window now resizes the other windows to preview the floating drop.** Hovering the original column also restores the other windows' layout. Thanks to @gczark for the report. (#193)
+
+### Documentation
+
+- **The README explains how to avoid columns briefly appearing on a neighboring monitor while park mode scrolls:** arrange side-by-side monitors diagonally and remap the mouse. Thanks to @gazpachoking for the tip and @Yaghimaru for confirming it. (#191)
 
 ## 0.4.1
 
