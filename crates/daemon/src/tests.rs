@@ -16167,6 +16167,39 @@ fn test_reconcile_restored_stash_uses_current_centering_policy() {
 }
 
 #[test]
+fn workspace_last_survives_monitor_handle_changes() {
+    for add_monitor in [false, true] {
+        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        state.focused_monitor = 2;
+        assert_eq!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 3 }),
+            IpcResponse::Ok
+        );
+        let mut next = two_monitors();
+        next[1].id = 99;
+        if add_monitor {
+            let mut extra = next[0].clone();
+            extra.id = 3;
+            extra.device_name = "DISPLAY3".into();
+            extra.is_primary = false;
+            next.push(extra);
+        }
+        state.reconcile_monitors(next);
+        assert_eq!(state.focused_monitor, 99);
+        assert_eq!(
+            state.handle_command(IpcCommand::WorkspaceLast),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.active_workspace_idx(99),
+            0,
+            "add_monitor={add_monitor}"
+        );
+        assert!(!state.previous_workspace.contains_key(&2));
+    }
+}
+
+#[test]
 fn test_reconcile_adopts_layout_on_same_pass_handle_change() {
     // A single reconcile where a monitor's HMONITOR changes AND the count
     // changes (e.g. a dock event) must preserve the layout, not flatten it.
@@ -21301,6 +21334,51 @@ fn test_pull_window_to_workspace() {
     );
 
     assert!(!state.pull_window_to_workspace(999, mon, 1, mon, 0));
+}
+
+#[test]
+fn workspace_last_toggles_and_ignores_same_workspace_selection() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.config.behavior.skip_empty_workspaces = true;
+    let monitor = state.focused_monitor;
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceLast),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(monitor), 0);
+    for index in [2, 5, 5] {
+        assert_eq!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index }),
+            IpcResponse::Ok
+        );
+    }
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceLast),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(monitor), 1);
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceLast),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(monitor), 4);
+}
+
+#[test]
+fn workspace_last_returns_after_focus_following_window() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let monitor = state.focused_monitor;
+    state.ensure_workspace_exists(monitor, 1);
+    state.workspaces.get_mut(&monitor).unwrap()[1]
+        .insert_window(500, Some(800))
+        .unwrap();
+    state.handle_window_event(WindowEvent::Focused(500, 0));
+    assert_eq!(state.active_workspace_idx(monitor), 1);
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceLast),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(monitor), 0);
 }
 
 fn assert_workspace_switch_transition_direction(

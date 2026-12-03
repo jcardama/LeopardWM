@@ -492,6 +492,7 @@
 "hotkeys.command.toggle_overview" = "Toggle overview"
 "hotkeys.command.workspace_prev" = "Previous workspace"
 "hotkeys.command.workspace_next" = "Next workspace"
+"hotkeys.command.workspace_last" = "Last workspace"
 "hotkeys.command.move_to_workspace_prev" = "Move window to previous workspace"
 "hotkeys.command.move_to_workspace_next" = "Move window to next workspace"
 "hotkeys.command.switch_workspace_1" = "Workspace 1"

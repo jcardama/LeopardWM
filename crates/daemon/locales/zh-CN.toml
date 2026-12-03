@@ -492,6 +492,7 @@
 "hotkeys.command.toggle_overview" = "切换概览"
 "hotkeys.command.workspace_prev" = "上一个工作区"
 "hotkeys.command.workspace_next" = "下一个工作区"
+"hotkeys.command.workspace_last" = "切换到上一次的工作区"
 "hotkeys.command.move_to_workspace_prev" = "窗口移到上一个工作区"
 "hotkeys.command.move_to_workspace_next" = "窗口移到下一个工作区"
 "hotkeys.command.switch_workspace_1" = "切换到工作区 1"

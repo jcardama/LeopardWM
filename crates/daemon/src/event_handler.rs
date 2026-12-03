@@ -2108,7 +2108,7 @@ impl AppState {
         let mut old_placements = self.workspace_placements(monitor_id, active_idx);
         old_placements.retain(|p| !self.is_application_fullscreen(p.window_id));
 
-        self.active_workspace.insert(monitor_id, ws_idx);
+        self.set_active_workspace_with_history(monitor_id, ws_idx);
         let viewport_width = self.viewport_width_for(monitor_id);
         if let Some(workspace) = self
             .workspaces

@@ -397,6 +397,14 @@ fn test_to_ipc_command_workspace_prev() {
 }
 
 #[test]
+fn test_to_ipc_command_workspace_last() {
+    assert!(matches!(
+        to_ipc_command(&Commands::WorkspaceLast),
+        IpcCommand::WorkspaceLast
+    ));
+}
+
+#[test]
 fn test_to_ipc_command_query_focused() {
     let cmd = Commands::Query {
         what: QueryType::Focused,

@@ -651,6 +651,8 @@ pub enum IpcCommand {
     WorkspacePrev,
     /// Switch to the next workspace (cycles 9 → 1 on wrap).
     WorkspaceNext,
+    /// Switch to the last active workspace on the focused monitor.
+    WorkspaceLast,
     /// Move the focused window to the previous workspace (cycles 1 → 9 on wrap).
     MoveToWorkspacePrev,
     /// Move the focused window to the next workspace (cycles 9 → 1 on wrap).
@@ -1175,6 +1177,7 @@ mod tests {
             IpcCommand::MaximizeColumn,
             IpcCommand::SwitchWorkspace { index: 1 },
             IpcCommand::SwitchWorkspace { index: 9 },
+            IpcCommand::WorkspaceLast,
             IpcCommand::MoveToWorkspace { index: 1 },
             IpcCommand::MoveToWorkspace { index: 5 },
         ];

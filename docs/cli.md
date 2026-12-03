@@ -73,6 +73,7 @@ Move left/right and move-window directions nudge a focused floating window by `m
 | `lwm workspace` | `<NUMBER>` selects workspace 1–9. Optional `--monitor <DEVICE_NAME>` targets that display and transfers focus to it; otherwise uses the focused monitor. |
 | `lwm workspace-next` | Select the next workspace, wrapping from 9 to 1. |
 | `lwm workspace-prev` | Select the previous workspace, wrapping from 1 to 9. |
+| `lwm workspace-last` | Toggle the last active workspace on the focused monitor, if one exists. |
 | `lwm move-to-workspace` | `<NUMBER>` moves the focused window to workspace 1–9. |
 | `lwm move-to-workspace-next` | Move the focused window to the next workspace, wrapping from 9 to 1. |
 | `lwm move-to-workspace-prev` | Move the focused window to the previous workspace, wrapping from 1 to 9. |

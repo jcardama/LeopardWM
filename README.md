@@ -203,6 +203,7 @@ Punctuation bindings accept `-`, `=`, `,`, `.`, `[`, `]`, `;`, `/`, `` ` ``, `\`
 | `Ctrl+Alt+Shift+1`...`9` | Move focused window to workspace 1–9 |
 | `Ctrl+Alt+Space` | Toggle workspace overview |
 | `Ctrl+Alt+Shift+Left` / `Right` | Workspace prev / next (cycles) |
+| Ctrl+Alt+backtick | Toggle the last active workspace on this monitor (`VK_OEM_3`; physical key may differ on non-US layouts) |
 | `Ctrl+Alt+W` | Close focused window |
 | `Ctrl+Alt+F` | Toggle floating |
 | `Ctrl+Alt+Shift+F` | Toggle fullscreen |
@@ -422,6 +423,7 @@ lwm move-window up | down              # reorder within a column
 lwm nudge-left | nudge-right           # shift windows by move_step
 lwm move-to-row up | down              # move window to row above / below
 lwm workspace 3                        # switch to workspace 3
+lwm workspace-last                     # toggle the last active workspace
 lwm toggle-floating
 lwm float                              # float the focused window if tiled
 lwm tile                               # tile the focused window if floating
@@ -443,6 +445,8 @@ Set `focus_crosses_monitors = true` or `move_crosses_monitors = true` under `[be
 Set `workspace_edge_wrap` under `[behavior]` or in Settings to `"off"` (default) to leave edge focus and moves on the current workspace, `"wrap"` to switch or move to the adjacent workspace and wrap between 1 and 9, or `"clamp"` to stop at workspace 1 and 9. Legacy `true` and `false` still mean `"wrap"` and `"off"` respectively.
 
 Set `skip_empty_workspaces = true` under `[behavior]` or enable **Settings → Behavior → Skip empty workspaces** (off by default) to skip empty slots on the same monitor. This applies to `workspace_next` / `workspace_prev`, which always wrap, and to `focus_down` / `focus_up` when `workspace_edge_wrap` switches workspaces. With clamp, focus stops at the first or last occupied workspace; if no other occupied workspace is reachable, it does nothing.
+
+`workspace_last` (Ctrl+Alt+backtick or `lwm workspace-last`) toggles back to the previously active workspace on the focused monitor, including empty workspaces. Each monitor has its own history, which starts empty when the daemon starts. The default binding uses the `VK_OEM_3` virtual key, so its physical key can differ on non-US keyboard layouts.
 
 Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
 

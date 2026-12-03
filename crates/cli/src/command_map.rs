@@ -131,6 +131,7 @@ pub(crate) fn to_ipc_command(cmd: &Commands) -> IpcCommand {
         Commands::MoveToWorkspace { number } => IpcCommand::MoveToWorkspace { index: *number },
         Commands::WorkspaceNext => IpcCommand::WorkspaceNext,
         Commands::WorkspacePrev => IpcCommand::WorkspacePrev,
+        Commands::WorkspaceLast => IpcCommand::WorkspaceLast,
         Commands::MoveToWorkspaceNext => IpcCommand::MoveToWorkspaceNext,
         Commands::MoveToWorkspacePrev => IpcCommand::MoveToWorkspacePrev,
         Commands::ToggleOverview => IpcCommand::ToggleOverview,

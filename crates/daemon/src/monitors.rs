@@ -348,6 +348,29 @@ impl AppState {
         });
     }
 
+    fn rekey_live_workspaces(&mut self, remap: &HashMap<MonitorId, MonitorId>) {
+        let mut workspaces = HashMap::new();
+        let mut active = HashMap::new();
+        let mut previous = HashMap::new();
+        for (&old_id, &new_id) in remap {
+            if let Some(ws) = self.workspaces.remove(&old_id) {
+                workspaces.insert(new_id, ws);
+            }
+            if let Some(idx) = self.active_workspace.remove(&old_id) {
+                active.insert(new_id, idx);
+            }
+            if let Some(idx) = self.previous_workspace.remove(&old_id) {
+                previous.insert(new_id, idx);
+            }
+        }
+        self.workspaces.extend(workspaces);
+        self.active_workspace.extend(active);
+        self.previous_workspace.extend(previous);
+        if let Some(&new_id) = remap.get(&self.focused_monitor) {
+            self.focused_monitor = new_id;
+        }
+    }
+
     pub(crate) fn reconcile_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
         self.learn_ignore_monitor_paths(&new_monitors);
         let old_monitors: Vec<_> = self.monitors.values().cloned().collect();
@@ -399,24 +422,12 @@ impl AppState {
                     "Monitor handles changed without topology change — re-keying {} workspace(s)",
                     remap.len()
                 );
-                let mut workspaces = HashMap::new();
-                let mut active = HashMap::new();
                 for (&old_id, &new_id) in &remap {
                     if let Some(&source_width) = old_viewport_widths.get(&old_id) {
                         source_viewport_widths.insert(new_id, source_width);
                     }
-                    if let Some(ws) = self.workspaces.remove(&old_id) {
-                        workspaces.insert(new_id, ws);
-                    }
-                    if let Some(idx) = self.active_workspace.remove(&old_id) {
-                        active.insert(new_id, idx);
-                    }
                 }
-                self.workspaces.extend(workspaces);
-                self.active_workspace.extend(active);
-                if let Some(&new_id) = remap.get(&self.focused_monitor) {
-                    self.focused_monitor = new_id;
-                }
+                self.rekey_live_workspaces(&remap);
                 self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
                 // Re-apply scaled gaps in case DPI or work area changed
                 for (&monitor_id, ws_vec) in self.workspaces.iter_mut() {
@@ -484,6 +495,9 @@ impl AppState {
                             source_viewport_widths.insert(monitor.id, source_width);
                         }
                         let idx = self.active_workspace.remove(&old_id).unwrap_or(0);
+                        if let Some(previous) = self.previous_workspace.remove(&old_id) {
+                            self.previous_workspace.insert(monitor.id, previous);
+                        }
                         let clamped = idx.min(ws.len().saturating_sub(1));
                         if self.focused_monitor == old_id {
                             self.focused_monitor = monitor.id;
@@ -637,6 +651,7 @@ impl AppState {
                 }
             }
             self.active_workspace.remove(removed_id);
+            self.previous_workspace.remove(removed_id);
             self.monitors.remove(removed_id);
         }
 

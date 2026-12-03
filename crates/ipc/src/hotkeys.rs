@@ -602,6 +602,13 @@ pub fn hotkey_catalog() -> Vec<HotkeyAction> {
             HotkeyCategory::Workspace,
         ),
         action(
+            "workspace_last",
+            Some("Ctrl+Alt+`"),
+            "Last workspace",
+            "Workspaces",
+            HotkeyCategory::Workspace,
+        ),
+        action(
             "move_to_workspace_prev",
             Some("Ctrl+Alt+Shift+PageUp"),
             "Move window to previous workspace",
@@ -743,6 +750,7 @@ pub fn command_for_action(id: &str) -> Option<crate::IpcCommand> {
         "move_window_down" => IpcCommand::MoveWindowDown,
         "workspace_prev" => IpcCommand::WorkspacePrev,
         "workspace_next" => IpcCommand::WorkspaceNext,
+        "workspace_last" => IpcCommand::WorkspaceLast,
         "toggle_overview" => IpcCommand::ToggleOverview,
         _ => return None,
     })
@@ -1051,6 +1059,7 @@ mod tests {
             ("Ctrl+Alt+Space", "toggle_overview"),
             ("Ctrl+Alt+Shift+Left", "workspace_prev"),
             ("Ctrl+Alt+Shift+Right", "workspace_next"),
+            ("Ctrl+Alt+`", "workspace_last"),
             ("Ctrl+Alt+Shift+PageUp", "move_to_workspace_prev"),
             ("Ctrl+Alt+Shift+PageDown", "move_to_workspace_next"),
             ("Ctrl+Alt+1", "switch_workspace_1"),

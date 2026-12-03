@@ -247,6 +247,8 @@ pub(crate) enum Commands {
     WorkspaceNext,
     /// Switch to the previous workspace (wraps 1 -> 9)
     WorkspacePrev,
+    /// Switch to the last active workspace on the focused monitor
+    WorkspaceLast,
     /// Move the focused window to the next workspace (wraps 9 -> 1)
     MoveToWorkspaceNext,
     /// Move the focused window to the previous workspace (wraps 1 -> 9)

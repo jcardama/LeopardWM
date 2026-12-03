@@ -1006,8 +1006,8 @@ impl AppState {
                 })
             }
             IpcCommand::QueryStatus => self.handle_query_status(),
-            IpcCommand::WorkspacePrev | IpcCommand::WorkspaceNext => {
-                self.handle_workspace_prev_next(cmd, true)
+            IpcCommand::WorkspacePrev | IpcCommand::WorkspaceNext | IpcCommand::WorkspaceLast => {
+                self.handle_workspace_navigation(cmd)
             }
             IpcCommand::MoveToWorkspacePrev => self.handle_move_to_workspace_relative(false),
             IpcCommand::MoveToWorkspaceNext => self.handle_move_to_workspace_relative(true),
@@ -1786,6 +1786,17 @@ impl AppState {
         IpcResponse::Ok
     }
 
+    fn handle_workspace_navigation(&mut self, cmd: IpcCommand) -> IpcResponse {
+        if matches!(cmd, IpcCommand::WorkspaceLast) {
+            match self.previous_workspace.get(&self.focused_monitor) {
+                Some(&idx) => self.handle_switch_workspace_with_direction((idx + 1) as u8, None),
+                None => IpcResponse::Ok,
+            }
+        } else {
+            self.handle_workspace_prev_next(cmd, true)
+        }
+    }
+
     fn handle_switch_workspace(&mut self, index: u8) -> IpcResponse {
         self.handle_switch_workspace_with_direction(index, None)
     }
@@ -1937,7 +1948,7 @@ impl AppState {
         self.pending_workspace_switch_focus = None;
         self.pending_last_window_departure = None;
 
-        self.active_workspace.insert(monitor, idx);
+        self.set_active_workspace_with_history(monitor, idx);
 
         self.rehome_sticky_windows();
 
@@ -2654,6 +2665,7 @@ mod focus_nav_tests {
         for cmd in [
             IpcCommand::WorkspaceNext,
             IpcCommand::WorkspacePrev,
+            IpcCommand::WorkspaceLast,
             IpcCommand::MoveToWorkspaceNext,
             IpcCommand::MoveToWorkspacePrev,
             IpcCommand::MoveToWorkspace { index: 3 },

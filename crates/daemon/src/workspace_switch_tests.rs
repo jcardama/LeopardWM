@@ -46,6 +46,38 @@ fn assert_error_contains(response: IpcResponse, expected: &str) {
 }
 
 #[test]
+fn workspace_last_uses_each_monitors_history() {
+    let mut state = two_monitor_state();
+    assert_eq!(
+        state.handle_command(targeted_switch("DISPLAY1", 2)),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        state.handle_command(targeted_switch("DISPLAY1", 5)),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        state.handle_command(targeted_switch("DISPLAY2", 3)),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceLast),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(2), 0);
+    assert_eq!(
+        state.handle_command(targeted_switch("DISPLAY1", 5)),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceLast),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(1), 1);
+    assert_eq!(state.active_workspace_idx(2), 0);
+}
+
+#[test]
 fn targeted_switch_rejects_invalid_index_without_side_effects() {
     let mut state = two_monitor_state();
     state.overview_open = true;

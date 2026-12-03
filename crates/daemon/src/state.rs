@@ -444,6 +444,7 @@ pub(crate) struct AppState {
     pub(crate) workspaces: HashMap<MonitorId, Vec<Workspace>>,
     /// Active workspace index (0-based) per monitor.
     pub(crate) active_workspace: HashMap<MonitorId, usize>,
+    pub(crate) previous_workspace: HashMap<MonitorId, usize>,
     /// Last-focused floating window per workspace. Tiled focus is already
     /// restored by the workspace's column state on switch, but floating
     /// focus is not, so we remember it here and re-focus it on return.
@@ -1078,6 +1079,7 @@ impl AppState {
         Self {
             workspaces,
             active_workspace: active_workspace_map,
+            previous_workspace: HashMap::new(),
             floating_focus: HashMap::new(),
             monitors: monitor_map,
             focused_monitor,
@@ -1342,6 +1344,14 @@ impl AppState {
 
     pub(crate) fn active_workspace_idx(&self, monitor_id: MonitorId) -> usize {
         self.active_workspace.get(&monitor_id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn set_active_workspace_with_history(&mut self, monitor_id: MonitorId, idx: usize) {
+        let current = self.active_workspace_idx(monitor_id);
+        if current != idx {
+            self.previous_workspace.insert(monitor_id, current);
+            self.active_workspace.insert(monitor_id, idx);
+        }
     }
 
     /// Current time in the WinEvent GetTickCount domain. Tests may inject it.
