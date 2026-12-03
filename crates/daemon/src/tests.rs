@@ -30106,6 +30106,121 @@ fn floating_above_tiled_state() -> AppState {
 }
 
 #[test]
+fn floating_above_tiled_blocks_overlapping_ghost_sweeps() {
+    for (name, enabled, tracking, float_rect, minimized, other_workspace, expected) in [
+        (
+            "overlapping sweep",
+            true,
+            true,
+            Rect::new(150, 20, 50, 50),
+            false,
+            false,
+            true,
+        ),
+        (
+            "option off",
+            false,
+            true,
+            Rect::new(150, 20, 50, 50),
+            false,
+            false,
+            false,
+        ),
+        (
+            "tracking off",
+            true,
+            false,
+            Rect::new(150, 20, 50, 50),
+            false,
+            false,
+            false,
+        ),
+        (
+            "overview",
+            true,
+            true,
+            Rect::new(150, 20, 50, 50),
+            false,
+            false,
+            false,
+        ),
+        (
+            "outside sweep",
+            true,
+            true,
+            Rect::new(400, 20, 50, 50),
+            false,
+            false,
+            false,
+        ),
+        (
+            "touching edge",
+            true,
+            true,
+            Rect::new(300, 20, 50, 50),
+            false,
+            false,
+            false,
+        ),
+        (
+            "minimized",
+            true,
+            true,
+            Rect::new(150, 20, 50, 50),
+            true,
+            false,
+            false,
+        ),
+        (
+            "other workspace",
+            true,
+            true,
+            Rect::new(150, 20, 50, 50),
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state.config.behavior.floating_above_tiled = enabled;
+        state.config.behavior.track_focus_changes = tracking;
+        state.overview_open = name == "overview";
+        let workspaces = state.workspaces.get_mut(&1).unwrap();
+        workspaces[0].insert_window(100, None).unwrap();
+        workspaces.push(Workspace::new());
+        let index = usize::from(other_workspace);
+        workspaces[index].add_floating(200, float_rect).unwrap();
+        if minimized {
+            workspaces[index].mark_minimized(200);
+        }
+        assert_eq!(
+            state.swept_rect_meets_floating_window(
+                100,
+                Rect::new(0, 0, 100, 100),
+                Rect::new(200, 0, 100, 100),
+            ),
+            expected,
+            "{name}"
+        );
+    }
+
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.config.behavior.floating_above_tiled = true;
+    state.config.behavior.track_focus_changes = true;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, None)
+        .unwrap();
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .add_floating(200, Rect::new(150, 20, 50, 50))
+        .unwrap();
+    assert!(!state.swept_rect_meets_floating_window(
+        100,
+        Rect::new(0, 0, 100, 100),
+        Rect::new(200, 0, 100, 100),
+    ));
+}
+
+#[test]
 fn test_floating_above_tiled_selection_table() {
     for (name, focused, order, expected) in [
         (

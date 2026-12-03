@@ -476,7 +476,9 @@ impl AppState {
             if start_rect == target_rect {
                 continue;
             }
-            if self.swept_rect_meets_protected_boundary(wid, start_rect, target_rect) {
+            if self.swept_rect_meets_protected_boundary(wid, start_rect, target_rect)
+                || self.swept_rect_meets_floating_window(wid, start_rect, target_rect)
+            {
                 continue;
             }
             // Cross-monitor moves use the legacy nudge path — the

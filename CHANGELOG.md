@@ -14,6 +14,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Floating windows stay above tiled windows during overlapping layout animations.** Thanks to @gczark for the report. (#201)
 - **Maximize Column on a second column now moves the maximize to it in one press; it no longer only restores the first column.** Thanks to @coderforfuture for the report. (#200)
 
 ## 0.4.2

@@ -957,6 +957,34 @@ impl AppState {
         self.last_topology_signature = topology_signature(&self.monitors);
     }
 
+    pub(crate) fn swept_rect_meets_floating_window(
+        &self,
+        window_id: u64,
+        start: Rect,
+        target: Rect,
+    ) -> bool {
+        if !self.config.behavior.floating_above_tiled
+            || !self.config.behavior.track_focus_changes
+            || self.overview_open
+        {
+            return false;
+        }
+        let Some((monitor_id, workspace_idx)) = self.find_window_workspace(window_id) else {
+            return false;
+        };
+        if workspace_idx != self.active_workspace_idx(monitor_id) {
+            return false;
+        }
+        let workspace = &self.workspaces[&monitor_id][workspace_idx];
+        if workspace.is_floating(window_id) {
+            return false;
+        }
+        let swept = union_rects(start, target);
+        workspace.floating_windows().iter().any(|floating| {
+            !workspace.is_minimized(floating.id) && rects_overlap_positive(swept, floating.rect)
+        })
+    }
+
     pub(crate) fn swept_rect_meets_protected_boundary(
         &self,
         window_id: u64,
