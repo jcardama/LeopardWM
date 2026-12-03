@@ -2,6 +2,11 @@ use crate::*;
 
 use crate::workspace::Workspace;
 
+/// Size used when a tiled window becomes floating by default.
+pub fn default_floating_size(viewport: Rect) -> (i32, i32) {
+    (800.min(viewport.width - 40), 600.min(viewport.height - 40))
+}
+
 impl Workspace {
     // ========================================================================
     // Minimize Methods
@@ -176,8 +181,7 @@ impl Workspace {
     pub fn toggle_floating(&mut self, viewport: Rect) -> Option<WindowId> {
         let wid = self.focused_window()?;
 
-        let float_w = 800.min(viewport.width - 40);
-        let float_h = 600.min(viewport.height - 40);
+        let (float_w, float_h) = default_floating_size(viewport);
         let float_x = viewport.x + (viewport.width - float_w) / 2;
         let float_y = viewport.y + (viewport.height - float_h) / 2;
         let rect = Rect::new(float_x, float_y, float_w, float_h);

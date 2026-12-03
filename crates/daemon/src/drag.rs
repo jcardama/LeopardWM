@@ -4,7 +4,7 @@ use crate::state::{
     AppState, DragHintAction, DragPreviewMode, DragState, DropTarget, DRAG_PLACEHOLDER_HWND,
     FALLBACK_VIEWPORT_WIDTH,
 };
-use leopardwm_core_layout::{Rect, Visibility, Workspace};
+use leopardwm_core_layout::{workspace::state::default_floating_size, Rect, Visibility, Workspace};
 use leopardwm_platform_win32::{find_monitor_for_rect, is_shift_key_pressed, MonitorId};
 use tracing::{debug, info, warn};
 
@@ -299,11 +299,27 @@ impl AppState {
         }
     }
 
-    pub(crate) fn finalize_float_drag(&mut self, drag: &DragState, rect: Rect) -> bool {
+    pub(crate) fn finalize_float_drag(
+        &mut self,
+        drag: &DragState,
+        mut rect: Rect,
+        cursor: Option<(i32, i32)>,
+    ) -> bool {
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let target_monitor = find_monitor_for_rect(&monitors, &rect)
             .map(|monitor| monitor.id)
             .unwrap_or(drag.source_monitor);
+        if drag.is_tiled {
+            let (width, height) = default_floating_size(self.layout_viewport(target_monitor));
+            if let Some((x, y)) = cursor {
+                let offset_x = (x - rect.x).clamp(0, (rect.width - 1).max(0));
+                let offset_y = (y - rect.y).clamp(0, (rect.height - 1).max(0));
+                rect.x += offset_x - offset_x.min((width - 1).max(0));
+                rect.y += offset_y - offset_y.min((height - 1).max(0));
+            }
+            rect.width = width;
+            rect.height = height;
+        }
         let target_idx = self.active_workspace_idx(target_monitor);
         if self
             .workspaces

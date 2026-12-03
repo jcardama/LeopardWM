@@ -3480,7 +3480,11 @@ impl AppState {
             && drag.drop_toggled
             && leopardwm_platform_win32::get_window_visible_rect(hwnd).is_some_and(|rect| {
                 drag.start_visible_rect.is_some_and(|start| start != rect)
-                    && self.finalize_float_drag(&drag, rect)
+                    && self.finalize_float_drag(
+                        &drag,
+                        rect,
+                        leopardwm_platform_win32::get_cursor_pos(),
+                    )
             })
         {
             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);

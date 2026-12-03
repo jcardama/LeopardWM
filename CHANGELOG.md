@@ -8,6 +8,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 - **Switch back to the last active workspace on each monitor**, using Ctrl+Alt+backtick or `lwm workspace-last`. The default uses `VK_OEM_3`, whose physical key can differ on non-US keyboard layouts. Thanks to @arthur-ermolaev for the request. (#199)
 
+### Improvements
+
+- **Right-clicking while dragging a tiled window now floats it at the same size as the float hotkey.** Thanks to @gczark for the request. (#193)
+
 ### Fixes
 
 - **Maximize Column on a second column now moves the maximize to it in one press; it no longer only restores the first column.** Thanks to @coderforfuture for the report. (#200)

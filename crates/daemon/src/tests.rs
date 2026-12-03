@@ -6078,7 +6078,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
 }
 
 #[test]
-fn float_drag_drop_keeps_visible_rect_and_leaves_tiling() {
+fn float_drag_drop_uses_default_size_and_leaves_tiling() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let fixture = display_change_regression::PlacementOwner::spawn_at(float_drag_fixture_bounds());
     let left = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 300, 500));
@@ -6125,15 +6125,13 @@ fn float_drag_drop_keeps_visible_rect_and_leaves_tiling() {
 
     let workspace = state.focused_workspace().unwrap();
     assert!(workspace.is_floating(hwnd));
-    assert_eq!(
-        workspace
-            .floating_windows()
-            .iter()
-            .find(|w| w.id == hwnd)
-            .unwrap()
-            .rect,
-        dropped
-    );
+    let floated = workspace
+        .floating_windows()
+        .iter()
+        .find(|w| w.id == hwnd)
+        .unwrap()
+        .rect;
+    assert_eq!((floated.width, floated.height), (800, 600));
     assert!(workspace.find_window_location_rc(hwnd).is_none());
     assert!(!workspace.contains_window(DRAG_PLACEHOLDER_HWND));
     assert_eq!(
@@ -6603,7 +6601,7 @@ fn float_drop_after_peer_closes_preserves_survivor_weights() {
         .remove_window(owners[2].window_id)
         .unwrap();
     let drag = state.drag_state.take().unwrap();
-    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500)));
+    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None));
     let ws = state.focused_workspace().unwrap();
     assert!(ws.is_floating(hwnd));
     let column = ws.column(0).unwrap();
@@ -6970,7 +6968,7 @@ fn tiled_float_drop_preserves_normalized_peer_weights() {
     seed_drag_session(&mut state, dragged.window_id);
     state.toggle_drag_drop(dragged.window_id);
     let drag = state.drag_state.take().unwrap();
-    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500)));
+    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None));
     let ws = state.focused_workspace().unwrap();
     assert!(ws.is_floating(dragged.window_id));
     let weights = ws.column(0).unwrap().height_weights();
@@ -7693,7 +7691,6 @@ fn tiled_drag_float_drop_does_not_animate_from_stale_slot() {
     assert!(snapshot.contains_key(&hwnd));
     state.start_layout_transition(snapshot);
     move_float_drag_fixture(hwnd, start.x + 100, start.y);
-    let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
     state.toggle_drag_drop(hwnd);
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
     assert!(state.focused_workspace().unwrap().is_floating(hwnd));
@@ -7701,6 +7698,11 @@ fn tiled_drag_float_drop_does_not_animate_from_stale_slot() {
         .focused_workspace()
         .unwrap()
         .compute_placements_animated(state.layout_viewport(1));
+    let landing = placements
+        .iter()
+        .find(|p| p.window_id == hwnd)
+        .unwrap()
+        .rect;
     let transition = state
         .layout_transition
         .as_ref()
@@ -7712,7 +7714,7 @@ fn tiled_drag_float_drop_does_not_animate_from_stale_slot() {
             .find(|p| p.window_id == hwnd)
             .unwrap()
             .rect,
-        released
+        landing
     );
 }
 
@@ -8097,7 +8099,9 @@ fn float_drag_uses_active_workspace_on_drop_monitor() {
         display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 960, 600));
     fixture.resume();
     let hwnd = fixture.window_id;
-    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    let mut monitors = two_monitors();
+    monitors[1].work_area = Rect::new(1920, 0, 700, 500);
+    let mut state = AppState::new_with_config(test_config(), monitors);
     state.paused = false;
     state.reduce_motion = true;
     state
@@ -8110,9 +8114,9 @@ fn float_drag_uses_active_workspace_on_drop_monitor() {
     state.active_workspace.insert(2, 1);
     seed_drag_session(&mut state, hwnd);
     let drag = state.drag_state.take().unwrap();
-    let dropped = Rect::new(2100, 100, 800, 600);
+    let dropped = Rect::new(2100, 100, 960, 600);
 
-    assert!(state.finalize_float_drag(&drag, dropped));
+    assert!(state.finalize_float_drag(&drag, dropped, Some((3000, 650))));
 
     assert!(!state.workspaces[&1][0].contains_window(hwnd));
     assert!(!state.workspaces[&2][0].contains_window(hwnd));
@@ -8124,7 +8128,7 @@ fn float_drag_uses_active_workspace_on_drop_monitor() {
             .find(|w| w.id == hwnd)
             .unwrap()
             .rect,
-        dropped
+        Rect::new(2341, 191, 660, 460)
     );
     assert_eq!(state.focused_monitor, 2);
     assert_eq!(state.focused_floating_window(), Some(hwnd));
@@ -15748,7 +15752,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                         };
                         let rect = Rect::new(3840, 0, 500, 500);
                         if mode == "float_drop" {
-                            assert!(state.finalize_float_drag(&drag, rect));
+                            assert!(state.finalize_float_drag(&drag, rect, None));
                         } else if mode == "drag_column" {
                             state.execute_cross_monitor_drag(100, &drag, 3, 0, &rect);
                         } else if mode == "drag_placeholder" {
