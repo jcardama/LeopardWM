@@ -171,11 +171,20 @@ impl Workspace {
         true
     }
 
+    fn focused_column_is_maximized(&self) -> bool {
+        let row = &self.rows[self.focused_row];
+        row.maximized_column.as_ref().is_some_and(|state| {
+            row.columns
+                .get(row.focused_column)
+                .is_some_and(|column| column.contains(state.sentinel_window))
+        })
+    }
+
     /// Maximize the focused column unconditionally (restoring any other
     /// maximized column first). Unlike the toggle, this never un-maximizes
     /// the focused column; used by per-app open rules.
     pub fn maximize_focused_column(&mut self, viewport_width: i32) {
-        if self.rows[self.focused_row].maximized_column.is_some() {
+        if self.focused_column_is_maximized() {
             self.toggle_maximize_column(viewport_width);
         }
         self.toggle_maximize_column(viewport_width);
@@ -191,6 +200,7 @@ impl Workspace {
         let fr = self.focused_row;
         let vis_w = self.visible_width(viewport_width);
 
+        let focused_was_maximized = self.focused_column_is_maximized();
         if let Some(state) = self.rows[fr].maximized_column.take() {
             if let Some(column) = self.rows[fr]
                 .columns
@@ -200,7 +210,9 @@ impl Workspace {
                 column.set_width(state.original_width);
                 column.width_fraction_cache = state.width_fraction_cache;
             }
-            return false;
+            if focused_was_maximized {
+                return false;
+            }
         }
 
         let row = &mut self.rows[fr];

@@ -7065,6 +7065,7 @@ mod tests {
         ws.set_row_layout(&[1.0]);
         assert_eq!(ws.rows()[0].columns()[0].width(), 1920);
         assert_eq!(ws.rows()[0].columns()[1].width(), 500);
+        ws.set_focus(0, 0).unwrap();
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.rows()[0].columns()[0].width(), 400);
     }
@@ -7087,10 +7088,12 @@ mod tests {
             .row_mut(0)
             .unwrap()
             .restore_maximized_column(saved.clone(), 1920));
+        ws.set_focus(0, 0).unwrap();
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.column(0).unwrap().width(), 500);
         assert!(ws.row_mut(0).unwrap().restore_maximized_column(saved, 1920));
         assert_eq!(ws.column(1).unwrap().width(), 1920);
+        ws.set_focus(1, 0).unwrap();
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.column(1).unwrap().width(), 450);
     }
@@ -7192,6 +7195,68 @@ mod tests {
         ws.move_window_down(true);
         ws.move_window_up_in_column();
         ws.move_window_down_in_column();
+    }
+
+    #[test]
+    fn maximize_toggle_moves_to_focused_column_and_restores_cache() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window(2, Some(500)).unwrap();
+        ws.insert_window(3, Some(600)).unwrap();
+        ws.rescale_column_widths(0, 0, 0, 1000, 1200);
+        let original_a = ws.columns()[0].width();
+        let cache = ws.columns()[0].width_fraction_cache.clone().unwrap();
+        let original_b = ws.columns()[1].width();
+        ws.set_focus(0, 0).unwrap();
+        assert!(ws.toggle_maximize_column(1200));
+        ws.set_focus(1, 0).unwrap();
+
+        assert!(ws.toggle_maximize_column(1200));
+        assert_eq!(ws.columns()[0].width(), original_a);
+        let restored_cache = ws.columns()[0].width_fraction_cache.as_ref().unwrap();
+        assert_eq!(restored_cache.fraction, cache.fraction);
+        assert_eq!(restored_cache.width, cache.width);
+        assert_eq!(restored_cache.base, cache.base);
+        assert_eq!(restored_cache.gap, cache.gap);
+        assert_eq!(ws.columns()[1].width(), 1200);
+        assert_eq!(ws.columns()[2].width(), 720);
+        assert!(!ws.toggle_maximize_column(1200));
+        assert_eq!(ws.columns()[1].width(), original_b);
+    }
+
+    #[test]
+    fn maximize_focused_column_moves_and_refreshes_maximization() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window(2, Some(500)).unwrap();
+        ws.set_focus(0, 0).unwrap();
+        assert!(ws.toggle_maximize_column(1000));
+        ws.set_focus(1, 0).unwrap();
+
+        ws.maximize_focused_column(1000);
+        assert_eq!(ws.columns()[0].width(), 400);
+        assert_eq!(ws.columns()[1].width(), 1000);
+        ws.maximize_focused_column(1200);
+        assert_eq!(ws.columns()[1].width(), 1200);
+        assert!(!ws.toggle_maximize_column(1200));
+        assert_eq!(ws.columns()[1].width(), 500);
+    }
+
+    #[test]
+    fn maximize_toggle_recovers_from_missing_sentinel() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        assert!(ws.toggle_maximize_column(1000));
+        ws.rows[0]
+            .maximized_column
+            .as_mut()
+            .unwrap()
+            .sentinel_window = 2;
+
+        assert!(ws.toggle_maximize_column(1000));
+        assert_eq!(ws.columns()[0].width(), 1000);
+        assert!(!ws.toggle_maximize_column(1000));
+        assert_eq!(ws.columns()[0].width(), 1000);
     }
 
     #[test]

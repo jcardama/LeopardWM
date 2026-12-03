@@ -6464,6 +6464,7 @@ fn maximized_single_column_survives_double_drag_toggle() {
     assert_eq!(ws.find_window_location_rc(100), Some((0, 1, 0)));
     assert_eq!(ws.column(1).unwrap().width(), maximized_width);
     assert_eq!(ws.rows()[0].column_restore_width(1), Some(420));
+    ws.focus_window(100).unwrap();
     assert!(!ws.toggle_maximize_column(viewport_width));
     assert_eq!(ws.column(1).unwrap().width(), 420);
 }

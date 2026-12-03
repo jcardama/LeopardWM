@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.3
+
+### Fixes
+
+- **Maximize Column on a second column now moves the maximize to it in one press; it no longer only restores the first column.** (#200)
+
 ## 0.4.2
 
 ### Fixes
