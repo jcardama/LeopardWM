@@ -306,16 +306,17 @@ impl AppState {
         cursor: Option<(i32, i32)>,
     ) -> bool {
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
-        let target_monitor = find_monitor_for_rect(&monitors, &rect)
+        let target_monitor = cursor
+            .and_then(|(x, y)| monitors.iter().find(|monitor| monitor.contains_point(x, y)))
+            .or_else(|| find_monitor_for_rect(&monitors, &rect))
             .map(|monitor| monitor.id)
             .unwrap_or(drag.source_monitor);
         if drag.is_tiled {
             let (width, height) = default_floating_size(self.layout_viewport(target_monitor));
+            let (width, height) = (width.max(1), height.max(1));
             if let Some((x, y)) = cursor {
-                let offset_x = (x - rect.x).clamp(0, (rect.width - 1).max(0));
-                let offset_y = (y - rect.y).clamp(0, (rect.height - 1).max(0));
-                rect.x += offset_x - offset_x.min((width - 1).max(0));
-                rect.y += offset_y - offset_y.min((height - 1).max(0));
+                rect.x = x - (x - rect.x).clamp(0, width - 1);
+                rect.y = y - (y - rect.y).clamp(0, height - 1);
             }
             rect.width = width;
             rect.height = height;

@@ -8135,6 +8135,45 @@ fn float_drag_uses_active_workspace_on_drop_monitor() {
 }
 
 #[test]
+fn float_drag_uses_cursor_monitor_and_contains_cursor() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let cases = [
+        (Some((1200, 120)), 1, Rect::new(1100, 100, 800, 600)),
+        (Some((1000, 50)), 1, Rect::new(1000, 50, 800, 600)),
+        (Some((-100, -50)), 2, Rect::new(-100, -50, 800, 600)),
+        (None, 2, Rect::new(1100, 100, 800, 600)),
+    ];
+    for (cursor, target_monitor, expected) in cases {
+        let fixture =
+            display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 960, 600));
+        fixture.resume();
+        let hwnd = fixture.window_id;
+        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
+        state
+            .injected_window_info
+            .insert(hwnd, make_test_window_info(hwnd));
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(hwnd, Some(500))
+            .unwrap();
+        seed_drag_session(&mut state, hwnd);
+        let drag = state.drag_state.take().unwrap();
+
+        assert!(state.finalize_float_drag(&drag, Rect::new(1100, 100, 1700, 900), cursor));
+
+        let target = &state.workspaces[&target_monitor][0];
+        let floated = target.floating_windows().iter().find(|w| w.id == hwnd);
+        assert_eq!(floated.map(|w| w.rect), Some(expected), "cursor {cursor:?}");
+        assert_eq!(state.focused_monitor, target_monitor);
+        if let Some((x, y)) = cursor {
+            assert!(x >= expected.x && x < expected.x + expected.width);
+            assert!(y >= expected.y && y < expected.y + expected.height);
+        }
+    }
+}
+
+#[test]
 fn float_drag_switch_clears_preview_and_keeps_source_detached() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let fixture =
