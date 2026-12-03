@@ -30221,6 +30221,77 @@ fn floating_above_tiled_blocks_overlapping_ghost_sweeps() {
 }
 
 #[test]
+fn floating_above_tiled_protects_settled_scroll_destination() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.config.behavior.floating_above_tiled = true;
+    state.config.behavior.track_focus_changes = true;
+    let viewport = state.layout_viewport(1);
+    let workspace = state.focused_workspace_mut().unwrap();
+    for id in [100, 200, 300, 400] {
+        workspace.insert_window(id, Some(200)).unwrap();
+    }
+    let start = workspace
+        .compute_placements_animated(viewport)
+        .into_iter()
+        .find(|p| p.window_id == 300)
+        .unwrap()
+        .rect;
+    workspace.move_column_left();
+    workspace.animate_scroll_to(400.0, Some(400), None);
+    let current = workspace
+        .compute_placements_animated(viewport)
+        .into_iter()
+        .find(|p| p.window_id == 300)
+        .unwrap()
+        .rect;
+    let mut settled_workspace = workspace.clone();
+    settled_workspace.stop_animation();
+    let settled = settled_workspace
+        .compute_placements(viewport)
+        .into_iter()
+        .find(|p| p.window_id == 300)
+        .unwrap()
+        .rect;
+    let float_rect = Rect::new(settled.x, settled.y, 20, 20);
+    assert!(!float_rect.intersects(&start));
+    assert!(!float_rect.intersects(&current));
+    assert!(float_rect.intersects(&settled));
+    workspace.add_floating(900, float_rect).unwrap();
+    assert!(state.swept_rect_meets_floating_window(300, start, current));
+}
+
+#[test]
+fn floating_above_tiled_protects_dragged_window_before_float_drop() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.config.behavior.floating_above_tiled = true;
+    state.config.behavior.track_focus_changes = true;
+    let workspace = state.focused_workspace_mut().unwrap();
+    workspace.insert_window(100, Some(300)).unwrap();
+    workspace.insert_window(200, Some(300)).unwrap();
+    seed_drag_session(&mut state, 100);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .remove_window(100)
+        .unwrap();
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.removed_from_source = true;
+    drag.drop_toggled = true;
+    drag.start_visible_rect = Some(Rect::new(900, 900, 50, 50));
+    let mut info = make_test_window_info(100);
+    info.rect = Rect::new(150, 20, 50, 50);
+    state.injected_window_info.insert(100, info);
+    let start = Rect::new(0, 0, 100, 100);
+    let target = Rect::new(200, 0, 100, 100);
+    assert!(state.swept_rect_meets_floating_window(200, start, target));
+    state.drag_state.as_mut().unwrap().drop_toggled = false;
+    assert!(!state.swept_rect_meets_floating_window(200, start, target));
+    state.drag_state.as_mut().unwrap().drop_toggled = true;
+    state.injected_window_info.get_mut(&100).unwrap().rect = Rect::new(900, 900, 50, 50);
+    assert!(!state.swept_rect_meets_floating_window(200, start, target));
+}
+
+#[test]
 fn test_floating_above_tiled_selection_table() {
     for (name, focused, order, expected) in [
         (

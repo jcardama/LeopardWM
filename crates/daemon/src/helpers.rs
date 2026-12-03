@@ -150,6 +150,14 @@ impl AppState {
         leopardwm_platform_win32::get_window_info(hwnd)
     }
 
+    pub(crate) fn lookup_visible_rect(&self, hwnd: u64) -> Option<Rect> {
+        #[cfg(test)]
+        if let Some(info) = self.injected_window_info.get(&hwnd) {
+            return Some(info.rect);
+        }
+        leopardwm_platform_win32::get_window_visible_rect(hwnd)
+    }
+
     /// Check whether a window ID is known to this state (managed, ignored, or injected).
     ///
     /// Used by event validation to skip `is_valid_window` for windows we have

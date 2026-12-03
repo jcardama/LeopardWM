@@ -979,10 +979,36 @@ impl AppState {
         if workspace.is_floating(window_id) {
             return false;
         }
-        let swept = union_rects(start, target);
-        workspace.floating_windows().iter().any(|floating| {
-            !workspace.is_minimized(floating.id) && rects_overlap_positive(swept, floating.rect)
-        })
+        let dragged_rect = self
+            .drag_state
+            .as_ref()
+            .filter(|drag| drag.is_tiled && drag.drop_toggled && drag.hwnd != window_id)
+            .and_then(|drag| self.lookup_visible_rect(drag.hwnd));
+        let floating_rects: Vec<_> = workspace
+            .floating_windows()
+            .iter()
+            .filter(|floating| !workspace.is_minimized(floating.id))
+            .map(|floating| floating.rect)
+            .chain(dragged_rect)
+            .collect();
+        if floating_rects.is_empty() {
+            return false;
+        }
+        let mut swept = union_rects(start, target);
+        if workspace.is_animating() {
+            let mut settled = workspace.clone();
+            settled.stop_animation();
+            if let Some(placement) = settled
+                .compute_placements(self.layout_viewport(monitor_id))
+                .into_iter()
+                .find(|placement| placement.window_id == window_id)
+            {
+                swept = union_rects(swept, placement.rect);
+            }
+        }
+        floating_rects
+            .into_iter()
+            .any(|rect| rects_overlap_positive(swept, rect))
     }
 
     pub(crate) fn swept_rect_meets_protected_boundary(
