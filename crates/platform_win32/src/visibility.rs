@@ -491,6 +491,10 @@ fn emergency_primary_work_area() -> Option<Rect> {
 /// Best-effort tray Quit recovery. The caller must independently enforce `deadline`:
 /// shell, DWM, tracing, and style calls can block.
 pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::Instant) {
+    crate::floating_topmost::recover(
+        crate::floating_topmost::Scope::Only(window_ids),
+        Some(deadline),
+    );
     crate::placement::stop_placement_mover();
     let Ok(_dpi) = RecoveryDpiContext::enter() else {
         return;

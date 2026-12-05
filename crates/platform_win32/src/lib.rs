@@ -35,6 +35,7 @@ mod clipping_proof;
 mod elevation;
 mod enumeration;
 mod event_hooks;
+pub mod floating_topmost;
 mod focus;
 #[doc(hidden)]
 pub mod inspect;
@@ -65,8 +66,9 @@ pub use enumeration::{
     collect_all_top_level_window_ids, enumerate_monitors, enumerate_windows, find_monitor_by_id,
     find_monitor_for_rect, get_primary_monitor, get_process_executable, get_window_info,
     get_window_title, is_excluded_tool_window_hwnd, is_excluded_topmost_popup_hwnd,
-    is_excluded_window_class_hwnd, monitor_above, monitor_below, monitor_left_of, monitor_right_of,
-    monitor_to_left, monitor_to_right, monitors_by_position, TopLevelWindowIdCollection,
+    is_excluded_window_class_hwnd, is_shell_desktop_window, monitor_above, monitor_below,
+    monitor_left_of, monitor_right_of, monitor_to_left, monitor_to_right, monitors_by_position,
+    TopLevelWindowIdCollection,
 };
 pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, WindowEvent};
 pub use focus::{

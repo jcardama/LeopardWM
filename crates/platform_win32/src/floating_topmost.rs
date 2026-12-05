@@ -1,0 +1,1244 @@
+use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
+use leopardwm_core_layout::WindowId;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetPropW, GetTopWindow, GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible,
+    RemovePropW, SetPropW, SetWindowPos, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+};
+
+const RECORD: windows::core::PCWSTR = w!("LeopardWMFloatingTopmost");
+const ISSUE_WAIT: Duration = Duration::from_millis(50);
+static RECOVERING: AtomicBool = AtomicBool::new(false);
+static GATE: Mutex<Registry> = Mutex::new(Registry { owned: Vec::new() });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatTarget {
+    pub id: WindowId,
+    pub lifetime: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub set: Vec<WindowId>,
+    pub cleared: Vec<WindowId>,
+    pub skipped: Vec<(WindowId, &'static str)>,
+    pub owned: usize,
+    pub retry: bool,
+}
+
+struct Owned {
+    id: WindowId,
+    restore: Vec<(WindowId, WindowIdentity)>,
+    clearing: bool,
+}
+
+struct Registry {
+    owned: Vec<Owned>,
+}
+
+#[derive(Clone, Copy)]
+enum Band {
+    Top,
+    NotTop,
+}
+
+fn hwnd(id: WindowId) -> Option<HWND> {
+    let window = crate::window_id_to_hwnd(id).ok()?;
+    unsafe { IsWindow(Some(window)).as_bool() }.then_some(window)
+}
+
+fn marked(window: HWND) -> bool {
+    !unsafe { GetPropW(window, RECORD) }.0.is_null()
+}
+
+fn is_topmost(window: HWND) -> bool {
+    unsafe { GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+fn has_topmost_owner(window: HWND) -> bool {
+    let mut owner = unsafe { GetWindow(window, GW_OWNER).ok() };
+    while let Some(current) = owner.filter(|w| !w.is_invalid()) {
+        if is_topmost(current) {
+            return true;
+        }
+        owner = unsafe { GetWindow(current, GW_OWNER).ok() };
+    }
+    false
+}
+
+fn is_owned_by(window: HWND, ancestor: HWND) -> bool {
+    let mut owner = unsafe { GetWindow(window, GW_OWNER).ok() };
+    while let Some(current) = owner.filter(|w| !w.is_invalid()) {
+        if current == ancestor {
+            return true;
+        }
+        owner = unsafe { GetWindow(current, GW_OWNER).ok() };
+    }
+    false
+}
+
+fn visible(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        IsWindowVisible(window).as_bool()
+            && !IsIconic(window).as_bool()
+            && DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+            && cloaked == 0
+    }
+}
+
+fn position(window: HWND, band: Band, asynchronous: bool) -> bool {
+    let after = match band {
+        Band::Top => HWND_TOPMOST,
+        Band::NotTop => HWND_NOTOPMOST,
+    };
+    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if asynchronous {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
+    unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, flags).is_ok() }
+}
+
+fn set_band(_registry: &mut Registry, window: HWND, band: Band, asynchronous: bool) -> bool {
+    if hwnd(window.0 as usize as u64).is_none() || has_topmost_owner(window) {
+        return false;
+    }
+    position(window, band, asynchronous)
+}
+
+fn emergency_demote(window: HWND) {
+    if hwnd(window.0 as usize as u64).is_some()
+        && marked(window)
+        && is_topmost(window)
+        && !has_topmost_owner(window)
+    {
+        let _ = position(window, Band::NotTop, true);
+    }
+}
+
+fn z_order() -> Vec<WindowId> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut next = unsafe { GetTopWindow(None).ok() };
+    while let Some(window) = next.filter(|w| !w.is_invalid()) {
+        let id = window.0 as usize as u64;
+        if !seen.insert(id) {
+            break;
+        }
+        result.push(id);
+        next = unsafe { GetWindow(window, GW_HWNDNEXT).ok() };
+    }
+    result
+}
+
+fn order_clears(ids: impl IntoIterator<Item = WindowId>, z: &[WindowId]) -> Vec<WindowId> {
+    let mut remaining: HashSet<_> = ids.into_iter().filter(|id| *id != 0).collect();
+    let mut result: Vec<_> = z
+        .iter()
+        .rev()
+        .copied()
+        .filter(|id| remaining.remove(id))
+        .collect();
+    let mut missing: Vec<_> = remaining.into_iter().collect();
+    missing.sort_unstable();
+    result.extend(missing);
+    result
+}
+
+fn promotion_valid(target: FloatTarget, expected_mark: bool) -> Option<HWND> {
+    let window = hwnd(target.id)?;
+    (crate::read_managed_lifetime_token(target.id).ok().flatten() == Some(target.lifetime)
+        && visible(window)
+        && marked(window) == expected_mark
+        && !has_topmost_owner(window)
+        && !RECOVERING.load(Ordering::SeqCst))
+    .then_some(window)
+}
+
+fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason: &str) {
+    let Some(index) = registry.owned.iter().position(|entry| entry.id == id) else {
+        return;
+    };
+    let Some(window) = hwnd(id) else {
+        registry.owned.remove(index);
+        return;
+    };
+    if !marked(window) {
+        registry.owned.remove(index);
+        return;
+    }
+    if !is_topmost(window) {
+        let _ = unsafe { RemovePropW(window, RECORD) };
+        registry.owned.remove(index);
+        report.cleared.push(id);
+        return;
+    }
+    if has_topmost_owner(window) {
+        report.retry = true;
+        return;
+    }
+    let answers = crate::placement::placement_owner_answers(window, 50);
+    if hwnd(id).is_none() || !marked(window) || has_topmost_owner(window) {
+        report.retry = true;
+        return;
+    }
+    let succeeded = set_band(registry, window, Band::NotTop, !answers);
+    if answers && !succeeded && hwnd(id).is_some() && marked(window) && !has_topmost_owner(window) {
+        let _ = set_band(registry, window, Band::NotTop, true);
+    }
+    if answers && succeeded {
+        let restore = registry.owned[index].restore.clone();
+        for (child, identity) in restore {
+            let Some(child) = hwnd(child) else { continue };
+            if !RECOVERING.load(Ordering::SeqCst)
+                && window_identity_matches(child, identity)
+                && is_owned_by(child, window)
+                && !marked(child)
+                && !has_topmost_owner(child)
+            {
+                let _ = set_band(registry, child, Band::Top, false);
+            }
+        }
+    }
+    if hwnd(id).is_some() && marked(window) && !is_topmost(window) {
+        let _ = unsafe { RemovePropW(window, RECORD) };
+        registry.owned.remove(index);
+        report.cleared.push(id);
+        tracing::debug!(hwnd = id, reason, "floating topmost cleared");
+    } else {
+        registry.owned[index].clearing = true;
+        report.retry = true;
+    }
+}
+
+/// Reconciles daemon-owned floating windows, ordered by their current z-order.
+pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report {
+    let mut registry = GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut report = Report::default();
+    let wanted: HashSet<_> = desired.iter().map(|target| target.id).collect();
+    registry.owned.retain(|entry| hwnd(entry.id).is_some());
+    let mut clear = Vec::new();
+    for entry in &mut registry.owned {
+        let Some(window) = hwnd(entry.id) else {
+            continue;
+        };
+        if !marked(window) {
+            continue;
+        }
+        if entry.clearing {
+            if !is_topmost(window) {
+                clear.push(entry.id);
+            } else {
+                report.retry = true;
+            }
+        } else if RECOVERING.load(Ordering::SeqCst)
+            || !wanted.contains(&entry.id)
+            || (verify && !visible(window))
+        {
+            clear.push(entry.id);
+        }
+    }
+    registry
+        .owned
+        .retain(|entry| hwnd(entry.id).is_some_and(marked));
+    if !clear.is_empty() {
+        for id in order_clears(clear, &z_order()) {
+            clear_one(&mut registry, id, &mut report, reason);
+        }
+    }
+    if !RECOVERING.load(Ordering::SeqCst) {
+        let mut needs_write = false;
+        for target in desired {
+            let owned = registry.owned.iter().find(|entry| entry.id == target.id);
+            if owned.is_some_and(|entry| entry.clearing) {
+                report.retry = true;
+                continue;
+            }
+            if let Some(window) = promotion_valid(*target, owned.is_some()) {
+                if owned.is_none() && !is_topmost(window)
+                    || verify && owned.is_some() && !is_topmost(window)
+                {
+                    needs_write = true;
+                }
+            }
+        }
+        if needs_write {
+            let all = crate::collect_all_top_level_window_ids();
+            if all.error.is_some() {
+                report.retry = true;
+            } else {
+                let ids = order_clears(desired.iter().map(|target| target.id), &z_order());
+                for id in ids {
+                    let Some(target) = desired.iter().find(|target| target.id == id).copied()
+                    else {
+                        continue;
+                    };
+                    let owned = registry.owned.iter().position(|entry| entry.id == id);
+                    if owned.is_some_and(|index| registry.owned[index].clearing) {
+                        continue;
+                    }
+                    let Some(window) = promotion_valid(target, owned.is_some()) else {
+                        report.skipped.push((id, "invalid or ineligible"));
+                        continue;
+                    };
+                    if owned.is_none() && is_topmost(window) {
+                        report.skipped.push((id, "already topmost"));
+                        continue;
+                    }
+                    if !crate::placement::placement_owner_answers(window, 50) {
+                        report.retry = true;
+                        report.skipped.push((id, "unresponsive owner"));
+                        continue;
+                    }
+                    let restore = if owned.is_none() {
+                        all.window_ids
+                            .iter()
+                            .filter_map(|child| {
+                                let child_window = hwnd(*child)?;
+                                (is_owned_by(child_window, window) && is_topmost(child_window))
+                                    .then(|| {
+                                        capture_window_identity(child_window)
+                                            .map(|identity| (*child, identity))
+                                    })
+                                    .flatten()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let Some(window) = promotion_valid(target, owned.is_some()) else {
+                        report.skipped.push((id, "invalid or ineligible"));
+                        continue;
+                    };
+                    if owned.is_none() {
+                        if is_topmost(window)
+                            || unsafe {
+                                SetPropW(
+                                    window,
+                                    RECORD,
+                                    Some(HANDLE(std::ptr::without_provenance_mut(1))),
+                                )
+                            }
+                            .is_err()
+                        {
+                            report.retry = true;
+                            continue;
+                        }
+                        registry.owned.push(Owned {
+                            id,
+                            restore,
+                            clearing: false,
+                        });
+                    }
+                    if promotion_valid(target, true).is_none() {
+                        report.retry = true;
+                        continue;
+                    }
+                    if set_band(&mut registry, window, Band::Top, false) {
+                        report.set.push(id);
+                        tracing::debug!(hwnd = id, reason, "floating topmost set");
+                    } else {
+                        report.retry = true;
+                    }
+                }
+            }
+        }
+    }
+    if RECOVERING.load(Ordering::SeqCst) {
+        let ids = order_clears(registry.owned.iter().map(|entry| entry.id), &z_order());
+        for id in ids {
+            clear_one(&mut registry, id, &mut report, reason);
+        }
+    }
+    report.owned = registry.owned.len();
+    report
+}
+
+pub enum Scope<'a> {
+    Desktop,
+    Only(&'a [WindowId]),
+}
+
+/// Permanently prevents further promotion in this process.
+pub fn begin_recovery() {
+    RECOVERING.store(true, Ordering::SeqCst);
+}
+
+fn marked_in_scope(scope: Scope<'_>) -> Vec<WindowId> {
+    let supplied = match scope {
+        Scope::Desktop => None,
+        Scope::Only(ids) => Some(ids.iter().copied().collect::<HashSet<_>>()),
+    };
+    let all = crate::collect_all_top_level_window_ids();
+    let ids = all.window_ids.into_iter().filter(|id| {
+        supplied.as_ref().is_none_or(|set| set.contains(id)) && hwnd(*id).is_some_and(marked)
+    });
+    order_clears(ids, &z_order())
+}
+
+fn issue_async(ids: Vec<WindowId>, deadline: Instant) {
+    if ids.is_empty() {
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let fallback = ids.clone();
+    let started = std::thread::Builder::new()
+        .name("floating-topmost-recovery".into())
+        .spawn(move || {
+            for id in ids {
+                if let Some(window) = hwnd(id) {
+                    emergency_demote(window);
+                }
+            }
+            let _ = tx.send(());
+        });
+    if started.is_err() {
+        // If a thread cannot be created, the caller's input queue may make this block.
+        for id in fallback {
+            if let Some(window) = hwnd(id) {
+                emergency_demote(window);
+            }
+        }
+    } else {
+        // An exhausted budget must not return before the requests are issued: a process that
+        // exits right after recover() would otherwise take them with it.
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let _ = rx.recv_timeout(wait.max(ISSUE_WAIT));
+    }
+}
+
+/// Terminal recovery. Requests only asynchronous demotions and never waits for the gate indefinitely.
+pub fn recover(scope: Scope<'_>, outer: Option<Instant>) {
+    begin_recovery();
+    let deadline = outer
+        .unwrap_or_else(|| Instant::now() + Duration::from_millis(200))
+        .min(Instant::now() + Duration::from_millis(200));
+    let mut gate = loop {
+        match GATE.try_lock() {
+            Ok(guard) => break Some(guard),
+            Err(TryLockError::Poisoned(error)) => break Some(error.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break None;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+        }
+    };
+    let ids = marked_in_scope(scope);
+    issue_async(ids.clone(), deadline);
+    if let Some(registry) = gate.as_mut() {
+        for id in &ids {
+            if let Some(window) = hwnd(*id) {
+                if marked(window) && !is_topmost(window) {
+                    let _ = unsafe { RemovePropW(window, RECORD) };
+                }
+            }
+        }
+        registry
+            .owned
+            .retain(|entry| !ids.contains(&entry.id) || hwnd(entry.id).is_some_and(marked));
+        for entry in &mut registry.owned {
+            if ids.contains(&entry.id) {
+                entry.clearing = true;
+            }
+        }
+    }
+}
+
+/// Adopt records left by an earlier daemon after duplicate-instance detection.
+pub fn adopt_orphans() {
+    let mut registry = GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ids = marked_in_scope(Scope::Desktop);
+    for id in &ids {
+        if let Some(entry) = registry.owned.iter_mut().find(|entry| entry.id == *id) {
+            entry.clearing = true;
+        } else {
+            registry.owned.push(Owned {
+                id: *id,
+                restore: Vec::new(),
+                clearing: true,
+            });
+        }
+    }
+    issue_async(ids, Instant::now() + Duration::from_millis(150));
+}
+
+/// Request demotion without changing records; suitable for a separate recovery process.
+pub fn demote_marked_async() {
+    let ids = marked_in_scope(Scope::Desktop);
+    issue_async(ids, Instant::now() + Duration::from_millis(150));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::{MutexGuard, RwLockReadGuard};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, ShowWindow, MSG,
+        PM_NOREMOVE, PM_REMOVE, SW_HIDE, SW_SHOW, WM_APP, WM_QUIT, WM_WINDOWPOSCHANGING, WNDCLASSW,
+        WS_POPUP, WS_VISIBLE,
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            attributes: *const c_void,
+        ) -> *mut c_void;
+        fn OpenDesktopW(name: *const u16, flags: u32, inherit: i32, access: u32) -> *mut c_void;
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    static TEST_GATE: Mutex<()> = Mutex::new(());
+    const MARGIN: Duration = Duration::from_millis(400);
+    const DESKTOP_ACCESS: u32 = 0x1000_0000;
+
+    struct Fixture {
+        _owner_sweep: RwLockReadGuard<'static, ()>,
+        _guard: MutexGuard<'static, ()>,
+        original: usize,
+        desktop: usize,
+        desktop_name: String,
+        windows: Vec<HWND>,
+    }
+
+    impl Fixture {
+        fn enter() -> Self {
+            let sweep = crate::placement::tests::OWNER_SWEEP
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = TEST_GATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let desktop_name = format!(
+                "LeopardWM-topmost-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let name: Vec<u16> = desktop_name.encode_utf16().chain(Some(0)).collect();
+            let original = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+            let desktop = unsafe {
+                CreateDesktopW(
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    DESKTOP_ACCESS,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!desktop.is_null());
+            assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
+            Self {
+                _owner_sweep: sweep,
+                _guard: guard,
+                original: original as usize,
+                desktop: desktop as usize,
+                desktop_name,
+                windows: Vec::new(),
+            }
+        }
+
+        fn window(&mut self, owner: Option<HWND>) -> FloatTarget {
+            let window = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP | WS_VISIBLE,
+                    0,
+                    0,
+                    100,
+                    100,
+                    owner,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            self.windows.push(window);
+            let id = window.0 as usize as u64;
+            FloatTarget {
+                id,
+                lifetime: crate::stamp_managed_lifetime_token(id).unwrap(),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            GATE.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owned
+                .clear();
+            RECOVERING.store(false, Ordering::SeqCst);
+            for window in self.windows.drain(..).rev() {
+                unsafe { DestroyWindow(window).unwrap() };
+            }
+            // A thread that cannot leave the desktop (ERROR_BUSY, seen intermittently and never
+            // cleared by pumping) cannot close it either. Every fixture runs in a child process
+            // that exits right after its test, which releases the desktop.
+            if unsafe { SetThreadDesktop(self.original as *mut c_void) } != 0 {
+                assert_ne!(
+                    unsafe { CloseDesktop(self.desktop as *mut c_void) },
+                    0,
+                    "CloseDesktop failed: {:?}, original={:#x}, desktop={:#x}, current={:?}",
+                    unsafe { windows::Win32::Foundation::GetLastError() },
+                    self.original,
+                    self.desktop,
+                    unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                );
+            }
+        }
+    }
+
+    fn window(target: FloatTarget) -> HWND {
+        hwnd(target.id).unwrap()
+    }
+
+    fn app_position(window: HWND, band: Band) -> bool {
+        let after = match band {
+            Band::Top => HWND_TOPMOST,
+            Band::NotTop => HWND_NOTOPMOST,
+        };
+        unsafe {
+            SetWindowPos(
+                window,
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .is_ok()
+        }
+    }
+
+    fn run_isolated(name: &str, test: impl FnOnce()) {
+        const CHILD: &str = "LEOPARDWM_TOPMOST_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            test();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("floating_topmost::tests::{name}"))
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn pump_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !condition() && Instant::now() < deadline {
+            let mut message = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert!(condition(), "fixture messages did not settle");
+    }
+
+    // Each fixture child process runs one test, so these owner controls are private to it.
+    const HANG: u32 = WM_APP;
+    static HOLD_WINDOW: AtomicUsize = AtomicUsize::new(0);
+    static HOLD_MS: AtomicU64 = AtomicU64::new(0);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static RESUMED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn owner_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let hold = match message {
+            HANG => true,
+            WM_WINDOWPOSCHANGING => HOLD_WINDOW
+                .compare_exchange(window.0 as usize, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok(),
+            _ => false,
+        };
+        if hold {
+            // HOLD_MS of zero blocks until RELEASE.
+            let limit = HOLD_MS.load(Ordering::SeqCst);
+            let until = (limit != 0).then(|| Instant::now() + Duration::from_millis(limit));
+            HELD.store(true, Ordering::SeqCst);
+            while !RELEASE.load(Ordering::SeqCst)
+                && until.is_none_or(|until| Instant::now() < until)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            RESUMED.store(true, Ordering::SeqCst);
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// A window on its own pumping thread that can be made slow or hung.
+    struct Owner {
+        target: FloatTarget,
+        thread_id: u32,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Owner {
+        fn spawn(fixture: &Fixture) -> Self {
+            let desktop = fixture.desktop;
+            let (ready, created) = mpsc::channel();
+            let thread = std::thread::spawn(move || unsafe {
+                assert_ne!(SetThreadDesktop(desktop as *mut c_void), 0);
+                let instance = GetModuleHandleW(None).unwrap();
+                let class = w!("LeopardWMTopmostFixtureOwner");
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(owner_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                });
+                let window = CreateWindowExW(
+                    Default::default(),
+                    class,
+                    None,
+                    WS_POPUP | WS_VISIBLE,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .unwrap();
+                let id = window.0 as usize as u64;
+                let lifetime = crate::stamp_managed_lifetime_token(id).unwrap();
+                ready
+                    .send((FloatTarget { id, lifetime }, GetCurrentThreadId()))
+                    .unwrap();
+                let mut message = MSG::default();
+                while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                let _ = DestroyWindow(window);
+            });
+            let (target, thread_id) = created.recv_timeout(Duration::from_secs(2)).unwrap();
+            Self {
+                target,
+                thread_id,
+                thread: Some(thread),
+            }
+        }
+
+        fn hold_next_reposition(&self) {
+            HOLD_WINDOW.store(self.target.id as usize, Ordering::SeqCst);
+        }
+
+        fn hang(&self) {
+            unsafe { PostMessageW(Some(window(self.target)), HANG, WPARAM(0), LPARAM(0)) }.unwrap();
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            RELEASE.store(true, Ordering::SeqCst);
+            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Threads that call the module on the fixture desktop; teardown releases any hung owner first.
+    #[derive(Default)]
+    struct Helpers(Vec<std::thread::JoinHandle<()>>);
+
+    impl Helpers {
+        fn spawn<R: Send + 'static>(
+            &mut self,
+            fixture: &Fixture,
+            work: impl FnOnce() -> R + Send + 'static,
+        ) -> mpsc::Receiver<R> {
+            let desktop = fixture.desktop;
+            let (sender, receiver) = mpsc::channel();
+            self.0.push(std::thread::spawn(move || {
+                assert_ne!(unsafe { SetThreadDesktop(desktop as *mut c_void) }, 0);
+                let _ = sender.send(work());
+            }));
+            receiver
+        }
+
+        /// How long recover() took on a fresh thread, optionally attached to an owner's input queue.
+        fn timed_recover(
+            &mut self,
+            fixture: &Fixture,
+            ids: Vec<WindowId>,
+            budget: Duration,
+            attach_to: Option<u32>,
+        ) -> Duration {
+            self.spawn(fixture, move || {
+                if let Some(owner_thread) = attach_to {
+                    let mut message = MSG::default();
+                    unsafe {
+                        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                        assert!(
+                            AttachThreadInput(GetCurrentThreadId(), owner_thread, true).as_bool()
+                        );
+                    }
+                }
+                let started = Instant::now();
+                recover(Scope::Only(&ids), Some(started + budget));
+                started.elapsed()
+            })
+            .recv_timeout(budget + MARGIN)
+            .expect("recover did not return within its budget")
+        }
+    }
+
+    impl Drop for Helpers {
+        fn drop(&mut self) {
+            RELEASE.store(true, Ordering::SeqCst);
+            for helper in self.0.drain(..) {
+                let _ = helper.join();
+            }
+        }
+    }
+
+    // Dropping one target clears only its own recorded topmost state.
+    #[test]
+    fn drop_one_of_two() {
+        run_isolated("drop_one_of_two", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            let b = fixture.window(None);
+            reconcile(&[a, b], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            assert!(is_topmost(window(b)) && marked(window(b)));
+            reconcile(&[b], false, "test");
+            assert!(!is_topmost(window(a)) && !marked(window(a)));
+            assert!(is_topmost(window(b)) && marked(window(b)));
+        });
+    }
+
+    // A window already made topmost independently remains unowned and topmost.
+    #[test]
+    fn preexisting_topmost_is_not_claimed() {
+        run_isolated("preexisting_topmost_is_not_claimed", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            reconcile(&[], false, "test");
+            assert!(app_position(window(a), Band::Top));
+            assert!(is_topmost(window(a)));
+            reconcile(&[a], true, "test");
+            assert!(is_topmost(window(a)));
+            assert!(!marked(window(a)));
+            reconcile(&[], false, "test");
+            assert!(is_topmost(window(a)));
+        });
+    }
+
+    // Promotion preserves the original z-order independently of desired input order.
+    #[test]
+    fn promotion_preserves_both_input_orders() {
+        run_isolated("promotion_preserves_both_input_orders", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            let b = fixture.window(None);
+            for targets in [[a, b], [b, a]] {
+                let before: Vec<_> = z_order()
+                    .into_iter()
+                    .filter(|id| *id == a.id || *id == b.id)
+                    .collect();
+                reconcile(&targets, false, "test");
+                assert!(is_topmost(window(a)) && is_topmost(window(b)));
+                let after: Vec<_> = z_order()
+                    .into_iter()
+                    .filter(|id| *id == a.id || *id == b.id)
+                    .collect();
+                assert_eq!(after, before);
+                reconcile(&[], false, "test");
+                assert!(!is_topmost(window(a)) && !is_topmost(window(b)));
+            }
+        });
+    }
+
+    // A replaced managed lifetime cannot promote the same HWND using an old target.
+    #[test]
+    fn stale_lifetime_is_not_promoted() {
+        run_isolated("stale_lifetime_is_not_promoted", || {
+            let mut fixture = Fixture::enter();
+            let old = fixture.window(None);
+            reconcile(&[old], false, "test");
+            assert!(is_topmost(window(old)) && marked(window(old)));
+            reconcile(&[], false, "test");
+            assert!(!is_topmost(window(old)) && !marked(window(old)));
+            let current = crate::stamp_managed_lifetime_token(old.id).unwrap();
+            assert_ne!(old.lifetime, current);
+            reconcile(&[old], true, "test");
+            assert!(!is_topmost(window(old)) && !marked(window(old)));
+        });
+    }
+
+    // Verification repairs band drift and clears hidden floats until they are shown again.
+    #[test]
+    fn verify_repairs_drift_and_hidden_window() {
+        run_isolated("verify_repairs_drift_and_hidden_window", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            assert!(app_position(window(a), Band::NotTop));
+            assert!(!is_topmost(window(a)));
+            reconcile(&[a], true, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            unsafe {
+                let _ = ShowWindow(window(a), SW_HIDE);
+            }
+            reconcile(&[a], true, "test");
+            assert!(!is_topmost(window(a)) && !marked(window(a)));
+            unsafe {
+                let _ = ShowWindow(window(a), SW_SHOW);
+            }
+            reconcile(&[a], true, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+        });
+    }
+
+    // A hidden recorded float remains eligible for demotion without a verify pass.
+    #[test]
+    fn hidden_owned_float_can_be_demoted() {
+        run_isolated("hidden_owned_float_can_be_demoted", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            unsafe {
+                let _ = ShowWindow(window(a), SW_HIDE);
+            }
+            reconcile(&[], false, "test");
+            assert!(!is_topmost(window(a)) && !marked(window(a)));
+        });
+    }
+
+    // Scoped recovery demotes marked targets only, ignoring duplicate and zero IDs.
+    #[test]
+    fn recovery_respects_supplied_scope() {
+        run_isolated("recovery_respects_supplied_scope", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            let b = fixture.window(None);
+            let c = fixture.window(None);
+            reconcile(&[a, b, c], false, "test");
+            for target in [a, b, c] {
+                assert!(is_topmost(window(target)) && marked(window(target)));
+            }
+            recover(Scope::Only(&[0, b.id, a.id, a.id]), None);
+            pump_until(|| !is_topmost(window(a)) && !is_topmost(window(b)));
+            assert!(!is_topmost(window(a)) && !is_topmost(window(b)));
+            assert!(is_topmost(window(c)) && marked(window(c)));
+        });
+    }
+
+    // Recovery leaves a marked popup alone when its owner independently becomes topmost.
+    #[test]
+    fn recovery_preserves_topmost_owner() {
+        run_isolated("recovery_preserves_topmost_owner", || {
+            let mut fixture = Fixture::enter();
+            let owner = fixture.window(None);
+            let popup = fixture.window(Some(window(owner)));
+            reconcile(&[popup], false, "test");
+            assert!(is_topmost(window(popup)) && marked(window(popup)));
+            assert!(app_position(window(owner), Band::Top));
+            assert!(is_topmost(window(owner)));
+            recover(Scope::Only(&[popup.id]), None);
+            assert!(is_topmost(window(owner)));
+            assert!(is_topmost(window(popup)) && marked(window(popup)));
+        });
+    }
+
+    // A busy gate causes bounded recovery while leaving the record for gated cleanup.
+    #[test]
+    fn recovery_bypasses_a_busy_gate() {
+        run_isolated("recovery_bypasses_a_busy_gate", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            let gate = GATE.lock().unwrap();
+            let budget = Duration::from_millis(40);
+            let started = Instant::now();
+            recover(Scope::Only(&[a.id]), Some(started + budget));
+            assert!(started.elapsed() < budget + MARGIN);
+            pump_until(|| !is_topmost(window(a)));
+            assert!(!is_topmost(window(a)) && marked(window(a)));
+            drop(gate);
+            reconcile(&[], true, "test");
+            assert!(!marked(window(a)));
+        });
+    }
+
+    // Once recovery begins, a previously promoted float cannot be promoted again.
+    #[test]
+    fn recovery_latch_prevents_later_promotion() {
+        run_isolated("recovery_latch_prevents_later_promotion", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            recover(Scope::Only(&[a.id]), None);
+            pump_until(|| !is_topmost(window(a)));
+            reconcile(&[a], true, "test");
+            assert!(!is_topmost(window(a)) && !marked(window(a)));
+            reconcile(&[a], true, "test");
+            assert!(!is_topmost(window(a)) && !marked(window(a)));
+        });
+    }
+
+    // A late orphan demotion resolves before the desired float is promoted again.
+    #[test]
+    fn adoption_eventually_repromotes() {
+        run_isolated("adoption_eventually_repromotes", || {
+            let mut fixture = Fixture::enter();
+            let a = fixture.window(None);
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            GATE.lock().unwrap().owned.clear();
+            adopt_orphans();
+            pump_until(|| !is_topmost(window(a)));
+            assert!(!is_topmost(window(a)) && marked(window(a)));
+            reconcile(&[a], true, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+        });
+    }
+
+    // A responsive float demotion restores independently topmost grandchildren.
+    #[test]
+    fn restores_two_level_owned_popup() {
+        run_isolated("restores_two_level_owned_popup", || {
+            let mut fixture = Fixture::enter();
+            let parent = fixture.window(None);
+            let child = fixture.window(Some(window(parent)));
+            let grandchild = fixture.window(Some(window(child)));
+            assert!(app_position(window(grandchild), Band::Top));
+            assert!(is_topmost(window(grandchild)));
+            reconcile(&[parent], false, "test");
+            assert!(is_topmost(window(parent)) && marked(window(parent)));
+            reconcile(&[], false, "test");
+            assert!(!is_topmost(window(parent)) && !marked(window(parent)));
+            assert!(is_topmost(window(grandchild)));
+        });
+    }
+
+    // A slow owner cannot hold recovery past its gate budget, and a promotion that lands late is still undone.
+    #[test]
+    fn slow_owner_cannot_stall_recovery() {
+        run_isolated("slow_owner_cannot_stall_recovery", || {
+            let fixture = Fixture::enter();
+            let owner = Owner::spawn(&fixture);
+            let mut helpers = Helpers::default();
+            let a = owner.target;
+            HOLD_MS.store(300, Ordering::SeqCst);
+            owner.hold_next_reposition();
+            let promoted = helpers.spawn(&fixture, move || reconcile(&[a], false, "test"));
+            pump_until(|| HELD.load(Ordering::SeqCst));
+            assert!(marked(window(a)));
+            let budget = Duration::from_millis(100);
+            let elapsed = helpers.timed_recover(&fixture, vec![a.id], budget, None);
+            assert!(elapsed < budget + MARGIN);
+            assert!(
+                !RESUMED.load(Ordering::SeqCst),
+                "recover waited for the owner"
+            );
+            let report = promoted.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(report.set.contains(&a.id));
+            reconcile(&[], false, "test");
+            assert!(!is_topmost(window(a)) && !marked(window(a)));
+            assert!(GATE.lock().unwrap().owned.is_empty());
+        });
+    }
+
+    // A hung owner cannot stall recovery or the demotion of another marked float, and keeps its record.
+    #[test]
+    fn hung_owner_cannot_stall_recovery() {
+        run_isolated("hung_owner_cannot_stall_recovery", || {
+            let fixture = Fixture::enter();
+            let hung = Owner::spawn(&fixture);
+            let responsive = Owner::spawn(&fixture);
+            let mut helpers = Helpers::default();
+            let (a, b) = (hung.target, responsive.target);
+            reconcile(&[b], false, "test");
+            assert!(is_topmost(window(b)) && marked(window(b)));
+            hung.hold_next_reposition();
+            let _promoting = helpers.spawn(&fixture, move || reconcile(&[a, b], false, "test"));
+            pump_until(|| HELD.load(Ordering::SeqCst));
+            assert!(marked(window(a)));
+            let budget = Duration::from_millis(100);
+            let elapsed = helpers.timed_recover(&fixture, vec![a.id, b.id], budget, None);
+            assert!(elapsed < budget + MARGIN);
+            pump_until(|| !is_topmost(window(b)));
+            assert!(marked(window(a)));
+        });
+    }
+
+    // Demotions are issued from a fresh thread, so a caller sharing a hung owner's input queue cannot block recovery.
+    #[test]
+    fn recovery_ignores_a_caller_sharing_the_owners_input_queue() {
+        run_isolated(
+            "recovery_ignores_a_caller_sharing_the_owners_input_queue",
+            || {
+                let fixture = Fixture::enter();
+                let owner = Owner::spawn(&fixture);
+                let mut helpers = Helpers::default();
+                let a = owner.target;
+                reconcile(&[a], false, "test");
+                assert!(is_topmost(window(a)) && marked(window(a)));
+                owner.hang();
+                pump_until(|| HELD.load(Ordering::SeqCst));
+                let budget = Duration::from_millis(100);
+                let elapsed =
+                    helpers.timed_recover(&fixture, vec![a.id], budget, Some(owner.thread_id));
+                assert!(elapsed < budget + MARGIN);
+                assert!(is_topmost(window(a)) && marked(window(a)));
+                RELEASE.store(true, Ordering::SeqCst);
+                pump_until(|| !is_topmost(window(a)));
+            },
+        );
+    }
+
+    // An owner that resumes after the adoption budget is promoted again by later verify passes, with no restart.
+    #[test]
+    fn late_orphan_demotion_is_repromoted() {
+        run_isolated("late_orphan_demotion_is_repromoted", || {
+            let fixture = Fixture::enter();
+            let owner = Owner::spawn(&fixture);
+            let a = owner.target;
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            GATE.lock().unwrap().owned.clear();
+            owner.hang();
+            pump_until(|| HELD.load(Ordering::SeqCst));
+            let budget = Duration::from_millis(150);
+            let started = Instant::now();
+            adopt_orphans();
+            assert!(started.elapsed() < budget + MARGIN);
+            std::thread::sleep(budget);
+            let report = reconcile(&[a], true, "test");
+            assert!(report.retry && report.set.is_empty());
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            RELEASE.store(true, Ordering::SeqCst);
+            let mut promoted = false;
+            pump_until(|| {
+                promoted |= reconcile(&[a], true, "test").set.contains(&a.id);
+                promoted
+            });
+            assert!(is_topmost(window(a)) && marked(window(a)));
+        });
+    }
+
+    // A panic hook that recovers on the thread holding the gate exits promptly and demotes the float without removing its record.
+    #[test]
+    fn panic_hook_recovers_while_holding_the_gate() {
+        const CHILD: &str = "LEOPARDWM_TOPMOST_PANIC_CHILD";
+        const DESKTOP: &str = "LEOPARDWM_TOPMOST_PANIC_DESKTOP";
+        const NAME: &str = "floating_topmost::tests::panic_hook_recovers_while_holding_the_gate";
+        const GATE_BUDGET: Duration = Duration::from_millis(200);
+        const EXIT: Duration = Duration::from_secs(3);
+        if let Ok(id) = std::env::var(CHILD) {
+            let id: u64 = id.parse().unwrap();
+            let name: Vec<u16> = std::env::var(DESKTOP)
+                .unwrap()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let desktop = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_ACCESS) };
+            assert!(!desktop.is_null());
+            assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
+            std::panic::set_hook(Box::new(move |_| {
+                let started = Instant::now();
+                recover(Scope::Only(&[id]), None);
+                if started.elapsed() >= GATE_BUDGET + MARGIN {
+                    std::process::exit(3);
+                }
+            }));
+            let _gate = GATE.lock().unwrap();
+            panic!("simulated panic while holding the topmost gate");
+        }
+        run_isolated("panic_hook_recovers_while_holding_the_gate", || {
+            let fixture = Fixture::enter();
+            let owner = Owner::spawn(&fixture);
+            let a = owner.target;
+            reconcile(&[a], false, "test");
+            assert!(is_topmost(window(a)) && marked(window(a)));
+            owner.hang();
+            pump_until(|| HELD.load(Ordering::SeqCst));
+            let started = Instant::now();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, a.id.to_string())
+                .env(DESKTOP, &fixture.desktop_name)
+                .spawn()
+                .unwrap();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if started.elapsed() >= EXIT {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("panic-hook child exceeded its exit deadline");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(status.code(), Some(101), "child did not panic normally");
+            RELEASE.store(true, Ordering::SeqCst);
+            pump_until(|| !is_topmost(window(a)));
+            assert!(marked(window(a)));
+        });
+    }
+}

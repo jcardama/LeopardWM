@@ -19,11 +19,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::ProcessStatus::K32GetModuleFileNameExW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, EDD_GET_DEVICE_INTERFACE_NAME, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
-    WS_VISIBLE,
+    EnumWindows, GetAncestor, GetClassNameW, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, EDD_GET_DEVICE_INTERFACE_NAME, GA_PARENT, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// Whether a tool window (`WS_EX_TOOLWINDOW`) should be excluded from tiling.
@@ -66,6 +66,27 @@ pub fn is_excluded_topmost_popup_hwnd(hwnd: WindowId) -> bool {
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
     is_excluded_topmost_popup(style, ex_style)
+}
+
+/// Identify shell desktop surfaces and their child windows.
+pub fn is_shell_desktop_window(id: WindowId) -> bool {
+    let shell = unsafe { GetShellWindow() };
+    let mut window = HWND(id as *mut c_void);
+    while !window.is_invalid() {
+        if !shell.is_invalid() && window == shell {
+            return true;
+        }
+        let mut class = [0u16; 256];
+        let len = unsafe { GetClassNameW(window, &mut class) };
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class[..len as usize]);
+            if matches!(name.as_str(), "Progman" | "WorkerW") {
+                return true;
+            }
+        }
+        window = unsafe { GetAncestor(window, GA_PARENT) };
+    }
+    false
 }
 
 /// Checks built-in class exclusions without rejecting hidden or cloaked managed windows.
