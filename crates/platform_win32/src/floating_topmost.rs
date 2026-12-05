@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const RECORD: windows::core::PCWSTR = w!("LeopardWMFloatingTopmost");
+/// The part of recover()'s budget kept for issuing demotions after the gate poll.
 const ISSUE_WAIT: Duration = Duration::from_millis(50);
 static RECOVERING: AtomicBool = AtomicBool::new(false);
 static GATE: Mutex<Registry> = Mutex::new(Registry { owned: Vec::new() });
@@ -121,10 +122,11 @@ fn set_band(_registry: &mut Registry, window: HWND, band: Band, asynchronous: bo
 }
 
 fn emergency_demote(window: HWND) {
+    // The record is read last: one removed since the band was read cancels the write.
     if hwnd(window.0 as usize as u64).is_some()
-        && marked(window)
         && is_topmost(window)
         && !has_topmost_owner(window)
+        && marked(window)
     {
         let _ = position(window, Band::NotTop, true);
     }
@@ -191,7 +193,12 @@ fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason:
         report.retry = true;
         return;
     }
-    let answers = crate::placement::placement_owner_answers(window, 50);
+    // The owner's band change reaches its owned windows synchronously, so their threads must answer too.
+    let restore = registry.owned[index].restore.clone();
+    let answers = crate::placement::placement_owner_answers(window, 50)
+        && restore.iter().all(|(popup, _)| {
+            hwnd(*popup).is_none_or(|popup| crate::placement::placement_owner_answers(popup, 50))
+        });
     if hwnd(id).is_none() || !marked(window) || has_topmost_owner(window) {
         report.retry = true;
         return;
@@ -201,9 +208,12 @@ fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason:
         let _ = set_band(registry, window, Band::NotTop, true);
     }
     if answers && succeeded {
-        let restore = registry.owned[index].restore.clone();
         for (child, identity) in restore {
             let Some(child) = hwnd(child) else { continue };
+            // A popup whose thread does not answer is left alone: a synchronous write would block on it.
+            if !crate::placement::placement_owner_answers(child, 50) {
+                continue;
+            }
             if !RECOVERING.load(Ordering::SeqCst)
                 && window_identity_matches(child, identity)
                 && is_owned_by(child, window)
@@ -241,13 +251,8 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
         if !marked(window) {
             continue;
         }
-        if entry.clearing {
-            if !is_topmost(window) {
-                clear.push(entry.id);
-            } else {
-                report.retry = true;
-            }
-        } else if RECOVERING.load(Ordering::SeqCst)
+        if entry.clearing
+            || RECOVERING.load(Ordering::SeqCst)
             || !wanted.contains(&entry.id)
             || (verify && !visible(window))
         {
@@ -416,25 +421,25 @@ fn issue_async(ids: Vec<WindowId>, deadline: Instant) {
             }
         }
     } else {
-        // An exhausted budget must not return before the requests are issued: a process that
-        // exits right after recover() would otherwise take them with it.
-        let wait = deadline.saturating_duration_since(Instant::now());
-        let _ = rx.recv_timeout(wait.max(ISSUE_WAIT));
+        let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
 /// Terminal recovery. Requests only asynchronous demotions and never waits for the gate indefinitely.
 pub fn recover(scope: Scope<'_>, outer: Option<Instant>) {
     begin_recovery();
+    let now = Instant::now();
     let deadline = outer
-        .unwrap_or_else(|| Instant::now() + Duration::from_millis(200))
-        .min(Instant::now() + Duration::from_millis(200));
+        .unwrap_or(now + Duration::from_millis(200))
+        .min(now + Duration::from_millis(200));
+    // The gate poll stops early enough to leave the issuer its share of the budget.
+    let poll_until = deadline.checked_sub(ISSUE_WAIT).unwrap_or(now);
     let mut gate = loop {
         match GATE.try_lock() {
             Ok(guard) => break Some(guard),
             Err(TryLockError::Poisoned(error)) => break Some(error.into_inner()),
             Err(TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = poll_until.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break None;
                 }
@@ -500,8 +505,8 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, ShowWindow, MSG,
-        PM_NOREMOVE, PM_REMOVE, SW_HIDE, SW_SHOW, WM_APP, WM_QUIT, WM_WINDOWPOSCHANGING, WNDCLASSW,
-        WS_POPUP, WS_VISIBLE,
+        PM_NOREMOVE, PM_REMOVE, SW_HIDE, SW_SHOW, WM_APP, WM_QUIT, WM_WINDOWPOSCHANGED,
+        WM_WINDOWPOSCHANGING, WNDCLASSW, WS_POPUP, WS_VISIBLE,
     };
 
     #[link(name = "user32")]
@@ -654,18 +659,53 @@ mod tests {
             test();
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        const LIMIT: Duration = Duration::from_secs(30);
+        // Pipes are drained on their own threads so a chatty child cannot fill them and stall.
+        fn drain(mut pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+            });
+            receiver
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg(format!("floating_topmost::tests::{name}"))
             .arg("--nocapture")
             .env(CHILD, "1")
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        let stdout = drain(child.stdout.take().unwrap());
+        let stderr = drain(child.stderr.take().unwrap());
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if started.elapsed() >= LIMIT {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let settle = Duration::from_secs(2);
+        let (stdout, stderr) = (
+            stdout.recv_timeout(settle).unwrap_or_default(),
+            stderr.recv_timeout(settle).unwrap_or_default(),
+        );
         assert!(
-            output.status.success(),
-            "fixture child failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            status.is_some_and(|status| status.success()),
+            "fixture child {} ({status:?}): {stdout}\n{stderr}",
+            if status.is_none() {
+                "timed out"
+            } else {
+                "failed"
+            },
         );
     }
 
@@ -690,6 +730,8 @@ mod tests {
     static HELD: AtomicBool = AtomicBool::new(false);
     static RESUMED: AtomicBool = AtomicBool::new(false);
     static RELEASE: AtomicBool = AtomicBool::new(false);
+    // How many demotions the app answers by making the window topmost again.
+    static REASSERT: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn owner_proc(
         window: HWND,
@@ -697,6 +739,13 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_WINDOWPOSCHANGED
+            && REASSERT.load(Ordering::SeqCst) > 0
+            && !is_topmost(window)
+        {
+            REASSERT.fetch_sub(1, Ordering::SeqCst);
+            app_position(window, Band::Top);
+        }
         let hold = match message {
             HANG => true,
             WM_WINDOWPOSCHANGING => HOLD_WINDOW
@@ -728,6 +777,11 @@ mod tests {
 
     impl Owner {
         fn spawn(fixture: &Fixture) -> Self {
+            Self::spawn_with(fixture, None)
+        }
+
+        /// A window owned by `parent`, which may live on another thread.
+        fn spawn_with(fixture: &Fixture, parent: Option<WindowId>) -> Self {
             let desktop = fixture.desktop;
             let (ready, created) = mpsc::channel();
             let thread = std::thread::spawn(move || unsafe {
@@ -749,7 +803,7 @@ mod tests {
                     0,
                     100,
                     100,
-                    None,
+                    parent.map(|id| HWND(id as *mut c_void)),
                     None,
                     Some(instance.into()),
                     None,
@@ -864,22 +918,27 @@ mod tests {
         });
     }
 
-    // A window already made topmost independently remains unowned and topmost.
+    // A window already made topmost independently is skipped by the promotion walk, which still promotes its neighbour.
     #[test]
     fn preexisting_topmost_is_not_claimed() {
         run_isolated("preexisting_topmost_is_not_claimed", || {
             let mut fixture = Fixture::enter();
             let a = fixture.window(None);
+            let b = fixture.window(None);
             reconcile(&[a], false, "test");
             assert!(is_topmost(window(a)) && marked(window(a)));
             reconcile(&[], false, "test");
             assert!(app_position(window(a), Band::Top));
             assert!(is_topmost(window(a)));
-            reconcile(&[a], true, "test");
+            let report = reconcile(&[a, b], true, "test");
+            assert_eq!(report.set, [b.id]);
+            assert!(report.skipped.contains(&(a.id, "already topmost")));
             assert!(is_topmost(window(a)));
             assert!(!marked(window(a)));
+            assert!(is_topmost(window(b)) && marked(window(b)));
             reconcile(&[], false, "test");
             assert!(is_topmost(window(a)));
+            assert!(!is_topmost(window(b)) && !marked(window(b)));
         });
     }
 
@@ -1002,7 +1061,7 @@ mod tests {
         });
     }
 
-    // A busy gate causes bounded recovery while leaving the record for gated cleanup.
+    // A busy gate causes recovery that returns inside its outer budget, with the demotion still requested and the record left for gated cleanup.
     #[test]
     fn recovery_bypasses_a_busy_gate() {
         run_isolated("recovery_bypasses_a_busy_gate", || {
@@ -1011,10 +1070,14 @@ mod tests {
             reconcile(&[a], false, "test");
             assert!(is_topmost(window(a)) && marked(window(a)));
             let gate = GATE.lock().unwrap();
-            let budget = Duration::from_millis(40);
+            let budget = Duration::from_millis(100);
             let started = Instant::now();
             recover(Scope::Only(&[a.id]), Some(started + budget));
-            assert!(started.elapsed() < budget + MARGIN);
+            // The issuer's share is reserved inside the budget, so the gate poll ends before it.
+            assert!(
+                started.elapsed() < budget,
+                "recover overran its outer deadline"
+            );
             pump_until(|| !is_topmost(window(a)));
             assert!(!is_topmost(window(a)) && marked(window(a)));
             drop(gate);
@@ -1075,6 +1138,66 @@ mod tests {
         });
     }
 
+    // A clearing entry whose window the app made topmost again is demoted by later reconciles, withholding promotion until its record is retired.
+    #[test]
+    fn demotion_is_retried_after_the_app_reasserts_topmost() {
+        run_isolated(
+            "demotion_is_retried_after_the_app_reasserts_topmost",
+            || {
+                let fixture = Fixture::enter();
+                let owner = Owner::spawn(&fixture);
+                let a = owner.target;
+                reconcile(&[a], false, "test");
+                assert!(is_topmost(window(a)) && marked(window(a)));
+                REASSERT.store(2, Ordering::SeqCst);
+                let report = reconcile(&[], false, "test");
+                assert!(report.retry && report.cleared.is_empty());
+                assert!(is_topmost(window(a)) && marked(window(a)));
+                let report = reconcile(&[a], false, "test");
+                assert!(report.retry && report.set.is_empty() && report.cleared.is_empty());
+                assert!(is_topmost(window(a)) && marked(window(a)));
+                let report = reconcile(&[a], false, "test");
+                assert!(report.cleared.contains(&a.id) && report.set.contains(&a.id));
+                assert!(is_topmost(window(a)) && marked(window(a)));
+                assert!(GATE
+                    .lock()
+                    .unwrap()
+                    .owned
+                    .iter()
+                    .all(|entry| !entry.clearing));
+            },
+        );
+    }
+
+    // A popup on a hung thread cannot block reconcile: its float is demoted asynchronously, keeping the record until the demotion is observed.
+    #[test]
+    fn hung_popup_does_not_block_demotion() {
+        run_isolated("hung_popup_does_not_block_demotion", || {
+            let fixture = Fixture::enter();
+            let float = Owner::spawn(&fixture);
+            let popup = Owner::spawn_with(&fixture, Some(float.target.id));
+            let mut helpers = Helpers::default();
+            let f = float.target;
+            assert!(app_position(window(popup.target), Band::Top));
+            assert!(is_topmost(window(popup.target)));
+            reconcile(&[f], false, "test");
+            assert!(is_topmost(window(f)) && marked(window(f)));
+            popup.hang();
+            pump_until(|| HELD.load(Ordering::SeqCst));
+            let report = helpers
+                .spawn(&fixture, || reconcile(&[], false, "test"))
+                .recv_timeout(Duration::from_millis(50) + MARGIN)
+                .expect("reconcile blocked on the hung popup");
+            assert!(report.retry && report.cleared.is_empty());
+            assert!(is_topmost(window(f)) && marked(window(f)));
+            RELEASE.store(true, Ordering::SeqCst);
+            pump_until(|| !is_topmost(window(f)));
+            assert!(marked(window(f)));
+            assert!(reconcile(&[], false, "test").cleared.contains(&f.id));
+            assert!(!marked(window(f)));
+        });
+    }
+
     // A slow owner cannot hold recovery past its gate budget, and a promotion that lands late is still undone.
     #[test]
     fn slow_owner_cannot_stall_recovery() {
@@ -1097,7 +1220,6 @@ mod tests {
             );
             let report = promoted.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(report.set.contains(&a.id));
-            reconcile(&[], false, "test");
             assert!(!is_topmost(window(a)) && !marked(window(a)));
             assert!(GATE.lock().unwrap().owned.is_empty());
         });
@@ -1173,9 +1295,10 @@ mod tests {
             assert!(is_topmost(window(a)) && marked(window(a)));
             RELEASE.store(true, Ordering::SeqCst);
             let mut promoted = false;
+            // Demotions queued while the owner was hung can land after the first promotion; verify re-raises.
             pump_until(|| {
                 promoted |= reconcile(&[a], true, "test").set.contains(&a.id);
-                promoted
+                promoted && is_topmost(window(a)) && marked(window(a))
             });
             assert!(is_topmost(window(a)) && marked(window(a)));
         });
