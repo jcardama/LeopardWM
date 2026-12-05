@@ -30348,6 +30348,27 @@ fn test_floating_above_tiled_selection_table() {
 }
 
 #[test]
+fn test_floating_above_tiled_includes_unfocused_workspace_tiles() {
+    let mut state = floating_above_tiled_state();
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(101, None)
+        .unwrap();
+
+    let mut order = vec![101, 200, 300, 100];
+    let raises = state.floating_raise_order(100, &order, false);
+    assert_eq!(raises, vec![300, 200]);
+    for id in raises {
+        order.retain(|&window| window != id);
+        order.insert(0, id);
+    }
+    assert_eq!(order, vec![200, 300, 101, 100]);
+    assert!(state.floating_raise_order(100, &order, false).is_empty());
+    assert!(state
+        .floating_raise_order(100, &[600, 200, 300, 101, 100], false)
+        .is_empty());
+}
+
+#[test]
 fn test_floating_above_tiled_suppression_table() {
     for case in [
         "off",
