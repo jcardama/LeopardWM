@@ -765,11 +765,7 @@ fn apply_placements_inner(
         .pending
         .extend(owner_deferrals.pending.iter().copied());
     if async_flag == SET_WINDOW_POS_FLAGS(0) && post_animation_landing {
-        capture_pre_move_windows(
-            &entries,
-            &async_deferrals.pending,
-            &mut retry_state.pre_move_windows,
-        );
+        capture_pre_move_windows(&entries, &mut retry_state.pre_move_windows);
     }
     let (applied, mut failed_window_ids) = position_entries_for_pending(
         &entries,
@@ -2737,10 +2733,12 @@ struct PreMoveWindow {
 
 fn capture_pre_move_windows(
     entries: &[DeferEntry],
-    pending: &HashSet<WindowId>,
     captured: &mut HashMap<WindowId, PreMoveWindow>,
 ) {
-    for entry in entries.iter().filter(|e| lands_synchronously(e, pending)) {
+    for entry in entries
+        .iter()
+        .filter(|e| e.visibility == Visibility::Visible)
+    {
         captured
             .entry(entry.window_id)
             .or_insert_with(|| PreMoveWindow {
@@ -5377,6 +5375,7 @@ pub(crate) mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = HiddenPopup::new(48, 48, 160, 120);
         let later = HiddenPopup::new(60, 60, 160, 120);
+        let new_landing = HiddenPopup::new(72, 72, 160, 120);
         let other_class = unsafe {
             use windows::core::w;
             use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
@@ -5403,15 +5402,24 @@ pub(crate) mod tests {
         let original_class = window_class_name(first.hwnd);
         assert_ne!(original_class, window_class_name(other_class.hwnd));
         crate::window_identity::stamp_managed_lifetime_token(first.id).unwrap();
+        crate::window_identity::stamp_managed_lifetime_token(later.id).unwrap();
         let entries = [first.hwnd, later.hwnd].map(|hwnd| DeferEntry {
             hwnd,
             ..fresh_inset_entry(hwnd.0 as usize as u64, 0)
         });
         let mut captured = HashMap::new();
-        capture_pre_move_windows(&entries, &HashSet::from([later.id]), &mut captured);
+        assert!(!lands_synchronously(
+            &entries[1],
+            &HashSet::from([later.id])
+        ));
+        capture_pre_move_windows(&entries, &mut captured);
+        assert!(!captured.contains_key(&new_landing.id));
         assert!(captured[&first.id].matches(first.hwnd));
-        assert!(!captured.contains_key(&later.id));
+        assert!(captured
+            .get(&later.id)
+            .is_some_and(|saved| saved.matches(later.hwnd)));
         crate::window_identity::stamp_managed_lifetime_token(first.id).unwrap();
+        crate::window_identity::stamp_managed_lifetime_token(later.id).unwrap();
         let retry_entries = [
             DeferEntry {
                 hwnd: other_class.hwnd,
@@ -5421,11 +5429,17 @@ pub(crate) mod tests {
                 hwnd: later.hwnd,
                 ..fresh_inset_entry(later.id, 0)
             },
+            DeferEntry {
+                hwnd: new_landing.hwnd,
+                ..fresh_inset_entry(new_landing.id, 0)
+            },
         ];
-        capture_pre_move_windows(&retry_entries, &HashSet::new(), &mut captured);
+        assert!(lands_synchronously(&retry_entries[1], &HashSet::new()));
+        capture_pre_move_windows(&retry_entries, &mut captured);
         assert_eq!(captured[&first.id].class, original_class);
         assert!(!captured[&first.id].matches(first.hwnd));
-        assert!(captured[&later.id].matches(later.hwnd));
+        assert!(!captured[&later.id].matches(later.hwnd));
+        assert!(captured[&new_landing.id].matches(new_landing.hwnd));
     }
 
     #[test]
