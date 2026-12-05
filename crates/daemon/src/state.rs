@@ -537,10 +537,15 @@ pub(crate) struct AppState {
     /// Latest look at the foreground window, reused until the foreground
     /// changes, the window moves or the periodic check fires.
     pub(crate) topmost_foreground: Option<crate::floating_topmost::ForegroundObservation>,
+    /// Fullscreen windows with no recorded session (ignored or unmanaged apps)
+    /// and the monitor each covers, so a click elsewhere keeps their suppression.
+    pub(crate) topmost_unrecorded_fullscreen: HashMap<u64, MonitorId>,
     #[cfg(test)]
     pub(crate) injected_topmost_foreground: Option<crate::floating_topmost::ForegroundProbe>,
     #[cfg(test)]
     pub(crate) injected_topmost_hidden_windows: HashSet<u64>,
+    #[cfg(test)]
+    pub(crate) injected_topmost_probes: HashMap<u64, crate::floating_topmost::ForegroundProbe>,
     /// Overview overlay. NOT constructed in `new` — lazily created on the
     /// first `show_overview` so tests (and headless runs) never spawn the
     /// interactive top-level window.
@@ -1140,10 +1145,13 @@ impl AppState {
             topmost_memo: None,
             topmost_recheck: false,
             topmost_foreground: None,
+            topmost_unrecorded_fullscreen: HashMap::new(),
             #[cfg(test)]
             injected_topmost_foreground: None,
             #[cfg(test)]
             injected_topmost_hidden_windows: HashSet::new(),
+            #[cfg(test)]
+            injected_topmost_probes: HashMap::new(),
             overview_overlay: None,
             overview_event_tx: None,
             overview_icon_cache: HashMap::new(),

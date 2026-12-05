@@ -137,13 +137,26 @@ fn tree_answers(window: HWND) -> bool {
 }
 
 fn emergency_demote(window: HWND) {
+    let id = window.0 as usize as u64;
     // The record is read last: one removed since the band was read cancels the write.
-    if hwnd(window.0 as usize as u64).is_some()
-        && is_topmost(window)
-        && !has_topmost_owner(window)
-        && marked(window)
-    {
-        let _ = position(window, Band::NotTop, true);
+    let skipped = if hwnd(id).is_none() {
+        Some("window gone")
+    } else if !is_topmost(window) {
+        Some("not topmost")
+    } else if has_topmost_owner(window) {
+        Some("topmost owner")
+    } else if !marked(window) {
+        Some("no record")
+    } else {
+        None
+    };
+    if let Some(reason) = skipped {
+        tracing::debug!(hwnd = id, reason, "floating topmost demotion not requested");
+    } else if position(window, Band::NotTop, true) {
+        // Queued only: the owner applies it when it next pumps messages.
+        tracing::debug!(hwnd = id, "floating topmost demotion queued");
+    } else {
+        tracing::debug!(hwnd = id, "floating topmost demotion request failed");
     }
 }
 
@@ -184,6 +197,43 @@ fn promotion_valid(target: FloatTarget, expected_mark: bool) -> Option<HWND> {
         && !has_topmost_owner(window)
         && !RECOVERING.load(Ordering::SeqCst))
     .then_some(window)
+}
+
+/// Makes a window the writer does not own yet topmost. The record and the registry entry are
+/// written before the window is touched, and withdrawn again if the promotion aborts while the
+/// window is not topmost: a stale record would let a later clear demote topmost the app set
+/// itself. A record on a window that did become topmost stays, so a clear can still demote it.
+fn promote_unowned(
+    registry: &mut Registry,
+    id: WindowId,
+    window: HWND,
+    restore: Vec<(WindowId, WindowIdentity)>,
+    still_valid: impl FnOnce() -> bool,
+    write: impl FnOnce(&mut Registry) -> bool,
+) -> bool {
+    if is_topmost(window)
+        || unsafe {
+            SetPropW(
+                window,
+                RECORD,
+                Some(HANDLE(std::ptr::without_provenance_mut(1))),
+            )
+        }
+        .is_err()
+    {
+        return false;
+    }
+    registry.owned.push(Owned {
+        id,
+        restore,
+        clearing: false,
+    });
+    let promoted = still_valid() && write(registry);
+    if !promoted && !is_topmost(window) {
+        let _ = unsafe { RemovePropW(window, RECORD) };
+        registry.owned.retain(|entry| entry.id != id);
+    }
+    promoted
 }
 
 fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason: &str) {
@@ -343,31 +393,14 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
                         report.skipped.push((id, "invalid or ineligible"));
                         continue;
                     };
-                    if owned.is_none() {
-                        if is_topmost(window)
-                            || unsafe {
-                                SetPropW(
-                                    window,
-                                    RECORD,
-                                    Some(HANDLE(std::ptr::without_provenance_mut(1))),
-                                )
-                            }
-                            .is_err()
-                        {
-                            report.retry = true;
-                            continue;
-                        }
-                        registry.owned.push(Owned {
-                            id,
-                            restore,
-                            clearing: false,
-                        });
-                    }
-                    if promotion_valid(target, true).is_none() {
-                        report.retry = true;
-                        continue;
-                    }
-                    if set_band(&mut registry, window, Band::Top) {
+                    let still_valid = || promotion_valid(target, true).is_some();
+                    let write = |registry: &mut Registry| set_band(registry, window, Band::Top);
+                    let promoted = if owned.is_none() {
+                        promote_unowned(&mut registry, id, window, restore, still_valid, write)
+                    } else {
+                        still_valid() && write(&mut registry)
+                    };
+                    if promoted {
                         report.set.push(id);
                         tracing::debug!(hwnd = id, reason, "floating topmost set");
                     } else {
@@ -973,6 +1006,116 @@ mod tests {
             reconcile(&[], false, "test");
             assert!(is_topmost(window(a)));
             assert!(!is_topmost(window(b)) && !marked(window(b)));
+        });
+    }
+
+    // A promotion that aborts after its record is set withdraws the record unless the window really is topmost, so a later app topmost is never demoted by a clear.
+    #[test]
+    fn aborted_promotion_retires_its_record() {
+        run_isolated("aborted_promotion_retires_its_record", || {
+            let mut fixture = Fixture::enter();
+            let invalid = fixture.window(None);
+            let failed = fixture.window(None);
+            let landed = fixture.window(None);
+            {
+                let mut registry = GATE.lock().unwrap();
+                assert!(!promote_unowned(
+                    &mut registry,
+                    invalid.id,
+                    window(invalid),
+                    Vec::new(),
+                    || false,
+                    |_| unreachable!("an invalid promotion is never written"),
+                ));
+                assert!(!promote_unowned(
+                    &mut registry,
+                    failed.id,
+                    window(failed),
+                    Vec::new(),
+                    || true,
+                    |_| false,
+                ));
+                assert!(registry.owned.is_empty());
+                // The write reports failure but the window did become topmost: the record must stay.
+                assert!(!promote_unowned(
+                    &mut registry,
+                    landed.id,
+                    window(landed),
+                    Vec::new(),
+                    || true,
+                    |_| app_position(window(landed), Band::Top) && false,
+                ));
+                assert_eq!(registry.owned.len(), 1);
+            }
+            assert!(!marked(window(invalid)) && !marked(window(failed)));
+            assert!(is_topmost(window(landed)) && marked(window(landed)));
+
+            // The apps later make both topmost themselves; only the record we kept may be cleared.
+            assert!(app_position(window(invalid), Band::Top));
+            assert!(app_position(window(failed), Band::Top));
+            reconcile(&[], false, "test");
+            assert!(is_topmost(window(invalid)) && is_topmost(window(failed)));
+            assert!(!is_topmost(window(landed)) && !marked(window(landed)));
+        });
+    }
+
+    // Emergency demotion is logged at debug as a queued request or a skip, never as a confirmed clear.
+    #[test]
+    fn emergency_demotion_is_logged_as_a_request() {
+        run_isolated("emergency_demotion_is_logged_as_a_request", || {
+            use tracing_subscriber::layer::SubscriberExt;
+            static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            struct Capture;
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+                fn on_event(
+                    &self,
+                    event: &tracing::Event<'_>,
+                    _context: tracing_subscriber::layer::Context<'_, S>,
+                ) {
+                    let mut fields = Fields(format!("{} ", event.metadata().level()));
+                    event.record(&mut fields);
+                    EVENTS.lock().unwrap().push(fields.0);
+                }
+            }
+            // The issuer threads of recover() and demote_marked_async() log too, so the default is global.
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Capture))
+                .unwrap();
+
+            let mut fixture = Fixture::enter();
+            let marked_float = fixture.window(None);
+            let plain = fixture.window(None);
+            reconcile(&[marked_float], false, "test");
+            assert!(is_topmost(window(marked_float)) && marked(window(marked_float)));
+            EVENTS.lock().unwrap().clear();
+
+            emergency_demote(window(plain));
+            recover(Scope::Only(&[marked_float.id]), None);
+            pump_until(|| !is_topmost(window(marked_float)));
+
+            let events = EVENTS.lock().unwrap().clone();
+            let for_window = |id: WindowId, text: &str| {
+                events
+                    .iter()
+                    .any(|event| event.contains(&format!("hwnd={id} ")) && event.contains(text))
+            };
+            assert!(for_window(marked_float.id, "DEBUG"), "{events:?}");
+            assert!(for_window(marked_float.id, "demotion queued"), "{events:?}");
+            assert!(for_window(plain.id, "demotion not requested"), "{events:?}");
+            assert!(for_window(plain.id, "not topmost"), "{events:?}");
+            assert!(
+                !events.iter().any(|event| event.contains("cleared")),
+                "{events:?}"
+            );
         });
     }
 

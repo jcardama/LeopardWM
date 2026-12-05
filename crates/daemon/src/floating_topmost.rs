@@ -10,7 +10,7 @@ use crate::state::AppState;
 use leopardwm_core_layout::{Rect, Workspace};
 use leopardwm_platform_win32::floating_topmost::{FloatTarget, Report};
 use leopardwm_platform_win32::MonitorId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The only calls into the platform's topmost writer. Tests substitute inert
 /// ones, so no daemon test can promote a real window.
@@ -53,8 +53,12 @@ pub(crate) struct ForegroundObservation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TopmostObservation {
     foreground: Option<ForegroundObservation>,
-    /// Recorded fullscreen-session windows the OS does not show: DWM-cloaked
-    /// (a virtual-desktop switch), hidden or minimized.
+    /// Fullscreen windows the daemon has no session for (ignored or unmanaged
+    /// apps), by the monitor each still covers.
+    unrecorded_fullscreen: HashMap<u64, MonitorId>,
+    /// Fullscreen windows the OS does not show: DWM-cloaked (a virtual-desktop
+    /// switch), hidden or minimized. Covers recorded sessions, the fullscreen
+    /// foreground window and the unrecorded ones.
     hidden_sessions: HashSet<u64>,
 }
 
@@ -92,9 +96,10 @@ impl AfterEvent {
 }
 
 /// Keep verifying while an active float could become eligible without an
-/// event, while the writer owns a window, or while it asked to be retried.
-fn recheck_needed(candidates: bool, report: &Report) -> bool {
-    candidates || report.owned > 0 || report.retry
+/// event, while a remembered fullscreen window could end without one, while
+/// the writer owns a window, or while it asked to be retried.
+fn recheck_needed(candidates: bool, remembered_fullscreen: bool, report: &Report) -> bool {
+    candidates || remembered_fullscreen || report.owned > 0 || report.retry
 }
 
 impl AppState {
@@ -170,6 +175,14 @@ impl AppState {
                 .filter(|fresh| !observed.hidden_sessions.contains(&fresh.hwnd))
                 .and_then(|fresh| fresh.fullscreen_monitor),
         );
+        for (&hwnd, &monitor) in &observed.unrecorded_fullscreen {
+            // The fresh observation of the foreground window replaces what was remembered of it.
+            if foreground.is_none_or(|fresh| fresh.hwnd != hwnd)
+                && !observed.hidden_sessions.contains(&hwnd)
+            {
+                suppressed.insert(monitor);
+            }
+        }
         for (&hwnd, session) in &self.application_fullscreen {
             // The fresh observation of the foreground window replaces its recorded session.
             if foreground.is_some_and(|observed| observed.hwnd == hwnd) {
@@ -281,6 +294,19 @@ impl AppState {
             })
     }
 
+    /// The same read for a window that is not the foreground one; `None` once it is gone.
+    #[cfg(not(test))]
+    fn read_window_probe(&self, hwnd: u64) -> Option<ForegroundProbe> {
+        leopardwm_platform_win32::is_valid_window(hwnd).then(|| self.read_foreground_probe(hwnd))
+    }
+
+    #[cfg(test)]
+    fn read_window_probe(&self, hwnd: u64) -> Option<ForegroundProbe> {
+        self.injected_topmost_probes.get(&hwnd).copied().or(self
+            .injected_topmost_foreground
+            .filter(|probe| probe.hwnd == hwnd))
+    }
+
     /// One foreground lookup per call; the rest of the observation is re-read
     /// only when the foreground window changed, the window moved or this is
     /// the periodic check.
@@ -293,7 +319,9 @@ impl AppState {
             (Some(_), Some(observed)) if !tick => Some(observed),
             (Some(hwnd), _) => {
                 let probe = self.read_foreground_probe(hwnd);
-                Some(self.observe_foreground(probe))
+                let observed = self.observe_foreground(probe);
+                self.remember_unrecorded_fullscreen(observed);
+                Some(observed)
             }
             (None, _) => None,
         };
@@ -310,24 +338,82 @@ impl AppState {
         self.injected_topmost_hidden_windows.contains(&hwnd)
     }
 
+    /// A fullscreen foreground window with no recorded session (an ignored or
+    /// unmanaged app) is the only trace of it: forget it and its monitor loses
+    /// suppression the moment the user clicks a window elsewhere.
+    fn remember_unrecorded_fullscreen(&mut self, observed: ForegroundObservation) {
+        match observed.fullscreen_monitor {
+            Some(monitor) if !self.application_fullscreen.contains_key(&observed.hwnd) => {
+                self.topmost_unrecorded_fullscreen
+                    .insert(observed.hwnd, monitor);
+            }
+            _ => {
+                self.topmost_unrecorded_fullscreen.remove(&observed.hwnd);
+            }
+        }
+    }
+
+    /// Keep a remembered window only while it is shown and still fullscreens a
+    /// monitor, judged by the geometry test the foreground observation uses.
+    /// The foreground window was just observed, so it is left alone.
+    fn revalidate_unrecorded_fullscreen(&mut self, foreground: Option<ForegroundObservation>) {
+        let remembered: Vec<_> = self
+            .topmost_unrecorded_fullscreen
+            .keys()
+            .copied()
+            .filter(|&hwnd| foreground.is_none_or(|fresh| fresh.hwnd != hwnd))
+            .collect();
+        for hwnd in remembered {
+            let covered = (!self.application_fullscreen.contains_key(&hwnd)
+                && !self.session_window_hidden(hwnd))
+            .then(|| self.read_window_probe(hwnd))
+            .flatten()
+            .and_then(|probe| self.observe_foreground(probe).fullscreen_monitor);
+            match covered {
+                Some(monitor) => {
+                    self.topmost_unrecorded_fullscreen.insert(hwnd, monitor);
+                }
+                None => {
+                    self.topmost_unrecorded_fullscreen.remove(&hwnd);
+                }
+            }
+        }
+    }
+
     /// Everything one reconcile reads from the OS. Nothing is read while
     /// suppression already empties the set.
     fn observe_topmost(&mut self, tick: bool) -> TopmostObservation {
+        if !self.floating_topmost_enabled() {
+            self.topmost_unrecorded_fullscreen.clear();
+        }
         if !self.floating_topmost_allowed() {
             self.topmost_foreground = None;
             return TopmostObservation::default();
         }
         let foreground = self.refresh_topmost_foreground(tick);
+        self.revalidate_unrecorded_fullscreen(foreground);
+        // A fullscreen sample outlives the window being shown: a virtual-desktop
+        // switch cloaks the window without a move or resize to refresh it.
         let hidden_sessions = self
             .application_fullscreen
             .keys()
             .copied()
+            .chain(
+                foreground
+                    .filter(|fresh| fresh.fullscreen_monitor.is_some())
+                    .map(|fresh| fresh.hwnd),
+            )
             .filter(|&hwnd| self.session_window_hidden(hwnd))
             .collect();
         TopmostObservation {
             foreground,
+            unrecorded_fullscreen: self.topmost_unrecorded_fullscreen.clone(),
             hidden_sessions,
         }
+    }
+
+    fn remembers_fullscreen(&self) -> bool {
+        self.floating_topmost_enabled() && !self.topmost_unrecorded_fullscreen.is_empty()
     }
 
     /// A move or resize of the foreground window can enter or leave fullscreen
@@ -354,11 +440,11 @@ impl AppState {
         let observed = self.observe_topmost(tick);
         let desired = self.desired_floating_topmost(&observed);
         if !tick && desired.as_slice() == self.topmost_memo.as_deref().unwrap_or_default() {
-            self.topmost_recheck |= candidates;
+            self.topmost_recheck |= candidates || self.remembers_fullscreen();
             return;
         }
         let report = platform::reconcile(&desired, tick, if tick { "verify" } else { "change" });
-        self.topmost_recheck = recheck_needed(candidates, &report);
+        self.topmost_recheck = recheck_needed(candidates, self.remembers_fullscreen(), &report);
         self.topmost_memo = Some(desired);
     }
 
@@ -366,7 +452,11 @@ impl AppState {
     /// before the path's geometry work.
     pub(crate) fn demote_all_floating_topmost(&mut self, reason: &str) {
         let report = platform::reconcile(&[], false, reason);
-        self.topmost_recheck = recheck_needed(self.has_floating_topmost_candidate(), &report);
+        self.topmost_recheck = recheck_needed(
+            self.has_floating_topmost_candidate(),
+            self.remembers_fullscreen(),
+            &report,
+        );
         self.topmost_memo = None;
     }
 
@@ -468,7 +558,7 @@ mod tests {
             state,
             &TopmostObservation {
                 foreground,
-                hidden_sessions: HashSet::new(),
+                ..TopmostObservation::default()
             },
         )
     }
@@ -582,8 +672,8 @@ mod tests {
             .unwrap();
         state.application_fullscreen.insert(700, session(1));
         let cloaked = TopmostObservation {
-            foreground: None,
             hidden_sessions: HashSet::from([700]),
+            ..TopmostObservation::default()
         };
         assert_eq!(
             desired_ids_observing(&state, &TopmostObservation::default()),
@@ -595,6 +685,7 @@ mod tests {
         let stale_foreground = TopmostObservation {
             foreground: Some(observed(700, Some(1))),
             hidden_sessions: HashSet::from([700]),
+            ..TopmostObservation::default()
         };
         assert_eq!(
             desired_ids_observing(&state, &stale_foreground),
@@ -610,6 +701,115 @@ mod tests {
         state.injected_topmost_hidden_windows.clear();
         state.reconcile_floating_topmost(false);
         assert_eq!(memo_ids(&state), vec![500]);
+    }
+
+    #[test]
+    fn cloaked_unrecorded_foreground_does_not_suppress_its_monitor() {
+        // Protects the Task View case for a window the daemon has no session for:
+        // a fullscreen foreground sample must lose to a cloak read in the same observation.
+        let mut state = float_state();
+        let stale_foreground = TopmostObservation {
+            foreground: Some(observed(900, Some(1))),
+            hidden_sessions: HashSet::from([900]),
+            ..TopmostObservation::default()
+        };
+        assert_eq!(desired_ids(&state, Some(observed(900, Some(1)))), vec![500]);
+        assert_eq!(
+            desired_ids_observing(&state, &stale_foreground),
+            vec![200, 300, 500]
+        );
+
+        // The reconcile reads the cloak itself, though the foreground sample is cached.
+        state.injected_topmost_foreground = Some(probe(900, Some(MONITOR_1)));
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![500]);
+        state.injected_topmost_hidden_windows.insert(900);
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![200, 300, 500]);
+        state.injected_topmost_hidden_windows.clear();
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![500]);
+    }
+
+    /// Monitor 1 is covered by unmanaged window 900 while the user focuses tile 600 on monitor 2.
+    fn unmanaged_fullscreen_then_click_on_the_other_monitor() -> AppState {
+        let mut state = float_state();
+        state.injected_topmost_foreground = Some(probe(900, Some(MONITOR_1)));
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![500]);
+        state
+            .injected_topmost_probes
+            .insert(900, probe(900, Some(MONITOR_1)));
+        state.injected_topmost_foreground = Some(probe(600, Some(Rect::new(1920, 0, 960, 1040))));
+        state
+    }
+
+    #[test]
+    fn unmanaged_fullscreen_suppression_survives_a_foreground_change_to_another_monitor() {
+        // Protects an ignored or unmanaged borderless fullscreen app: clicking a tile on
+        // the other monitor must not release the monitor the app still covers.
+        let mut state = unmanaged_fullscreen_then_click_on_the_other_monitor();
+        state.reconcile_floating_topmost(false);
+        assert_eq!(state.topmost_foreground, Some(observed(600, None)));
+        assert_eq!(memo_ids(&state), vec![500]);
+        assert_eq!(
+            state.topmost_unrecorded_fullscreen,
+            HashMap::from([(900, 1)])
+        );
+    }
+
+    #[test]
+    fn remembered_fullscreen_window_ends_suppression_when_it_stops_covering_or_goes_away() {
+        // Protects the other half: the memory must not outlive the fullscreen, the window or its visibility.
+        for case in ["windowed", "hidden", "closed", "gets a session"] {
+            let mut state = unmanaged_fullscreen_then_click_on_the_other_monitor();
+            state.reconcile_floating_topmost(true);
+            assert_eq!(memo_ids(&state), vec![500], "{case}");
+            match case {
+                "windowed" => {
+                    state
+                        .injected_topmost_probes
+                        .insert(900, probe(900, Some(Rect::new(100, 100, 800, 600))));
+                }
+                "hidden" => {
+                    state.injected_topmost_hidden_windows.insert(900);
+                }
+                "closed" => {
+                    state.injected_topmost_probes.remove(&900);
+                }
+                _ => {
+                    // Admission records the window; the recorded session is the authority now.
+                    state.workspaces.get_mut(&1).unwrap()[0]
+                        .insert_window(900, None)
+                        .unwrap();
+                    state.application_fullscreen.insert(900, session(2));
+                }
+            }
+            state.reconcile_floating_topmost(true);
+            if case == "gets a session" {
+                assert_eq!(memo_ids(&state), vec![200, 300], "{case}");
+            } else {
+                assert_eq!(memo_ids(&state), vec![200, 300, 500], "{case}");
+            }
+            assert!(state.topmost_unrecorded_fullscreen.is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn remembered_fullscreen_window_keeps_the_periodic_check_running_until_it_ends() {
+        // Protects the 2 Hz tick: with no floats left the only reason to keep
+        // re-reading the desktop is a remembered fullscreen window that may end without an event.
+        let mut state = unmanaged_fullscreen_then_click_on_the_other_monitor();
+        remove_all_floats(&mut state);
+        state.reconcile_floating_topmost(true);
+        assert!(state.topmost_recheck);
+        assert_eq!(state.topmost_unrecorded_fullscreen.len(), 1);
+        state
+            .injected_topmost_probes
+            .insert(900, probe(900, Some(Rect::new(100, 100, 800, 600))));
+        state.reconcile_floating_topmost(true);
+        assert!(!state.topmost_recheck);
+        assert!(state.topmost_unrecorded_fullscreen.is_empty());
     }
 
     #[test]
@@ -773,10 +973,11 @@ mod tests {
             retry,
             ..Report::default()
         };
-        assert!(!recheck_needed(false, &report(0, false)));
-        assert!(recheck_needed(true, &report(0, false)));
-        assert!(recheck_needed(false, &report(1, false)));
-        assert!(recheck_needed(false, &report(0, true)));
+        assert!(!recheck_needed(false, false, &report(0, false)));
+        assert!(recheck_needed(true, false, &report(0, false)));
+        assert!(recheck_needed(false, true, &report(0, false)));
+        assert!(recheck_needed(false, false, &report(1, false)));
+        assert!(recheck_needed(false, false, &report(0, true)));
     }
 
     #[test]
