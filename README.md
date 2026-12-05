@@ -438,7 +438,7 @@ Set `floating_above_tiled = true` under `[behavior]` or enable **Settings → Be
 
 `floating_above_tiled` works only when `track_focus_changes = true` (the default). Restart LeopardWM after changing `track_focus_changes`, since focus tracking hooks are configured at startup. Turning tracking off also takes floating windows out of the always-on-top layer immediately on reload.
 
-Disabling the option, pausing, `lwm release-all-windows`, quitting and recovery (a crash, panic, sign-out, Ctrl+C or a watchdog restart) all take floating windows out of the always-on-top layer. LeopardWM only demotes windows it made topmost, so topmost that an app or another tool set stays.
+Disabling the option, pausing, `lwm release-all-windows`, quitting and recovery (a crash, panic, sign-out, Ctrl+C or a watchdog restart) all take floating windows out of the always-on-top layer. On a crash or recovery, a floating window whose app is not responding leaves the layer once the app responds again. LeopardWM only demotes windows it made topmost, so topmost that an app or another tool set stays.
 
 Set `focus_crosses_monitors = true` or `move_crosses_monitors = true` under `[behavior]`, or enable the corresponding Settings toggles, to focus the neighboring monitor or move the focused column there when a tiled horizontal command reaches the strip edge. Both default to false; floating focus is unchanged. `lwm move-to-monitor` and the `move_to_monitor_*` hotkeys still move one window. These horizontal options are independent of `workspace_edge_wrap`, which only affects vertical navigation and moves.
 

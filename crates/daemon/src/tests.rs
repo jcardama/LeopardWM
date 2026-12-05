@@ -17625,6 +17625,8 @@ async fn rule_change_admission_reaches_the_writer_through_the_end_of_event_step(
     let mut app = new_window_monitor_state(config);
     app.injected_window_info
         .insert(100, size_rule_window(100, 200, 150));
+    app.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
     let cancelled = app.apply_worker_cancelled.clone();
     let epoch = app.apply_epoch.clone();
     #[allow(clippy::arc_with_non_send_sync)]
@@ -17698,6 +17700,8 @@ async fn f11_in_the_foreground_tile_reaches_the_writer_through_the_end_of_event_
         shell_desktop: false,
     };
     app.injected_topmost_foreground = Some(probe(Rect::new(0, 0, 1920, 1040)));
+    app.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
     let cancelled = app.apply_worker_cancelled.clone();
     let epoch = app.apply_epoch.clone();
     #[allow(clippy::arc_with_non_send_sync)]

@@ -165,7 +165,11 @@ impl AppState {
                 suppressed.insert(monitor);
             }
         }
-        suppressed.extend(foreground.and_then(|observed| observed.fullscreen_monitor));
+        suppressed.extend(
+            foreground
+                .filter(|fresh| !observed.hidden_sessions.contains(&fresh.hwnd))
+                .and_then(|fresh| fresh.fullscreen_monitor),
+        );
         for (&hwnd, session) in &self.application_fullscreen {
             // The fresh observation of the foreground window replaces its recorded session.
             if foreground.is_some_and(|observed| observed.hwnd == hwnd) {
@@ -586,6 +590,16 @@ mod tests {
             vec![500]
         );
         assert_eq!(desired_ids_observing(&state, &cloaked), vec![200, 300, 500]);
+        // A foreground sample taken before the desktop switch loses to the
+        // cloak read in the same observation.
+        let stale_foreground = TopmostObservation {
+            foreground: Some(observed(700, Some(1))),
+            hidden_sessions: HashSet::from([700]),
+        };
+        assert_eq!(
+            desired_ids_observing(&state, &stale_foreground),
+            vec![200, 300, 500]
+        );
 
         // The reconcile reads the cloak itself and reaches the same result.
         state.reconcile_floating_topmost(false);
