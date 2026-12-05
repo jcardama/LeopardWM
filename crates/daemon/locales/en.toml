@@ -318,7 +318,7 @@
 "settings.behavior.swap_chain_ghost_animation.label" = "Smooth app animations (experimental)"
 "settings.behavior.swap_chain_ghost_animation.description" = "Use DWM thumbnails to animate Chromium / Electron / Firefox / Terminal / .NET windows during column scrolls. Eliminates the 1px wobble and repaint stutter on Chrome, Slack, Discord, WinForms/WPF apps, etc."
 "settings.behavior.floating_above_tiled.label" = "Keep floating windows above tiled windows"
-"settings.behavior.floating_above_tiled.description" = "Keep visible floating and sticky floating windows above tiled windows without changing focus. Disabled during fullscreen and overview. Requires Track focus changes to be enabled (the default). Restart LeopardWM after changing that setting; turning it off also stops re-raises immediately on reload."
+"settings.behavior.floating_above_tiled.description" = "Keep visible floating and sticky floating windows on the active workspace of each monitor in the always-on-top layer, without changing focus. They leave the layer during fullscreen and overview, and when paused. Requires Track focus changes to be enabled (the default). Restart LeopardWM after changing that setting; turning Track focus changes off also removes the layer on reload."
 "settings.behavior.taskbar_buttons.label" = "Taskbar buttons"
 "settings.behavior.taskbar_buttons.description" = "Choose which windows keep their taskbar buttons. Inactive workspaces are per monitor; floating and minimized windows keep theirs on the active workspace."
 "settings.text.drag_merge" = "Merge window"

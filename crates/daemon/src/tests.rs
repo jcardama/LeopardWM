@@ -17601,6 +17601,148 @@ async fn settled_display_change_forgets_dead_drag_snap_tracking() {
     assert!(settled_detached_drag_cleanup().await.1);
 }
 
+/// One loop step for a window event: the production handler, then the
+/// production end-of-event step, with the trigger built the way the loop builds it.
+async fn window_event_step(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent) {
+    let event = DaemonEvent::WindowEvent(win_event);
+    let after = floating_topmost::AfterEvent::before(&event, *ctx.animation_active);
+    let DaemonEvent::WindowEvent(win_event) = event else {
+        unreachable!()
+    };
+    process_window_event(ctx, win_event).await;
+    finish_daemon_event(ctx, after).await;
+}
+
+#[tokio::test]
+async fn rule_change_admission_reaches_the_writer_through_the_end_of_event_step() {
+    // Protects round-3 item 7: a float admitted by a later size change is
+    // handed to the topmost writer by the loop's own end-of-event step.
+    use leopardwm_platform_win32::floating_topmost::FloatTarget;
+    let mut config = size_rule_config();
+    config.window_rules[1].action = config::WindowAction::Float;
+    config.behavior.floating_above_tiled = true;
+    config.gestures.enabled = false;
+    let mut app = new_window_monitor_state(config);
+    app.injected_window_info
+        .insert(100, size_rule_window(100, 200, 150));
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    floating_topmost::platform::take_requests();
+
+    window_event_step(&mut ctx, WindowEvent::Created(100, 0)).await;
+    assert_eq!(state.lock().await.find_window_workspace(100), None);
+    assert!(floating_topmost::platform::take_requests().is_empty());
+
+    state
+        .lock()
+        .await
+        .injected_window_info
+        .get_mut(&100)
+        .unwrap()
+        .rect
+        .width = 800;
+    window_event_step(&mut ctx, WindowEvent::MovedOrResized(100)).await;
+    let state = state.lock().await;
+    assert!(state.workspaces[&1][0].is_floating(100));
+    let lifetime = state.managed_lifetime_tokens[&100];
+    assert_eq!(
+        floating_topmost::platform::take_requests(),
+        vec![(vec![FloatTarget { id: 100, lifetime }], false)]
+    );
+    assert_eq!(
+        state.topmost_memo,
+        Some(vec![FloatTarget { id: 100, lifetime }])
+    );
+}
+
+#[tokio::test]
+async fn f11_in_the_foreground_tile_reaches_the_writer_through_the_end_of_event_step() {
+    // Protects round-3 item 6: entering fullscreen in an already-focused tile
+    // takes floats out of the layer at once, not on the next periodic check.
+    use floating_topmost::ForegroundProbe;
+    use leopardwm_platform_win32::floating_topmost::FloatTarget;
+    let mut config = test_config();
+    config.behavior.floating_above_tiled = true;
+    config.gestures.enabled = false;
+    let mut app = AppState::new_with_config(config, test_monitors());
+    app.paused = false;
+    app.reduce_motion = true;
+    let workspace = app.focused_workspace_mut().unwrap();
+    workspace.insert_window(100, None).unwrap();
+    workspace
+        .add_floating(200, Rect::new(10, 10, 300, 300))
+        .unwrap();
+    app.managed_lifetime_tokens.insert(200, 2000);
+    let probe = |chrome_rect| ForegroundProbe {
+        hwnd: 100,
+        chrome_rect: Some(chrome_rect),
+        dwm_rect: None,
+        zoomed: false,
+        shell_desktop: false,
+    };
+    app.injected_topmost_foreground = Some(probe(Rect::new(0, 0, 1920, 1040)));
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    floating_topmost::platform::take_requests();
+    let ids = |requests: Vec<(Vec<FloatTarget>, bool)>| -> Vec<Vec<u64>> {
+        requests
+            .into_iter()
+            .map(|(desired, _)| desired.iter().map(|target| target.id).collect())
+            .collect()
+    };
+
+    window_event_step(&mut ctx, WindowEvent::MovedOrResized(200)).await;
+    assert_eq!(
+        ids(floating_topmost::platform::take_requests()),
+        vec![vec![200]]
+    );
+
+    // The tile enters fullscreen. A move of any other window must not re-read it.
+    state.lock().await.injected_topmost_foreground = Some(probe(Rect::new(0, 0, 1920, 1080)));
+    window_event_step(&mut ctx, WindowEvent::MovedOrResized(200)).await;
+    assert!(floating_topmost::platform::take_requests().is_empty());
+
+    window_event_step(&mut ctx, WindowEvent::MovedOrResized(100)).await;
+    assert_eq!(
+        ids(floating_topmost::platform::take_requests()),
+        vec![Vec::<u64>::new()]
+    );
+}
+
 #[tokio::test]
 async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());

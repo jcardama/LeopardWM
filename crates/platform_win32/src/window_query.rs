@@ -277,6 +277,30 @@ pub fn is_window_shell_cloaked(hwnd: WindowId) -> bool {
     crate::enumeration::is_window_cloaked(hwnd)
 }
 
+/// Whether the window is on screen: a live, `WS_VISIBLE`, non-minimized window
+/// that DWM does not cloak for any reason (another virtual desktop included).
+pub fn is_window_effectively_visible(hwnd: WindowId) -> bool {
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd as *mut c_void);
+    let mut cloaked = 0u32;
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+            && cloaked == 0
+    }
+}
+
 /// Check if the Shift key is currently held down.
 ///
 /// Uses `GetKeyState` to poll the keyboard state. Returns `true`

@@ -1937,24 +1937,15 @@ fn on_anim_tick(hwnd: HWND) {
             sync_mask();
         }
         AnimPhase::Closing => {
-            // Clear the anim and the visible flag under ONE lock: a
-            // daemon refresh sneaking between the two would see "open,
-            // settled" and snap the full map back (thumbnails at the
-            // card bodies, full opacity) right before the hide.
-            {
-                let mut s = state();
-                s.anim = None;
-                s.visible = false;
-            }
             release_input();
             // Hide before unregistering: tearing thumbnails down while visible
             // makes DWM briefly composite bare map chrome, causing a close flash.
-            unsafe {
+            complete_close(&STATE, || unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 // Drop any repaint queued during the close so a later
                 // composition can't flash the stale map frame.
                 let _ = ValidateRect(Some(hwnd), None);
-            }
+            });
             drop_all_thumbnails();
             free_chrome_steps();
             drop_hover_cache();
@@ -1963,6 +1954,20 @@ fn on_anim_tick(hwnd: HWND) {
             send_event(close_finished_event(anim.notify));
         }
     }
+}
+
+/// Finish a close: hide the native window first, then clear the animation and
+/// the visible flag under ONE lock. Until the hide has completed the state
+/// still reads "visible or closing", so the daemon keeps floats demoted under
+/// an overlay that is still on screen. Clearing both together also keeps a
+/// daemon refresh from seeing "open, settled" and snapping the full map back
+/// right before the hide. A WM_KILLFOCUS raised by the hide finds the close
+/// still in flight and is ignored.
+fn complete_close(shared: &Mutex<OverviewState>, hide: impl FnOnce()) {
+    hide();
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+    s.anim = None;
+    s.visible = false;
 }
 
 /// Every finished close reports back: overlay-initiated ones as a dismissal,
@@ -4724,20 +4729,29 @@ mod tests {
     }
 
     #[test]
-    fn test_visible_or_closing_holds_until_the_overlay_is_hidden() {
-        // Protects floats staying demoted across the whole zoom-out and
-        // returning only once the overlay is hidden.
-        let mut s = overlay_state(glide_model(150));
-        s.thumbnails.insert(7, ThumbnailHandle::fake());
-        assert!(is_visible_or_closing_state(&s));
-        assert!(matches!(
-            start_close(&mut s, None, false),
-            CloseStart::Started
-        ));
-        assert!(is_visible_or_closing_state(&s));
-        s.visible = false;
-        s.anim = None;
+    fn test_visible_or_closing_holds_until_the_native_hide_completes() {
+        // Protects floats staying demoted until the overlay is off screen:
+        // the state must still read closing while the native hide runs.
+        let shared = Mutex::new(overlay_state(glide_model(150)));
+        {
+            let mut s = shared.lock().unwrap();
+            s.thumbnails.insert(7, ThumbnailHandle::fake());
+            assert!(is_visible_or_closing_state(&s));
+            assert!(matches!(
+                start_close(&mut s, None, false),
+                CloseStart::Started
+            ));
+            assert!(is_visible_or_closing_state(&s));
+        }
+        let mut hid = false;
+        complete_close(&shared, || {
+            assert!(is_visible_or_closing_state(&shared.lock().unwrap()));
+            hid = true;
+        });
+        assert!(hid);
+        let s = shared.lock().unwrap();
         assert!(!is_visible_or_closing_state(&s));
+        assert!(s.anim.is_none());
     }
 
     #[test]

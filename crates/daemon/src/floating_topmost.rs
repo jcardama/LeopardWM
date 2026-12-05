@@ -49,6 +49,15 @@ pub(crate) struct ForegroundObservation {
     fullscreen_monitor: Option<MonitorId>,
 }
 
+/// What one reconcile read from the OS, so the desired set stays a pure function of state plus this.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TopmostObservation {
+    foreground: Option<ForegroundObservation>,
+    /// Recorded fullscreen-session windows the OS does not show: DWM-cloaked
+    /// (a virtual-desktop switch), hidden or minimized.
+    hidden_sessions: HashSet<u64>,
+}
+
 /// OS facts about the foreground window; reading them is the observation's only Win32 work.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ForegroundProbe {
@@ -145,10 +154,8 @@ impl AppState {
     }
 
     /// Monitors where a fullscreen window covers the floats' layer.
-    fn topmost_suppressed_monitors(
-        &self,
-        foreground: Option<ForegroundObservation>,
-    ) -> HashSet<MonitorId> {
+    fn topmost_suppressed_monitors(&self, observed: &TopmostObservation) -> HashSet<MonitorId> {
+        let foreground = observed.foreground;
         let mut suppressed = HashSet::new();
         for (&monitor, workspaces) in &self.workspaces {
             if workspaces
@@ -162,6 +169,9 @@ impl AppState {
         for (&hwnd, session) in &self.application_fullscreen {
             // The fresh observation of the foreground window replaces its recorded session.
             if foreground.is_some_and(|observed| observed.hwnd == hwnd) {
+                continue;
+            }
+            if observed.hidden_sessions.contains(&hwnd) {
                 continue;
             }
             let Some((owner, index)) = self.find_window_workspace(hwnd) else {
@@ -181,12 +191,12 @@ impl AppState {
     /// The floats that belong in the topmost layer, by id. Pure: no Win32 calls.
     pub(crate) fn desired_floating_topmost(
         &self,
-        foreground: Option<ForegroundObservation>,
+        observed: &TopmostObservation,
     ) -> Vec<FloatTarget> {
         if !self.floating_topmost_allowed() {
             return Vec::new();
         }
-        let suppressed = self.topmost_suppressed_monitors(foreground);
+        let suppressed = self.topmost_suppressed_monitors(observed);
         let mut desired: Vec<_> = self
             .active_floats()
             .into_iter()
@@ -286,6 +296,36 @@ impl AppState {
         self.topmost_foreground
     }
 
+    #[cfg(not(test))]
+    fn session_window_hidden(&self, hwnd: u64) -> bool {
+        !leopardwm_platform_win32::is_window_effectively_visible(hwnd)
+    }
+
+    #[cfg(test)]
+    fn session_window_hidden(&self, hwnd: u64) -> bool {
+        self.injected_topmost_hidden_windows.contains(&hwnd)
+    }
+
+    /// Everything one reconcile reads from the OS. Nothing is read while
+    /// suppression already empties the set.
+    fn observe_topmost(&mut self, tick: bool) -> TopmostObservation {
+        if !self.floating_topmost_allowed() {
+            self.topmost_foreground = None;
+            return TopmostObservation::default();
+        }
+        let foreground = self.refresh_topmost_foreground(tick);
+        let hidden_sessions = self
+            .application_fullscreen
+            .keys()
+            .copied()
+            .filter(|&hwnd| self.session_window_hidden(hwnd))
+            .collect();
+        TopmostObservation {
+            foreground,
+            hidden_sessions,
+        }
+    }
+
     /// A move or resize of the foreground window can enter or leave fullscreen
     /// (F11) without changing which window is foreground.
     pub(crate) fn invalidate_topmost_foreground(&mut self, hwnd: u64) {
@@ -307,13 +347,8 @@ impl AppState {
         {
             return;
         }
-        let foreground = if self.floating_topmost_allowed() {
-            self.refresh_topmost_foreground(tick)
-        } else {
-            self.topmost_foreground = None;
-            None
-        };
-        let desired = self.desired_floating_topmost(foreground);
+        let observed = self.observe_topmost(tick);
+        let desired = self.desired_floating_topmost(&observed);
         if !tick && desired.as_slice() == self.topmost_memo.as_deref().unwrap_or_default() {
             self.topmost_recheck |= candidates;
             return;
@@ -343,7 +378,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::animation_worker::FrameResult;
-    use crate::config::{Config, WindowAction, WindowRule};
+    use crate::config::Config;
     use crate::state::{ApplicationFullscreenState, TestApplyPlacementsBehavior};
     use leopardwm_platform_win32::{MonitorInfo, WindowEvent, WindowInfo};
     use std::time::Duration;
@@ -425,8 +460,18 @@ mod tests {
     }
 
     fn desired_ids(state: &AppState, foreground: Option<ForegroundObservation>) -> Vec<u64> {
+        desired_ids_observing(
+            state,
+            &TopmostObservation {
+                foreground,
+                hidden_sessions: HashSet::new(),
+            },
+        )
+    }
+
+    fn desired_ids_observing(state: &AppState, observed: &TopmostObservation) -> Vec<u64> {
         state
-            .desired_floating_topmost(foreground)
+            .desired_floating_topmost(observed)
             .iter()
             .map(|target| target.id)
             .collect()
@@ -461,7 +506,7 @@ mod tests {
         // Protects the set contents: active-workspace floats only, each with the lifetime recorded at admission.
         let mut state = float_state();
         assert_eq!(
-            state.desired_floating_topmost(None),
+            state.desired_floating_topmost(&TopmostObservation::default()),
             vec![
                 FloatTarget {
                     id: 200,
@@ -521,6 +566,36 @@ mod tests {
         assert_eq!(desired_ids(&state, None), vec![500]);
         state.application_fullscreen.insert(700, session(2));
         assert_eq!(desired_ids(&state, None), vec![200, 300]);
+    }
+
+    #[test]
+    fn cloaked_session_window_does_not_suppress_its_monitor() {
+        // Protects the Task View case: a session window the OS no longer shows
+        // (DWM-cloaked, still WS_VISIBLE and unparked) must not hold floats down.
+        let mut state = float_state();
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(700, None)
+            .unwrap();
+        state.application_fullscreen.insert(700, session(1));
+        let cloaked = TopmostObservation {
+            foreground: None,
+            hidden_sessions: HashSet::from([700]),
+        };
+        assert_eq!(
+            desired_ids_observing(&state, &TopmostObservation::default()),
+            vec![500]
+        );
+        assert_eq!(desired_ids_observing(&state, &cloaked), vec![200, 300, 500]);
+
+        // The reconcile reads the cloak itself and reaches the same result.
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![500]);
+        state.injected_topmost_hidden_windows.insert(700);
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![200, 300, 500]);
+        state.injected_topmost_hidden_windows.clear();
+        state.reconcile_floating_topmost(false);
+        assert_eq!(memo_ids(&state), vec![500]);
     }
 
     #[test]
@@ -737,11 +812,14 @@ mod tests {
         // Protects acceptance 2: pause and release-all demote before any geometry work.
         for release in [false, true] {
             let mut state = float_state();
+            // The cascade is injected, so release never reaches the native one on the desktop.
+            state.injected_release_cascade_result = Some(Ok(()));
             state.reconcile_floating_topmost(false);
             assert!(state.topmost_memo.is_some());
             platform::take_requests();
             if release {
                 state.release_all_windows().unwrap();
+                assert_eq!(state.released_window_id_batches.len(), 1);
             } else {
                 state.toggle_pause("test").unwrap();
             }
@@ -819,74 +897,5 @@ mod tests {
         assert!(state.topmost_recheck);
         state.reconcile_floating_topmost(true);
         assert_eq!(state.topmost_memo.as_ref().map(Vec::len), Some(3));
-    }
-
-    #[test]
-    fn moved_or_resized_foreground_window_refreshes_the_observation() {
-        // Protects round-3 item 6: F11 in an already-focused tile suppresses floats at once, not on the next tick.
-        let mut state = float_state();
-        let tile = Rect::new(0, 0, 1920, 1040);
-        state.injected_topmost_foreground = Some(probe(100, Some(tile)));
-        state.reconcile_floating_topmost(false);
-        assert_eq!(state.topmost_foreground, Some(observed(100, None)));
-        assert_eq!(state.topmost_memo.as_ref().map(Vec::len), Some(3));
-
-        state.injected_topmost_foreground = Some(probe(100, Some(MONITOR_1)));
-        state.handle_window_event(WindowEvent::MovedOrResized(200));
-        state.reconcile_floating_topmost(false);
-        assert_eq!(state.topmost_foreground, Some(observed(100, None)));
-        assert_eq!(state.topmost_memo.as_ref().map(Vec::len), Some(3));
-
-        state.handle_window_event(WindowEvent::MovedOrResized(100));
-        state.reconcile_floating_topmost(false);
-        assert_eq!(state.topmost_foreground, Some(observed(100, Some(1))));
-        assert_eq!(memo_ids(&state), vec![500]);
-    }
-
-    #[test]
-    fn rule_change_admission_reaches_the_memo_through_the_after_event_step() {
-        // Protects round-3 item 7: a float admitted by a later size or title change is promoted without another trigger.
-        let mut config = Config::default();
-        config.behavior.floating_above_tiled = true;
-        config.behavior.focus_new_windows = false;
-        config.window_rules = vec![
-            WindowRule {
-                match_class: Some("^QQClass$".into()),
-                match_max_width: Some(400),
-                match_max_height: Some(300),
-                action: WindowAction::Ignore,
-                ..Default::default()
-            },
-            WindowRule {
-                match_class: Some("^QQClass$".into()),
-                action: WindowAction::Float,
-                ..Default::default()
-            },
-        ];
-        let mut state = AppState::new_with_config(config, two_monitors());
-        state.paused = false;
-        let info = |width| WindowInfo {
-            hwnd: 100,
-            title: "QQ NT".into(),
-            class_name: "QQClass".into(),
-            process_id: std::process::id(),
-            rect: Rect::new(100, 100, width, 200),
-            visible: true,
-        };
-        state.injected_window_info.insert(100, info(200));
-        state.handle_window_event(WindowEvent::Created(100, 0));
-        state.reconcile_floating_topmost(false);
-        assert_eq!(state.find_window_workspace(100), None);
-        assert!(state.topmost_memo.as_ref().is_none_or(Vec::is_empty));
-
-        state.injected_window_info.insert(100, info(800));
-        state.handle_window_event(WindowEvent::MovedOrResized(100));
-        state.reconcile_floating_topmost(false);
-        assert!(state.workspaces[&1][0].is_floating(100));
-        let lifetime = state.managed_lifetime_tokens[&100];
-        assert_eq!(
-            state.topmost_memo,
-            Some(vec![FloatTarget { id: 100, lifetime }])
-        );
     }
 }
