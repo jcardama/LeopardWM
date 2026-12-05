@@ -902,7 +902,8 @@ fn apply_placements_inner(
                 h: e.h,
             })
             .collect();
-        let nudge_rejected = nudge_sticky_compositor_windows(&nudge_targets);
+        let nudge_rejected =
+            nudge_sticky_compositor_windows(&nudge_targets, &retry_state.pre_move_windows);
         surface_child::reseat_offset_surface_children(surface_reseat_parents(
             &landed,
             &retry_state.pre_move_windows,
@@ -2797,23 +2798,24 @@ struct NudgeTarget {
 /// to the layout-requested size. The compositor sees two size-changes and
 /// rebuilds the swap chain, resolving the stuck-interim-size bug.
 /// Returns the targets whose identity changed before or during their nudge.
-fn nudge_sticky_compositor_windows(targets: &[NudgeTarget]) -> HashSet<WindowId> {
+fn nudge_sticky_compositor_windows(
+    targets: &[NudgeTarget],
+    pre_move_windows: &HashMap<WindowId, PreMoveWindow>,
+) -> HashSet<WindowId> {
     let mut rejected = HashSet::new();
     for t in targets {
-        unsafe {
-            if !IsWindow(Some(t.hwnd)).as_bool() {
-                rejected.insert(t.window_id);
-                continue;
-            }
-        }
-        let class = window_class_name(t.hwnd);
-        if !is_sticky_compositor_class(&class) {
-            continue;
-        }
-        let Some(identity) = capture_window_identity(t.hwnd) else {
+        let Some(expected) = pre_move_windows.get(&t.window_id) else {
             rejected.insert(t.window_id);
             continue;
         };
+        if !expected.matches(t.hwnd) {
+            rejected.insert(t.window_id);
+            continue;
+        }
+        let class = &expected.class;
+        if !is_sticky_compositor_class(class) {
+            continue;
+        }
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
         unsafe {
             if SetWindowPos(t.hwnd, None, t.x, t.y, t.w - 1, t.h, flags).is_err() {
@@ -2824,7 +2826,7 @@ fn nudge_sticky_compositor_windows(targets: &[NudgeTarget]) -> HashSet<WindowId>
             // be destroyed; the handle could be recycled for an unrelated
             // window before the restore call lands. If the identity or class
             // changed, leave the target at w-1 rather than resize another window.
-            if !window_identity_matches(t.hwnd, identity) || window_class_name(t.hwnd) != class {
+            if !expected.matches(t.hwnd) {
                 rejected.insert(t.window_id);
                 continue;
             }
@@ -5375,6 +5377,31 @@ pub(crate) mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = HiddenPopup::new(48, 48, 160, 120);
         let later = HiddenPopup::new(60, 60, 160, 120);
+        let other_class = unsafe {
+            use windows::core::w;
+            use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            HiddenPopup {
+                hwnd,
+                id: hwnd.0 as usize as u64,
+            }
+        };
+        let original_class = window_class_name(first.hwnd);
+        assert_ne!(original_class, window_class_name(other_class.hwnd));
         crate::window_identity::stamp_managed_lifetime_token(first.id).unwrap();
         let entries = [first.hwnd, later.hwnd].map(|hwnd| DeferEntry {
             hwnd,
@@ -5385,9 +5412,120 @@ pub(crate) mod tests {
         assert!(captured[&first.id].matches(first.hwnd));
         assert!(!captured.contains_key(&later.id));
         crate::window_identity::stamp_managed_lifetime_token(first.id).unwrap();
-        capture_pre_move_windows(&entries, &HashSet::new(), &mut captured);
+        let retry_entries = [
+            DeferEntry {
+                hwnd: other_class.hwnd,
+                ..fresh_inset_entry(first.id, 0)
+            },
+            DeferEntry {
+                hwnd: later.hwnd,
+                ..fresh_inset_entry(later.id, 0)
+            },
+        ];
+        capture_pre_move_windows(&retry_entries, &HashSet::new(), &mut captured);
+        assert_eq!(captured[&first.id].class, original_class);
         assert!(!captured[&first.id].matches(first.hwnd));
         assert!(captured[&later.id].matches(later.hwnd));
+    }
+
+    #[test]
+    fn nudge_rejects_changed_identity_before_or_between_resizes() {
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+        use windows::core::w;
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassW, WM_WINDOWPOSCHANGED, WNDCLASSW,
+            WS_POPUP,
+        };
+
+        thread_local! {
+            static TRACK: Cell<bool> = const { Cell::new(false) };
+            static RESTAMP: Cell<bool> = const { Cell::new(false) };
+            static RESIZES: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGED && TRACK.get() {
+                RESIZES.set(RESIZES.get() + 1);
+                if RESTAMP.replace(false) {
+                    let _ = crate::window_identity::stamp_managed_lifetime_token(
+                        hwnd.0 as usize as u64,
+                    );
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: w!("Chrome_WidgetWin_1"),
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("Chrome_WidgetWin_1"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let window = HiddenPopup {
+            hwnd,
+            id: hwnd.0 as usize as u64,
+        };
+        let target = NudgeTarget {
+            window_id: window.id,
+            hwnd,
+            x: 0,
+            y: 0,
+            w: 160,
+            h: 120,
+        };
+        for (stale_before, stale_during, expected_resizes, expected_width, rejected) in [
+            (true, false, 0, 160, true),
+            (false, true, 1, 159, true),
+            (false, false, 2, 160, false),
+        ] {
+            unsafe {
+                SetWindowPos(hwnd, None, 0, 0, 160, 120, SWP_NOZORDER | SWP_NOACTIVATE).unwrap()
+            };
+            crate::window_identity::stamp_managed_lifetime_token(window.id).unwrap();
+            let expected = PreMoveWindow {
+                class: window_class_name(hwnd),
+                identity: capture_window_identity(hwnd),
+            };
+            if stale_before {
+                crate::window_identity::stamp_managed_lifetime_token(window.id).unwrap();
+            }
+            RESIZES.set(0);
+            RESTAMP.set(stale_during);
+            TRACK.set(true);
+            let result = nudge_sticky_compositor_windows(
+                std::slice::from_ref(&target),
+                &HashMap::from([(window.id, expected)]),
+            );
+            TRACK.set(false);
+            assert_eq!(result.contains(&window.id), rejected);
+            assert_eq!(RESIZES.get(), expected_resizes);
+            assert_eq!(window.rect().width, expected_width);
+        }
     }
 
     #[test]

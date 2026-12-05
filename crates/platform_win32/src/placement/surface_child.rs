@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{GetLastError, SetLastError, HWND, POINT, RECT, 
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetParent, GetWindowRect, GetWindowThreadProcessId, SetWindowPos,
+    FindWindowExW, GetAncestor, GetWindowRect, GetWindowThreadProcessId, SetWindowPos, GA_PARENT,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
@@ -30,7 +30,7 @@ pub(super) fn reseat_offset_surface_children<'a>(
                 continue;
             }
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-            if !expected.matches(parent) || unsafe { GetParent(child) }.ok() != Some(parent) {
+            if !surface_child_still_belongs_to(parent, child, expected) {
                 continue;
             }
             match unsafe { SetWindowPos(child, None, 0, 0, 0, 0, flags) } {
@@ -49,6 +49,10 @@ pub(super) fn reseat_offset_surface_children<'a>(
             }
         }
     }
+}
+
+fn surface_child_still_belongs_to(parent: HWND, child: HWND, expected: &PreMoveWindow) -> bool {
+    expected.matches(parent) && unsafe { GetAncestor(child, GA_PARENT) } == parent
 }
 
 fn client_offset(parent: HWND, child: HWND) -> Option<(i32, i32)> {
@@ -85,7 +89,74 @@ fn surface_child_needs_reseat(
 
 #[cfg(test)]
 mod tests {
-    use super::surface_child_needs_reseat;
+    use super::*;
+    use crate::window_identity::{capture_window_identity, stamp_managed_lifetime_token};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_STYLE, WS_CHILD, WS_POPUP,
+    };
+
+    struct Fixture(HWND);
+
+    impl Fixture {
+        fn new(parent: Option<HWND>, style: WINDOW_STYLE, x: i32, y: i32) -> Self {
+            Self(unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    None,
+                    style,
+                    x,
+                    y,
+                    100,
+                    80,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        }
+
+        fn id(&self) -> u64 {
+            self.0 .0 as usize as u64
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0).unwrap() };
+        }
+    }
+
+    #[test]
+    fn final_recheck_requires_direct_child_and_original_parent_identity() {
+        let parent = Fixture::new(None, WS_POPUP, 0, 0);
+        let child = Fixture::new(Some(parent.0), WS_CHILD, 12, 17);
+        let owned_popup = Fixture::new(Some(parent.0), WS_POPUP, 12, 17);
+        stamp_managed_lifetime_token(parent.id()).unwrap();
+        let expected = PreMoveWindow {
+            class: super::super::window_class_name(parent.0),
+            identity: capture_window_identity(parent.0),
+        };
+        assert!(surface_child_still_belongs_to(parent.0, child.0, &expected));
+        assert!(!surface_child_still_belongs_to(
+            parent.0,
+            owned_popup.0,
+            &expected
+        ));
+        stamp_managed_lifetime_token(parent.id()).unwrap();
+        assert!(!surface_child_still_belongs_to(
+            parent.0, child.0, &expected
+        ));
+    }
+
+    #[test]
+    fn client_offset_accepts_zero_translation_with_nonzero_child_offset() {
+        let parent = Fixture::new(None, WS_POPUP, 0, 0);
+        let child = Fixture::new(Some(parent.0), WS_CHILD, 12, 17);
+        assert_eq!(client_offset(parent.0, child.0), Some((12, 17)));
+    }
 
     #[test]
     fn surface_child_reseat_is_limited_to_offset_chromium_windows_of_other_processes() {
