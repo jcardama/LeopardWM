@@ -377,29 +377,6 @@ pub fn raise_normal_window_no_activate(window_id: WindowId) -> Result<bool, Win3
     Ok(true)
 }
 
-pub fn position_normal_window_below_no_activate(
-    window_id: WindowId,
-    above_id: WindowId,
-) -> Result<bool, Win32Error> {
-    if !can_raise_normal_window(window_id) {
-        return Ok(false);
-    }
-    let hwnd = window_id_to_hwnd(window_id)?;
-    let above = window_id_to_hwnd(above_id)?;
-    unsafe {
-        if !IsWindow(Some(above)).as_bool() {
-            return Ok(false);
-        }
-        SetWindowPos(hwnd, Some(above), 0, 0, 0, 0, RAISE_WINDOW_FLAGS).map_err(|e| {
-            Win32Error::SetPositionFailed(format!(
-                "Failed to position window {} below {} without activation: {}",
-                window_id, above_id, e
-            ))
-        })?;
-    }
-    Ok(true)
-}
-
 const RAISE_WINDOW_FLAGS: SET_WINDOW_POS_FLAGS =
     SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
 
