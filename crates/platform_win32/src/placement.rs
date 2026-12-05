@@ -5,6 +5,7 @@ mod surface_child;
 
 use crate::types::{PlatformConfig, Win32Error};
 use crate::window_id_to_hwnd;
+use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
 use leopardwm_ipc::log_text;
 use std::collections::{HashMap, HashSet};
@@ -651,7 +652,7 @@ pub fn apply_placements(
         }
         cache.frame_prepared = false;
     }
-    let mut queued_endpoints = HashMap::new();
+    let mut retry_state = LandingRetryState::default();
     let owner_deferrals = probe_placement_owners(placements, false, cache.is_none());
     apply_placements_inner(
         placements,
@@ -659,7 +660,7 @@ pub fn apply_placements(
         &mut cache,
         post_animation_landing,
         true,
-        &mut queued_endpoints,
+        &mut retry_state,
         &owner_deferrals,
     )
 }
@@ -669,7 +670,7 @@ pub fn apply_display_change_placements(
     config: &PlatformConfig,
     post_animation_landing: bool,
 ) -> Result<(ApplyPlacementsResult, HashSet<WindowId>), Win32Error> {
-    let mut queued_endpoints = HashMap::new();
+    let mut retry_state = LandingRetryState::default();
     let owner_deferrals = probe_placement_owners(placements, true, true);
     apply_placements_inner(
         placements,
@@ -677,10 +678,16 @@ pub fn apply_display_change_placements(
         &mut None,
         post_animation_landing,
         true,
-        &mut queued_endpoints,
+        &mut retry_state,
         &owner_deferrals,
     )
     .map(|result| (result, owner_deferrals.unresponsive))
+}
+
+#[derive(Default)]
+struct LandingRetryState {
+    queued_endpoints: HashMap<WindowId, (i32, i32, i32, i32)>,
+    pre_move_windows: HashMap<WindowId, PreMoveWindow>,
 }
 
 fn apply_placements_inner(
@@ -689,7 +696,7 @@ fn apply_placements_inner(
     cache: &mut Option<&mut PlacementCache>,
     post_animation_landing: bool,
     allow_landing_measurement_retry: bool,
-    queued_endpoints: &mut HashMap<WindowId, (i32, i32, i32, i32)>,
+    retry_state: &mut LandingRetryState,
     owner_deferrals: &OwnerDeferrals,
 ) -> Result<ApplyPlacementsResult, Win32Error> {
     let frame_generations = cache
@@ -757,21 +764,18 @@ fn apply_placements_inner(
     async_deferrals
         .pending
         .extend(owner_deferrals.pending.iter().copied());
-    let pre_move_classes: HashMap<WindowId, String> =
-        if async_flag == SET_WINDOW_POS_FLAGS(0) && post_animation_landing {
-            entries
-                .iter()
-                .filter(|e| lands_synchronously(e, &async_deferrals.pending))
-                .map(|e| (e.window_id, window_class_name(e.hwnd)))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+    if async_flag == SET_WINDOW_POS_FLAGS(0) && post_animation_landing {
+        capture_pre_move_windows(
+            &entries,
+            &async_deferrals.pending,
+            &mut retry_state.pre_move_windows,
+        );
+    }
     let (applied, mut failed_window_ids) = position_entries_for_pending(
         &entries,
         cache.is_none() && post_animation_landing,
         &async_deferrals,
-        queued_endpoints,
+        &mut retry_state.queued_endpoints,
         &frame_generations,
     );
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
@@ -831,7 +835,7 @@ fn apply_placements_inner(
             cache,
             post_animation_landing,
             false,
-            queued_endpoints,
+            retry_state,
             owner_deferrals,
         );
     }
@@ -901,7 +905,7 @@ fn apply_placements_inner(
         let nudge_rejected = nudge_sticky_compositor_windows(&nudge_targets);
         surface_child::reseat_offset_surface_children(surface_reseat_parents(
             &landed,
-            &pre_move_classes,
+            &retry_state.pre_move_windows,
             &nudge_rejected,
         ));
     }
@@ -2725,27 +2729,47 @@ fn lands_synchronously(entry: &DeferEntry, pending: &HashSet<WindowId>) -> bool 
         && !mover::is_marked(entry.window_id)
 }
 
-/// The landed windows that are still the windows this landing moved: not rejected
-/// by the nudge, and with the class they had before the synchronous move.
-fn surface_reseat_parents(
-    landed: &[&DeferEntry],
-    pre_move_classes: &HashMap<WindowId, String>,
-    nudge_rejected: &HashSet<WindowId>,
-) -> Vec<HWND> {
-    landed
-        .iter()
-        .filter(|e| {
-            !nudge_rejected.contains(&e.window_id)
-                && pre_move_classes
-                    .get(&e.window_id)
-                    .is_some_and(|class| is_same_window_class(e.hwnd, class))
-        })
-        .map(|e| e.hwnd)
-        .collect()
+struct PreMoveWindow {
+    class: String,
+    identity: Option<WindowIdentity>,
 }
 
-fn is_same_window_class(hwnd: HWND, class: &str) -> bool {
-    (unsafe { IsWindow(Some(hwnd)).as_bool() }) && window_class_name(hwnd) == class
+fn capture_pre_move_windows(
+    entries: &[DeferEntry],
+    pending: &HashSet<WindowId>,
+    captured: &mut HashMap<WindowId, PreMoveWindow>,
+) {
+    for entry in entries.iter().filter(|e| lands_synchronously(e, pending)) {
+        captured
+            .entry(entry.window_id)
+            .or_insert_with(|| PreMoveWindow {
+                class: window_class_name(entry.hwnd),
+                identity: capture_window_identity(entry.hwnd),
+            });
+    }
+}
+
+impl PreMoveWindow {
+    fn matches(&self, hwnd: HWND) -> bool {
+        self.identity
+            .is_some_and(|identity| window_identity_matches(hwnd, identity))
+            && window_class_name(hwnd) == self.class
+    }
+}
+
+fn surface_reseat_parents<'a>(
+    landed: &[&DeferEntry],
+    pre_move_windows: &'a HashMap<WindowId, PreMoveWindow>,
+    nudge_rejected: &HashSet<WindowId>,
+) -> Vec<(HWND, &'a PreMoveWindow)> {
+    landed
+        .iter()
+        .filter_map(|entry| {
+            let expected = pre_move_windows.get(&entry.window_id)?;
+            (!nudge_rejected.contains(&entry.window_id) && expected.matches(entry.hwnd))
+                .then_some((entry.hwnd, expected))
+        })
+        .collect()
 }
 
 fn window_class_name(hwnd: HWND) -> String {
@@ -2786,6 +2810,10 @@ fn nudge_sticky_compositor_windows(targets: &[NudgeTarget]) -> HashSet<WindowId>
         if !is_sticky_compositor_class(&class) {
             continue;
         }
+        let Some(identity) = capture_window_identity(t.hwnd) else {
+            rejected.insert(t.window_id);
+            continue;
+        };
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
         unsafe {
             if SetWindowPos(t.hwnd, None, t.x, t.y, t.w - 1, t.h, flags).is_err() {
@@ -2794,11 +2822,9 @@ fn nudge_sticky_compositor_windows(targets: &[NudgeTarget]) -> HashSet<WindowId>
             // Re-validate the HWND between the pair: the first SetWindowPos
             // pumps messages on the target thread and can cause the window to
             // be destroyed; the handle could be recycled for an unrelated
-            // window before the restore call lands. Re-checking both the
-            // handle validity and the class name catches recycling. If either
-            // fails the target is left at w-1 rather than risk resizing the
-            // wrong window — next apply pass will correct it.
-            if !is_same_window_class(t.hwnd, &class) {
+            // window before the restore call lands. If the identity or class
+            // changed, leave the target at w-1 rather than resize another window.
+            if !window_identity_matches(t.hwnd, identity) || window_class_name(t.hwnd) != class {
                 rejected.insert(t.window_id);
                 continue;
             }
@@ -5343,10 +5369,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn surface_reseat_skips_parents_rejected_by_the_nudge_or_with_a_changed_class() {
+    fn retry_preserves_first_capture_and_captures_new_landing() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = HiddenPopup::new(48, 48, 160, 120);
+        let later = HiddenPopup::new(60, 60, 160, 120);
+        crate::window_identity::stamp_managed_lifetime_token(first.id).unwrap();
+        let entries = [first.hwnd, later.hwnd].map(|hwnd| DeferEntry {
+            hwnd,
+            ..fresh_inset_entry(hwnd.0 as usize as u64, 0)
+        });
+        let mut captured = HashMap::new();
+        capture_pre_move_windows(&entries, &HashSet::from([later.id]), &mut captured);
+        assert!(captured[&first.id].matches(first.hwnd));
+        assert!(!captured.contains_key(&later.id));
+        crate::window_identity::stamp_managed_lifetime_token(first.id).unwrap();
+        capture_pre_move_windows(&entries, &HashSet::new(), &mut captured);
+        assert!(!captured[&first.id].matches(first.hwnd));
+        assert!(captured[&later.id].matches(later.hwnd));
+    }
+
+    #[test]
+    fn surface_reseat_skips_rejected_reclassed_or_replaced_parents() {
         let unchanged = HiddenPopup::new(48, 48, 160, 120);
         let rejected = HiddenPopup::new(60, 60, 160, 120);
         let reclassed = HiddenPopup::new(72, 72, 160, 120);
+        let replaced = HiddenPopup::new(84, 84, 160, 120);
+        crate::window_identity::stamp_managed_lifetime_token(replaced.id).unwrap();
         let entry = |hwnd, window_id| DeferEntry {
             hwnd,
             ..fresh_inset_entry(window_id, 0)
@@ -5355,21 +5405,31 @@ pub(crate) mod tests {
             entry(unchanged.hwnd, unchanged.id),
             entry(rejected.hwnd, rejected.id),
             entry(reclassed.hwnd, reclassed.id),
+            entry(replaced.hwnd, replaced.id),
             entry(HWND::default(), 0),
         ];
-        let class = window_class_name(unchanged.hwnd);
-        let pre_move_classes = HashMap::from([
-            (unchanged.id, class.clone()),
-            (rejected.id, class.clone()),
-            (reclassed.id, "Chrome_WidgetWin_1".to_owned()),
-            (0, String::new()),
+        let capture = |hwnd| PreMoveWindow {
+            class: window_class_name(hwnd),
+            identity: capture_window_identity(hwnd),
+        };
+        let mut pre_move_windows = HashMap::from([
+            (unchanged.id, capture(unchanged.hwnd)),
+            (rejected.id, capture(rejected.hwnd)),
+            (reclassed.id, capture(reclassed.hwnd)),
+            (replaced.id, capture(replaced.hwnd)),
+            (0, capture(HWND::default())),
         ]);
+        pre_move_windows.get_mut(&reclassed.id).unwrap().class = "Chrome_WidgetWin_1".to_owned();
+        crate::window_identity::stamp_managed_lifetime_token(replaced.id).unwrap();
         let parents = surface_reseat_parents(
             &landed.iter().collect::<Vec<_>>(),
-            &pre_move_classes,
+            &pre_move_windows,
             &HashSet::from([rejected.id]),
         );
-        assert_eq!(parents, [unchanged.hwnd]);
+        assert_eq!(
+            parents.iter().map(|(hwnd, _)| *hwnd).collect::<Vec<_>>(),
+            [unchanged.hwnd]
+        );
     }
 
     #[test]

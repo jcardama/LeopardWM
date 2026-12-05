@@ -1,22 +1,23 @@
 //! Chromium/Electron app quirk (GitHub #196): a move that races the GPU thread's
 //! resize of its `Intermediate D3D Window` child can leave the drawn content offset.
 
-use super::window_class_name;
+use super::PreMoveWindow;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{GetLastError, SetLastError, HWND, POINT, RECT, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowRect, GetWindowThreadProcessId, SetWindowPos, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    FindWindowExW, GetParent, GetWindowRect, GetWindowThreadProcessId, SetWindowPos,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
-pub(super) fn reseat_offset_surface_children(landed: impl IntoIterator<Item = HWND>) {
+pub(super) fn reseat_offset_surface_children<'a>(
+    landed: impl IntoIterator<Item = (HWND, &'a PreMoveWindow)>,
+) {
     let own_pid = unsafe { GetCurrentProcessId() };
-    for parent in landed {
+    for (parent, expected) in landed {
         let mut parent_pid = 0;
         unsafe { GetWindowThreadProcessId(parent, Some(&mut parent_pid)) };
-        let parent_class = window_class_name(parent);
         let mut previous = None;
         while let Ok(child) =
             unsafe { FindWindowExW(Some(parent), previous, w!("Intermediate D3D Window"), None) }
@@ -25,10 +26,13 @@ pub(super) fn reseat_offset_surface_children(landed: impl IntoIterator<Item = HW
             let Some(offset) = client_offset(parent, child) else {
                 continue;
             };
-            if !surface_child_needs_reseat(&parent_class, parent_pid, own_pid, offset) {
+            if !surface_child_needs_reseat(&expected.class, parent_pid, own_pid, offset) {
                 continue;
             }
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            if !expected.matches(parent) || unsafe { GetParent(child) }.ok() != Some(parent) {
+                continue;
+            }
             match unsafe { SetWindowPos(child, None, 0, 0, 0, 0, flags) } {
                 Ok(()) => tracing::debug!(
                     "Reseated offset surface child: parent={:?} child={:?} offset={:?}",
@@ -60,7 +64,13 @@ fn client_offset(parent: HWND, child: HWND) -> Option<(i32, i32)> {
             y: rect.bottom,
         },
     ];
-    unsafe { MapWindowPoints(None, Some(parent), &mut corners) };
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let result = MapWindowPoints(None, Some(parent), &mut corners);
+        if result == 0 && GetLastError().0 != 0 {
+            return None;
+        }
+    }
     Some((corners[0].x, corners[0].y))
 }
 
