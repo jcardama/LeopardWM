@@ -369,23 +369,27 @@ pub fn can_raise_normal_window(window_id: WindowId) -> bool {
     }
 }
 
-pub fn raise_normal_window_no_activate(window_id: WindowId) -> Result<(), Win32Error> {
+pub fn raise_normal_window_no_activate(window_id: WindowId) -> Result<bool, Win32Error> {
     if !can_raise_normal_window(window_id) {
-        return Ok(());
+        return Ok(false);
     }
-    raise_window_no_activate(window_id)
+    raise_window_no_activate(window_id)?;
+    Ok(true)
 }
 
 pub fn position_normal_window_below_no_activate(
     window_id: WindowId,
     above_id: WindowId,
-) -> Result<(), Win32Error> {
-    if !can_raise_normal_window(window_id) || !can_raise_normal_window(above_id) {
-        return Ok(());
+) -> Result<bool, Win32Error> {
+    if !can_raise_normal_window(window_id) {
+        return Ok(false);
     }
     let hwnd = window_id_to_hwnd(window_id)?;
     let above = window_id_to_hwnd(above_id)?;
     unsafe {
+        if !IsWindow(Some(above)).as_bool() {
+            return Ok(false);
+        }
         SetWindowPos(hwnd, Some(above), 0, 0, 0, 0, RAISE_WINDOW_FLAGS).map_err(|e| {
             Win32Error::SetPositionFailed(format!(
                 "Failed to position window {} below {} without activation: {}",
@@ -393,7 +397,7 @@ pub fn position_normal_window_below_no_activate(
             ))
         })?;
     }
-    Ok(())
+    Ok(true)
 }
 
 const RAISE_WINDOW_FLAGS: SET_WINDOW_POS_FLAGS =

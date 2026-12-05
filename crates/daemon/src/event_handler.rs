@@ -425,6 +425,18 @@ pub(crate) enum AdmitOutcome {
     InsertFailed,
 }
 
+fn floating_raise_next_anchor<E>(
+    previous: Option<u64>,
+    id: u64,
+    result: &Result<bool, E>,
+) -> Option<u64> {
+    if matches!(result, Ok(true)) {
+        Some(id)
+    } else {
+        previous
+    }
+}
+
 impl AppState {
     pub(crate) fn has_pending_uncloak_retry(&mut self, hwnd: u64) -> bool {
         if self
@@ -2589,7 +2601,9 @@ impl AppState {
                 .collect();
             let raise_order = self.floating_raise_order(hwnd, &normal_z_order, native_fullscreen);
             let focused_index = normal_z_order.iter().position(|&id| id == hwnd);
-            let mut attempted = 0;
+            let mut attempted = Vec::new();
+            let mut skipped = Vec::new();
+            let mut failed = Vec::new();
             let mut stopped_on = None;
             let mut stop_foreground = None;
             let mut previous = None;
@@ -2600,28 +2614,34 @@ impl AppState {
                     stop_foreground = foreground;
                     break;
                 }
-                attempted += 1;
                 let result = if let Some(above) = previous {
                     leopardwm_platform_win32::position_normal_window_below_no_activate(id, above)
                 } else {
                     leopardwm_platform_win32::raise_normal_window_no_activate(id)
                 };
-                if let Err(error) = result {
-                    warn!(
-                        "Could not raise floating window {} without activation: {}",
-                        id, error
-                    );
+                previous = floating_raise_next_anchor(previous, id, &result);
+                match result {
+                    Ok(true) => attempted.push(id),
+                    Ok(false) => skipped.push(id),
+                    Err(error) => {
+                        failed.push(id);
+                        warn!(
+                            "Could not raise floating window {} without activation: {}",
+                            id, error
+                        );
+                    }
                 }
-                previous = Some(id);
             }
             let outcome = if focused_index.is_none() {
                 "focused window missing from filtered z-order"
             } else if raise_order.is_empty() {
                 "all floats already above workspace tiled windows"
-            } else if stopped_on.is_some() && attempted == 0 {
+            } else if stopped_on.is_some() && attempted.is_empty() && failed.is_empty() {
                 "stopped before first raise"
             } else if stopped_on.is_some() {
                 "raise partially attempted"
+            } else if attempted.is_empty() && failed.is_empty() {
+                "all raises skipped"
             } else {
                 "raise attempted"
             };
@@ -2635,7 +2655,9 @@ impl AppState {
                     .filter(|(_, id)| workspace.is_floating(**id) && !workspace.is_minimized(**id))
                     .map(|(index, &id)| (id, index))
                     .collect::<Vec<_>>(),
-                attempted = ?&raise_order[..attempted],
+                ?attempted,
+                ?skipped,
+                ?failed,
                 ?stopped_on,
                 ?stop_foreground,
                 "floating raise outcome"
@@ -4804,6 +4826,34 @@ impl AppState {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod floating_raise_anchor_tests {
+    use super::floating_raise_next_anchor;
+
+    #[test]
+    fn floating_raise_continues_from_last_applied_window() {
+        for steps in [
+            [
+                (100, Ok(true), None),
+                (200, Ok(false), Some(100)),
+                (300, Ok(true), Some(100)),
+            ],
+            [
+                (100, Err(()), None),
+                (200, Ok(true), None),
+                (300, Ok(true), Some(200)),
+            ],
+        ] {
+            let mut anchor = None;
+            for (id, result, expected_anchor) in steps {
+                assert_eq!(anchor, expected_anchor);
+                anchor = floating_raise_next_anchor(anchor, id, &result);
+            }
+            assert_eq!(anchor, Some(300));
+        }
     }
 }
 
