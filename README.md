@@ -434,9 +434,9 @@ lwm toggle-sticky                      # pin / unpin focused window on every wor
 lwm toggle-ignore                      # session-only ignore for the OS foreground window
 ```
 
-Set `floating_above_tiled = true` under `[behavior]` or enable **Settings → Behavior → Keep floating windows above tiled windows** (off by default) to keep visible managed floating and sticky floating windows above tiled windows when a tiled window receives focus. This only changes relative ordering in the normal Z-order band: floating windows keep their order among themselves, do not become native topmost, and never take focus or move/resize. App-owned topmost and unmanaged windows are not modified. Minimized windows, inactive workspaces, and other monitors are excluded; fullscreen on that monitor and overview suspend re-raising.
+Set `floating_above_tiled = true` under `[behavior]` or enable **Settings → Behavior → Keep floating windows above tiled windows** (off by default) to keep visible managed floating and sticky floating windows in the always-on-top layer, so focusing a tiled window never covers them, not even for a frame. Floating windows keep their order among themselves and never take focus or move/resize. Topmost that an app or another tool set itself is never removed, and unmanaged windows are not modified. Minimized windows, inactive workspaces, and other monitors are excluded; fullscreen on that monitor and the overview take floating windows out of the layer, and so do pause, quit and recovery.
 
-`floating_above_tiled` works only when `track_focus_changes = true` (the default). Restart LeopardWM after changing `track_focus_changes`, since focus tracking hooks are configured at startup. Turning tracking off also stops floating re-raises immediately on reload.
+`floating_above_tiled` works only when `track_focus_changes = true` (the default). Restart LeopardWM after changing `track_focus_changes`, since focus tracking hooks are configured at startup. Turning tracking off also takes floating windows out of the always-on-top layer immediately on reload.
 
 Disabling the option simply stops re-raising. There is no daemon-owned Z-order state to restore on disable, ignore, release, or shutdown.
 

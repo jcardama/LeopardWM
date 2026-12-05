@@ -10,6 +10,7 @@ mod diagnostics_validation;
 mod drag;
 mod event_handler;
 mod events;
+mod floating_topmost;
 mod gesture_diagnostics;
 mod glazewm_compat;
 mod helpers;
@@ -105,6 +106,8 @@ const SHUTDOWN_RECOVERY_RETRY_ATTEMPTS: usize = 3;
 const SHUTDOWN_RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Final bounded wait per lingering apply worker before daemon exit.
 const SHUTDOWN_FINAL_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time the shutdown path gives topmost demotion before style and geometry recovery.
+const SHUTDOWN_TOPMOST_BUDGET: Duration = Duration::from_millis(200);
 /// Maximum session-end wait for an in-flight animation frame to finish queuing placements.
 const SESSION_END_ANIMATION_BARRIER_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -135,20 +138,24 @@ fn shutdown_mode_for_command(cmd: &IpcCommand) -> Option<ShutdownMode> {
     }
 }
 
-fn restore_windows_for_session_end<WaitAnimation, RestoreSnap, RestoreVisibility>(
+fn restore_windows_for_session_end<DemoteTopmost, WaitAnimation, RestoreSnap, RestoreVisibility>(
     event_tx: &mpsc::Sender<DaemonEvent>,
     apply_worker_cancelled: &std::sync::atomic::AtomicBool,
     apply_epoch: &std::sync::atomic::AtomicU64,
+    demote_topmost: DemoteTopmost,
     wait_animation: WaitAnimation,
     restore_snap: RestoreSnap,
     restore_visibility: RestoreVisibility,
 ) where
+    DemoteTopmost: FnOnce(),
     WaitAnimation: FnOnce(),
     RestoreSnap: FnOnce(),
     RestoreVisibility: FnOnce(),
 {
     apply_worker_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
     apply_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Floats come down before any style or geometry recovery touches them.
+    demote_topmost();
     wait_animation();
     restore_snap();
     restore_visibility();
@@ -180,10 +187,17 @@ async fn setup_daemon_runtime(
 
     let session_end_event_tx = event_tx.clone();
     if let Err(e) = set_session_end_handler(Arc::new(move || {
+        leopardwm_platform_win32::floating_topmost::begin_recovery();
         restore_windows_for_session_end(
             &session_end_event_tx,
             &apply_worker_cancelled,
             &apply_epoch,
+            || {
+                leopardwm_platform_win32::floating_topmost::recover(
+                    leopardwm_platform_win32::floating_topmost::Scope::Desktop,
+                    None,
+                )
+            },
             || {
                 if !animation_worker_control.wait_for_barrier(SESSION_END_ANIMATION_BARRIER_TIMEOUT)
                 {
@@ -301,8 +315,13 @@ fn install_console_control_signal_handlers(
             // SetWindowPos would otherwise re-enter apply_layout via
             // on_window_moved_or_resized and re-park windows at the sentinel.
             // Do not lock AppState: a wedged apply worker could burn the OS budget.
+            leopardwm_platform_win32::floating_topmost::begin_recovery();
             apply_worker_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             apply_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            leopardwm_platform_win32::floating_topmost::recover(
+                leopardwm_platform_win32::floating_topmost::Scope::Desktop,
+                None,
+            );
             uncloak_all_visible_windows();
             if source == "ctrl_c" {
                 info!("Ctrl+C received; restored off-screen windows, initiating shutdown...");
@@ -623,6 +642,15 @@ async fn run_shutdown_cleanup(
     quit_fallback.started();
     info!("Running {} shutdown cleanup", mode.label());
 
+    // Terminal: every caller ends the process. Demote first, bounded, and never
+    // reconcile again; the latch keeps the writer from promoting after this.
+    leopardwm_platform_win32::floating_topmost::begin_recovery();
+    leopardwm_platform_win32::floating_topmost::recover(
+        leopardwm_platform_win32::floating_topmost::Scope::Desktop,
+        Some(std::time::Instant::now() + SHUTDOWN_TOPMOST_BUDGET),
+    );
+    state.lock().await.topmost_memo = None;
+
     let (managed_window_ids, pending_apply_workers, apply_timeout) = {
         let mut state = state.lock().await;
         // Restore WS_MAXIMIZEBOX before visibility recovery so Windows allows resize
@@ -859,6 +887,9 @@ async fn apply_initial_layout(
 ) {
     {
         let mut state = state.lock().await;
+        // Startup runs after duplicate-instance detection, so any record left
+        // behind belongs to a daemon that is gone.
+        state.adopt_orphaned_floating_topmost();
         prepare_initial_layout(&mut state);
         if let Err(e) = state.apply_layout() {
             warn!("Failed to apply initial layout: {}", e);
@@ -868,6 +899,7 @@ async fn apply_initial_layout(
         }
         state.sync_taskbar_buttons();
         state.sync_foreground_window();
+        state.reconcile_floating_topmost(true);
     }
     sync_pending_layout_apply_timeout_ui(state, tray_manager, hotkey_state).await;
 }
@@ -1046,6 +1078,11 @@ fn install_panic_hook() {
             log_text::panic_record(info.location(), log_text::panic_payload(info.payload()))
         );
         eprintln!("[leopardwm] PANIC detected — emergency uncloaking all windows");
+        // Floats come down before any style or geometry recovery touches them.
+        leopardwm_platform_win32::floating_topmost::recover(
+            leopardwm_platform_win32::floating_topmost::Scope::Desktop,
+            None,
+        );
         leopardwm_platform_win32::restore_maximizebox_panic_recovery();
         uncloak_all_visible_windows();
         match enumerate_windows() {
@@ -2805,6 +2842,9 @@ fn spawn_periodic_ticker(event_tx: &mpsc::Sender<DaemonEvent>) {
 
 async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
     let mut state = ctx.state.lock().await;
+    if state.topmost_recheck {
+        state.reconcile_floating_topmost(true);
+    }
     let focus_changed = state.check_tracked_focus_liveness();
     let moves_checked = state.recheck_deferred_window_moves();
     if !focus_changed && !moves_checked {
@@ -3349,6 +3389,8 @@ async fn handle_overview_event(
                 s.hide_overview();
             }
         }
+        // Carries no action: the after-event reconcile releases overlay suppression.
+        OverviewEvent::CloseFinished => {}
     }
     let mut state = ctx.state.lock().await;
     if state.is_animating() && !*ctx.animation_active {
@@ -3964,7 +4006,7 @@ async fn handle_display_change_apply_retry(ctx: &mut EventLoopCtx<'_>, generatio
     }
 }
 
-async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>) {
+async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>, topmost: floating_topmost::AfterEvent) {
     sync_pending_layout_apply_timeout_ui(ctx.state, ctx.tray_manager, &*ctx.hotkey_state).await;
     let enabled = ctx.state.lock().await.config.gestures.enabled;
     if let Some(status) = ctx.gestures.sync(enabled, ctx.event_tx) {
@@ -3972,6 +4014,9 @@ async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>) {
     }
     let (should_arm_idle_reapply, display_retry_generation) = {
         let mut state = ctx.state.lock().await;
+        if topmost.reconciles(*ctx.animation_active) {
+            state.reconcile_floating_topmost(false);
+        }
         let timer_needed = state.idle_layout_reapply_timer_needed();
         let retry_generation = state
             .display_change_apply_retry
@@ -4340,6 +4385,7 @@ async fn main() -> Result<()> {
         let Some(event) = event_rx.recv().await else {
             break;
         };
+        let topmost = floating_topmost::AfterEvent::before(&event, *ctx.animation_active);
 
         match event {
             DaemonEvent::IpcSubscribe { events, responder } => {
@@ -4463,7 +4509,7 @@ async fn main() -> Result<()> {
             }
         }
 
-        finish_daemon_event(&mut ctx).await;
+        finish_daemon_event(&mut ctx, topmost).await;
     }
 
     ctx.keep_awake.set(false);

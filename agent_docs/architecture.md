@@ -32,6 +32,7 @@ All source in `crates/daemon/src/`. All AppState fields are `pub(crate)` for mul
 | `config.rs` | TOML config parsing, defaults, validation, HotkeyConfig, WindowRule, theme |
 | `ipc_server.rs` | Named-pipe IPC server, client handler, forwarding threads, join_with_timeout |
 | `startup.rs` | StartupInfo, ASCII banner, crash report, duplicate-instance detection |
+| `floating_topmost.rs` | Pure desired set for the floating always-on-top layer (fullscreen and overview suppression), the foreground observation cache, and the reconcile that hands the set to the platform writer |
 | `quit_fallback.rs` | One-shot tray Quit deadline, graceful completion arbitration, and bounded emergency exit |
 | `tray.rs` | System tray icon + context menu (settings, restart, quit) |
 | `settings/` | WebView-based settings UI (win32.rs creates WebView2 window, HTML/CSS/JS bundled) |
@@ -63,6 +64,13 @@ Use `leopardwm_ipc::log_text::{title, path, text, name}` with Display (`{}` or `
 - Z-order: non-topmost, positioned just above target via GetWindow(target, GW_HWNDPREV)
 - Animation frame handler checks `previous_focused_hwnd` — must clear when focus moves to unmanaged window
 - Band optimization must include inner_r to capture corner rounding pixels
+
+### Floating Topmost Layer (`platform_win32/src/floating_topmost.rs`, `daemon/src/floating_topmost.rs`)
+- With `floating_above_tiled` on, the floats of each monitor's active workspace are `HWND_TOPMOST`. The platform module is the only code that writes a window's topmost band; the daemon module only computes which floats belong there.
+- Only the event-loop thread, under the AppState lock, promotes (`reconcile`). Every other thread and process only demotes (`recover`, `demote_marked_async`). A one-way latch (`begin_recovery`) stops promotion for the rest of the process.
+- The desired set is a pure function of AppState plus one foreground observation, recomputed after every event except an animation frame. Fullscreen on a monitor's active workspace, an application-fullscreen session, a fullscreen foreground window (not the shell desktop), the overview (including its close animation), pause and the option being off all take floats out of the layer.
+- Paths where the daemon keeps running (pause, release-all, apply timeout) call `demote_all_floating_topmost` before their geometry work. Exit paths demote before any style or geometry recovery: panic hook, session end, console signals, orderly shutdown and the tray Quit fallback. The watchdog and the CLI request async demotion first, and the CLI skips it while a daemon answers.
+- Startup (`apply_initial_layout`) adopts the records an earlier daemon left behind; the next reconcile demotes them.
 
 ### Transient Window Suppression (3-layer defense)
 Electron apps (Beeper, Slack) create/hide `Chrome_WidgetWin_1` popup windows every ~20-120s.

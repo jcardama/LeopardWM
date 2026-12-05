@@ -519,7 +519,6 @@ impl AppState {
             }
             WindowEvent::Focused(hwnd, event_time_ms) => {
                 self.on_window_focused(hwnd, event_time_ms);
-                self.raise_floating_above_tiled(hwnd);
             }
             WindowEvent::Minimized(hwnd, os_event_time_ms) => {
                 self.on_window_minimized_from_event(hwnd, os_event_time_ms)
@@ -538,7 +537,10 @@ impl AppState {
             }
             WindowEvent::MoveSizeStart(hwnd, capture) => self.on_move_size_start(hwnd, capture),
             WindowEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
-            WindowEvent::MovedOrResized(hwnd) => self.on_window_moved_or_resized(hwnd, false),
+            WindowEvent::MovedOrResized(hwnd) => {
+                self.invalidate_topmost_foreground(hwnd);
+                self.on_window_moved_or_resized(hwnd, false)
+            }
             WindowEvent::DragDropToggled(hwnd) => {
                 if !self.paused
                     && self
@@ -2473,177 +2475,6 @@ impl AppState {
     fn is_recently_restored_managed_window(&mut self, hwnd: u64) -> bool {
         self.prune_recently_restored_managed_windows();
         self.recently_restored_managed_windows.contains_key(&hwnd)
-    }
-
-    fn floating_raise_workspace(
-        &self,
-        hwnd: u64,
-    ) -> Result<(leopardwm_platform_win32::MonitorId, &Workspace), &'static str> {
-        if !self.config.behavior.floating_above_tiled {
-            return Err("option off");
-        }
-        if !self.config.behavior.track_focus_changes {
-            return Err("track_focus_changes off");
-        }
-        if self.overview_open {
-            return Err("overview open");
-        }
-        if self.paused {
-            return Err("paused");
-        }
-        let (monitor, index) = self.find_window_workspace(hwnd).ok_or("no workspace")?;
-        if index != self.active_workspace_idx(monitor) {
-            return Err("inactive workspace");
-        }
-        let workspaces = &self.workspaces[&monitor];
-        let workspace = &workspaces[index];
-        if workspace.is_floating(hwnd) {
-            return Err("focused window floating");
-        }
-        if workspace.is_minimized(hwnd) {
-            return Err("focused window minimized");
-        }
-        if workspaces.iter().any(Workspace::is_fullscreen) {
-            return Err("workspace fullscreen");
-        }
-        if self
-            .application_fullscreen
-            .values()
-            .any(|session| session.monitor_id == monitor)
-        {
-            return Err("application-fullscreen session");
-        }
-        Ok((monitor, workspace))
-    }
-
-    pub(crate) fn floating_raise_order(
-        &self,
-        hwnd: u64,
-        normal_z_order: &[u64],
-        native_fullscreen: bool,
-    ) -> Vec<u64> {
-        let Ok((_, workspace)) = self.floating_raise_workspace(hwnd) else {
-            return Vec::new();
-        };
-        if native_fullscreen {
-            return Vec::new();
-        }
-        if !normal_z_order.contains(&hwnd) {
-            return Vec::new();
-        }
-        let Some(first_tiled_position) = normal_z_order.iter().position(|&id| {
-            !workspace.is_minimized(id) && workspace.find_window_location_rc(id).is_some()
-        }) else {
-            return Vec::new();
-        };
-        let floating: Vec<_> = normal_z_order
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| workspace.is_floating(**id) && !workspace.is_minimized(**id))
-            .collect();
-        if floating
-            .iter()
-            .all(|(position, _)| *position < first_tiled_position)
-        {
-            return Vec::new();
-        }
-        floating.into_iter().rev().map(|(_, &id)| id).collect()
-    }
-
-    fn raise_floating_above_tiled(&self, hwnd: u64) {
-        #[cfg(not(test))]
-        {
-            let foreground = leopardwm_platform_win32::get_foreground_window();
-            if foreground != Some(hwnd) {
-                debug!(
-                    hwnd,
-                    reason = "foreground mismatch",
-                    ?foreground,
-                    "floating raise skipped"
-                );
-                return;
-            }
-            let (_, workspace) = match self.floating_raise_workspace(hwnd) {
-                Ok(workspace) => workspace,
-                Err(reason) => {
-                    debug!(hwnd, reason, "floating raise skipped");
-                    return;
-                }
-            };
-            let (chrome, dwm) = self.application_fullscreen_geometry(hwnd);
-            let native_fullscreen = self
-                .observe_application_fullscreen(
-                    hwnd,
-                    chrome,
-                    dwm,
-                    leopardwm_platform_win32::is_window_maximized(hwnd),
-                )
-                .is_some();
-            if native_fullscreen {
-                debug!(hwnd, reason = "native fullscreen", "floating raise skipped");
-                return;
-            }
-            let normal_z_order: Vec<_> = leopardwm_platform_win32::visible_window_z_order()
-                .into_iter()
-                .filter(|&id| leopardwm_platform_win32::can_raise_normal_window(id))
-                .collect();
-            let raise_order = self.floating_raise_order(hwnd, &normal_z_order, native_fullscreen);
-            let focused_index = normal_z_order.iter().position(|&id| id == hwnd);
-            let mut attempted = Vec::new();
-            let mut skipped = Vec::new();
-            let mut stopped_on = None;
-            let mut stop_foreground = None;
-            for &id in &raise_order {
-                let foreground = leopardwm_platform_win32::get_foreground_window();
-                if foreground != Some(hwnd) {
-                    stopped_on = Some(id);
-                    stop_foreground = foreground;
-                    break;
-                }
-                match leopardwm_platform_win32::raise_normal_window_no_activate(id) {
-                    Ok(true) => attempted.push(id),
-                    Ok(false) => skipped.push(id),
-                    Err(error) => {
-                        attempted.push(id);
-                        warn!(
-                            "Could not raise floating window {} without activation: {}",
-                            id, error
-                        );
-                    }
-                }
-            }
-            let outcome = if focused_index.is_none() {
-                "focused window missing from filtered z-order"
-            } else if raise_order.is_empty() {
-                "all floats already above workspace tiled windows"
-            } else if stopped_on.is_some() && attempted.is_empty() {
-                "stopped before first raise"
-            } else if stopped_on.is_some() {
-                "raise partially attempted"
-            } else if attempted.is_empty() {
-                "all raises skipped"
-            } else {
-                "raise attempted"
-            };
-            debug!(
-                hwnd,
-                outcome,
-                ?focused_index,
-                float_indices = ?normal_z_order
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, id)| workspace.is_floating(**id) && !workspace.is_minimized(**id))
-                    .map(|(index, &id)| (id, index))
-                    .collect::<Vec<_>>(),
-                ?attempted,
-                ?skipped,
-                ?stopped_on,
-                ?stop_foreground,
-                "floating raise outcome"
-            );
-        }
-        #[cfg(test)]
-        let _ = hwnd;
     }
 
     fn on_window_focused(&mut self, hwnd: u64, event_time_ms: u32) {

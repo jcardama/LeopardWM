@@ -72,9 +72,8 @@ pub use enumeration::{
 };
 pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, WindowEvent};
 pub use focus::{
-    can_raise_normal_window, close_window, current_event_time_ms, get_foreground_window,
-    ms_since_last_user_input, raise_normal_window_no_activate, raise_window_no_activate,
-    restore_window_no_activate, set_foreground_window, visible_window_z_order,
+    close_window, current_event_time_ms, get_foreground_window, ms_since_last_user_input,
+    raise_window_no_activate, restore_window_no_activate, set_foreground_window,
     warp_cursor_to_window,
 };
 pub use placement::apply_cloak_state;

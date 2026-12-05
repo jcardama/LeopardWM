@@ -122,6 +122,8 @@ impl QuitFallback {
                         std::thread::sleep(remaining);
                     }
                 }
+                // The takeover latch stops the event loop promoting any float while recovery runs.
+                leopardwm_platform_win32::floating_topmost::begin_recovery();
                 cancelled.store(true, Ordering::SeqCst);
                 epoch.fetch_add(1, Ordering::SeqCst);
                 stop_tray();

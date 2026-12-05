@@ -529,6 +529,16 @@ pub(crate) struct AppState {
     pub(crate) tab_strip_action_tx:
         Option<std::sync::mpsc::Sender<leopardwm_platform_win32::tab_strip::TabActionEvent>>,
     pub(crate) overview_open: bool,
+    /// The set last handed to the platform's topmost writer, so an unchanged
+    /// set costs no call. `None` until the first request and after a full demotion.
+    pub(crate) topmost_memo: Option<Vec<leopardwm_platform_win32::floating_topmost::FloatTarget>>,
+    /// Whether the periodic check must keep verifying floating topmost.
+    pub(crate) topmost_recheck: bool,
+    /// Latest look at the foreground window, reused until the foreground
+    /// changes, the window moves or the periodic check fires.
+    pub(crate) topmost_foreground: Option<crate::floating_topmost::ForegroundObservation>,
+    #[cfg(test)]
+    pub(crate) injected_topmost_foreground: Option<crate::floating_topmost::ForegroundProbe>,
     /// Overview overlay. NOT constructed in `new` — lazily created on the
     /// first `show_overview` so tests (and headless runs) never spawn the
     /// interactive top-level window.
@@ -1125,6 +1135,11 @@ impl AppState {
             tab_strip_overlays: std::collections::HashMap::new(),
             tab_strip_action_tx: None,
             overview_open: false,
+            topmost_memo: None,
+            topmost_recheck: false,
+            topmost_foreground: None,
+            #[cfg(test)]
+            injected_topmost_foreground: None,
             overview_overlay: None,
             overview_event_tx: None,
             overview_icon_cache: HashMap::new(),

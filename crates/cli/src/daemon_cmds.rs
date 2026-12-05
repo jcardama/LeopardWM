@@ -270,6 +270,10 @@ fn local_emergency_restore_success_message() -> &'static str {
 }
 
 fn run_local_emergency_visibility_restore(reason: &str) -> Result<()> {
+    // A daemon that answers owns its floats. Otherwise demote before geometry recovery.
+    if !matches!(probe_daemon_running(), Ok(true)) {
+        leopardwm_platform_win32::floating_topmost::demote_marked_async();
+    }
     uncloak_all_visible_windows();
     println!("{}", local_emergency_restore_success_message());
     println!("Recovery trigger: {}", reason);

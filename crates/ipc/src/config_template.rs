@@ -114,11 +114,11 @@ focus_follows_mouse = false
 # per-frame SetWindowPos path.
 # swap_chain_ghost_animation = false
 
-# Keep visible floating and sticky floating windows above tiled windows without
-# activating them. Relative ordering only, not native topmost; skipped during
-# fullscreen and overview. Default false.
+# Keep visible floating and sticky floating windows in the always-on-top layer
+# without activating them, so focusing a tiled window never covers them. They
+# leave that layer during fullscreen and overview, and when paused. Default false.
 # Requires track_focus_changes = true (the default). Restart LeopardWM after
-# changing that setting; turning it off also stops re-raises immediately on reload.
+# changing that setting; turning it off also takes them out of the layer on reload.
 # floating_above_tiled = false
 
 # Where newly opened windows go: "new_column" (default, own column to the

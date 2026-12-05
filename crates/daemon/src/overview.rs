@@ -629,10 +629,12 @@ impl AppState {
                 }
             }
         }
+        // Floats come down before the overlay is shown, so none covers its first frame.
+        self.overview_open = true;
+        self.reconcile_floating_topmost(false);
         if let Some(overlay) = &self.overview_overlay {
             overlay.show(overlay_rect, model);
         }
-        self.overview_open = true;
     }
 
     /// Hide the overview overlay instantly. When it actually closes an

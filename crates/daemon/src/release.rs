@@ -9,6 +9,7 @@ impl AppState {
     /// Pause tiling and return every managed window to a visible cascade while
     /// retaining all workspace membership for a later resume.
     pub(crate) fn release_all_windows(&mut self) -> Result<()> {
+        self.demote_all_floating_topmost("release all windows");
         if !self.paused {
             self.toggle_pause("release all windows")?;
         } else {

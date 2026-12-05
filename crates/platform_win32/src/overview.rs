@@ -48,6 +48,10 @@ pub enum OverviewEvent {
     },
     /// Dismiss the overview without acting (Esc, backdrop click, focus loss).
     Dismissed,
+    /// A daemon-requested close finished hiding the overlay. It carries no
+    /// action: it wakes the daemon so it re-derives what the overlay level
+    /// suppresses.
+    CloseFinished,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,7 +454,8 @@ struct AnimState {
     /// overlay-initiated closes (Esc, backdrop click, focus loss) so the
     /// daemon's bookkeeping runs only AFTER the animation — its hide()
     /// then no-ops on the already-hidden window instead of stomping the
-    /// zoom. Daemon-initiated closes (false) already did their own.
+    /// zoom. Daemon-initiated closes (false) already did their own and send
+    /// `OverviewEvent::CloseFinished` instead.
     notify: bool,
 }
 
@@ -1431,6 +1436,11 @@ impl OverviewOverlay {
         is_closing_state(&state())
     }
 
+    /// Whether the overlay is on screen, including while it zooms out.
+    pub fn is_visible_or_closing(&self) -> bool {
+        is_visible_or_closing_state(&state())
+    }
+
     /// Hide the overlay. Marks state hidden BEFORE the OS hide so the
     /// resulting WM_KILLFOCUS doesn't emit a spurious `Dismissed`.
     /// `SW_HIDE` runs BEFORE the thumbnail teardown: unregistering first
@@ -1503,6 +1513,10 @@ impl OverviewOverlay {
 /// arriving while the zoom-out runs and even after the window hid.
 fn is_closing_state(s: &OverviewState) -> bool {
     !s.visible || matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing)
+}
+
+fn is_visible_or_closing_state(s: &OverviewState) -> bool {
+    s.visible || matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing)
 }
 
 /// Apply a model refresh for [`OverviewOverlay::update_model`]. Returns
@@ -1946,10 +1960,18 @@ fn on_anim_tick(hwnd: HWND) {
             drop_hover_cache();
             drop_pending_hover_cache();
             sync_mask();
-            if anim.notify {
-                send_event(OverviewEvent::Dismissed);
-            }
+            send_event(close_finished_event(anim.notify));
         }
+    }
+}
+
+/// Every finished close reports back: overlay-initiated ones as a dismissal,
+/// daemon-requested ones as a bare wake-up.
+fn close_finished_event(notify: bool) -> OverviewEvent {
+    if notify {
+        OverviewEvent::Dismissed
+    } else {
+        OverviewEvent::CloseFinished
     }
 }
 
@@ -4691,6 +4713,31 @@ mod tests {
         assert!(is_closing_state(&s));
         assert!(!apply_model_update(&mut s, glide_model(0)));
         assert_eq!(s.model.anim_ms, 150, "model untouched while hidden");
+    }
+
+    #[test]
+    fn test_close_finished_event_reports_daemon_requested_closes() {
+        // Protects the daemon re-deriving overlay suppression when a close it
+        // requested ends; overlay-initiated closes keep reporting a dismissal.
+        assert_eq!(close_finished_event(true), OverviewEvent::Dismissed);
+        assert_eq!(close_finished_event(false), OverviewEvent::CloseFinished);
+    }
+
+    #[test]
+    fn test_visible_or_closing_holds_until_the_overlay_is_hidden() {
+        // Protects floats staying demoted across the whole zoom-out and
+        // returning only once the overlay is hidden.
+        let mut s = overlay_state(glide_model(150));
+        s.thumbnails.insert(7, ThumbnailHandle::fake());
+        assert!(is_visible_or_closing_state(&s));
+        assert!(matches!(
+            start_close(&mut s, None, false),
+            CloseStart::Started
+        ));
+        assert!(is_visible_or_closing_state(&s));
+        s.visible = false;
+        s.anim = None;
+        assert!(!is_visible_or_closing_state(&s));
     }
 
     #[test]

@@ -317,7 +317,9 @@ fn spawn_daemon(
 
 fn recover_from_crash() {
     // Maximize-box recovery uses daemon-local state unavailable to the watchdog.
-    info!("Running emergency uncloak");
+    // Floats come down first; only a running daemon removes its records.
+    info!("Running emergency topmost demotion and uncloak");
+    leopardwm_platform_win32::floating_topmost::demote_marked_async();
     leopardwm_platform_win32::uncloak_all_visible_windows();
 }
 

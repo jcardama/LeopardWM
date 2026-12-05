@@ -999,6 +999,8 @@ impl AppState {
         if was_paused {
             self.abort_active_ghost_transition();
         } else {
+            // Floats come down before pausing touches any window.
+            self.demote_all_floating_topmost("paused");
             self.release_ghost_sources_on_pause();
         }
         self.paused = !was_paused;
