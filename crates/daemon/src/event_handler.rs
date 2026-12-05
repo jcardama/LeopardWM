@@ -2547,7 +2547,7 @@ impl AppState {
         {
             return Vec::new();
         }
-        floating.into_iter().rev().map(|(_, &id)| id).collect()
+        floating.into_iter().map(|(_, &id)| id).collect()
     }
 
     fn raise_floating_above_tiled(&self, hwnd: u64) {
@@ -2592,6 +2592,7 @@ impl AppState {
             let mut attempted = 0;
             let mut stopped_on = None;
             let mut stop_foreground = None;
+            let mut previous = None;
             for &id in &raise_order {
                 let foreground = leopardwm_platform_win32::get_foreground_window();
                 if foreground != Some(hwnd) {
@@ -2600,17 +2601,27 @@ impl AppState {
                     break;
                 }
                 attempted += 1;
-                if let Err(error) = leopardwm_platform_win32::raise_normal_window_no_activate(id) {
+                let result = if let Some(above) = previous {
+                    leopardwm_platform_win32::position_normal_window_below_no_activate(id, above)
+                } else {
+                    leopardwm_platform_win32::raise_normal_window_no_activate(id)
+                };
+                if let Err(error) = result {
                     warn!(
                         "Could not raise floating window {} without activation: {}",
                         id, error
                     );
                 }
+                previous = Some(id);
             }
             let outcome = if focused_index.is_none() {
                 "focused window missing from filtered z-order"
             } else if raise_order.is_empty() {
                 "all floats already above workspace tiled windows"
+            } else if stopped_on.is_some() && attempted == 0 {
+                "stopped before first raise"
+            } else if stopped_on.is_some() {
+                "raise partially attempted"
             } else {
                 "raise attempted"
             };

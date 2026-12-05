@@ -30298,7 +30298,7 @@ fn test_floating_above_tiled_selection_table() {
             "active tiled focus",
             100,
             vec![900, 100, 200, 300, 400, 500],
-            vec![300, 200],
+            vec![200, 300],
         ),
         ("floating focus", 200, vec![200, 100, 300], vec![]),
         ("sticky floating focus", 300, vec![300, 100, 200], vec![]),
@@ -30356,16 +30356,55 @@ fn test_floating_above_tiled_includes_unfocused_workspace_tiles() {
 
     let mut order = vec![101, 200, 300, 100];
     let raises = state.floating_raise_order(100, &order, false);
-    assert_eq!(raises, vec![300, 200]);
-    for id in raises {
+    assert_eq!(raises, vec![200, 300]);
+    for (index, id) in raises.into_iter().enumerate() {
         order.retain(|&window| window != id);
-        order.insert(0, id);
+        order.insert(index, id);
     }
     assert_eq!(order, vec![200, 300, 101, 100]);
     assert!(state.floating_raise_order(100, &order, false).is_empty());
     assert!(state
         .floating_raise_order(100, &[600, 200, 300, 101, 100], false)
         .is_empty());
+}
+
+#[test]
+fn test_floating_raise_preserves_float_order_after_every_step() {
+    let mut state = floating_above_tiled_state();
+    let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    workspace.insert_window(101, None).unwrap();
+    workspace
+        .add_floating(250, Rect::new(40, 40, 300, 300))
+        .unwrap();
+
+    for mut order in [
+        vec![101, 200, 300, 250, 100],
+        vec![200, 101, 300, 250, 100],
+        vec![250, 200, 101, 300, 100],
+    ] {
+        let original_floats: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|id| [200, 250, 300].contains(id))
+            .collect();
+        let plan = state.floating_raise_order(100, &order, false);
+        assert_eq!(plan.len(), 3);
+        let mut previous = None;
+        for id in plan {
+            order.retain(|&window| window != id);
+            let position = previous
+                .map(|anchor| order.iter().position(|&window| window == anchor).unwrap() + 1)
+                .unwrap_or(0);
+            order.insert(position, id);
+            let floats: Vec<_> = order
+                .iter()
+                .copied()
+                .filter(|id| [200, 250, 300].contains(id))
+                .collect();
+            assert_eq!(floats, original_floats);
+            previous = Some(id);
+        }
+    }
 }
 
 #[test]
@@ -30411,7 +30450,7 @@ fn test_floating_above_tiled_suppression_table() {
             _ => {}
         }
         let expected = if case == "other monitor fullscreen" {
-            vec![300, 200]
+            vec![200, 300]
         } else {
             vec![]
         };
@@ -30433,13 +30472,10 @@ fn test_floating_above_tiled_order_and_repeated_focus_are_idempotent() {
     ] {
         let original_floats: Vec<_> = order.iter().copied().filter(|id| *id != 100).collect();
         let raises = state.floating_raise_order(100, &order, false);
-        assert_eq!(
-            raises,
-            original_floats.iter().rev().copied().collect::<Vec<_>>()
-        );
-        for id in raises {
+        assert_eq!(raises, original_floats);
+        for (index, id) in raises.into_iter().enumerate() {
             order.retain(|&current| current != id);
-            order.insert(0, id);
+            order.insert(index, id);
         }
         assert_eq!(&order[..2], original_floats);
         assert_eq!(order[2], 100);
