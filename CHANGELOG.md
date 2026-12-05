@@ -14,6 +14,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Resizing a column while another is maximized now restores the maximized column's earlier width.**
 - **With Keep floating windows above tiled windows (`floating_above_tiled`) on, floating windows stay above tiled windows during overlapping layout animations.** Thanks to @gczark for the report. (#201)
 - **Maximize Column on a second column now moves the maximize to it in one press; it no longer only restores the first column.** Thanks to @coderforfuture for the report. (#200)
 - **The content of Chromium and Electron windows, such as Edge, VS Code, Slack and Spotify, no longer stays shifted sideways after an animated move.** The content could slide over and leave a blank band while clicks still landed in the original place. LeopardWM now puts the content back once the window lands. Thanks to @rwreast for the report. (#196)

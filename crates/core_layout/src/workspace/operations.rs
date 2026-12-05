@@ -276,7 +276,7 @@ impl Workspace {
         }
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
-        self.rows[fr].maximized_column = None;
+        self.restore_maximized_column_in_row(fr, Some(foc));
         if let Some(column) = self.rows[fr].columns.get(foc) {
             let eff_w = self.effective_column_width(column);
             let new_width = eff_w.saturating_add(delta);

@@ -7224,6 +7224,81 @@ mod tests {
         assert_eq!(ws.columns()[1].width(), original_b);
     }
 
+    fn sizing_with_other_maximized_column(command: impl FnOnce(&mut Workspace), target_width: i32) {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(401)).unwrap();
+        ws.insert_window(2, Some(500)).unwrap();
+        ws.rescale_column_widths(0, 0, 0, 1000, 1200);
+        ws.set_focus(0, 0).unwrap();
+        assert!(ws.toggle_maximize_column(1200));
+        ws.rescale_column_widths(0, 0, 0, 1200, 1000);
+        let saved = ws.rows[0].maximized_column.as_ref().unwrap().clone();
+        let cache = saved.width_fraction_cache.unwrap();
+        ws.set_focus(1, 0).unwrap();
+
+        command(&mut ws);
+
+        assert_eq!(ws.columns()[0].width(), saved.original_width);
+        let restored = ws.columns()[0].width_fraction_cache.as_ref().unwrap();
+        assert_eq!(restored.fraction, cache.fraction);
+        assert_eq!(restored.width, cache.width);
+        assert_eq!(restored.base, cache.base);
+        assert_eq!(restored.gap, cache.gap);
+        assert_eq!(ws.columns()[1].width(), target_width);
+        assert!(ws.rows[0].maximized_column.is_none());
+    }
+
+    #[test]
+    fn resize_restores_other_maximized_column() {
+        sizing_with_other_maximized_column(|ws| ws.resize_focused_column(100), 600);
+    }
+
+    #[test]
+    fn fraction_restores_other_maximized_column() {
+        sizing_with_other_maximized_column(
+            |ws| ws.set_focused_column_width_fraction(0.75, 1000),
+            750,
+        );
+    }
+
+    #[test]
+    fn cycle_restores_other_maximized_column() {
+        sizing_with_other_maximized_column(|ws| ws.cycle_width(&[0.25, 0.75, 1.0], 1000), 750);
+    }
+
+    #[test]
+    fn set_width_restores_other_maximized_column() {
+        sizing_with_other_maximized_column(
+            |ws| {
+                ws.set_focus(0, 0).unwrap();
+                ws.set_column_width(1, 650).unwrap();
+            },
+            650,
+        );
+    }
+
+    #[test]
+    fn sizing_early_returns_restore_other_maximized_column() {
+        sizing_with_other_maximized_column(|ws| ws.cycle_width(&[], 1000), 500);
+        sizing_with_other_maximized_column(|ws| ws.cycle_width(&[0.5], 0), 500);
+        sizing_with_other_maximized_column(
+            |ws| assert!(ws.set_column_width(10, 650).is_err()),
+            500,
+        );
+    }
+
+    #[test]
+    fn sizing_maximized_column_resizes_from_maximized_width() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        assert!(ws.toggle_maximize_column(1000));
+        ws.resize_focused_column(-100);
+        assert_eq!(ws.columns()[0].width(), 900);
+        assert!(ws.toggle_maximize_column(1000));
+        assert!(!ws.toggle_maximize_column(1000));
+        assert_eq!(ws.columns()[0].width(), 900);
+    }
+
     #[test]
     fn maximize_focused_column_moves_and_refreshes_maximization() {
         let mut ws = Workspace::with_gaps(0, 0);
