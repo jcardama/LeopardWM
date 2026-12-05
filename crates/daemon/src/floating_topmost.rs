@@ -355,8 +355,19 @@ impl AppState {
 
     /// Keep a remembered window only while it is shown and still fullscreens a
     /// monitor, judged by the geometry test the foreground observation uses.
-    /// The foreground window was just observed, so it is left alone.
+    /// The foreground window's geometry was just observed, so only its visibility is rechecked.
     fn revalidate_unrecorded_fullscreen(&mut self, foreground: Option<ForegroundObservation>) {
+        // A cached foreground sample re-remembers its window once it is shown again.
+        if let Some(fresh) = foreground.filter(|fresh| {
+            fresh.fullscreen_monitor.is_some()
+                || self.topmost_unrecorded_fullscreen.contains_key(&fresh.hwnd)
+        }) {
+            if self.session_window_hidden(fresh.hwnd) {
+                self.topmost_unrecorded_fullscreen.remove(&fresh.hwnd);
+            } else {
+                self.remember_unrecorded_fullscreen(fresh);
+            }
+        }
         let remembered: Vec<_> = self
             .topmost_unrecorded_fullscreen
             .keys()
@@ -723,12 +734,17 @@ mod tests {
         state.injected_topmost_foreground = Some(probe(900, Some(MONITOR_1)));
         state.reconcile_floating_topmost(false);
         assert_eq!(memo_ids(&state), vec![500]);
+        assert!(state.topmost_unrecorded_fullscreen.contains_key(&900));
         state.injected_topmost_hidden_windows.insert(900);
         state.reconcile_floating_topmost(false);
         assert_eq!(memo_ids(&state), vec![200, 300, 500]);
+        // A hidden window is forgotten, so it no longer keeps the periodic check alive.
+        assert!(state.topmost_unrecorded_fullscreen.is_empty());
         state.injected_topmost_hidden_windows.clear();
         state.reconcile_floating_topmost(false);
         assert_eq!(memo_ids(&state), vec![500]);
+        // Shown again while still foreground: remembered, so a later click elsewhere keeps suppression.
+        assert!(state.topmost_unrecorded_fullscreen.contains_key(&900));
     }
 
     /// Monitor 1 is covered by unmanaged window 900 while the user focuses tile 600 on monitor 2.

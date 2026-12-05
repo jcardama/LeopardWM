@@ -136,12 +136,17 @@ fn tree_answers(window: HWND) -> bool {
             .all(|member| crate::placement::placement_owner_answers(member, 50))
 }
 
-fn emergency_demote(window: HWND) {
-    let id = window.0 as usize as u64;
+fn emergency_demote(id: WindowId) {
+    let Some(window) = hwnd(id) else {
+        tracing::debug!(
+            hwnd = id,
+            reason = "window gone",
+            "floating topmost demotion not requested"
+        );
+        return;
+    };
     // The record is read last: one removed since the band was read cancels the write.
-    let skipped = if hwnd(id).is_none() {
-        Some("window gone")
-    } else if !is_topmost(window) {
+    let skipped = if !is_topmost(window) {
         Some("not topmost")
     } else if has_topmost_owner(window) {
         Some("topmost owner")
@@ -228,8 +233,10 @@ fn promote_unowned(
         restore,
         clearing: false,
     });
-    let promoted = still_valid() && write(registry);
-    if !promoted && !is_topmost(window) {
+    // Without a write, any topmost now is the app's own; with one, topmost may be ours.
+    let wrote = still_valid();
+    let promoted = wrote && write(registry);
+    if !promoted && !(wrote && is_topmost(window)) {
         let _ = unsafe { RemovePropW(window, RECORD) };
         registry.owned.retain(|entry| entry.id != id);
     }
@@ -452,18 +459,14 @@ fn issue_async(ids: Vec<WindowId>, deadline: Instant) {
         .name("floating-topmost-recovery".into())
         .spawn(move || {
             for id in ids {
-                if let Some(window) = hwnd(id) {
-                    emergency_demote(window);
-                }
+                emergency_demote(id);
             }
             let _ = tx.send(());
         });
     if started.is_err() {
         // If a thread cannot be created, the caller's input queue may make this block.
         for id in fallback {
-            if let Some(window) = hwnd(id) {
-                emergency_demote(window);
-            }
+            emergency_demote(id);
         }
     } else {
         let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -1017,6 +1020,7 @@ mod tests {
             let invalid = fixture.window(None);
             let failed = fixture.window(None);
             let landed = fixture.window(None);
+            let raced = fixture.window(None);
             {
                 let mut registry = GATE.lock().unwrap();
                 assert!(!promote_unowned(
@@ -1025,6 +1029,16 @@ mod tests {
                     window(invalid),
                     Vec::new(),
                     || false,
+                    |_| unreachable!("an invalid promotion is never written"),
+                ));
+                // The app turns topmost itself after the record is set and the
+                // check then fails: nothing was written, so the topmost is the app's.
+                assert!(!promote_unowned(
+                    &mut registry,
+                    raced.id,
+                    window(raced),
+                    Vec::new(),
+                    || app_position(window(raced), Band::Top) && false,
                     |_| unreachable!("an invalid promotion is never written"),
                 ));
                 assert!(!promote_unowned(
@@ -1048,6 +1062,7 @@ mod tests {
                 assert_eq!(registry.owned.len(), 1);
             }
             assert!(!marked(window(invalid)) && !marked(window(failed)));
+            assert!(is_topmost(window(raced)) && !marked(window(raced)));
             assert!(is_topmost(window(landed)) && marked(window(landed)));
 
             // The apps later make both topmost themselves; only the record we kept may be cleared.
@@ -1055,6 +1070,7 @@ mod tests {
             assert!(app_position(window(failed), Band::Top));
             reconcile(&[], false, "test");
             assert!(is_topmost(window(invalid)) && is_topmost(window(failed)));
+            assert!(is_topmost(window(raced)));
             assert!(!is_topmost(window(landed)) && !marked(window(landed)));
         });
     }
@@ -1098,9 +1114,19 @@ mod tests {
             assert!(is_topmost(window(marked_float)) && marked(window(marked_float)));
             EVENTS.lock().unwrap().clear();
 
-            emergency_demote(window(plain));
+            emergency_demote(plain.id);
+            emergency_demote(0);
             recover(Scope::Only(&[marked_float.id]), None);
-            pump_until(|| !is_topmost(window(marked_float)));
+            // The issuer may log after the band changes; wait for both.
+            let queued = format!("hwnd={} ", marked_float.id);
+            pump_until(|| {
+                !is_topmost(window(marked_float))
+                    && EVENTS
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|event| event.contains(&queued) && event.contains("demotion queued"))
+            });
 
             let events = EVENTS.lock().unwrap().clone();
             let for_window = |id: WindowId, text: &str| {
@@ -1112,6 +1138,7 @@ mod tests {
             assert!(for_window(marked_float.id, "demotion queued"), "{events:?}");
             assert!(for_window(plain.id, "demotion not requested"), "{events:?}");
             assert!(for_window(plain.id, "not topmost"), "{events:?}");
+            assert!(for_window(0, "window gone"), "{events:?}");
             assert!(
                 !events.iter().any(|event| event.contains("cleared")),
                 "{events:?}"
