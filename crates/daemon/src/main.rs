@@ -3379,9 +3379,13 @@ async fn handle_overview_event(
             let mut s = ctx.state.lock().await;
             s.refresh_overview_model();
         }
-        OverviewEvent::Dismissed => {
+        OverviewEvent::Dismissed { cycle } => {
             let mut s = ctx.state.lock().await;
-            if s.overview_open {
+            if s.overview_open
+                && s.overview_overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.is_current_cycle(cycle))
+            {
                 // The overlay already played its zoom-out and hid itself
                 // before sending Dismissed (or had nothing to animate):
                 // pure bookkeeping (open flag + foreground sync) over an

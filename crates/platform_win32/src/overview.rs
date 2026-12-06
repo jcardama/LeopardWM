@@ -47,7 +47,7 @@ pub enum OverviewEvent {
         generation: u32,
     },
     /// Dismiss the overview without acting (Esc, backdrop click, focus loss).
-    Dismissed,
+    Dismissed { cycle: u64 },
     /// A daemon-requested close finished hiding the overlay. It carries no
     /// action: it wakes the daemon so it re-derives what the overlay level
     /// suppresses.
@@ -1448,6 +1448,10 @@ impl OverviewOverlay {
         is_visible_or_closing_state(&state())
     }
 
+    pub fn is_current_cycle(&self, cycle: u64) -> bool {
+        state().is_current_cycle(cycle)
+    }
+
     /// Hide the overlay. Marks state hidden BEFORE the OS hide so the
     /// resulting WM_KILLFOCUS doesn't emit a spurious `Dismissed`.
     /// `SW_HIDE` runs BEFORE the thumbnail teardown: unregistering first
@@ -1664,12 +1668,12 @@ fn start_close(s: &mut OverviewState, target_workspace: Option<usize>, notify: b
 /// Sends immediately when there is nothing to animate.
 fn user_close(hwnd: HWND) {
     release_input();
-    let start = {
+    let (start, cycle) = {
         let mut s = state();
         if !s.visible {
             return;
         }
-        start_close(&mut s, None, true)
+        (start_close(&mut s, None, true), s.cycle)
     };
     match start {
         CloseStart::Started => {
@@ -1683,7 +1687,7 @@ fn user_close(hwnd: HWND) {
             }
         }
         CloseStart::AlreadyClosing => {}
-        CloseStart::NotAnimatable => send_event(OverviewEvent::Dismissed),
+        CloseStart::NotAnimatable => send_event(OverviewEvent::Dismissed { cycle }),
     }
 }
 
@@ -1837,6 +1841,7 @@ fn sync_thumbnails(hwnd: HWND) {
 /// On completion, settle thumbnails on card bodies or hide the window;
 /// overlay-initiated closes send `Dismissed` only after hiding.
 fn on_anim_tick(hwnd: HWND) {
+    let gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
     let (anim, cycle, updates) = {
         let mut s = state();
         let anim = match s.anim.as_mut() {
@@ -1942,7 +1947,7 @@ fn on_anim_tick(hwnd: HWND) {
             sync_mask();
         }
         AnimPhase::Closing => {
-            complete_close_if_current(&STATE, &OPEN_CLOSE_GATE, cycle, || {
+            complete_close_if_current(&STATE, &gate, cycle, || {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                 }
@@ -1965,7 +1970,7 @@ fn on_anim_tick(hwnd: HWND) {
                 drop_hover_cache();
                 drop_pending_hover_cache();
                 sync_mask();
-                send_event(close_finished_event(anim.notify));
+                send_event(close_finished_event(anim.notify, cycle));
             });
         }
     }
@@ -1983,11 +1988,10 @@ fn complete_open(shared: &Mutex<OverviewState>, cycle: u64) -> bool {
 
 fn complete_close_if_current(
     shared: &Mutex<OverviewState>,
-    gate: &Mutex<()>,
+    _gate: &MutexGuard<'_, ()>,
     cycle: u64,
     finish: impl FnOnce(),
 ) -> bool {
-    let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
     {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         if s.cycle != cycle || !matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing) {
@@ -2014,9 +2018,9 @@ fn complete_close(shared: &Mutex<OverviewState>, hide: impl FnOnce()) {
 
 /// Every finished close reports back: overlay-initiated ones as a dismissal,
 /// daemon-requested ones as a bare wake-up.
-fn close_finished_event(notify: bool) -> OverviewEvent {
+fn close_finished_event(notify: bool, cycle: u64) -> OverviewEvent {
     if notify {
-        OverviewEvent::Dismissed
+        OverviewEvent::Dismissed { cycle }
     } else {
         OverviewEvent::CloseFinished
     }
@@ -2032,6 +2036,10 @@ enum OverviewInputResult {
 }
 
 impl OverviewState {
+    fn is_current_cycle(&self, cycle: u64) -> bool {
+        self.cycle == cycle
+    }
+
     fn cancel_pending_input(&mut self) {
         self.input_generation = None;
         self.pending_move = false;
@@ -4767,8 +4775,30 @@ mod tests {
     fn test_close_finished_event_reports_daemon_requested_closes() {
         // Protects the daemon re-deriving overlay suppression when a close it
         // requested ends; overlay-initiated closes keep reporting a dismissal.
-        assert_eq!(close_finished_event(true), OverviewEvent::Dismissed);
-        assert_eq!(close_finished_event(false), OverviewEvent::CloseFinished);
+        assert_eq!(
+            close_finished_event(true, 7),
+            OverviewEvent::Dismissed { cycle: 7 }
+        );
+        assert_eq!(close_finished_event(false, 7), OverviewEvent::CloseFinished);
+    }
+
+    #[test]
+    fn dismissal_is_current_only_until_reopened() {
+        let mut s = overlay_state(glide_model(0));
+        assert!(matches!(
+            start_close(&mut s, None, true),
+            CloseStart::NotAnimatable
+        ));
+        let instant_cycle = s.cycle;
+        assert!(s.is_current_cycle(instant_cycle));
+
+        let OverviewEvent::Dismissed { cycle: old_cycle } = close_finished_event(true, s.cycle)
+        else {
+            panic!("expected dismissal");
+        };
+        s.cycle += 1;
+        assert!(!s.is_current_cycle(old_cycle));
+        assert!(s.is_current_cycle(s.cycle));
     }
 
     #[test]
@@ -4811,10 +4841,11 @@ mod tests {
             s.anim.as_mut().unwrap().phase = phase;
             let shared = Mutex::new(s);
             let gate = Mutex::new(());
+            let guard = gate.lock().unwrap();
             let mut hid = false;
             assert!(!complete_close_if_current(
                 &shared,
-                &gate,
+                &guard,
                 captured_cycle,
                 || {
                     complete_close(&shared, || hid = true);
@@ -4840,13 +4871,15 @@ mod tests {
         let cycle = s.cycle;
         let shared = Mutex::new(s);
         let gate = Mutex::new(());
-        assert!(complete_close_if_current(&shared, &gate, cycle, || {
+        let guard = gate.lock().unwrap();
+        assert!(complete_close_if_current(&shared, &guard, cycle, || {
             complete_close(&shared, || {
                 assert!(gate.try_lock().is_err());
                 assert!(is_visible_or_closing_state(&shared.lock().unwrap()));
             });
         }));
         assert!(!is_visible_or_closing_state(&shared.lock().unwrap()));
+        drop(guard);
         assert!(gate.try_lock().is_ok());
     }
 
