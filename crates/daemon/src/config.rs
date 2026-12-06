@@ -83,6 +83,8 @@ impl Default for GlazewmCompatConfig {
 pub struct OverviewConfig {
     /// How overview cards render their body.
     pub render: OverviewRender,
+    /// Background tint opacity (0–255); omitted preserves the mode's default.
+    pub background_opacity: Option<u8>,
 }
 
 /// How overview cards render their body: live DWM thumbnails of the
@@ -4231,6 +4233,17 @@ mod tests {
         let config: Config = toml::from_str("").expect("parse");
         assert_eq!(config.overview.render, OverviewRender::Live);
         assert_eq!(Config::default().overview.render, OverviewRender::Live);
+        assert_eq!(config.overview.background_opacity, None);
+    }
+
+    #[test]
+    fn overview_background_opacity_round_trips_and_rejects_out_of_range() {
+        let config: Config = toml::from_str("[overview]\nbackground_opacity = 120\n").unwrap();
+        assert_eq!(config.overview.background_opacity, Some(120));
+        let serialized = toml::to_string(&config).unwrap();
+        let restored: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.overview.background_opacity, Some(120));
+        assert!(toml::from_str::<Config>("[overview]\nbackground_opacity = 256\n").is_err());
     }
 
     #[test]

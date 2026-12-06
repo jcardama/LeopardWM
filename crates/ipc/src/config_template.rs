@@ -209,6 +209,10 @@ reduce_motion_on_battery = true
 # (icon until one exists); "placeholder" keeps the static app-icon
 # bodies.
 # render = "live"
+# Background tint opacity: 0 (least tint) to 255 (most tint).
+# Omit to retain each backdrop mode's default. Takes effect on next open.
+# Windows transparency effects must be enabled for acrylic translucency.
+# background_opacity = 120
 
 [workspaces]
 # Optional display names for workspaces 1-9, by position. Shown in
