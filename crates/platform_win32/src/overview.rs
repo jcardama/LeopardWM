@@ -547,6 +547,7 @@ fn inactive_row_opacity(k: f32) -> u8 {
 struct OverviewState {
     model: OverviewModel,
     visible: bool,
+    cycle: u64,
     window_rect: Rect,
     hovered: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
@@ -657,10 +658,14 @@ struct ChromeStep {
     bits: isize,
 }
 
+// Always acquire before STATE; show must release it before cross-thread Win32 calls.
+static OPEN_CLOSE_GATE: Mutex<()> = Mutex::new(());
+
 static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
     Mutex::new(OverviewState {
         model: OverviewModel::default(),
         visible: false,
+        cycle: 0,
         window_rect: Rect::new(0, 0, 0, 0),
         hovered: None,
         selected: None,
@@ -1271,7 +1276,9 @@ impl OverviewOverlay {
     /// starts, so its cost never eats into the glide.
     pub fn show(&self, monitor_rect: Rect, model: OverviewModel) {
         let animate = {
+            let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
             let mut s = state();
+            s.cycle = s.cycle.wrapping_add(1);
             s.selected = selection_from_model(&model);
             s.cancel_pending_input();
             // Only live DWM thumbnails can glide (the chrome is static):
@@ -1830,7 +1837,7 @@ fn sync_thumbnails(hwnd: HWND) {
 /// On completion, settle thumbnails on card bodies or hide the window;
 /// overlay-initiated closes send `Dismissed` only after hiding.
 fn on_anim_tick(hwnd: HWND) {
-    let (anim, updates) = {
+    let (anim, cycle, updates) = {
         let mut s = state();
         let anim = match s.anim.as_mut() {
             Some(a) => {
@@ -1896,7 +1903,7 @@ fn on_anim_tick(hwnd: HWND) {
                 Some((handle, dest, opacity))
             })
             .collect();
-        (anim, updates)
+        (anim, s.cycle, updates)
     };
     // DWM calls outside the state lock.
     for (handle, dest, opacity) in updates {
@@ -1905,21 +1912,19 @@ fn on_anim_tick(hwnd: HWND) {
     if anim_progress(&anim) < 1.0 {
         return;
     }
-    unsafe {
-        let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
-    }
-    tracing::debug!(
-        "overview zoom finished: {:?} after {} ticks",
-        anim.phase,
-        anim.ticks
-    );
     match anim.phase {
         AnimPhase::Opening => {
-            {
-                let mut s = state();
-                s.anim = None;
-                s.chrome_last_step = None;
+            if !complete_open(&STATE, cycle) {
+                return;
             }
+            unsafe {
+                let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+            }
+            tracing::debug!(
+                "overview zoom finished: {:?} after {} ticks",
+                anim.phase,
+                anim.ticks
+            );
             sync_thumbnails(hwnd);
             // Adopt the show-time hover cache when the state is
             // unchanged — the settled full-strength frame is already on
@@ -1937,23 +1942,60 @@ fn on_anim_tick(hwnd: HWND) {
             sync_mask();
         }
         AnimPhase::Closing => {
-            release_input();
-            // Hide before unregistering: tearing thumbnails down while visible
-            // makes DWM briefly composite bare map chrome, causing a close flash.
-            complete_close(&STATE, || unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                // Drop any repaint queued during the close so a later
-                // composition can't flash the stale map frame.
-                let _ = ValidateRect(Some(hwnd), None);
+            complete_close_if_current(&STATE, &OPEN_CLOSE_GATE, cycle, || {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                }
+                tracing::debug!(
+                    "overview zoom finished: {:?} after {} ticks",
+                    anim.phase,
+                    anim.ticks
+                );
+                release_input();
+                // Hide before unregistering: tearing thumbnails down while visible
+                // makes DWM briefly composite bare map chrome, causing a close flash.
+                complete_close(&STATE, || unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    // Drop any repaint queued during the close so a later
+                    // composition can't flash the stale map frame.
+                    let _ = ValidateRect(Some(hwnd), None);
+                });
+                drop_all_thumbnails();
+                free_chrome_steps();
+                drop_hover_cache();
+                drop_pending_hover_cache();
+                sync_mask();
+                send_event(close_finished_event(anim.notify));
             });
-            drop_all_thumbnails();
-            free_chrome_steps();
-            drop_hover_cache();
-            drop_pending_hover_cache();
-            sync_mask();
-            send_event(close_finished_event(anim.notify));
         }
     }
+}
+
+fn complete_open(shared: &Mutex<OverviewState>, cycle: u64) -> bool {
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if s.cycle != cycle || !matches!(s.anim, Some(a) if a.phase == AnimPhase::Opening) {
+        return false;
+    }
+    s.anim = None;
+    s.chrome_last_step = None;
+    true
+}
+
+fn complete_close_if_current(
+    shared: &Mutex<OverviewState>,
+    gate: &Mutex<()>,
+    cycle: u64,
+    finish: impl FnOnce(),
+) -> bool {
+    let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+    {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if s.cycle != cycle || !matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing) {
+            return false;
+        }
+    }
+    finish();
+    true
 }
 
 /// Finish a close: hide the native window first, then clear the animation and
@@ -4533,6 +4575,7 @@ mod tests {
         OverviewState {
             model,
             visible: true,
+            cycle: 0,
             window_rect: Rect::new(0, 0, 1920, 1080),
             hovered: None,
             selected: None,
@@ -4752,6 +4795,86 @@ mod tests {
         let s = shared.lock().unwrap();
         assert!(!is_visible_or_closing_state(&s));
         assert!(s.anim.is_none());
+    }
+
+    #[test]
+    fn stale_close_does_not_hide_or_teardown_reopened_overview() {
+        for phase in [AnimPhase::Opening, AnimPhase::Closing] {
+            let mut s = overlay_state(glide_model(150));
+            s.thumbnails.insert(7, ThumbnailHandle::fake());
+            assert!(matches!(
+                start_close(&mut s, None, false),
+                CloseStart::Started
+            ));
+            let captured_cycle = s.cycle;
+            s.cycle += 1;
+            s.anim.as_mut().unwrap().phase = phase;
+            let shared = Mutex::new(s);
+            let gate = Mutex::new(());
+            let mut hid = false;
+            assert!(!complete_close_if_current(
+                &shared,
+                &gate,
+                captured_cycle,
+                || {
+                    complete_close(&shared, || hid = true);
+                    shared.lock().unwrap().thumbnails.clear();
+                }
+            ));
+            assert!(!hid);
+            let s = shared.lock().unwrap();
+            assert!(s.visible);
+            assert!(matches!(s.anim, Some(a) if a.phase == phase));
+            assert!(s.thumbnails.contains_key(&7));
+        }
+    }
+
+    #[test]
+    fn close_holds_reopen_gate_until_native_hide_finishes() {
+        let mut s = overlay_state(glide_model(150));
+        s.thumbnails.insert(7, ThumbnailHandle::fake());
+        assert!(matches!(
+            start_close(&mut s, None, false),
+            CloseStart::Started
+        ));
+        let cycle = s.cycle;
+        let shared = Mutex::new(s);
+        let gate = Mutex::new(());
+        assert!(complete_close_if_current(&shared, &gate, cycle, || {
+            complete_close(&shared, || {
+                assert!(gate.try_lock().is_err());
+                assert!(is_visible_or_closing_state(&shared.lock().unwrap()));
+            });
+        }));
+        assert!(!is_visible_or_closing_state(&shared.lock().unwrap()));
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn stale_open_settle_preserves_replacement_close() {
+        let mut s = overlay_state(glide_model(150));
+        s.thumbnails.insert(7, ThumbnailHandle::fake());
+        let opening = AnimState {
+            phase: AnimPhase::Opening,
+            started: std::time::Instant::now(),
+            duration_ms: 150,
+            easing: Easing::default(),
+            row: 0,
+            ticks: 1,
+            notify: false,
+        };
+        s.anim = Some(opening);
+        let cycle = s.cycle;
+        assert!(matches!(
+            start_close(&mut s, None, false),
+            CloseStart::Started
+        ));
+        s.chrome_last_step = Some(1);
+        let shared = Mutex::new(s);
+        assert!(!complete_open(&shared, cycle));
+        let s = shared.lock().unwrap();
+        assert!(matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing));
+        assert_eq!(s.chrome_last_step, Some(1));
     }
 
     #[test]

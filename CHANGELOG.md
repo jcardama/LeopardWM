@@ -14,6 +14,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Reopening the overview right as it finishes closing no longer leaves it blank or hides it.**
 - **Resize, Set Column Width and the width cycle on one column now restore another maximized column to its earlier width.**
 - **With Keep floating windows above tiled windows (`floating_above_tiled`) on, floating windows now sit in the always-on-top layer, so a click or Alt+Tab to a tiled window no longer covers them, even for a frame.** They leave that layer during fullscreen and the overview, and LeopardWM takes them out of it when it pauses, quits or recovers.
 - **With Keep floating windows above tiled windows (`floating_above_tiled`) on, floating windows stay above tiled windows during overlapping layout animations.** Thanks to @gczark for the report. (#201)
