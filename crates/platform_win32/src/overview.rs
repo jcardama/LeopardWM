@@ -255,6 +255,8 @@ pub struct OverviewRow {
 pub struct OverviewModel {
     /// Full client-area rect (the blurred/dimmed backdrop).
     pub backdrop: Rect,
+    /// Optional backdrop tint opacity; None retains each mode's default.
+    pub background_opacity: Option<u8>,
     /// Selection/active accent in COLORREF byte order (0x00BBGGRR); the
     /// daemon fills it from the configured focus-border color.
     pub accent_bgr: u32,
@@ -290,6 +292,7 @@ impl Default for OverviewModel {
     fn default() -> Self {
         Self {
             backdrop: Rect::new(0, 0, 0, 0),
+            background_opacity: None,
             accent_bgr: DEFAULT_ACCENT_BGR,
             accent_width: DEFAULT_ACCENT_WIDTH,
             anim_ms: 0,
@@ -356,6 +359,10 @@ const OPAQUE: u8 = 255;
 /// Acrylic tint (AABBGGRR) passed in the accent policy's gradient color.
 const ACRYLIC_TINT: u32 = 0xCC1A_1A1A;
 
+fn acrylic_tint(opacity: Option<u8>) -> u32 {
+    (u32::from(opacity.unwrap_or((ACRYLIC_TINT >> 24) as u8)) << 24) | (ACRYLIC_TINT & 0x00FF_FFFF)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackdropMode {
     /// `ACCENT_ENABLE_ACRYLICBLURBEHIND`: blur + noise + tint from the
@@ -366,6 +373,14 @@ enum BackdropMode {
     Blur,
     /// Accent unavailable: per-pixel-alpha layered window, alpha dim only.
     AlphaDim,
+}
+
+fn backdrop_alpha(mode: BackdropMode, opacity: Option<u8>) -> u8 {
+    match mode {
+        BackdropMode::Acrylic => 0,
+        BackdropMode::Blur => opacity.unwrap_or(BLUR_TINT_ALPHA),
+        BackdropMode::AlphaDim => opacity.unwrap_or(BACKDROP_ALPHA),
+    }
 }
 
 /// Custom shutdown message — mirrors `WM_QUIT_TAB_STRIP_THREAD`:
@@ -757,36 +772,38 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
-/// Enable a blurred backdrop behind the overlay: acrylic first, plain
-/// blur second. Dynamically loaded from user32 — when the export is
-/// missing or both calls fail, reports [`BackdropMode::AlphaDim`] so the
-/// caller switches to the layered fallback. Never panics.
-unsafe fn enable_backdrop_blur(hwnd: HWND) -> BackdropMode {
+/// Apply an accent policy when the undocumented user32 export is available.
+unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>) -> bool {
     let Ok(user32) = GetModuleHandleW(windows::core::w!("user32.dll")) else {
-        return BackdropMode::AlphaDim;
+        return false;
     };
     let Some(proc_addr) =
         GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute"))
     else {
-        return BackdropMode::AlphaDim;
+        return false;
     };
     let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
+    let mut policy = AccentPolicy {
+        accent_state,
+        accent_flags: 0,
+        gradient_color: acrylic_tint(opacity),
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: WCA_ACCENT_POLICY,
+        pv_data: std::ptr::addr_of_mut!(policy).cast(),
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    set_attr(hwnd, &mut data).as_bool()
+}
+
+/// Try acrylic, then blur, and use the layered fallback if both fail.
+unsafe fn enable_backdrop_blur(hwnd: HWND) -> BackdropMode {
     for (accent_state, mode) in [
         (ACCENT_ENABLE_ACRYLICBLURBEHIND, BackdropMode::Acrylic),
         (ACCENT_ENABLE_BLURBEHIND, BackdropMode::Blur),
     ] {
-        let mut policy = AccentPolicy {
-            accent_state,
-            accent_flags: 0,
-            gradient_color: ACRYLIC_TINT,
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: WCA_ACCENT_POLICY,
-            pv_data: std::ptr::addr_of_mut!(policy).cast(),
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        if set_attr(hwnd, &mut data).as_bool() {
+        if set_backdrop_accent(hwnd, accent_state, None) {
             return mode;
         }
     }
@@ -1275,6 +1292,19 @@ impl OverviewOverlay {
     /// pre-render happens here, BEFORE the window shows and the clock
     /// starts, so its cost never eats into the glide.
     pub fn show(&self, monitor_rect: Rect, model: OverviewModel) {
+        // Apply the tint before showing the overlay, without changing its established mode.
+        if state().backdrop == BackdropMode::Acrylic {
+            let applied = unsafe {
+                set_backdrop_accent(
+                    self.hwnd,
+                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    model.background_opacity,
+                )
+            };
+            if !applied {
+                tracing::warn!("Could not apply overview acrylic tint");
+            }
+        }
         let animate = {
             let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
             let mut s = state();
@@ -2499,11 +2529,7 @@ unsafe fn render_frame_straight(w: i32, h: i32, input: &FrameInput) -> Option<(F
     fill(mem_dc, &Rect::new(0, 0, w, h), BACKDROP_BG);
     let _ = GdiFlush();
 
-    let backdrop_alpha = match input.mode {
-        BackdropMode::Acrylic => 0, // tint comes from the accent policy
-        BackdropMode::Blur => BLUR_TINT_ALPHA,
-        BackdropMode::AlphaDim => BACKDROP_ALPHA,
-    };
+    let backdrop_alpha = backdrop_alpha(input.mode, input.model.background_opacity);
     let mut alpha = vec![backdrop_alpha; (w * h) as usize];
 
     // Rounded shapes write directly into the DIB bits.
@@ -4739,6 +4765,18 @@ mod tests {
         assert_eq!(inactive_row_opacity(0.5), 128);
         assert_eq!(inactive_row_opacity(-0.2), 0);
         assert_eq!(inactive_row_opacity(1.7), 255);
+    }
+
+    #[test]
+    fn overview_background_opacity_preserves_defaults_and_handles_extremes() {
+        assert_eq!(acrylic_tint(None), ACRYLIC_TINT);
+        assert_eq!(acrylic_tint(Some(0)), 0x001A_1A1A);
+        assert_eq!(acrylic_tint(Some(255)), 0xFF1A_1A1A);
+        assert_eq!(backdrop_alpha(BackdropMode::Acrylic, Some(120)), 0);
+        assert_eq!(backdrop_alpha(BackdropMode::Blur, None), BLUR_TINT_ALPHA);
+        assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, None), BACKDROP_ALPHA);
+        assert_eq!(backdrop_alpha(BackdropMode::Blur, Some(0)), 0);
+        assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, Some(255)), 255);
     }
 
     #[test]

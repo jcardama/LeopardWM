@@ -316,6 +316,7 @@ impl AppState {
 
         let model = OverviewModel {
             backdrop: Rect::new(0, 0, work_area.width, work_area.height),
+            background_opacity: self.config.overview.background_opacity,
             accent_bgr: self.border_color_bgr().unwrap_or(DEFAULT_ACCENT_BGR),
             // Raw config width (not DPI-scaled): the overlay is already
             // sized in the monitor's pixel space.
@@ -1381,6 +1382,15 @@ mod tests {
         let expected = state.border_color_bgr().unwrap_or(DEFAULT_ACCENT_BGR);
         assert_eq!(model.accent_bgr, expected);
         assert_ne!(model.accent_bgr, 0, "accent must be a real color");
+    }
+
+    #[test]
+    fn overview_model_uses_configured_background_opacity() {
+        let mut state = test_state();
+        state.config.overview.background_opacity = Some(120);
+        add_windows(&mut state, 0, &[101]);
+        let (_, model) = state.build_overview_model().expect("model");
+        assert_eq!(model.background_opacity, Some(120));
     }
 
     #[test]
