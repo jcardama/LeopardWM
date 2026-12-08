@@ -1073,6 +1073,7 @@ impl AppState {
                 &config.appearance,
                 monitor.scale_factor,
                 monitor.work_area.width,
+                monitor.is_primary,
             );
             let mut workspace = Workspace::with_directional_gaps(
                 params.gap,
@@ -1716,6 +1717,7 @@ impl AppState {
             &self.config.appearance,
             scale,
             vw,
+            self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
         );
 
         let config = &self.config;

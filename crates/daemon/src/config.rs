@@ -188,6 +188,11 @@ pub struct LayoutConfig {
     #[serde(default = "default_width_preset")]
     pub default_width_preset: usize,
 
+    /// Optional 1-based `width_presets` index new columns open at on monitors
+    /// that are not the primary one. Unset: same as `default_width_preset`.
+    #[serde(default)]
+    pub secondary_default_width_preset: Option<usize>,
+
     /// Height presets for cycling (fractions of column height / weight).
     #[serde(default = "default_height_presets")]
     pub height_presets: Vec<f64>,
@@ -518,6 +523,7 @@ impl Default for LayoutConfig {
             offscreen_mode: OffscreenMode::default(),
             width_presets: default_width_presets(),
             default_width_preset: default_width_preset(),
+            secondary_default_width_preset: None,
             height_presets: default_height_presets(),
             rows: RowsConfig::default(),
             outer_gap: None,
@@ -530,8 +536,21 @@ impl Default for LayoutConfig {
 
 impl LayoutConfig {
     /// Select the 1-based default preset; fall back to the first, or 0.5 if empty.
+    #[cfg(test)]
     pub fn default_width_fraction(&self) -> f64 {
-        let idx = self.default_width_preset.saturating_sub(1);
+        self.default_width_fraction_for(true)
+    }
+
+    /// Like `default_width_fraction`, honoring `secondary_default_width_preset`
+    /// for monitors that are not the primary one.
+    pub fn default_width_fraction_for(&self, is_primary: bool) -> f64 {
+        let preset = if is_primary {
+            self.default_width_preset
+        } else {
+            self.secondary_default_width_preset
+                .unwrap_or(self.default_width_preset)
+        };
+        let idx = preset.saturating_sub(1);
         self.width_presets
             .get(idx)
             .or_else(|| self.width_presets.first())
@@ -542,13 +561,19 @@ impl LayoutConfig {
     /// Convert the selected fraction using usable viewport width plus one gap,
     /// then subtract the gap, round down, and enforce a 100 px minimum.
     /// The result is independent of column count.
+    #[cfg(test)]
     pub fn default_column_width_px(&self, viewport_width: i32) -> i32 {
+        self.default_column_width_px_for(viewport_width, true)
+    }
+
+    /// Like `default_column_width_px`, for a primary or secondary monitor.
+    pub fn default_column_width_px_for(&self, viewport_width: i32, is_primary: bool) -> i32 {
         let base = viewport_width
             .saturating_sub(self.outer_gap_left.max(0))
             .saturating_sub(self.outer_gap_right.max(0))
             .saturating_add(self.gap.max(0));
         let gap = self.gap.max(0);
-        let frac = self.default_width_fraction();
+        let frac = self.default_width_fraction_for(is_primary);
         (base as f64 * frac - gap as f64).floor().max(100.0) as i32
     }
 
@@ -1795,18 +1820,7 @@ impl Config {
             self.layout.width_presets = default_width_presets();
         }
 
-        let preset_count = self.layout.width_presets.len();
-        if self.layout.default_width_preset == 0 || self.layout.default_width_preset > preset_count
-        {
-            warnings.push(ConfigWarning {
-                field: "layout.default_width_preset".to_string(),
-                message: format!(
-                    "default_width_preset ({}) out of range 1..={}, using 1",
-                    self.layout.default_width_preset, preset_count
-                ),
-            });
-            self.layout.default_width_preset = 1;
-        }
+        self.validate_width_presets(&mut warnings);
 
         if self.layout.height_presets.is_empty() {
             warnings.push(ConfigWarning {
@@ -1979,6 +1993,34 @@ impl Config {
         }
 
         warnings
+    }
+
+    fn validate_width_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
+        let preset_count = self.layout.width_presets.len();
+        if self.layout.default_width_preset == 0 || self.layout.default_width_preset > preset_count
+        {
+            warnings.push(ConfigWarning {
+                field: "layout.default_width_preset".to_string(),
+                message: format!(
+                    "default_width_preset ({}) out of range 1..={}, using 1",
+                    self.layout.default_width_preset, preset_count
+                ),
+            });
+            self.layout.default_width_preset = 1;
+        }
+
+        if let Some(secondary) = self.layout.secondary_default_width_preset {
+            if secondary == 0 || secondary > preset_count {
+                warnings.push(ConfigWarning {
+                    field: "layout.secondary_default_width_preset".to_string(),
+                    message: format!(
+                        "secondary_default_width_preset ({}) out of range 1..={}, unsetting",
+                        secondary, preset_count
+                    ),
+                });
+                self.layout.secondary_default_width_preset = None;
+            }
+        }
     }
 
     /// Compile window rules into pre-compiled regex patterns for efficient matching.
@@ -3445,6 +3487,53 @@ mod tests {
         assert_eq!(config.default_width_fraction(), 0.333);
         config.default_width_preset = 99;
         assert_eq!(config.default_width_fraction(), 0.333);
+    }
+
+    #[test]
+    fn test_secondary_default_width_preset_applies_to_non_primary_only() {
+        let toml_str = r#"
+[layout]
+width_presets = [0.333, 0.5, 0.667, 1.0]
+default_width_preset = 2
+secondary_default_width_preset = 4
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.layout.secondary_default_width_preset, Some(4));
+
+        let primary = crate::helpers::ScaledLayoutParams::from_config(
+            &config.layout,
+            &config.appearance,
+            1.0,
+            1920,
+            true,
+        );
+        let secondary = crate::helpers::ScaledLayoutParams::from_config(
+            &config.layout,
+            &config.appearance,
+            1.0,
+            1920,
+            false,
+        );
+        assert_eq!(
+            primary.default_column_width,
+            config.layout.default_column_width_px_for(1920, true)
+        );
+        assert_eq!(
+            secondary.default_column_width,
+            config.layout.default_column_width_px_for(1920, false)
+        );
+        assert!(secondary.default_column_width > primary.default_column_width);
+    }
+
+    #[test]
+    fn test_secondary_default_width_preset_out_of_range_warns_and_unsets() {
+        let mut config = Config::default();
+        config.layout.secondary_default_width_preset = Some(5);
+        let warnings = config.validate();
+        assert!(warnings
+            .iter()
+            .any(|w| w.field == "layout.secondary_default_width_preset"));
+        assert_eq!(config.layout.secondary_default_width_preset, None);
     }
 
     #[test]

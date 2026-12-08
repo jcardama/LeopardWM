@@ -1246,7 +1246,13 @@ fn init_workspace_state(state: &mut AppState) {
         .iter()
         .map(|(&id, m)| {
             let vw = m.work_area.width;
-            (id, state.config.layout.default_column_width_px(vw))
+            (
+                id,
+                state
+                    .config
+                    .layout
+                    .default_column_width_px_for(vw, m.is_primary),
+            )
         })
         .collect();
     // Restored slots keep their saved per-column widths; only freshly-enumerated

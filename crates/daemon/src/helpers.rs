@@ -73,6 +73,7 @@ impl ScaledLayoutParams {
         appearance: &config::AppearanceConfig,
         scale_factor: f64,
         viewport_width: i32,
+        is_primary: bool,
     ) -> Self {
         let gap = scale_px(layout.gap, scale_factor);
         let outer_gap_left = scale_px(layout.outer_gap_left, scale_factor);
@@ -95,7 +96,7 @@ impl ScaledLayoutParams {
             .saturating_sub(outer_gap_left.max(0))
             .saturating_sub(outer_gap_right.max(0))
             .saturating_add(gap.max(0));
-        let frac = layout.default_width_fraction();
+        let frac = layout.default_width_fraction_for(is_primary);
         let default_column_width = (base as f64 * frac - gap as f64).floor().max(100.0) as i32;
 
         Self {
@@ -231,6 +232,7 @@ impl AppState {
                 &self.config.appearance,
                 scale,
                 viewport_width,
+                self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
             );
 
             for (ws_idx, workspace) in ws_vec.iter_mut().enumerate() {
