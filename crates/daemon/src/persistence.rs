@@ -363,6 +363,7 @@ impl AppState {
                 &self.config.appearance,
                 scale,
                 vw,
+                self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
             );
             self.apply_saved_workspace_params(&mut ws, ws_idx, &params);
             for (r_idx, saved_row) in ws_snapshot.workspace.rows().iter().enumerate() {
@@ -470,6 +471,10 @@ impl AppState {
                 &self.config.appearance,
                 scale,
                 stash.source_viewport_width,
+                monitors
+                    .iter()
+                    .find(|m| assignments.get(&m.id) == Some(&name))
+                    .is_none_or(|m| m.is_primary),
             );
             for (idx, ws) in stash.workspaces.iter_mut().enumerate() {
                 let gap = ws.gap();
@@ -492,6 +497,7 @@ impl AppState {
                     &self.config.appearance,
                     monitor.scale_factor,
                     monitor.work_area.width,
+                    monitor.is_primary,
                 );
                 let workspaces = self.workspaces.get_mut(&monitor.id).unwrap();
                 crate::monitors::apply_reconciled_geometry(
@@ -545,6 +551,7 @@ impl AppState {
                         &self.config.appearance,
                         scale,
                         vw,
+                        self.monitors.get(&id).is_none_or(|m| m.is_primary),
                     );
                     while ws_vec.len() <= ws_idx {
                         let cur_idx = ws_vec.len();

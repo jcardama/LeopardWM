@@ -446,6 +446,7 @@ impl AppState {
                         &self.config.appearance,
                         scale,
                         viewport_width,
+                        self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
                     );
                     let source_viewport_width = source_viewport_widths
                         .get(&monitor_id)
@@ -519,6 +520,7 @@ impl AppState {
                     &self.config.appearance,
                     monitor.scale_factor,
                     monitor.work_area.width,
+                    monitor.is_primary,
                 );
                 let mut workspace = Workspace::with_directional_gaps(
                     params.gap,
@@ -578,13 +580,17 @@ impl AppState {
                     let primary_active_idx = self.active_workspace_idx(primary);
                     let source_wa = self.monitors.get(removed_id).map(|m| m.work_area);
                     let target_wa = self.monitors.get(&primary).map(|m| m.work_area);
+                    let migrated_width = new_monitors
+                        .iter()
+                        .find(|m| m.id == primary)
+                        .map(|m| self.default_column_width_for_monitor(m));
                     if let Some(primary_ws) = self
                         .workspaces
                         .get_mut(&primary)
                         .and_then(|v| v.get_mut(primary_active_idx))
                     {
                         for window_id in &tiled_window_ids {
-                            if let Err(e) = primary_ws.insert_window(*window_id, None) {
+                            if let Err(e) = primary_ws.insert_window(*window_id, migrated_width) {
                                 warn!("Failed to migrate tiled window {}: {}", window_id, e);
                             }
                         }
@@ -676,6 +682,7 @@ impl AppState {
                 &self.config.appearance,
                 scale,
                 viewport_width,
+                self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
             );
 
             let source_viewport_width = source_viewport_widths
@@ -688,6 +695,17 @@ impl AppState {
         if !self.monitors.contains_key(&self.focused_monitor) {
             self.focused_monitor = primary_id.unwrap_or(0);
         }
+    }
+
+    fn default_column_width_for_monitor(&self, monitor: &MonitorInfo) -> i32 {
+        ScaledLayoutParams::from_config(
+            &self.config.layout,
+            &self.config.appearance,
+            monitor.scale_factor,
+            monitor.work_area.width,
+            monitor.is_primary,
+        )
+        .default_column_width
     }
 
     /// Resync minimized flags and park inactive-workspace windows for startup and resume.
