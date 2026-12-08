@@ -305,6 +305,7 @@ impl AppState {
             }
             ws.set_centering_mode(self.config.layout.centering_mode.into());
             ws.set_center_past_edges(self.config.layout.center_past_edges);
+            ws.set_fit_unfocused(self.config.layout.fit_unfocused);
             ws.set_center_columns(self.config.layout.center_columns.center_columns.into());
             ws.ensure_focused_visible(stash.source_viewport_width);
         }
@@ -530,6 +531,7 @@ impl AppState {
                 params.apply_to(&mut workspace, 0);
                 workspace.set_centering_mode(self.config.layout.centering_mode.into());
                 workspace.set_center_past_edges(self.config.layout.center_past_edges);
+                workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
                 workspace
                     .set_center_columns(self.config.layout.center_columns.center_columns.into());
                 workspace.set_reduce_motion(self.reduce_motion);

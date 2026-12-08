@@ -1069,6 +1069,7 @@ impl AppState {
             params.apply_to(&mut workspace, 0);
             workspace.set_centering_mode(config.layout.centering_mode.into());
             workspace.set_center_past_edges(config.layout.center_past_edges);
+            workspace.set_fit_unfocused(config.layout.fit_unfocused);
             workspace.set_center_columns(config.layout.center_columns.center_columns.into());
             workspace.set_reduce_motion(initial_reduce_motion);
             workspace
@@ -1710,6 +1711,7 @@ impl AppState {
             params.apply_to(&mut ws, cur_idx);
             ws.set_centering_mode(config.layout.centering_mode.into());
             ws.set_center_past_edges(config.layout.center_past_edges);
+            ws.set_fit_unfocused(config.layout.fit_unfocused);
             ws.set_center_columns(config.layout.center_columns.center_columns.into());
             ws.set_reduce_motion(self.reduce_motion);
             ws.set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);

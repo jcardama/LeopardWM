@@ -64,6 +64,9 @@ centering_mode = "{centering_mode}"
 # Center columns when they fit: "off", "single", or "fit".
 center_columns = "off"
 
+# Shrink partially visible, unfocused columns to the visible viewport width.
+# fit_unfocused = false
+
 [appearance]
 # Settings, tray, and daemon notification language: bundled locale filename stem (default "en")
 language = "en"
