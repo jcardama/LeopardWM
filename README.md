@@ -678,7 +678,7 @@ Windows with a title bar and minimize button but no resize frame or maximize but
 
 ## Open a window on a specific monitor
 
-Set `open_on_monitor` in a window rule to open matching windows on one monitor instead of where Windows places them. The value is `"primary"` or a display device name such as `"DISPLAY1"` (case and a leading `\.\` are ignored; `lwm query workspaces` lists the device names). Combine it with `open_on_workspace` to pick the workspace on that monitor. If that monitor is not connected, the window opens as it normally would. Sticky windows and windows being restored to a remembered slot ignore it.
+Set `open_on_monitor` in a window rule to open matching windows on one monitor instead of where Windows places them. The value is `"primary"` or a display device name such as `"DISPLAY1"` (case and a leading `\\.\` are ignored; `lwm query workspaces` lists the device names). Combine it with `open_on_workspace` to pick the workspace on that monitor. If that monitor is not connected, the window opens as it normally would. Sticky windows and windows being restored to a remembered slot ignore it.
 
 ```toml
 [[window_rules]]
