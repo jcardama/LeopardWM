@@ -3870,6 +3870,13 @@ async fn handle_focus_follows_mouse(
         if !leopardwm_platform_win32::cursor_is_over_window(window_id) {
             return;
         }
+        // A dialog/popup that belongs to this window (e.g. a modal save or
+        // confirm dialog) currently has focus. Foregrounding its parent would
+        // bury the dialog and re-scroll the layout, so leave focus alone.
+        #[cfg(not(test))]
+        if leopardwm_platform_win32::foreground_is_popup_of(window_id) {
+            return;
+        }
         let applied = state.apply_focus_follows_mouse(window_id);
         if applied && state.is_animating() && !*ctx.animation_active {
             state.tick_animations(0);

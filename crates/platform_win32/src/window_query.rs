@@ -346,6 +346,45 @@ pub fn cursor_is_over_window(hwnd: WindowId) -> bool {
     }
 }
 
+/// Whether the current foreground window is a popup/dialog that belongs to
+/// `hwnd`: an owned window (its owner chain reaches `hwnd`), or a dialog-like or
+/// owned window from the same process. Focus-follows-mouse uses this to avoid
+/// stealing focus from a modal dialog when the pointer rests over its parent:
+/// foregrounding the parent buries the dialog behind it.
+pub fn foreground_is_popup_of(hwnd: WindowId) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, GetWindowThreadProcessId, GW_OWNER,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg.0 as WindowId == hwnd || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let target = HWND(hwnd as *mut c_void);
+        let mut has_owner = false;
+        let mut cur = GetWindow(fg, GW_OWNER).ok().filter(|o| !o.is_invalid());
+        let mut depth = 0;
+        while let Some(owner) = cur {
+            has_owner = true;
+            if owner == target {
+                return true;
+            }
+            depth += 1;
+            if depth > 8 {
+                break;
+            }
+            cur = GetWindow(owner, GW_OWNER).ok().filter(|o| !o.is_invalid());
+        }
+        if !has_owner && !is_dialog_like_window(fg.0 as WindowId) {
+            return false;
+        }
+        let (mut fg_pid, mut target_pid) = (0u32, 0u32);
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        GetWindowThreadProcessId(target, Some(&mut target_pid));
+        fg_pid != 0 && fg_pid == target_pid
+    }
+}
+
 /// Get the visible (DWM extended frame) rect of a window in screen coordinates.
 ///
 /// Returns the rect corresponding to layout coordinates — the visible area
