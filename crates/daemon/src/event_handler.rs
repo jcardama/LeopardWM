@@ -1208,6 +1208,7 @@ impl AppState {
                 rule_slot,
                 rule_row,
                 rule_sticky,
+                rule_monitor,
             ) = matched
                 .map(|r| {
                     (
@@ -1217,9 +1218,10 @@ impl AppState {
                         r.open_in_column,
                         r.row,
                         r.sticky,
+                        r.open_on_monitor.clone(),
                     )
                 })
-                .unwrap_or((None, false, None, None, None, false));
+                .unwrap_or((None, false, None, None, None, false, None));
 
             if action == config::WindowAction::Ignore {
                 debug!(
@@ -1254,9 +1256,8 @@ impl AppState {
                 .find(|monitor| monitor.contains_rect_center(&win_info.rect))
                 .map(|monitor| monitor.id)
                 .unwrap_or(self.focused_monitor);
-            let preferred_monitor = self
-                .preferred_new_window_monitor(rule_sticky)
-                .filter(|_| kind == AdmissionKind::Automatic);
+            let preferred_monitor =
+                self.admission_preferred_monitor(rule_monitor.as_deref(), kind, rule_sticky);
             let monitor_id = recreated_slot
                 .as_ref()
                 .map(|slot| slot.monitor)

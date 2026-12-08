@@ -676,6 +676,17 @@ A user rule matching the same window overrides the built-in rule.
 
 Windows with a title bar and minimize button but no resize frame or maximize button open floating at their own size and position by default. Set `[behavior] fixed_size_windows = "tile"` to tile them instead, or use `"float"` for the default. Any matching window rule overrides this setting; an `action = "tile"` rule keeps a particular window tiled. A rule without an `action`, for example one specifying only `open_on_workspace` or `column_width`, also tiles the window. Dialog-like windows without minimize or maximize buttons remain unmanaged unless a rule matches.
 
+## Open a window on a specific monitor
+
+Set `open_on_monitor` in a window rule to open matching windows on one monitor instead of where Windows places them. The value is `"primary"` or a display device name such as `"DISPLAY1"` (case and a leading `\.\` are ignored; `lwm query workspaces` lists the device names). Combine it with `open_on_workspace` to pick the workspace on that monitor. If that monitor is not connected, the window opens as it normally would. Sticky windows and windows being restored to a remembered slot ignore it.
+
+```toml
+[[window_rules]]
+match_executable = "Discord.exe"
+open_on_monitor = "DISPLAY1"
+open_on_workspace = 2
+```
+
 ## Floating Window Rule Position
 
 Floating window rules can specify `x` and `y` as integer offsets in 96-DPI logical pixels from the top-left of the work area on the monitor where the window opens. The monitor is chosen by normal admission, including `new_window_monitor`; no rule-specific monitor selector is needed. The offsets scale with that monitor's DPI. An unset axis keeps the window's own position before clamping.

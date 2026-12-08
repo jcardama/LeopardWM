@@ -1132,6 +1132,13 @@ pub struct WindowRule {
     #[serde(default)]
     pub open_on_workspace: Option<u8>,
 
+    /// Open the window on this monitor: `"primary"` or a display device name
+    /// such as `"DISPLAY1"` (case and a leading `\.\` are ignored). Combined with
+    /// `open_on_workspace`, selects that workspace on that monitor. An unknown
+    /// or disconnected monitor falls back to the normal placement.
+    #[serde(default)]
+    pub open_on_monitor: Option<String>,
+
     /// Maximize the window's column to the viewport width after opening.
     #[serde(default)]
     pub open_maximized: bool,
@@ -1505,6 +1512,8 @@ pub struct CompiledWindowRule {
     pub border_color_bgr: Option<u32>,
     /// Open on this workspace (0-based index) instead of the active one.
     pub open_on_workspace: Option<usize>,
+    /// Open on this monitor (`"primary"` or a display device name).
+    pub open_on_monitor: Option<String>,
     /// Maximize the window's column after opening.
     pub open_maximized: bool,
     /// Initial column width as a viewport fraction for tiled windows.
@@ -2072,6 +2081,12 @@ impl Config {
                     .as_deref()
                     .and_then(crate::ui_sync::hex_rgb_to_bgr),
                 open_on_workspace,
+                open_on_monitor: rule
+                    .open_on_monitor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 open_maximized: rule.open_maximized,
                 column_width,
                 open_in_column,
@@ -2110,6 +2125,7 @@ impl Config {
                 border_hidden: false,
                 border_color_bgr: None,
                 open_on_workspace: None,
+                open_on_monitor: None,
                 open_maximized: false,
                 column_width: None,
                 open_in_column: None,
@@ -3469,6 +3485,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3499,6 +3516,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3734,6 +3752,7 @@ mod tests {
                 open_maximized: false,
                 column_width: None,
                 open_in_column: None,
+                open_on_monitor: None,
                 row: None,
                 sticky: false,
                 match_max_width: None,
@@ -3754,6 +3773,7 @@ mod tests {
                 open_maximized: false,
                 column_width: None,
                 open_in_column: None,
+                open_on_monitor: None,
                 row: None,
                 sticky: false,
                 match_max_width: None,
@@ -3789,6 +3809,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3817,6 +3838,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3845,6 +3867,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3874,6 +3897,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3914,6 +3938,7 @@ mod tests {
             open_maximized: false,
             column_width: None,
             open_in_column: None,
+            open_on_monitor: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -4298,6 +4323,7 @@ mod tests {
                     open_maximized: false,
                     column_width: None,
                     open_in_column: None,
+                    open_on_monitor: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4318,6 +4344,7 @@ mod tests {
                     open_maximized: false,
                     column_width: None,
                     open_in_column: None,
+                    open_on_monitor: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4447,6 +4474,7 @@ mod tests {
                     open_maximized: false,
                     column_width: None,
                     open_in_column: None,
+                    open_on_monitor: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4467,6 +4495,7 @@ mod tests {
                     open_maximized: false,
                     column_width: None,
                     open_in_column: None,
+                    open_on_monitor: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4566,6 +4595,7 @@ mod tests {
                 WindowRule {
                     match_class: Some("A".to_string()),
                     open_in_column: Some(3),
+                    open_on_monitor: None,
                     sticky: true,
                     ..Default::default()
                 },
