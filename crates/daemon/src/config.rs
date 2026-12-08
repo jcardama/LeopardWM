@@ -166,6 +166,12 @@ pub struct LayoutConfig {
     #[serde(default = "default_false")]
     pub center_past_edges: bool,
 
+    /// Shrink a partially visible, unfocused column to the visible part of the
+    /// viewport instead of letting it overflow onto a neighbouring monitor.
+    /// The column gets its normal width back when focused. Default false.
+    #[serde(default = "default_false")]
+    pub fit_unfocused: bool,
+
     #[serde(default)]
     pub mouse_resize: MouseResize,
 
@@ -506,6 +512,7 @@ impl Default for LayoutConfig {
             outer_gap_bottom: default_outer_gap(),
             centering_mode: CenteringModeConfig::default(),
             center_past_edges: false,
+            fit_unfocused: false,
             center_columns: CenterColumnsSetting::default(),
             mouse_resize: MouseResize::default(),
             offscreen_mode: OffscreenMode::default(),

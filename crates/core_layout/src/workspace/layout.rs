@@ -1,3 +1,4 @@
+use crate::types::MIN_COLUMN_WIDTH;
 use crate::*;
 
 use crate::workspace::Workspace;
@@ -112,7 +113,7 @@ impl Workspace {
             return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
         }
 
-        self.compute_non_fullscreen_placements(viewport, &offsets)
+        self.compute_non_fullscreen_placements(viewport, &offsets, true)
     }
 
     /// Compute placements for the ENTIRE strip, ignoring scroll: viewport
@@ -121,7 +122,7 @@ impl Workspace {
     /// workspace overview to miniaturize the whole strip.
     pub fn placements_for_full_strip(&self, viewport: Rect) -> Vec<WindowPlacement> {
         let offsets = vec![0; self.rows.len()];
-        self.compute_non_fullscreen_placements(viewport, &offsets)
+        self.compute_non_fullscreen_placements(viewport, &offsets, false)
     }
 
     /// Compute non-fullscreen placements for specific viewport-left offsets per row.
@@ -130,6 +131,7 @@ impl Workspace {
         &self,
         viewport: Rect,
         viewport_lefts: &[i32],
+        allow_fit_unfocused: bool,
     ) -> Vec<WindowPlacement> {
         let mut placements = Vec::new();
         let row_rects = self.row_rects(viewport);
@@ -137,7 +139,14 @@ impl Workspace {
         for (row_idx, row) in self.rows.iter().enumerate() {
             let row_rect = row_rects.get(row_idx).copied().unwrap_or(viewport);
             let viewport_left = viewport_lefts.get(row_idx).copied().unwrap_or(0);
-            self.compute_row_placements(row_idx, row, row_rect, viewport_left, &mut placements);
+            self.compute_row_placements(
+                row_idx,
+                row,
+                row_rect,
+                viewport_left,
+                allow_fit_unfocused,
+                &mut placements,
+            );
         }
 
         // Add floating windows (visible unless minimized, at their absolute positions)
@@ -164,6 +173,7 @@ impl Workspace {
         row: &WorkspaceRow,
         row_rect: Rect,
         viewport_left: i32,
+        allow_fit_unfocused: bool,
         placements: &mut Vec<WindowPlacement>,
     ) {
         let gap = self.gap.max(0);
@@ -194,6 +204,31 @@ impl Workspace {
                 Visibility::Visible
             };
 
+            // Rendered geometry; the strip advance below keeps using the real width.
+            // Fit against the row's resting scroll target so scroll animations keep a
+            // steady width instead of resizing apps on every frame.
+            let mut draw_width = eff_width;
+            let mut draw_screen_x = natural_screen_x;
+            if allow_fit_unfocused
+                && self.fit_unfocused
+                && visibility == Visibility::Visible
+                && col_idx != row.focused_column
+            {
+                let view_left = row_rect.x + outer_left;
+                let view_right = view_left.saturating_add(vis_w);
+                let target_viewport_left = row.scroll_offset.round() as i32;
+                let target_screen_x = col_strip_x - target_viewport_left + view_left;
+                let clipped_left = target_screen_x.max(view_left);
+                let clipped_right = target_screen_x.saturating_add(eff_width).min(view_right);
+                let clipped_width = clipped_right - clipped_left;
+                let min_width = MIN_COLUMN_WIDTH.max(self.column_effective_min_width(column));
+                if clipped_width >= min_width && clipped_width < eff_width {
+                    let left_trim = clipped_left - target_screen_x;
+                    draw_screen_x = natural_screen_x.saturating_add(left_trim);
+                    draw_width = clipped_width;
+                }
+            }
+
             let col_screen_x = match visibility {
                 Visibility::OffScreenRight => {
                     natural_screen_x.max(row_rect.x.saturating_add(row_rect.width))
@@ -201,7 +236,7 @@ impl Workspace {
                 Visibility::OffScreenLeft => {
                     natural_screen_x.min(row_rect.x.saturating_sub(eff_width))
                 }
-                Visibility::Visible => natural_screen_x,
+                Visibility::Visible => draw_screen_x,
             };
 
             let visible_windows = self.column_visible_windows(column);
@@ -278,7 +313,7 @@ impl Workspace {
 
                 placements.push(WindowPlacement {
                     window_id,
-                    rect: Rect::new(col_screen_x, current_y, eff_width, height),
+                    rect: Rect::new(col_screen_x, current_y, draw_width, height),
                     visibility,
                     column_index: col_idx,
                     row_index: row_idx,
@@ -310,7 +345,7 @@ impl Workspace {
             return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
         }
 
-        self.compute_non_fullscreen_placements(viewport, &offsets)
+        self.compute_non_fullscreen_placements(viewport, &offsets, true)
     }
 
     /// Compute placements when a window is fullscreen.
@@ -325,10 +360,10 @@ impl Workspace {
         viewport_lefts: &[i32],
     ) -> Vec<WindowPlacement> {
         if !self.contains_window(fs_wid) || self.minimized_windows.contains(&fs_wid) {
-            return self.compute_non_fullscreen_placements(viewport, viewport_lefts);
+            return self.compute_non_fullscreen_placements(viewport, viewport_lefts, true);
         }
 
-        let mut placements = self.compute_non_fullscreen_placements(viewport, viewport_lefts);
+        let mut placements = self.compute_non_fullscreen_placements(viewport, viewport_lefts, true);
 
         for placement in &mut placements {
             if placement.window_id == fs_wid {

@@ -507,6 +507,65 @@ mod tests {
     }
 
     #[test]
+    fn fit_unfocused_shrinks_clipped_column_and_restores_on_focus() {
+        let viewport = Rect::new(0, 0, 1000, 600);
+        let build = |fit: bool| {
+            let mut ws = Workspace::with_gaps(10, 0);
+            ws.set_fit_unfocused(fit);
+            ws.insert_column_at_row(Column::new(1, 1000), 0, 0);
+            ws.insert_column_at_row(Column::new(2, 500), 0, 1);
+            ws
+        };
+        let rect_of = |ws: &Workspace, id| {
+            ws.compute_placements(viewport)
+                .into_iter()
+                .find(|p| p.window_id == id)
+                .unwrap()
+                .rect
+        };
+
+        // Focus the narrow column: strip scrolled so it is fully visible.
+        let mut ws = build(true);
+        ws.focus_right();
+        ws.set_scroll_offset(510.0);
+        let a = rect_of(&ws, 1);
+        let b = rect_of(&ws, 2);
+        assert_eq!((a.x, a.width), (0, 490));
+        assert_eq!((b.x, b.width), (500, 500));
+
+        // Option off: the unfocused column overflows the viewport edge.
+        let mut off = build(false);
+        off.focus_right();
+        off.set_scroll_offset(510.0);
+        let a = rect_of(&off, 1);
+        assert_eq!((a.x, a.width), (-510, 1000));
+
+        // Focusing the full-width column restores its width even while the strip
+        // is still at the 510 px offset (focused column is never clipped).
+        ws.focus_left();
+        let a = rect_of(&ws, 1);
+        assert_eq!((a.x, a.width), (-510, 1000));
+
+        // Right-edge case: narrow focused column on the left, full-width unfocused
+        // column spilling past the right viewport edge gets clipped to fit.
+        let mut right_ws = Workspace::with_gaps(10, 0);
+        right_ws.set_fit_unfocused(true);
+        right_ws.insert_column_at_row(Column::new(10, 500), 0, 0);
+        right_ws.insert_column_at_row(Column::new(20, 1000), 0, 1);
+        right_ws.set_scroll_offset(0.0);
+        let left_col = rect_of(&right_ws, 10);
+        let right_col = rect_of(&right_ws, 20);
+        assert_eq!((left_col.x, left_col.width), (0, 500));
+        assert_eq!((right_col.x, right_col.width), (510, 490));
+
+        // App minimum width respected: if the clipped width would fall below the
+        // window's recorded minimum width, leave it at its real width.
+        right_ws.set_window_min_width(20, 650);
+        let right_col = rect_of(&right_ws, 20);
+        assert_eq!((right_col.x, right_col.width), (510, 1000));
+    }
+
+    #[test]
     fn fit_centers_rows_independently_with_inactive_columns() {
         let mut ws = Workspace::with_gaps(10, 20);
         ws.set_row_layout(&[1.0, 1.0]);

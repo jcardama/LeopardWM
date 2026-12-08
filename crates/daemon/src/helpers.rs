@@ -251,6 +251,7 @@ impl AppState {
                 params.apply_to(workspace, ws_idx);
                 workspace.set_centering_mode(self.config.layout.centering_mode.into());
                 workspace.set_center_past_edges(self.config.layout.center_past_edges);
+                workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
                 if !leaving_column_centering {
                     workspace.set_center_columns(new_center_columns);
                 }

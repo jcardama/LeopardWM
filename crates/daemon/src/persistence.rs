@@ -27,6 +27,7 @@ impl AppState {
         params.apply_to(ws, ws_idx);
         ws.set_centering_mode(self.config.layout.centering_mode.into());
         ws.set_center_past_edges(self.config.layout.center_past_edges);
+        ws.set_fit_unfocused(self.config.layout.fit_unfocused);
         ws.set_center_columns(self.config.layout.center_columns.center_columns.into());
         ws.set_reduce_motion(self.reduce_motion);
         ws.set_scroll_animation(
@@ -383,6 +384,7 @@ impl AppState {
                 params.apply_to(&mut empty, cur_idx);
                 empty.set_centering_mode(self.config.layout.centering_mode.into());
                 empty.set_center_past_edges(self.config.layout.center_past_edges);
+                empty.set_fit_unfocused(self.config.layout.fit_unfocused);
                 empty.set_center_columns(self.config.layout.center_columns.center_columns.into());
                 empty.set_reduce_motion(self.reduce_motion);
                 empty.set_scroll_animation(
@@ -558,6 +560,7 @@ impl AppState {
                         params.apply_to(&mut ws, cur_idx);
                         ws.set_centering_mode(self.config.layout.centering_mode.into());
                         ws.set_center_past_edges(self.config.layout.center_past_edges);
+                        ws.set_fit_unfocused(self.config.layout.fit_unfocused);
                         ws.set_center_columns(
                             self.config.layout.center_columns.center_columns.into(),
                         );
