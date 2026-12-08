@@ -1,4 +1,5 @@
 use crate::config;
+use crate::event_handler::AdmissionKind;
 use crate::state::*;
 use anyhow::Result;
 use leopardwm_core_layout::Rect;
@@ -155,6 +156,33 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// Monitor a new automatic admission is pinned to: the matched rule's
+    /// `open_on_monitor`, else the focused monitor when `new_window_monitor`
+    /// asks for it. Sticky windows keep their opening monitor.
+    pub(crate) fn admission_preferred_monitor(
+        &self,
+        rule_monitor: Option<&str>,
+        kind: AdmissionKind,
+        sticky: bool,
+    ) -> Option<MonitorId> {
+        if kind != AdmissionKind::Automatic {
+            return None;
+        }
+        rule_monitor
+            .filter(|_| !sticky)
+            .and_then(|name| self.monitor_for_rule(name))
+            .or_else(|| self.preferred_new_window_monitor(sticky))
+    }
+
+    /// Monitor an `open_on_monitor` rule names, if it is currently connected.
+    pub(crate) fn monitor_for_rule(&self, name: &str) -> Option<MonitorId> {
+        self.monitors
+            .values()
+            .filter(|m| monitor_matches_rule_name(name, &m.device_name, m.is_primary))
+            .map(|m| m.id)
+            .min()
     }
 
     pub(crate) fn floating_rect_for_admission(
@@ -547,5 +575,40 @@ impl AppState {
             }
         }
         *original_rect
+    }
+}
+
+/// Whether an `open_on_monitor` value names this monitor: `"primary"`, or a
+/// display device name compared without case and without a leading `\.\`.
+fn monitor_matches_rule_name(rule: &str, device_name: &str, is_primary: bool) -> bool {
+    let rule = rule.trim();
+    if rule.eq_ignore_ascii_case("primary") {
+        return is_primary;
+    }
+    let short = |s: &str| s.trim().trim_start_matches(r"\.\").to_ascii_lowercase();
+    !rule.is_empty() && short(rule) == short(device_name)
+}
+
+#[cfg(test)]
+mod open_on_monitor_tests {
+    use super::monitor_matches_rule_name;
+
+    #[test]
+    fn matches_primary_and_device_names_loosely() {
+        assert!(monitor_matches_rule_name("primary", r"\.\DISPLAY5", true));
+        assert!(!monitor_matches_rule_name("primary", r"\.\DISPLAY1", false));
+        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", false));
+        assert!(monitor_matches_rule_name("display1", r"\.\DISPLAY1", false));
+        assert!(monitor_matches_rule_name(
+            r"\.\DISPLAY1",
+            r"\.\DISPLAY1",
+            false
+        ));
+        assert!(!monitor_matches_rule_name(
+            "DISPLAY2",
+            r"\.\DISPLAY1",
+            false
+        ));
+        assert!(!monitor_matches_rule_name("", r"\.\DISPLAY1", false));
     }
 }
