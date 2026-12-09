@@ -613,6 +613,7 @@ impl AppState {
             &maximized,
             leopardwm_platform_win32::is_placement_parked,
         );
+        self.pending_animation_pace = None;
         self.animation_inflight_request_id = None;
         let dispatched_placements = self.apply_physical_projection(dispatched_placements);
 

@@ -624,6 +624,8 @@ pub(crate) struct AppState {
     pub(crate) inflight_request_id: Option<u64>,
     /// The one physical request that can still produce an asynchronous animation completion.
     pub(crate) animation_inflight_request_id: Option<u64>,
+    pub(crate) animation_pace_counter: u64,
+    pub(crate) pending_animation_pace: Option<u64>,
     pub(crate) pending_physical_request_id: u64,
     pub(crate) pending_physical_invalidation_id: u64,
     pub(crate) last_applied_physical_invalidation: u64,
@@ -1190,6 +1192,8 @@ impl AppState {
             physical_invalidation_id: Arc::new(AtomicU64::new(0)),
             inflight_request_id: None,
             animation_inflight_request_id: None,
+            animation_pace_counter: 0,
+            pending_animation_pace: None,
             pending_physical_request_id: 0,
             pending_physical_invalidation_id: 0,
             last_applied_physical_invalidation: 0,

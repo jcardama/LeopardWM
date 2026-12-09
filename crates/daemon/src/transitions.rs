@@ -20,6 +20,42 @@ impl AppState {
                 .any(|ws_vec| ws_vec.iter().any(|w| w.is_animating()))
     }
 
+    /// True when the only pending animation work is one or more fresh
+    /// (`elapsed_ms == 0`) scroll animations on active workspaces with no
+    /// layout transition or active ghost/crossfade. Waiting one compositor
+    /// `DwmFlush` before ticking measures real elapsed time across any refresh
+    /// rate without emitting a resting `t = 0.0` frame.
+    pub(crate) fn should_pace_first_scroll_frame(&self) -> bool {
+        if self.paused
+            || self
+                .apply_worker_cancelled
+                .load(std::sync::atomic::Ordering::SeqCst)
+            || self.layout_transition.is_some()
+            || self.active_crossfade.is_some()
+            || !self.ghost_handles.is_empty()
+        {
+            return false;
+        }
+        let mut saw_animating = false;
+        for (monitor_id, ws_vec) in &self.workspaces {
+            let active_idx = self.active_workspace_idx(*monitor_id);
+            let monitor_present = self.monitors.contains_key(monitor_id);
+            for (ws_idx, ws) in ws_vec.iter().enumerate() {
+                if !ws.is_animating() {
+                    continue;
+                }
+                if !monitor_present
+                    || ws_idx != active_idx
+                    || !ws.has_only_fresh_scroll_animations()
+                {
+                    return false;
+                }
+                saw_animating = true;
+            }
+        }
+        saw_animating
+    }
+
     pub(crate) fn tick_animations(&mut self, delta_ms: u64) -> bool {
         let mut still_animating = false;
         let mut scroll_anims_settled = false;

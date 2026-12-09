@@ -78,6 +78,9 @@ impl FrameResult {
 enum WorkerCommand {
     /// Apply a frame of animation.
     Frame(FrameRequest),
+    /// Wait one compositor vsync (`DwmFlush`) without applying any placements so
+    /// a fresh scroll animation can advance by real measured elapsed time.
+    PaceFirstFrame { generation: u64 },
     /// Worker owns the thumbnails until the fade completes or is preempted.
     /// Drop unregisters them before `CrossfadeComplete` releases the daemon barrier.
     Crossfade {
@@ -257,6 +260,14 @@ impl AnimationWorkerHandle {
             .map_err(|_| "Animation worker thread has exited".to_string())
     }
 
+    /// Wait one compositor vsync on the worker before dispatching the first
+    /// moving frame of a fresh scroll animation.
+    pub fn send_pace_first_frame(&self, generation: u64) -> Result<(), String> {
+        self.command_tx
+            .send(WorkerCommand::PaceFirstFrame { generation })
+            .map_err(|_| "Animation worker thread has exited".to_string())
+    }
+
     #[cfg(test)]
     pub(crate) fn block_for_test(&self) -> std_mpsc::Sender<()> {
         let (release_tx, release_rx) = std_mpsc::channel();
@@ -416,6 +427,18 @@ fn worker_loop(
             WorkerCommand::DropCrossfadeTarget { .. } => {
                 // No fade in flight at the outer-loop level. Discard.
                 continue;
+            }
+            WorkerCommand::PaceFirstFrame { generation } => {
+                if !apply_worker_cancelled.load(Ordering::SeqCst) {
+                    dwm_flush_or_fallback();
+                }
+                if event_tx
+                    .blocking_send(super::DaemonEvent::AnimationPaceReady { generation })
+                    .is_err()
+                {
+                    debug!("Animation worker: event channel closed, exiting");
+                    break;
+                }
             }
             WorkerCommand::Frame(request) => {
                 let frame_start = Instant::now();

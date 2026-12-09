@@ -53,6 +53,11 @@ pub(crate) enum DaemonEvent {
     Settings(settings::SettingsEvent),
     /// An animation frame was applied by the worker thread.
     AnimationFrameApplied(animation_worker::FrameResult),
+    /// Compositor vsync wait finished for a fresh scroll animation so the main
+    /// loop can tick with real measured elapsed time and send the first moving frame.
+    AnimationPaceReady {
+        generation: u64,
+    },
     /// A worker-driven crossfade target was actually dropped. Daemon releases
     /// only that target's same-source re-registration barrier.
     CrossfadeTargetDropped {

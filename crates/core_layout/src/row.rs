@@ -174,6 +174,14 @@ impl WorkspaceRow {
         self.active_animation.is_some()
     }
 
+    /// True if this row has a scroll animation that has not yet been ticked
+    /// (`elapsed_ms == 0` with a non-zero duration).
+    pub fn has_fresh_scroll_animation(&self) -> bool {
+        self.active_animation
+            .as_ref()
+            .is_some_and(|anim| anim.elapsed_ms == 0 && anim.duration_ms > 0)
+    }
+
     /// Find the `(column_index, window_index)` of a window within this row.
     pub fn find_window_location(&self, window_id: WindowId) -> Option<(usize, usize)> {
         for (col_idx, column) in self.columns.iter().enumerate() {

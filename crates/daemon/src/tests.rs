@@ -18776,6 +18776,302 @@ fn workspace_switch_marks_only_zero_owner_pixel_entrants_inert_while_keeping_mem
 }
 
 #[tokio::test]
+async fn fresh_scroll_paces_first_frame_without_resting_ops_and_preserves_high_refresh_timing() {
+    if run_in_placement_test_process(
+        "tests::fresh_scroll_paces_first_frame_without_resting_ops_and_preserves_high_refresh_timing",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let owner = display_change_regression::PlacementOwner::spawn_at(Rect::new(0, 0, 800, 600));
+    owner.resume();
+
+    let mut config = test_config();
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    config.layout.outer_gap_top = 0;
+    config.layout.outer_gap_bottom = 0;
+    config.layout.gap = 0;
+    config.appearance.active_border = true;
+    config.animation.easing = leopardwm_core_layout::Easing::Linear;
+    let mut app = AppState::new_with_config(config, test_monitors());
+    app.paused = false;
+    app.reduce_motion = false;
+    app.previous_focused_hwnd = Some(owner.window_id);
+    {
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.insert_window(owner.window_id, Some(1200)).unwrap();
+        ws.insert_window(999_001, Some(1200)).unwrap();
+    }
+    app.apply_layout().unwrap();
+
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    app.animation_worker_control = Some(worker.control());
+
+    let viewport = app.layout_viewport(1);
+    app.focused_workspace_mut().unwrap().start_scroll_animation(
+        200.0,
+        viewport.width,
+        Some(200),
+        Some(leopardwm_core_layout::Easing::Linear),
+    );
+    assert!(app.should_pace_first_scroll_frame());
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+    let before_ops = leopardwm_platform_win32::window_ops::snapshot();
+    let (borders_before, tabs_before) = {
+        let mut s = state.lock().await;
+        let counts = (
+            s.border_show_count.load(Ordering::SeqCst),
+            s.tab_strip_update_count.load(Ordering::SeqCst),
+        );
+        kick_animation_locked(
+            &mut s,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
+        counts
+    };
+    assert!(*ctx.animation_active);
+
+    let Some(DaemonEvent::AnimationPaceReady { generation }) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("fresh scroll must pace first frame via AnimationPaceReady");
+    };
+    let after_pace_ops = leopardwm_platform_win32::window_ops::snapshot();
+    {
+        let s = state.lock().await;
+        assert_eq!(
+            after_pace_ops.self_ops.move_resize - before_ops.self_ops.move_resize,
+            0,
+            "pacing Frame 0 must issue zero SetWindowPos calls"
+        );
+        assert_eq!(s.border_show_count.load(Ordering::SeqCst), borders_before);
+        assert_eq!(s.tab_strip_update_count.load(Ordering::SeqCst), tabs_before);
+    }
+
+    // Simulate a 240Hz (4ms) compositor interval and confirm the first moving
+    // frame advances proportionally instead of jumping by a fixed 16ms.
+    *ctx.last_frame_instant = Some(std::time::Instant::now() - Duration::from_millis(4));
+    handle_animation_pace_ready(&mut ctx, generation).await;
+    let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("AnimationPaceReady must dispatch the first moving animation frame");
+    };
+    assert!(frame.apply_result.is_ok());
+    let first_offset = state
+        .lock()
+        .await
+        .focused_workspace()
+        .unwrap()
+        .effective_scroll_offset();
+    assert!(
+        (4.0..16.0).contains(&first_offset),
+        "240Hz first moving frame must advance by measured compositor elapsed time, got offset={first_offset}"
+    );
+
+    // Pausing while a pace is in flight must clear animation_active without dispatching.
+    {
+        let mut s = state.lock().await;
+        s.focused_workspace_mut().unwrap().stop_animation();
+        s.animation_inflight_request_id = None;
+        *ctx.animation_active = false;
+        s.focused_workspace_mut().unwrap().start_scroll_animation(
+            0.0,
+            viewport.width,
+            Some(200),
+            Some(leopardwm_core_layout::Easing::Linear),
+        );
+        kick_animation_locked(
+            &mut s,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
+        s.paused = true;
+    }
+    let Some(DaemonEvent::AnimationPaceReady { generation: g2 }) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected second pace ack");
+    };
+    handle_animation_pace_ready(&mut ctx, g2).await;
+    assert!(!*ctx.animation_active);
+    assert!(event_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cache_hit() {
+    if run_in_placement_test_process(
+        "tests::reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cache_hit",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let owner = display_change_regression::PlacementOwner::spawn_at(Rect::new(0, 0, 1200, 600));
+    owner.resume();
+
+    let mut config = test_config();
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    config.layout.outer_gap_top = 0;
+    config.layout.outer_gap_bottom = 0;
+    config.layout.gap = 0;
+    config.animation.easing = leopardwm_core_layout::Easing::Linear;
+    let mut app = AppState::new_with_config(config, test_monitors());
+    app.paused = false;
+    app.reduce_motion = false;
+    {
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.insert_window(owner.window_id, Some(1200)).unwrap();
+        ws.insert_window(999_002, Some(1200)).unwrap();
+    }
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    app.animation_worker_control = Some(worker.control());
+    app.apply_layout().unwrap();
+
+    let viewport = app.layout_viewport(1);
+    // Scroll 1: 0 -> 64 over 64ms linear. Step through 16ms increments (16, 32, 48, 64=land).
+    app.focused_workspace_mut().unwrap().start_scroll_animation(
+        64.0,
+        viewport.width,
+        Some(64),
+        Some(leopardwm_core_layout::Easing::Linear),
+    );
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+    {
+        let mut s = state.lock().await;
+        kick_animation_locked(
+            &mut s,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
+    }
+    let Some(DaemonEvent::AnimationPaceReady { generation }) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected pace ready for scroll 1");
+    };
+    *ctx.last_frame_instant = Some(std::time::Instant::now() - Duration::from_millis(16));
+    handle_animation_pace_ready(&mut ctx, generation).await;
+    while *ctx.animation_active {
+        let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected frame applied for scroll 1");
+        };
+        *ctx.last_frame_instant = Some(std::time::Instant::now() - Duration::from_millis(16));
+        handle_animation_frame_applied(&mut ctx, frame).await;
+    }
+    // Wait until SyncLanded sent at landing reaches the worker.
+    assert!(worker.control().wait_for_barrier(Duration::from_secs(2)));
+    let landed_x = leopardwm_platform_win32::get_window_visible_rect(owner.window_id)
+        .unwrap()
+        .x;
+    assert_eq!(landed_x, -64);
+
+    // Scroll 2: immediately reverse 64 -> 0 over 64ms linear.
+    // First moving frame at delta=16 targets offset=48 (x=-48), which would
+    // falsely match Scroll 1's penultimate worker cache entry without SyncLanded.
+    {
+        let mut s = state.lock().await;
+        s.focused_workspace_mut().unwrap().start_scroll_animation(
+            0.0,
+            viewport.width,
+            Some(64),
+            Some(leopardwm_core_layout::Easing::Linear),
+        );
+        kick_animation_locked(
+            &mut s,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
+    }
+    let Some(DaemonEvent::AnimationPaceReady {
+        generation: rev_gen,
+    }) = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+        .await
+        .unwrap()
+    else {
+        panic!("expected pace ready for reverse scroll");
+    };
+    let ops_before_rev = leopardwm_platform_win32::window_ops::snapshot();
+    *ctx.last_frame_instant = Some(std::time::Instant::now() - Duration::from_millis(16));
+    handle_animation_pace_ready(&mut ctx, rev_gen).await;
+    let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected first moving frame of reverse scroll");
+    };
+    assert!(frame.apply_result.is_ok());
+    let ops_after_rev = leopardwm_platform_win32::window_ops::snapshot();
+    assert!(
+        ops_after_rev.self_ops.move_resize > ops_before_rev.self_ops.move_resize,
+        "first moving frame of reverse scroll must not be skipped by a stale penultimate cache entry"
+    );
+    let rev_x = leopardwm_platform_win32::get_window_visible_rect(owner.window_id)
+        .unwrap()
+        .x;
+    assert!(
+        rev_x > landed_x,
+        "window must move back toward 0 on the first reverse frame (landed_x={landed_x}, rev_x={rev_x})"
+    );
+}
+
+#[tokio::test]
 async fn test_animation_frame_handler_updates_border_once() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.paused = false;

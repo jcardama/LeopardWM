@@ -2022,11 +2022,12 @@ async fn handle_ipc_command(
 
     if should_animate && !*ctx.animation_active {
         let mut state = ctx.state.lock().await;
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-            *ctx.animation_active = true;
-            *ctx.last_frame_instant = Some(std::time::Instant::now());
-        }
+        kick_animation_locked(
+            &mut state,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
     }
 
     false
@@ -2169,11 +2170,12 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             }
 
             if state.is_animating() && !*ctx.animation_active {
-                state.tick_animations(0);
-                if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-                    *ctx.animation_active = true;
-                    *ctx.last_frame_instant = Some(std::time::Instant::now());
-                }
+                kick_animation_locked(
+                    &mut state,
+                    ctx.animation_worker,
+                    ctx.animation_active,
+                    ctx.last_frame_instant,
+                );
             }
 
             flush_drag_hint(&mut state, ctx.snap_hint_overlay);
@@ -2215,11 +2217,12 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             }
 
             if state.is_animating() && !*ctx.animation_active {
-                state.tick_animations(0);
-                if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-                    *ctx.animation_active = true;
-                    *ctx.last_frame_instant = Some(std::time::Instant::now());
-                }
+                kick_animation_locked(
+                    &mut state,
+                    ctx.animation_worker,
+                    ctx.animation_active,
+                    ctx.last_frame_instant,
+                );
             }
         }
     }
@@ -2303,11 +2306,12 @@ async fn handle_hotkey_event(
 
     if should_animate && !*ctx.animation_active {
         let mut state = ctx.state.lock().await;
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-            *ctx.animation_active = true;
-            *ctx.last_frame_instant = Some(std::time::Instant::now());
-        }
+        kick_animation_locked(
+            &mut state,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
     }
 
     false
@@ -2382,11 +2386,12 @@ async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: Gesture
                     warn!("Gesture command failed: {}", log_text::text(message));
                 }
                 if state.is_animating() && !*ctx.animation_active {
-                    state.tick_animations(0);
-                    if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-                        *ctx.animation_active = true;
-                        *ctx.last_frame_instant = Some(std::time::Instant::now());
-                    }
+                    kick_animation_locked(
+                        &mut state,
+                        ctx.animation_worker,
+                        ctx.animation_active,
+                        ctx.last_frame_instant,
+                    );
                 }
             }
         }
@@ -2854,11 +2859,12 @@ async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
         state.refresh_overview_model();
     }
     if state.is_animating() && !*ctx.animation_active {
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-            *ctx.animation_active = true;
-            *ctx.last_frame_instant = Some(std::time::Instant::now());
-        }
+        kick_animation_locked(
+            &mut state,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
     }
 }
 
@@ -3398,11 +3404,12 @@ async fn handle_overview_event(
     }
     let mut state = ctx.state.lock().await;
     if state.is_animating() && !*ctx.animation_active {
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-            *ctx.animation_active = true;
-            *ctx.last_frame_instant = Some(std::time::Instant::now());
-        }
+        kick_animation_locked(
+            &mut state,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
     }
 }
 
@@ -3608,6 +3615,65 @@ fn resume_after_interrupted_animation_frame(
     }
 }
 
+fn kick_animation_locked(
+    state: &mut AppState,
+    animation_worker: &animation_worker::AnimationWorkerHandle,
+    animation_active: &mut bool,
+    last_frame_instant: &mut Option<std::time::Instant>,
+) {
+    if !state.is_animating() || *animation_active {
+        return;
+    }
+    if state.should_pace_first_scroll_frame() {
+        state.animation_pace_counter = state.animation_pace_counter.saturating_add(1);
+        let generation = state.animation_pace_counter;
+        if animation_worker.send_pace_first_frame(generation).is_ok() {
+            state.pending_animation_pace = Some(generation);
+            *animation_active = true;
+            *last_frame_instant = Some(std::time::Instant::now());
+            return;
+        }
+    }
+    state.pending_animation_pace = None;
+    state.tick_animations(0);
+    if let Ok(true) = state.send_animation_frame(animation_worker) {
+        *animation_active = true;
+        *last_frame_instant = Some(std::time::Instant::now());
+    }
+}
+
+async fn handle_animation_pace_ready(ctx: &mut EventLoopCtx<'_>, generation: u64) {
+    {
+        let mut state = ctx.state.lock().await;
+        if state.pending_animation_pace != Some(generation) {
+            return;
+        }
+        state.pending_animation_pace = None;
+        if state.paused
+            || state
+                .apply_worker_cancelled
+                .load(std::sync::atomic::Ordering::SeqCst)
+            || state.animation_inflight_request_id.is_some()
+            || !state.is_animating()
+        {
+            *ctx.animation_active = state.animation_inflight_request_id.is_some();
+            if !*ctx.animation_active {
+                *ctx.last_frame_instant = None;
+            }
+            return;
+        }
+    }
+    // Use real compositor-paced elapsed time (at least 1ms so sub-millisecond
+    // vsync alignment still advances past t = 0.0 without skipping frames on
+    // high-refresh displays).
+    let delta_ms = ctx
+        .last_frame_instant
+        .map(|t| t.elapsed().as_millis().clamp(1, 100) as u64)
+        .unwrap_or(1);
+    *ctx.last_frame_instant = Some(std::time::Instant::now());
+    advance_and_dispatch_animation_frame(ctx, delta_ms).await;
+}
+
 async fn handle_animation_frame_applied(
     ctx: &mut EventLoopCtx<'_>,
     frame_result: animation_worker::FrameResult,
@@ -3640,7 +3706,10 @@ async fn handle_animation_frame_applied(
         .map(|t| t.elapsed().as_millis().min(100) as u64)
         .unwrap_or(16);
     *ctx.last_frame_instant = Some(std::time::Instant::now());
+    advance_and_dispatch_animation_frame(ctx, delta_ms).await;
+}
 
+async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_ms: u64) {
     let still_animating = {
         let mut state = ctx.state.lock().await;
         let running = state.tick_animations(delta_ms);
@@ -3872,11 +3941,12 @@ async fn handle_focus_follows_mouse(
         }
         let applied = state.apply_focus_follows_mouse(window_id);
         if applied && state.is_animating() && !*ctx.animation_active {
-            state.tick_animations(0);
-            if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-                *ctx.animation_active = true;
-                *ctx.last_frame_instant = Some(std::time::Instant::now());
-            }
+            kick_animation_locked(
+                &mut state,
+                ctx.animation_worker,
+                ctx.animation_active,
+                ctx.last_frame_instant,
+            );
         }
     }
 }
@@ -3915,11 +3985,12 @@ async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>) {
     state.refresh_reduce_motion();
 
     if state.is_animating() && !*ctx.animation_active {
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
-            *ctx.animation_active = true;
-            *ctx.last_frame_instant = Some(std::time::Instant::now());
-        }
+        kick_animation_locked(
+            &mut state,
+            ctx.animation_worker,
+            ctx.animation_active,
+            ctx.last_frame_instant,
+        );
     }
 }
 
@@ -4400,9 +4471,7 @@ async fn main() -> Result<()> {
                     break;
                 }
             }
-            DaemonEvent::WindowEvent(win_event) => {
-                process_window_event(&mut ctx, win_event).await;
-            }
+            DaemonEvent::WindowEvent(win_event) => process_window_event(&mut ctx, win_event).await,
             DaemonEvent::Hotkey(hotkey_event) => {
                 if handle_hotkey_event(&mut ctx, hotkey_event).await {
                     break;
@@ -4416,9 +4485,7 @@ async fn main() -> Result<()> {
                     break;
                 }
             }
-            DaemonEvent::Tray(tray_event) => {
-                handle_tray_event(&mut ctx, tray_event).await;
-            }
+            DaemonEvent::Tray(tray_event) => handle_tray_event(&mut ctx, tray_event).await,
             DaemonEvent::UpdateAvailable(tag) => {
                 handle_update_available(&state, &tray_manager, tag).await
             }
@@ -4474,13 +4541,15 @@ async fn main() -> Result<()> {
             DaemonEvent::AnimationFrameApplied(frame_result) => {
                 handle_animation_frame_applied(&mut ctx, frame_result).await
             }
-            DaemonEvent::CrossfadeTargetDropped { epoch, window_id } => {
-                let mut state = state.lock().await;
-                state.acknowledge_crossfade_target_drop(epoch, window_id);
+            DaemonEvent::AnimationPaceReady { generation } => {
+                handle_animation_pace_ready(&mut ctx, generation).await
             }
+            DaemonEvent::CrossfadeTargetDropped { epoch, window_id } => state
+                .lock()
+                .await
+                .acknowledge_crossfade_target_drop(epoch, window_id),
             DaemonEvent::CrossfadeComplete { epoch } => {
-                let mut state = state.lock().await;
-                state.acknowledge_crossfade_complete(epoch);
+                state.lock().await.acknowledge_crossfade_complete(epoch)
             }
             DaemonEvent::HideSnapHint => {
                 if let Some(ref overlay) = snap_hint_overlay {
@@ -4489,7 +4558,7 @@ async fn main() -> Result<()> {
                 }
             }
             DaemonEvent::FocusFollowsMouse(request) => {
-                handle_focus_follows_mouse(&mut ctx, request).await;
+                handle_focus_follows_mouse(&mut ctx, request).await
             }
             DaemonEvent::SuspendResume(event) => state.lock().await.handle_suspend_resume(event),
             DaemonEvent::PowerStateChanged {

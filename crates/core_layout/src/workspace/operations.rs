@@ -956,6 +956,17 @@ impl Workspace {
         self.rows.iter().any(|r| r.is_animating())
     }
 
+    /// True when at least one row is animating scroll and every animating row
+    /// is still at `elapsed_ms == 0` with a positive duration.
+    pub fn has_only_fresh_scroll_animations(&self) -> bool {
+        self.is_animating()
+            && self
+                .rows
+                .iter()
+                .filter(|r| r.is_animating())
+                .all(|r| r.has_fresh_scroll_animation())
+    }
+
     /// Check if a scroll animation is active on a specific row.
     pub fn is_animating_for_row(&self, row_idx: usize) -> bool {
         self.rows.get(row_idx).is_some_and(|r| r.is_animating())
