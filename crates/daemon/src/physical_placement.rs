@@ -326,15 +326,15 @@ fn physical_from_decision(logical: WindowPlacement, decision: PhysicalDecision) 
     }
 }
 
-pub(crate) fn decide_physical_rect(
+fn decide_physical_rect(
     window: Rect,
     owner: Rect,
     monitor_rects: &[Rect],
-    native_insets: (i32, i32, i32, i32),
+    native_insets: impl FnOnce() -> (i32, i32, i32, i32),
 ) -> PhysicalDecision {
     match project_physical_rect(window, owner, monitor_rects) {
         PhysicalDecision::Parked { .. } => PhysicalDecision::Parked {
-            rect: offscreen_park_rect(window, monitor_rects, native_insets),
+            rect: offscreen_park_rect(window, monitor_rects, native_insets()),
         },
         PhysicalDecision::Unchanged | PhysicalDecision::Constrained { .. } => {
             PhysicalDecision::Unchanged
@@ -665,12 +665,9 @@ impl AppState {
                     ),
                 }
             } else {
-                decide_physical_rect(
-                    logical.rect,
-                    owner,
-                    &rects,
-                    native_insets(logical.window_id),
-                )
+                decide_physical_rect(logical.rect, owner, &rects, || {
+                    native_insets(logical.window_id)
+                })
             };
             let physical_placement = physical_from_decision(logical.clone(), decision);
             presentations.insert(
@@ -2291,12 +2288,26 @@ mod tests {
     }
 
     #[test]
+    fn nonparking_projection_does_not_query_native_insets() {
+        let owner = Rect::new(0, 0, 1000, 1000);
+        let neighbor = Rect::new(1000, 0, 800, 1000);
+        for window in [Rect::new(100, 0, 400, 400), Rect::new(999, 0, 400, 400)] {
+            assert_eq!(
+                decide_physical_rect(window, owner, &[owner, neighbor], || {
+                    panic!("nonparking placement must not query native insets")
+                }),
+                PhysicalDecision::Unchanged
+            );
+        }
+    }
+
+    #[test]
     fn zero_slice_parking_moves_past_a_monitor_near_the_recovery_sentinel() {
         let owner = Rect::new(-100_000, -100_000, 500, 500);
         let neighbor = Rect::new(-99_500, -100_000, 500, 500);
         let window = Rect::new(-99_500, -100_000, 400, 400);
         let insets = (7, 1, 7, 8);
-        let parked = match decide_physical_rect(window, owner, &[owner, neighbor], insets) {
+        let parked = match decide_physical_rect(window, owner, &[owner, neighbor], || insets) {
             PhysicalDecision::Parked { rect } => rect,
             other => panic!("expected zero visible slice to park, got {other:?}"),
         };
