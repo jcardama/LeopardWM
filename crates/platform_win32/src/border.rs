@@ -315,7 +315,13 @@ impl BorderFrame {
 
     /// Hide the border frame.
     pub fn hide(&self) {
-        self.visible.set(false);
+        // A requested show can still be queued even when the native window looks hidden.
+        let was_visible = self.visible.replace(false);
+        if !was_visible
+            && unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 }
+        {
+            return;
+        }
         crate::window_ops::record_show_window_async("border::hide", self.hwnd);
         unsafe {
             let _ = ShowWindowAsync(self.hwnd, SW_HIDE);
@@ -684,6 +690,17 @@ mod tests {
         }
     }
 
+    fn visible_style(hwnd: HWND) -> bool {
+        unsafe {
+            // Service the posted ShowWindowAsync request on this fixture's owning thread.
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                let _ = DispatchMessageW(&msg);
+            }
+            GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0
+        }
+    }
+
     #[test]
     fn stack_above_target_reorders_once_and_shows_an_adjacent_hidden_border() {
         let fixture = BorderFixture::new();
@@ -703,14 +720,6 @@ mod tests {
             .unwrap();
         }
         assert_ne!(window_above(target), Some(overlay));
-        let visible_style = || unsafe {
-            // Service the posted ShowWindowAsync request on this fixture's owning thread.
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, Some(overlay), 0, 0, PM_REMOVE).as_bool() {
-                let _ = DispatchMessageW(&msg);
-            }
-            (GetWindowLongW(overlay, GWL_STYLE) as u32) & WS_VISIBLE.0 != 0
-        };
 
         let _filter = crate::window_ops::isolate_current_thread();
         frame.stack_above_target(target);
@@ -718,11 +727,11 @@ mod tests {
         frame.stack_above_target(target);
         assert_eq!(window_above(target), Some(overlay));
         frame.hide();
-        assert!(!visible_style());
+        assert!(!visible_style(overlay));
         assert_eq!(window_above(target), Some(overlay));
         frame.stack_above_target(target);
         assert!(
-            visible_style(),
+            visible_style(overlay),
             "an adjacent hidden border must still be shown"
         );
         assert_eq!(window_above(target), Some(overlay));
@@ -742,6 +751,26 @@ mod tests {
                 "expected exactly one {api} at {site_prefix}"
             );
         }
+    }
+
+    #[test]
+    fn border_hide_retries_native_visibility_but_skips_an_already_hidden_border() {
+        let fixture = BorderFixture::new();
+        let frame = &fixture.frame;
+        let hwnd = frame.hwnd;
+        frame.hide();
+        assert!(!visible_style(hwnd));
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+        assert!(visible_style(hwnd));
+
+        let _ops = crate::window_ops::isolate_current_thread();
+        frame.hide();
+        assert!(!visible_style(hwnd));
+        frame.hide();
+        assert!(!visible_style(hwnd));
+        assert_eq!(crate::window_ops::snapshot().self_ops.show_hide, 1);
     }
 
     #[test]

@@ -695,13 +695,18 @@ impl TabStripOverlay {
 
     /// Hide the tab strip overlay.
     pub fn hide(&self) {
+        let was_visible = registry()
+            .states
+            .get_mut(&(self.hwnd.0 as isize))
+            .is_some_and(|state| std::mem::replace(&mut state.visible, false));
+        if !was_visible
+            && unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 }
+        {
+            return;
+        }
         crate::window_ops::record_show_window_async("tab_strip::hide", self.hwnd);
         unsafe {
             let _ = ShowWindowAsync(self.hwnd, SW_HIDE);
-        }
-        let mut reg = registry();
-        if let Some(state) = reg.states.get_mut(&(self.hwnd.0 as isize)) {
-            state.visible = false;
         }
     }
 
@@ -2813,6 +2818,81 @@ mod tests {
     use super::*;
 
     const BLUE_COLORREF: u32 = 0x00FF0000;
+
+    struct StripFixture {
+        _parent: HiddenParent,
+        strip: std::mem::ManuallyDrop<TabStripOverlay>,
+    }
+
+    struct HiddenParent(HWND);
+
+    impl Drop for HiddenParent {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0).unwrap() };
+        }
+    }
+
+    impl StripFixture {
+        fn new() -> Self {
+            let create = |style, parent| unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    windows::core::w!("STATIC"),
+                    None,
+                    style,
+                    0,
+                    0,
+                    80,
+                    30,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let parent = HiddenParent(create(WS_POPUP, None));
+            let hwnd = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+            registry()
+                .states
+                .insert(hwnd.0 as isize, default_tab_strip_state());
+            Self {
+                _parent: parent,
+                strip: std::mem::ManuallyDrop::new(TabStripOverlay {
+                    hwnd,
+                    thread_id: 0,
+                    _thread: None,
+                }),
+            }
+        }
+    }
+
+    impl Drop for StripFixture {
+        fn drop(&mut self) {
+            registry().states.remove(&(self.strip.hwnd.0 as isize));
+        }
+    }
+
+    #[test]
+    fn strip_hide_retries_native_visibility_but_skips_an_already_hidden_strip() {
+        let fixture = StripFixture::new();
+        let strip = &fixture.strip;
+        let native_visible = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(strip.hwnd), 0, 0, PM_REMOVE).as_bool() {
+                let _ = DispatchMessageW(&msg);
+            }
+            GetWindowLongW(strip.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0
+        };
+        assert!(native_visible());
+
+        let _ops = crate::window_ops::isolate_current_thread();
+        strip.hide();
+        assert!(!native_visible());
+        strip.hide();
+        assert!(!native_visible());
+        assert_eq!(crate::window_ops::snapshot().self_ops.show_hide, 1);
+    }
 
     #[test]
     fn hide_tooltip_cancels_fade_and_writes_only_when_visible() {
