@@ -1085,6 +1085,17 @@ mod tests {
                     raise(second, HWND_TOP);
                     assert!(!crate::focus::is_first_in_z_order_band(first));
                 }
+
+                // Ownership keeps the popup above the target without foreground access.
+                raise(target_hwnd, HWND_TOPMOST);
+                let popup = window(fixture.window(Some(target_hwnd)));
+                raise(popup, HWND_TOPMOST);
+                assert!(is_topmost(popup) && is_topmost(target_hwnd));
+                assert_eq!(
+                    unsafe { GetWindow(target_hwnd, GW_HWNDPREV) }.unwrap(),
+                    popup
+                );
+                assert!(!crate::focus::is_first_in_z_order_band(target_hwnd));
             },
         );
     }
