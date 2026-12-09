@@ -155,6 +155,7 @@ fn run(rx: mpsc::Receiver<TaskbarCmd>) {
         };
         if let Err(e) = taskbar.HrInit() {
             tracing::warn!("ITaskbarList::HrInit failed: {}", e);
+            drop(taskbar);
             CoUninitialize();
             return;
         }
