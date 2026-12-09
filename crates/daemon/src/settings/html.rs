@@ -1321,6 +1321,7 @@ input[type="range"]::-webkit-slider-thumb {
               <div class="combobox-popup">
                 <div class="combobox-option selected" data-value="opening" data-i18n="settings.text.opening_monitor"></div>
                 <div class="combobox-option" data-value="focused" data-i18n="settings.text.focused_monitor"></div>
+                <div class="combobox-option" data-value="cursor" data-i18n="settings.text.cursor_monitor"></div>
               </div>
             </div>
           </div>

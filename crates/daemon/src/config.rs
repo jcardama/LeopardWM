@@ -894,6 +894,9 @@ pub enum NewWindowMonitor {
     #[default]
     Opening,
     Focused,
+    /// The monitor currently under the mouse cursor, even when it has no
+    /// windows (and so no focus).
+    Cursor,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -4600,6 +4603,7 @@ mod tests {
         for (value, expected) in [
             ("opening", NewWindowMonitor::Opening),
             ("focused", NewWindowMonitor::Focused),
+            ("cursor", NewWindowMonitor::Cursor),
         ] {
             let text = format!("[behavior]\nnew_window_monitor = \"{value}\"\n");
             let config: Config = toml::from_str(&text).unwrap();
