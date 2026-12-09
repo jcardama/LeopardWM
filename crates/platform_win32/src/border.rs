@@ -157,6 +157,7 @@ static BORDER_STATE: Mutex<BorderState> = Mutex::new(BorderState {
 pub struct BorderFrame {
     hwnd: HWND,
     visible: Cell<bool>,
+    last_move: Cell<Option<(i32, i32)>>,
     _thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -228,6 +229,7 @@ impl BorderFrame {
         Ok(Self {
             hwnd: HWND(hwnd_raw as *mut c_void),
             visible: Cell::new(false),
+            last_move: Cell::new(None),
             _thread: Some(thread),
         })
     }
@@ -342,12 +344,20 @@ impl BorderFrame {
         let w = overlay.width;
         let h = overlay.height;
         if overlay_needs_render(w, h, width, position) {
+            // A layered update moves synchronously, but an older async move may still land.
+            self.last_move.set(None);
             self.render_and_update(x, y, w, h, width, position);
         } else {
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
-            crate::window_ops::record_set_window_pos("border::move_overlay", self.hwnd, flags);
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
+            let mut actual = RECT::default();
+            let already_placed = self.visible.get()
+                && self.last_move.get() == Some((x, y))
+                && unsafe { GetWindowRect(self.hwnd, &mut actual).is_ok() }
+                && (actual.left, actual.top) == (x, y);
+            if !already_placed {
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+                crate::window_ops::record_set_window_pos("border::move_overlay", self.hwnd, flags);
+                let submitted = unsafe { SetWindowPos(self.hwnd, None, x, y, 0, 0, flags).is_ok() };
+                self.last_move.set(submitted.then_some((x, y)));
             }
         }
         self.stack_above_target(target);
@@ -623,36 +633,63 @@ mod tests {
         HWND(id as *mut c_void)
     }
 
-    #[test]
-    fn stack_above_target_reorders_once_and_shows_an_adjacent_hidden_border() {
-        struct Parent(HWND);
-        impl Drop for Parent {
-            fn drop(&mut self) {
-                let _ = unsafe { DestroyWindow(self.0) };
+    struct HiddenParent(HWND);
+
+    impl Drop for HiddenParent {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    struct BorderFixture {
+        _parent: HiddenParent,
+        target: HWND,
+        frame: std::mem::ManuallyDrop<BorderFrame>,
+    }
+
+    impl BorderFixture {
+        fn new() -> Self {
+            let create = |style, parent| unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    windows::core::w!("STATIC"),
+                    None,
+                    style,
+                    0,
+                    0,
+                    10,
+                    10,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            // Sibling z-order is independent of the desktop, and the hidden parent
+            // keeps the children offscreen even when their own WS_VISIBLE bit is set.
+            let parent = HiddenParent(create(WS_POPUP, None));
+            let overlay = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+            let target = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+            Self {
+                _parent: parent,
+                target,
+                frame: std::mem::ManuallyDrop::new(BorderFrame {
+                    hwnd: overlay,
+                    visible: Cell::new(true),
+                    last_move: Cell::new(None),
+                    _thread: None,
+                }),
             }
         }
-        let create = |style, parent| unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                windows::core::w!("STATIC"),
-                None,
-                style,
-                0,
-                0,
-                10,
-                10,
-                parent,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        // Sibling z-order is independent of the desktop, and the hidden parent
-        // keeps the children offscreen even when their own WS_VISIBLE bit is set.
-        let parent = Parent(create(WS_POPUP, None));
-        let overlay = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
-        let target = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+    }
+
+    #[test]
+    fn stack_above_target_reorders_once_and_shows_an_adjacent_hidden_border() {
+        let fixture = BorderFixture::new();
+        let frame = &fixture.frame;
+        let overlay = frame.hwnd;
+        let target = fixture.target;
         unsafe {
             SetWindowPos(
                 target,
@@ -666,11 +703,6 @@ mod tests {
             .unwrap();
         }
         assert_ne!(window_above(target), Some(overlay));
-        let frame = std::mem::ManuallyDrop::new(BorderFrame {
-            hwnd: overlay,
-            visible: Cell::new(true),
-            _thread: None,
-        });
         let visible_style = || unsafe {
             // Service the posted ShowWindowAsync request on this fixture's owning thread.
             let mut msg = MSG::default();
@@ -710,6 +742,59 @@ mod tests {
                 "expected exactly one {api} at {site_prefix}"
             );
         }
+    }
+
+    #[test]
+    fn settled_border_skips_moves_but_repairs_native_displacement() {
+        let fixture = BorderFixture::new();
+        let show = || {
+            fixture.frame.show_final_overlay(
+                leopardwm_core_layout::Rect::new(20, 30, 80, 60),
+                2,
+                BorderPosition::Outside,
+                0xabcdef,
+                8.0,
+                fixture.target.0 as u64,
+            );
+        };
+        let hwnd = fixture.frame.hwnd;
+        let origin = || unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).unwrap();
+            (rect.left, rect.top)
+        };
+        // The non-layered fixture exercises positioning, not bitmap rendering.
+        show();
+        show();
+        assert_eq!(origin(), (20, 30));
+
+        let _ops = crate::window_ops::isolate_current_thread();
+        let moves = || {
+            crate::window_ops::snapshot()
+                .sites
+                .iter()
+                .filter(|site| site.site == "border::move_overlay")
+                .map(|site| site.counters.raw_api_calls)
+                .sum::<u64>()
+        };
+        show();
+        assert_eq!(moves(), 0);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                70,
+                90,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            )
+            .unwrap();
+        }
+        assert_eq!(origin(), (70, 90));
+        show();
+        assert_eq!(origin(), (20, 30));
+        assert_eq!(moves(), 1);
     }
 
     #[test]
