@@ -275,12 +275,16 @@ impl AppState {
     #[cfg(not(test))]
     fn read_foreground_probe(&self, hwnd: u64) -> ForegroundProbe {
         let (chrome_rect, dwm_rect) = self.application_fullscreen_geometry(hwnd);
+        // Managed windows cannot be the shell desktop; `observe_foreground`
+        // only consults `shell_desktop` when `find_window_workspace(hwnd)` is None.
+        let shell_desktop = self.find_window_workspace(hwnd).is_none()
+            && leopardwm_platform_win32::is_shell_desktop_window(hwnd);
         ForegroundProbe {
             hwnd,
             chrome_rect,
             dwm_rect,
             zoomed: leopardwm_platform_win32::is_window_maximized(hwnd),
-            shell_desktop: leopardwm_platform_win32::is_shell_desktop_window(hwnd),
+            shell_desktop,
         }
     }
 
@@ -356,16 +360,26 @@ impl AppState {
         }
     }
 
+    fn session_window_hidden_cached(&self, hwnd: u64, cache: &mut HashMap<u64, bool>) -> bool {
+        *cache
+            .entry(hwnd)
+            .or_insert_with(|| self.session_window_hidden(hwnd))
+    }
+
     /// Keep a remembered window only while it is shown and still fullscreens a
     /// monitor, judged by the geometry test the foreground observation uses.
     /// The foreground window's geometry was just observed, so only its visibility is rechecked.
-    fn revalidate_unrecorded_fullscreen(&mut self, foreground: Option<ForegroundObservation>) {
+    fn revalidate_unrecorded_fullscreen(
+        &mut self,
+        foreground: Option<ForegroundObservation>,
+        hidden_cache: &mut HashMap<u64, bool>,
+    ) {
         // A cached foreground sample re-remembers its window once it is shown again.
         if let Some(fresh) = foreground.filter(|fresh| {
             fresh.fullscreen_monitor.is_some()
                 || self.topmost_unrecorded_fullscreen.contains_key(&fresh.hwnd)
         }) {
-            if self.session_window_hidden(fresh.hwnd) {
+            if self.session_window_hidden_cached(fresh.hwnd, hidden_cache) {
                 self.topmost_unrecorded_fullscreen.remove(&fresh.hwnd);
             } else {
                 self.remember_unrecorded_fullscreen(fresh);
@@ -379,7 +393,7 @@ impl AppState {
             .collect();
         for hwnd in remembered {
             let covered = (!self.application_fullscreen.contains_key(&hwnd)
-                && !self.session_window_hidden(hwnd))
+                && !self.session_window_hidden_cached(hwnd, hidden_cache))
             .then(|| self.read_window_probe(hwnd))
             .flatten()
             .and_then(|probe| self.observe_foreground(probe).fullscreen_monitor);
@@ -404,8 +418,9 @@ impl AppState {
             self.topmost_foreground = None;
             return TopmostObservation::default();
         }
+        let mut hidden_cache = HashMap::new();
         let foreground = self.refresh_topmost_foreground(tick);
-        self.revalidate_unrecorded_fullscreen(foreground);
+        self.revalidate_unrecorded_fullscreen(foreground, &mut hidden_cache);
         // A fullscreen sample outlives the window being shown: a virtual-desktop
         // switch cloaks the window without a move or resize to refresh it.
         let hidden_sessions = self
@@ -417,7 +432,7 @@ impl AppState {
                     .filter(|fresh| fresh.fullscreen_monitor.is_some())
                     .map(|fresh| fresh.hwnd),
             )
-            .filter(|&hwnd| self.session_window_hidden(hwnd))
+            .filter(|&hwnd| self.session_window_hidden_cached(hwnd, &mut hidden_cache))
             .collect();
         TopmostObservation {
             foreground,
