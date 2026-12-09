@@ -785,6 +785,12 @@ pub struct BehaviorConfig {
     #[serde(default = "default_false")]
     pub focus_follows_mouse: bool,
 
+    /// When a window rule's `open_on_workspace` targets an inactive workspace,
+    /// switch to it and focus the window instead of opening it in the
+    /// background. Per-rule `switch_to_workspace` overrides. Default false.
+    #[serde(default = "default_false")]
+    pub switch_to_rule_workspace: bool,
+
     #[serde(default)]
     pub keep_awake: bool,
 
@@ -932,6 +938,7 @@ impl Default for BehaviorConfig {
             track_focus_changes: true,
             log_level: default_log_level(),
             focus_follows_mouse: false,
+            switch_to_rule_workspace: false,
             keep_awake: false,
             focus_follows_mouse_delay_ms: default_focus_delay(),
             focus_lock_modifier: default_focus_lock_modifier(),
@@ -1142,9 +1149,10 @@ pub struct WindowRule {
     pub open_on_monitor: Option<String>,
 
     /// When `open_on_workspace` names a workspace that is not active, switch
-    /// to it (and focus the window) instead of opening in the background.
+    /// to it (and focus the window) or open in the background. Unset follows
+    /// `behavior.switch_to_rule_workspace`.
     #[serde(default)]
-    pub switch_to_workspace: bool,
+    pub switch_to_workspace: Option<bool>,
 
     /// Maximize the window's column to the viewport width after opening.
     #[serde(default)]
@@ -1521,8 +1529,8 @@ pub struct CompiledWindowRule {
     pub open_on_workspace: Option<usize>,
     /// Open on this monitor (`"primary"` or a display device name).
     pub open_on_monitor: Option<String>,
-    /// Switch to the target workspace on open instead of opening in the background.
-    pub switch_to_workspace: bool,
+    /// Per-rule override of `behavior.switch_to_rule_workspace`.
+    pub switch_to_workspace: Option<bool>,
     /// Maximize the window's column after opening.
     pub open_maximized: bool,
     /// Initial column width as a viewport fraction for tiled windows.
@@ -2136,7 +2144,7 @@ impl Config {
                 border_color_bgr: None,
                 open_on_workspace: None,
                 open_on_monitor: None,
-                switch_to_workspace: false,
+                switch_to_workspace: None,
                 open_maximized: false,
                 column_width: None,
                 open_in_column: None,
@@ -3497,7 +3505,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3529,7 +3537,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3766,7 +3774,7 @@ mod tests {
                 column_width: None,
                 open_in_column: None,
                 open_on_monitor: None,
-                switch_to_workspace: false,
+                switch_to_workspace: None,
                 row: None,
                 sticky: false,
                 match_max_width: None,
@@ -3788,7 +3796,7 @@ mod tests {
                 column_width: None,
                 open_in_column: None,
                 open_on_monitor: None,
-                switch_to_workspace: false,
+                switch_to_workspace: None,
                 row: None,
                 sticky: false,
                 match_max_width: None,
@@ -3825,7 +3833,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3855,7 +3863,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3885,7 +3893,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3916,7 +3924,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -3958,7 +3966,7 @@ mod tests {
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
-            switch_to_workspace: false,
+            switch_to_workspace: None,
             row: None,
             sticky: false,
             match_max_width: None,
@@ -4355,7 +4363,7 @@ mod tests {
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
-                    switch_to_workspace: false,
+                    switch_to_workspace: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4377,7 +4385,7 @@ mod tests {
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
-                    switch_to_workspace: false,
+                    switch_to_workspace: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4508,7 +4516,7 @@ mod tests {
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
-                    switch_to_workspace: false,
+                    switch_to_workspace: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4530,7 +4538,7 @@ mod tests {
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
-                    switch_to_workspace: false,
+                    switch_to_workspace: None,
                     row: None,
                     sticky: false,
                     match_max_width: None,
@@ -4631,7 +4639,7 @@ mod tests {
                     match_class: Some("A".to_string()),
                     open_in_column: Some(3),
                     open_on_monitor: None,
-                    switch_to_workspace: false,
+                    switch_to_workspace: None,
                     sticky: true,
                     ..Default::default()
                 },
