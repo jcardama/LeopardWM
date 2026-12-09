@@ -680,7 +680,7 @@ mod tests {
             (GetWindowLongW(overlay, GWL_STYLE) as u32) & WS_VISIBLE.0 != 0
         };
 
-        let scope = crate::window_ops::WindowOpsScope::start(true);
+        let _filter = crate::window_ops::isolate_current_thread();
         frame.stack_above_target(target);
         assert_eq!(window_above(target), Some(overlay));
         frame.stack_above_target(target);
@@ -694,7 +694,7 @@ mod tests {
             "an adjacent hidden border must still be shown"
         );
         assert_eq!(window_above(target), Some(overlay));
-        let snapshot = scope.finish();
+        let snapshot = crate::window_ops::snapshot();
         for (api, site_prefix) in [
             ("SetWindowPos", "border::"),
             ("ShowWindowAsync", "border::show"),
@@ -704,7 +704,7 @@ mod tests {
                     .sites
                     .iter()
                     .filter(|site| site.api == api && site.site.starts_with(site_prefix))
-                    .map(|site| site.count)
+                    .map(|site| site.counters.total_all_xproc())
                     .sum::<u64>(),
                 1,
                 "expected exactly one {api} at {site_prefix}"

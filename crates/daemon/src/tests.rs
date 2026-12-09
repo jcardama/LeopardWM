@@ -24512,6 +24512,7 @@ fn test_cmd_health_check() {
             elevation_blocked_records,
             native_swipes,
             daemon_log,
+            window_ops,
             ..
         } => {
             assert!(healthy);
@@ -24525,6 +24526,7 @@ fn test_cmd_health_check() {
             assert!(elevation_blocked_windows.is_empty());
             assert_eq!(elevation_blocked_records, Some(Vec::new()));
             assert_eq!(native_swipes, Some(state.native_swipes.clone()));
+            assert!(window_ops.is_some(), "health must report window operations");
             assert!(
                 matches!(daemon_log, Some(leopardwm_ipc::DaemonLogStatus::OpenFailed { path, error }) if path == blocked_path.join("leopardwm-daemon.log").display().to_string() && !error.is_empty())
             );

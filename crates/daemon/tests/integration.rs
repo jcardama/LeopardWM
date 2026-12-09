@@ -140,6 +140,7 @@ fn test_all_responses_roundtrip() {
             native_swipes: None,
             daemon_log: None,
             unknown_config_keys: None,
+            window_ops: None,
         },
     ];
 

@@ -42,10 +42,82 @@ fn recording_wire_contract_is_additive() {
     );
 }
 
+#[test]
+fn old_health_info_parses_without_new_fields() {
+    let json = r#"{"status":"health_info","healthy":true,"uptime_seconds":1,"total_windows":0,"monitors":1,"paused":false}"#;
+    match serde_json::from_str::<IpcResponse>(json).unwrap() {
+        IpcResponse::HealthInfo {
+            elevation_blocked_windows,
+            daemon_integrity,
+            elevation_blocked_records,
+            native_swipes,
+            daemon_log,
+            unknown_config_keys,
+            window_ops,
+            ..
+        } => {
+            assert_eq!(unknown_config_keys, None);
+            assert_eq!(window_ops, None);
+            assert!(elevation_blocked_windows.is_empty());
+            assert_eq!(daemon_integrity, None);
+            assert_eq!(elevation_blocked_records, None);
+            assert_eq!(native_swipes, None);
+            assert_eq!(daemon_log, None);
+        }
+        other => panic!("expected HealthInfo, got {other:?}"),
+    }
+}
+
+#[test]
+fn new_health_info_legacy_field_readable_by_old_shape() {
+    let resp = IpcResponse::HealthInfo {
+        healthy: true,
+        uptime_seconds: 9,
+        total_windows: 1,
+        monitors: 1,
+        paused: false,
+        thumbnail_register_balance: 0,
+        elevation_blocked_windows: vec![(0x10, "Admin".to_string())],
+        daemon_integrity: Some(0x2000),
+        elevation_blocked_records: Some(vec![ElevationBlockedWindow {
+            hwnd: 0x10,
+            title: "Admin".to_string(),
+            reason: ElevationBlockReason::HigherIntegrity,
+        }]),
+        native_swipes: None,
+        daemon_log: Some(DaemonLogStatus::Writing {
+            path: "daemon.log".into(),
+        }),
+        unknown_config_keys: Some(vec![]),
+        window_ops: Some(WindowOpsReport::default()),
+    };
+    let json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(json["elevation_blocked_windows"][0][0], 16);
+    assert_eq!(json["elevation_blocked_windows"][0][1], "Admin");
+    assert_eq!(json["daemon_integrity"], 0x2000);
+    assert_eq!(
+        json["elevation_blocked_records"][0]["reason"],
+        "higher_integrity"
+    );
+
+    assert!(json["window_ops"].is_object());
+    assert_eq!(
+        serde_json::from_value::<OldResponse>(json).unwrap(),
+        OldResponse::HealthInfo {
+            healthy: true,
+            elevation_blocked_windows: vec![(0x10, "Admin".to_string())],
+        }
+    );
+}
+
 // Wire shapes from the 0.3.5 release, limited to the variants exercised here.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum OldResponse {
+    HealthInfo {
+        healthy: bool,
+        elevation_blocked_windows: Vec<(u64, String)>,
+    },
     WorkspaceStateReady {
         protocol_version: u32,
     },

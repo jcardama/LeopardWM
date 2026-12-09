@@ -4,7 +4,7 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use leopardwm_ipc::{
     DaemonLogStatus, ElevationBlockReason, ElevationBlockedWindow, IpcCommand, IpcResponse,
-    NativeSwipeStatus,
+    NativeSwipeStatus, WindowOpsReport,
 };
 pub(crate) use leopardwm_platform_win32::get_windows_version;
 use std::fs;
@@ -37,6 +37,122 @@ pub(crate) fn native_swipes_check(status: Option<&NativeSwipeStatus>) -> CheckRe
             "Native three-finger swipe status unavailable (daemon did not report it; older daemon)"
                 .to_string(),
         ),
+    }
+}
+
+fn window_operations_section(report: Option<&WindowOpsReport>, uptime_seconds: u64) -> String {
+    let Some(report) = report else {
+        return "Window operations:\n  not reported by this daemon".into();
+    };
+    let foreign = &report.foreign;
+    let rate = foreign.primary_ops_per_minute(uptime_seconds).map_or_else(
+        || "rate unavailable: uptime under 1 second".into(),
+        |rate| format!("{rate:.1}/min"),
+    );
+    let mut lines = vec![
+        "Window operations:".into(),
+        format!("  Foreign primary ops: {} ({rate})", foreign.primary_ops()),
+        format!(
+            "  Foreign: API calls {}, move/resize {}, z-order {}, style {}, show/hide {}, cloak {}",
+            foreign.raw_api_calls,
+            foreign.move_resize,
+            foreign.z_order,
+            foreign.style,
+            foreign.show_hide,
+            foreign.cloak,
+        ),
+        format!(
+            "           focus/activate {}, messages {}, window properties {}",
+            foreign.focus_activate, foreign.cross_process_msgs, foreign.window_props,
+        ),
+        format!(
+            "  Own-process calls: {}; invalid-handle calls: {}",
+            report.own_process.total_calls(),
+            report.invalid_hwnd_calls,
+        ),
+        format!(
+            "  Defer-batch commits: {}; shell taskbar ops: {}; DWM thumbnail ops: {}; snapshot captures: {}",
+            report.defer_batch_commits,
+            report.shell_taskbar_ops,
+            report.dwm_thumbnail_ops,
+            report.snapshot_captures,
+        ),
+    ];
+    if !report.top_foreign_sites.is_empty() {
+        lines.push("  Top foreign call sites:".into());
+        for site in &report.top_foreign_sites {
+            lines.push(format!(
+                "    {} ({}): {} calls",
+                site.site.escape_debug(),
+                site.api.escape_debug(),
+                site.counts.total_calls(),
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+#[test]
+fn window_operations_section_reports_counts_and_handles_uptime() {
+    use leopardwm_ipc::{WindowOpCounts, WindowOpSite};
+
+    assert_eq!(
+        window_operations_section(None, 120),
+        "Window operations:\n  not reported by this daemon"
+    );
+    let report = WindowOpsReport {
+        foreign: WindowOpCounts {
+            raw_api_calls: 40,
+            move_resize: 12,
+            z_order: 5,
+            style: 3,
+            show_hide: 2,
+            cloak: 1,
+            focus_activate: 4,
+            cross_process_msgs: 6,
+            window_props: 7,
+        },
+        own_process: WindowOpCounts {
+            raw_api_calls: 30,
+            cross_process_msgs: 2,
+            window_props: 1,
+            ..Default::default()
+        },
+        invalid_hwnd_calls: 8,
+        defer_batch_commits: 9,
+        shell_taskbar_ops: 10,
+        dwm_thumbnail_ops: 11,
+        snapshot_captures: 12,
+        top_foreign_sites: vec![WindowOpSite {
+            site: "placement::position_entries_async".into(),
+            api: "SetWindowPos".into(),
+            counts: WindowOpCounts {
+                raw_api_calls: 12,
+                move_resize: 12,
+                z_order: 5,
+                ..Default::default()
+            },
+        }],
+    };
+    for (uptime, rate) in [
+        (0, "rate unavailable: uptime under 1 second"),
+        (120, "11.5/min"),
+    ] {
+        let section = window_operations_section(Some(&report), uptime);
+        assert_eq!(
+            section.lines().collect::<Vec<_>>(),
+            [
+                "Window operations:",
+                &format!("  Foreign primary ops: 23 ({rate})"),
+                "  Foreign: API calls 40, move/resize 12, z-order 5, style 3, show/hide 2, cloak 1",
+                "           focus/activate 4, messages 6, window properties 7",
+                "  Own-process calls: 33; invalid-handle calls: 8",
+                "  Defer-batch commits: 9; shell taskbar ops: 10; DWM thumbnail ops: 11; snapshot captures: 12",
+                "  Top foreign call sites:",
+                "    placement::position_entries_async (SetWindowPos): 12 calls",
+            ]
+        );
     }
 }
 
@@ -401,6 +517,7 @@ pub(crate) async fn handle_doctor() -> Result<()> {
                 native_swipes,
                 daemon_log,
                 unknown_config_keys,
+                window_ops,
                 uptime_seconds,
                 ..
             }) => {
@@ -424,6 +541,10 @@ pub(crate) async fn handle_doctor() -> Result<()> {
 
                 native_swipes_check(native_swipes.as_ref()).print();
                 print_daemon_log_check(daemon_log.as_ref(), Some(uptime_seconds));
+                println!(
+                    "{}",
+                    window_operations_section(window_ops.as_ref(), uptime_seconds)
+                );
                 printed_daemon_log = true;
                 integrity_check("Daemon", daemon_integrity).print();
                 printed_daemon_integrity = true;

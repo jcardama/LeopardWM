@@ -771,7 +771,60 @@ pub struct ElevationBlockedWindow {
     pub reason: ElevationBlockReason,
 }
 
+/// Daemon-lifetime window operation counts. Categories can overlap within one call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowOpCounts {
+    pub raw_api_calls: u64,
+    pub move_resize: u64,
+    pub z_order: u64,
+    pub style: u64,
+    pub show_hide: u64,
+    pub cloak: u64,
+    pub focus_activate: u64,
+    pub cross_process_msgs: u64,
+    pub window_props: u64,
+}
+
+impl WindowOpCounts {
+    pub fn primary_ops(&self) -> u64 {
+        self.move_resize + self.z_order + self.style + self.show_hide + self.cloak
+    }
+
+    pub fn primary_ops_per_minute(&self, uptime_seconds: u64) -> Option<f64> {
+        (uptime_seconds != 0).then(|| self.primary_ops() as f64 * 60.0 / uptime_seconds as f64)
+    }
+
+    /// Calls counted once, including messages and property calls (not in `raw_api_calls`).
+    pub fn total_calls(&self) -> u64 {
+        self.raw_api_calls + self.cross_process_msgs + self.window_props
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowOpSite {
+    pub site: String,
+    pub api: String,
+    pub counts: WindowOpCounts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowOpsReport {
+    pub foreign: WindowOpCounts,
+    pub own_process: WindowOpCounts,
+    pub invalid_hwnd_calls: u64,
+    pub defer_batch_commits: u64,
+    pub shell_taskbar_ops: u64,
+    pub dwm_thumbnail_ops: u64,
+    pub snapshot_captures: u64,
+    /// At most ten foreign site/API pairs, ranked by descending call count.
+    pub top_foreign_sites: Vec<WindowOpSite>,
+}
+
 /// Responses from the daemon to the CLI.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "HealthInfo carries inline window operation counter sets"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
@@ -941,6 +994,9 @@ pub enum IpcResponse {
         /// Unknown config key paths. `None` means an older daemon omitted this field.
         #[serde(default)]
         unknown_config_keys: Option<Vec<String>>,
+        /// Process-lifetime window operation counts. Older daemons omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ops: Option<WindowOpsReport>,
     },
     /// Forward-compatibility fallback for newer daemon responses unknown to this client.
     #[serde(other)]
@@ -1295,6 +1351,23 @@ mod tests {
                     path: "daemon.log".into(),
                 }),
                 unknown_config_keys: Some(vec!["layout.typo".into()]),
+                window_ops: Some(WindowOpsReport {
+                    foreign: WindowOpCounts {
+                        raw_api_calls: 6,
+                        move_resize: 4,
+                        ..Default::default()
+                    },
+                    top_foreign_sites: vec![WindowOpSite {
+                        site: "test::move".into(),
+                        api: "SetWindowPos".into(),
+                        counts: WindowOpCounts {
+                            raw_api_calls: 4,
+                            move_resize: 4,
+                            ..Default::default()
+                        },
+                    }],
+                    ..Default::default()
+                }),
             },
         ];
 
@@ -1746,30 +1819,6 @@ mod tests {
     }
 
     #[test]
-    fn old_health_info_parses_without_new_fields() {
-        let json = r#"{"status":"health_info","healthy":true,"uptime_seconds":1,"total_windows":0,"monitors":1,"paused":false}"#;
-        match serde_json::from_str::<IpcResponse>(json).unwrap() {
-            IpcResponse::HealthInfo {
-                elevation_blocked_windows,
-                daemon_integrity,
-                elevation_blocked_records,
-                native_swipes,
-                daemon_log,
-                unknown_config_keys,
-                ..
-            } => {
-                assert_eq!(unknown_config_keys, None);
-                assert!(elevation_blocked_windows.is_empty());
-                assert_eq!(daemon_integrity, None);
-                assert_eq!(elevation_blocked_records, None);
-                assert_eq!(native_swipes, None);
-                assert_eq!(daemon_log, None);
-            }
-            other => panic!("expected HealthInfo, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn old_focused_window_parses_without_is_floating() {
         let json = r#"{"status":"focused_window","window_id":7,"column_index":2,"window_index":1}"#;
         match serde_json::from_str::<IpcResponse>(json).unwrap() {
@@ -1788,48 +1837,6 @@ mod tests {
             }
             other => panic!("expected FocusedWindow, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn new_health_info_legacy_field_readable_by_old_shape() {
-        let resp = IpcResponse::HealthInfo {
-            healthy: true,
-            uptime_seconds: 9,
-            total_windows: 1,
-            monitors: 1,
-            paused: false,
-            thumbnail_register_balance: 0,
-            elevation_blocked_windows: vec![(0x10, "Admin".to_string())],
-            daemon_integrity: Some(0x2000),
-            elevation_blocked_records: Some(vec![ElevationBlockedWindow {
-                hwnd: 0x10,
-                title: "Admin".to_string(),
-                reason: ElevationBlockReason::HigherIntegrity,
-            }]),
-            native_swipes: None,
-            daemon_log: Some(DaemonLogStatus::Writing {
-                path: "daemon.log".into(),
-            }),
-            unknown_config_keys: Some(vec![]),
-        };
-        let json = serde_json::to_value(&resp).unwrap();
-        assert_eq!(json["elevation_blocked_windows"][0][0], 16);
-        assert_eq!(json["elevation_blocked_windows"][0][1], "Admin");
-        assert_eq!(json["daemon_integrity"], 0x2000);
-        assert_eq!(
-            json["elevation_blocked_records"][0]["reason"],
-            "higher_integrity"
-        );
-
-        #[derive(Deserialize)]
-        struct LegacyHealth {
-            elevation_blocked_windows: Vec<(u64, String)>,
-        }
-        let legacy: LegacyHealth = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            legacy.elevation_blocked_windows,
-            vec![(0x10, "Admin".to_string())]
-        );
     }
 
     #[test]

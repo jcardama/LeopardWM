@@ -2860,7 +2860,7 @@ mod tests {
             assert!(!popup.is_invalid());
             assert!(!IsWindowVisible(popup).as_bool());
 
-            let scope = crate::window_ops::WindowOpsScope::start(true);
+            let _filter = crate::window_ops::isolate_current_thread();
             hide_tooltip_popup(strip.0);
             assert!(!IsWindowVisible(popup).as_bool());
             // The fade starts at zero alpha and no fade ticks are pumped on this thread.
@@ -2901,13 +2901,13 @@ mod tests {
             );
             hide_tooltip_popup(strip.0);
             assert!(!IsWindowVisible(popup).as_bool());
-            let snapshot = scope.finish();
+            let snapshot = crate::window_ops::snapshot();
             assert_eq!(
                 snapshot
                     .sites
                     .iter()
                     .filter(|site| site.site == "tab_strip::tooltip_hide")
-                    .map(|site| site.count)
+                    .map(|site| site.counters.total_all_xproc())
                     .sum::<u64>(),
                 1,
                 "only the visible tooltip should require ShowWindow"

@@ -5182,6 +5182,7 @@ pub(crate) mod tests {
 
     #[test]
     fn async_position_batch_moves_valid_windows_without_committing_a_deferred_batch() {
+        let _filter = crate::window_ops::isolate_current_thread();
         if run_in_placement_test_process(
             "placement::tests::async_position_batch_moves_valid_windows_without_committing_a_deferred_batch",
             |_| {},
@@ -5214,9 +5215,8 @@ pub(crate) mod tests {
             },
         ];
 
-        let scope = crate::window_ops::WindowOpsScope::start(true);
         let failures = position_entries_batch(&entries);
-        let snap = scope.finish();
+        let snap = crate::window_ops::snapshot();
 
         assert_eq!(failures, HashSet::from([0]));
         assert_eq!(first.rect(), Rect::new(240, 120, 160, 120));
@@ -5230,6 +5230,7 @@ pub(crate) mod tests {
         use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
 
         const FOREIGN_FIXTURE: &str = "LEOPARDWM_TEST_FOREIGN_CLOAK_FIXTURE";
+        let _filter = crate::window_ops::isolate_current_thread();
         let own = HiddenPopup::new(48, 48, 160, 120);
         if run_in_placement_test_process(
             "placement::tests::dwm_cloak_skips_foreign_and_invalid_windows_but_preserves_own_cloak",
@@ -5261,7 +5262,6 @@ pub(crate) mod tests {
             flags & 1 != 0
         };
 
-        let scope = crate::window_ops::WindowOpsScope::start(false);
         unsafe {
             for cloaked in [true, false] {
                 dwm_set_cloak(HWND(std::ptr::null_mut()), cloaked);
@@ -5273,7 +5273,7 @@ pub(crate) mod tests {
         assert!(!app_cloaked(foreign));
         unsafe { dwm_set_cloak(own.hwnd, false) };
         assert!(!app_cloaked(own.hwnd));
-        let snap = scope.finish();
+        let snap = crate::window_ops::snapshot();
 
         assert_eq!(snap.foreign.cloak, 0);
         assert_eq!(snap.invalid_hwnd_calls, 0);

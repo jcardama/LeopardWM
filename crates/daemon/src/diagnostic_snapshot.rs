@@ -2,7 +2,10 @@ use crate::state::AppState;
 use leopardwm_ipc::diagnostic_snapshot::{
     self, ConfigLoadStatus, HealthRow, Monitor, SnapshotInput, Workspace,
 };
-use leopardwm_ipc::{log_text, DaemonLogStatus, NativeSwipeStatus};
+use leopardwm_ipc::{
+    log_text, DaemonLogStatus, NativeSwipeStatus, WindowOpCounts, WindowOpSite, WindowOpsReport,
+};
+use leopardwm_platform_win32::window_ops::{self, WindowOpCounters, WindowOpsSnapshot};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -48,7 +51,44 @@ pub(crate) fn config_health_rows(
     rows
 }
 
-fn diagnostic_health_rows(state: &AppState) -> Vec<HealthRow> {
+fn window_op_counts(counters: WindowOpCounters) -> WindowOpCounts {
+    WindowOpCounts {
+        raw_api_calls: counters.raw_api_calls,
+        move_resize: counters.move_resize,
+        z_order: counters.z_order,
+        style: counters.style,
+        show_hide: counters.show_hide,
+        cloak: counters.cloak,
+        focus_activate: counters.focus_activate,
+        cross_process_msgs: counters.cross_process_msgs,
+        window_props: counters.window_props,
+    }
+}
+
+pub(crate) fn window_ops_report(snapshot: WindowOpsSnapshot) -> WindowOpsReport {
+    WindowOpsReport {
+        foreign: window_op_counts(snapshot.foreign),
+        own_process: window_op_counts(snapshot.self_ops),
+        invalid_hwnd_calls: snapshot.invalid_hwnd_calls,
+        defer_batch_commits: snapshot.defer_batch_commits,
+        shell_taskbar_ops: snapshot.shell_taskbar_ops,
+        dwm_thumbnail_ops: snapshot.dwm_thumbnail_ops,
+        snapshot_captures: snapshot.snapshot_captures,
+        top_foreign_sites: snapshot
+            .sites
+            .into_iter()
+            .filter(|site| site.foreign)
+            .take(10)
+            .map(|site| WindowOpSite {
+                site: site.site.into(),
+                api: site.api.into(),
+                counts: window_op_counts(site.counters),
+            })
+            .collect(),
+    }
+}
+
+fn diagnostic_health_rows(state: &AppState, uptime_seconds: u64) -> Vec<HealthRow> {
     let mut rows = config_health_rows(
         crate::config::config_rejection(),
         crate::config::unknown_config_keys().len(),
@@ -95,6 +135,18 @@ fn diagnostic_health_rows(state: &AppState) -> Vec<HealthRow> {
             hint: None,
         });
     }
+    let foreign = window_op_counts(window_ops::snapshot().foreign);
+    let rate = foreign
+        .primary_ops_per_minute(uptime_seconds)
+        .map_or_else(String::new, |rate| format!(" ({rate:.1}/min)"));
+    rows.push(HealthRow {
+        summary: format!(
+            "Window operations: {} foreign primary ops{rate}, {} foreign calls",
+            foreign.primary_ops(),
+            foreign.total_calls(),
+        ),
+        hint: None,
+    });
     rows.sort_by(|a, b| a.summary.cmp(&b.summary));
     rows
 }
@@ -246,17 +298,18 @@ fn write_diagnostic_snapshot(
     } else {
         ConfigLoadStatus::NotFound
     };
+    let uptime_seconds = state.start_time.elapsed().as_secs();
     let input = SnapshotInput {
         requester: requester.into(),
         requester_version,
         requester_integrity,
         daemon_version: Some(env!("CARGO_PKG_VERSION").into()),
         daemon_integrity: leopardwm_platform_win32::current_process_integrity(),
-        daemon_uptime: Some(state.start_time.elapsed().as_secs()),
+        daemon_uptime: Some(uptime_seconds),
         unavailable_reason: "daemon not running".into(),
         windows_version: leopardwm_platform_win32::get_windows_version(),
         monitors: Some(monitors),
-        health: Some(diagnostic_health_rows(state)),
+        health: Some(diagnostic_health_rows(state, uptime_seconds)),
         config_path,
         config_status,
         config_text: Some(toml::to_string(&state.config)?),
@@ -275,6 +328,37 @@ fn write_diagnostic_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_ops_report_keeps_the_ten_busiest_foreign_sites() {
+        use leopardwm_platform_win32::window_ops::SiteCount;
+
+        let sites = (1..=12)
+            .rev()
+            .map(|count| SiteCount {
+                site: "test::position",
+                api: "SetWindowPos",
+                foreign: count != 12,
+                counters: WindowOpCounters {
+                    raw_api_calls: count,
+                    move_resize: count,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let report = window_ops_report(WindowOpsSnapshot {
+            sites,
+            ..Default::default()
+        });
+        assert_eq!(
+            report
+                .top_foreign_sites
+                .iter()
+                .map(|site| site.counts.move_resize)
+                .collect::<Vec<_>>(),
+            [11, 10, 9, 8, 7, 6, 5, 4, 3, 2]
+        );
+    }
 
     #[test]
     fn recent_snapshot_is_reused_until_missing_or_expired() {

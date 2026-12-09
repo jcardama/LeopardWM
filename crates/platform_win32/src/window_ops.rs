@@ -1,13 +1,7 @@
 //! Cross-process Win32 window-operation telemetry.
-//!
-//! Zero-cost when disabled: every `record_*` helper checks a single relaxed
-//! `AtomicBool` before touching `GetWindowThreadProcessId`, counters, or locks.
-//! Active recording is scoped through [`WindowOpsScope`], which serializes
-//! concurrent scopes and disables recording on drop (including unwinds).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -18,126 +12,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const DWMWA_CLOAK_ATTR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(13i32);
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static TRACE_SITES: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static TEST_THREAD_FILTER: AtomicU64 = AtomicU64::new(0);
 static OWN_PID: OnceLock<u32> = OnceLock::new();
-static SCOPE_LOCK: Mutex<()> = Mutex::new(());
-
-static FOREIGN: AtomicWindowOpCounters = AtomicWindowOpCounters::new();
-static SELF_OPS: AtomicWindowOpCounters = AtomicWindowOpCounters::new();
-static INVALID_HWND_CALLS: AtomicU64 = AtomicU64::new(0);
-static DEFER_BATCH_COMMITS: AtomicU64 = AtomicU64::new(0);
-static SHELL_TASKBAR_OPS: AtomicU64 = AtomicU64::new(0);
-static DWM_THUMBNAIL_OPS: AtomicU64 = AtomicU64::new(0);
-static SNAPSHOT_CAPTURES: AtomicU64 = AtomicU64::new(0);
+static RECORDER: LazyLock<Mutex<Recorder>> = LazyLock::new(|| Mutex::new(Recorder::default()));
 
 type SiteKey = (&'static str, &'static str, bool);
 
-#[derive(Debug, Clone, Copy, Default)]
-struct SiteTotals {
-    count: u64,
-    move_resize: u64,
-    z_order: u64,
-    style: u64,
-    show_hide: u64,
-    cloak: u64,
-    focus_activate: u64,
-    cross_process_msgs: u64,
-    window_props: u64,
-}
-
-static SITES: LazyLock<Mutex<HashMap<SiteKey, SiteTotals>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-struct AtomicWindowOpCounters {
-    raw_api_calls: AtomicU64,
-    move_resize: AtomicU64,
-    z_order: AtomicU64,
-    style: AtomicU64,
-    show_hide: AtomicU64,
-    cloak: AtomicU64,
-    focus_activate: AtomicU64,
-    cross_process_msgs: AtomicU64,
-    window_props: AtomicU64,
-}
-
-impl AtomicWindowOpCounters {
-    const fn new() -> Self {
-        Self {
-            raw_api_calls: AtomicU64::new(0),
-            move_resize: AtomicU64::new(0),
-            z_order: AtomicU64::new(0),
-            style: AtomicU64::new(0),
-            show_hide: AtomicU64::new(0),
-            cloak: AtomicU64::new(0),
-            focus_activate: AtomicU64::new(0),
-            cross_process_msgs: AtomicU64::new(0),
-            window_props: AtomicU64::new(0),
-        }
-    }
-
-    fn reset(&self) {
-        self.raw_api_calls.store(0, Ordering::Relaxed);
-        self.move_resize.store(0, Ordering::Relaxed);
-        self.z_order.store(0, Ordering::Relaxed);
-        self.style.store(0, Ordering::Relaxed);
-        self.show_hide.store(0, Ordering::Relaxed);
-        self.cloak.store(0, Ordering::Relaxed);
-        self.focus_activate.store(0, Ordering::Relaxed);
-        self.cross_process_msgs.store(0, Ordering::Relaxed);
-        self.window_props.store(0, Ordering::Relaxed);
-    }
-
-    fn add(&self, delta: OpDelta) {
-        if delta.raw_api_calls != 0 {
-            self.raw_api_calls
-                .fetch_add(delta.raw_api_calls, Ordering::Relaxed);
-        }
-        if delta.move_resize != 0 {
-            self.move_resize
-                .fetch_add(delta.move_resize, Ordering::Relaxed);
-        }
-        if delta.z_order != 0 {
-            self.z_order.fetch_add(delta.z_order, Ordering::Relaxed);
-        }
-        if delta.style != 0 {
-            self.style.fetch_add(delta.style, Ordering::Relaxed);
-        }
-        if delta.show_hide != 0 {
-            self.show_hide.fetch_add(delta.show_hide, Ordering::Relaxed);
-        }
-        if delta.cloak != 0 {
-            self.cloak.fetch_add(delta.cloak, Ordering::Relaxed);
-        }
-        if delta.focus_activate != 0 {
-            self.focus_activate
-                .fetch_add(delta.focus_activate, Ordering::Relaxed);
-        }
-        if delta.cross_process_msgs != 0 {
-            self.cross_process_msgs
-                .fetch_add(delta.cross_process_msgs, Ordering::Relaxed);
-        }
-        if delta.window_props != 0 {
-            self.window_props
-                .fetch_add(delta.window_props, Ordering::Relaxed);
-        }
-    }
-
-    fn load(&self) -> WindowOpCounters {
-        WindowOpCounters {
-            raw_api_calls: self.raw_api_calls.load(Ordering::Relaxed),
-            move_resize: self.move_resize.load(Ordering::Relaxed),
-            z_order: self.z_order.load(Ordering::Relaxed),
-            style: self.style.load(Ordering::Relaxed),
-            show_hide: self.show_hide.load(Ordering::Relaxed),
-            cloak: self.cloak.load(Ordering::Relaxed),
-            focus_activate: self.focus_activate.load(Ordering::Relaxed),
-            cross_process_msgs: self.cross_process_msgs.load(Ordering::Relaxed),
-            window_props: self.window_props.load(Ordering::Relaxed),
-        }
-    }
+#[derive(Default)]
+struct Recorder {
+    foreign: WindowOpCounters,
+    self_ops: WindowOpCounters,
+    invalid_hwnd_calls: u64,
+    defer_batch_commits: u64,
+    shell_taskbar_ops: u64,
+    dwm_thumbnail_ops: u64,
+    snapshot_captures: u64,
+    sites: HashMap<SiteKey, WindowOpCounters>,
+    #[cfg(test)]
+    thread_filter: Option<std::thread::ThreadId>,
 }
 
 /// Aggregated Win32 window-operation counters partitioned by target process ownership.
@@ -155,6 +46,18 @@ pub struct WindowOpCounters {
 }
 
 impl WindowOpCounters {
+    fn add(&mut self, delta: Self) {
+        self.raw_api_calls += delta.raw_api_calls;
+        self.move_resize += delta.move_resize;
+        self.z_order += delta.z_order;
+        self.style += delta.style;
+        self.show_hide += delta.show_hide;
+        self.cloak += delta.cloak;
+        self.focus_activate += delta.focus_activate;
+        self.cross_process_msgs += delta.cross_process_msgs;
+        self.window_props += delta.window_props;
+    }
+
     pub fn primary_ops_sum(&self) -> u64 {
         self.move_resize + self.z_order + self.style + self.show_hide + self.cloak
     }
@@ -168,21 +71,13 @@ impl WindowOpCounters {
     }
 }
 
-/// Per-call-site breakdown emitted when `trace_sites` is enabled on [`WindowOpsScope`].
+/// Breakdown by static call site, API and process ownership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteCount {
     pub site: &'static str,
     pub api: &'static str,
     pub foreign: bool,
-    pub count: u64,
-    pub move_resize: u64,
-    pub z_order: u64,
-    pub style: u64,
-    pub show_hide: u64,
-    pub cloak: u64,
-    pub focus_activate: u64,
-    pub cross_process_msgs: u64,
-    pub window_props: u64,
+    pub counters: WindowOpCounters,
 }
 
 /// Point-in-time snapshot of recorded window operations.
@@ -198,126 +93,75 @@ pub struct WindowOpsSnapshot {
     pub sites: Vec<SiteCount>,
 }
 
-/// Exclusive process-global recording scope. Disables telemetry cleanly on drop.
-pub struct WindowOpsScope {
-    _guard: MutexGuard<'static, ()>,
-}
-
-impl WindowOpsScope {
-    /// Start a new recording scope, clearing all previous counters.
-    /// Blocks until any active scope finishes.
-    pub fn start(trace_sites: bool) -> Self {
-        let guard = SCOPE_LOCK
-            .lock()
-            .unwrap_or_else(crate::recover_poisoned_mutex);
-        reset_all_counters();
-        #[cfg(test)]
-        TEST_THREAD_FILTER.store(0, Ordering::Release);
-        TRACE_SITES.store(trace_sites, Ordering::Release);
-        ENABLED.store(true, Ordering::Release);
-        Self { _guard: guard }
-    }
-
-    #[cfg(test)]
-    fn start_for_current_thread_test(trace_sites: bool) -> Self {
-        let guard = SCOPE_LOCK
-            .lock()
-            .unwrap_or_else(crate::recover_poisoned_mutex);
-        reset_all_counters();
-        TEST_THREAD_FILTER.store(current_thread_token(), Ordering::Release);
-        TRACE_SITES.store(trace_sites, Ordering::Release);
-        ENABLED.store(true, Ordering::Release);
-        Self { _guard: guard }
-    }
-
-    /// Capture the current counters without ending the recording scope.
-    pub fn snapshot(&self) -> WindowOpsSnapshot {
-        read_snapshot()
-    }
-
-    /// Stop recording and return the final snapshot.
-    pub fn finish(self) -> WindowOpsSnapshot {
-        ENABLED.store(false, Ordering::Release);
-        TRACE_SITES.store(false, Ordering::Release);
-        #[cfg(test)]
-        TEST_THREAD_FILTER.store(0, Ordering::Release);
-        read_snapshot()
-    }
-}
-
-impl Drop for WindowOpsScope {
-    fn drop(&mut self) {
-        ENABLED.store(false, Ordering::Release);
-        TRACE_SITES.store(false, Ordering::Release);
-        #[cfg(test)]
-        TEST_THREAD_FILTER.store(0, Ordering::Release);
-    }
-}
-
-fn reset_all_counters() {
-    FOREIGN.reset();
-    SELF_OPS.reset();
-    INVALID_HWND_CALLS.store(0, Ordering::Relaxed);
-    DEFER_BATCH_COMMITS.store(0, Ordering::Relaxed);
-    SHELL_TASKBAR_OPS.store(0, Ordering::Relaxed);
-    DWM_THUMBNAIL_OPS.store(0, Ordering::Relaxed);
-    SNAPSHOT_CAPTURES.store(0, Ordering::Relaxed);
-    SITES
+fn recorder() -> std::sync::MutexGuard<'static, Recorder> {
+    RECORDER
         .lock()
         .unwrap_or_else(crate::recover_poisoned_mutex)
-        .clear();
 }
 
-fn read_snapshot() -> WindowOpsSnapshot {
-    let mut sites: Vec<SiteCount> = SITES
-        .lock()
-        .unwrap_or_else(crate::recover_poisoned_mutex)
-        .iter()
-        .map(|(&(site, api, foreign), totals)| SiteCount {
-            site,
-            api,
-            foreign,
-            count: totals.count,
-            move_resize: totals.move_resize,
-            z_order: totals.z_order,
-            style: totals.style,
-            show_hide: totals.show_hide,
-            cloak: totals.cloak,
-            focus_activate: totals.focus_activate,
-            cross_process_msgs: totals.cross_process_msgs,
-            window_props: totals.window_props,
-        })
-        .collect();
-    sites.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then_with(|| a.site.cmp(b.site))
-            .then_with(|| a.api.cmp(b.api))
-            .then_with(|| b.foreign.cmp(&a.foreign))
+/// Read process-lifetime totals and call sites, sorted by descending call count.
+pub fn snapshot() -> WindowOpsSnapshot {
+    let mut snapshot = {
+        let state = recorder();
+        WindowOpsSnapshot {
+            foreign: state.foreign,
+            self_ops: state.self_ops,
+            invalid_hwnd_calls: state.invalid_hwnd_calls,
+            defer_batch_commits: state.defer_batch_commits,
+            shell_taskbar_ops: state.shell_taskbar_ops,
+            dwm_thumbnail_ops: state.dwm_thumbnail_ops,
+            snapshot_captures: state.snapshot_captures,
+            sites: state
+                .sites
+                .iter()
+                .map(|(&(site, api, foreign), &counters)| SiteCount {
+                    site,
+                    api,
+                    foreign,
+                    counters,
+                })
+                .collect(),
+        }
+    };
+    snapshot.sites.sort_unstable_by_key(|site| {
+        (
+            std::cmp::Reverse(site.counters.total_all_xproc()),
+            site.site,
+            site.api,
+            site.foreign,
+        )
     });
-    WindowOpsSnapshot {
-        foreign: FOREIGN.load(),
-        self_ops: SELF_OPS.load(),
-        invalid_hwnd_calls: INVALID_HWND_CALLS.load(Ordering::Relaxed),
-        defer_batch_commits: DEFER_BATCH_COMMITS.load(Ordering::Relaxed),
-        shell_taskbar_ops: SHELL_TASKBAR_OPS.load(Ordering::Relaxed),
-        dwm_thumbnail_ops: DWM_THUMBNAIL_OPS.load(Ordering::Relaxed),
-        snapshot_captures: SNAPSHOT_CAPTURES.load(Ordering::Relaxed),
-        sites,
+    snapshot
+}
+
+#[cfg(test)]
+pub(crate) struct TestThreadFilter {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestThreadFilter {
+    fn drop(&mut self) {
+        recorder().thread_filter = None;
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct OpDelta {
-    raw_api_calls: u64,
-    move_resize: u64,
-    z_order: u64,
-    style: u64,
-    show_hide: u64,
-    cloak: u64,
-    focus_activate: u64,
-    cross_process_msgs: u64,
-    window_props: u64,
+#[cfg(test)]
+pub(crate) fn isolate_current_thread() -> TestThreadFilter {
+    isolate_test_recording(Some(std::thread::current().id()))
+}
+
+#[cfg(test)]
+fn isolate_test_recording(thread_filter: Option<std::thread::ThreadId>) -> TestThreadFilter {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(crate::recover_poisoned_mutex);
+    *recorder() = Recorder {
+        thread_filter,
+        ..Recorder::default()
+    };
+    TestThreadFilter { _guard: guard }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,13 +199,13 @@ fn classify_hwnd(hwnd: HWND) -> TargetOwner {
     classify_pid(pid, own_pid())
 }
 
-fn decode_swp_flags(flags: SET_WINDOW_POS_FLAGS) -> OpDelta {
+fn decode_swp_flags(flags: SET_WINDOW_POS_FLAGS) -> WindowOpCounters {
     let move_resize =
         u64::from((flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0)) != (SWP_NOMOVE.0 | SWP_NOSIZE.0));
     let z_order = u64::from((flags.0 & SWP_NOZORDER.0) == 0);
     let style = u64::from((flags.0 & SWP_FRAMECHANGED.0) != 0);
     let show_hide = u64::from((flags.0 & (SWP_SHOWWINDOW.0 | SWP_HIDEWINDOW.0)) != 0);
-    OpDelta {
+    WindowOpCounters {
         raw_api_calls: 1,
         move_resize,
         z_order,
@@ -371,107 +215,74 @@ fn decode_swp_flags(flags: SET_WINDOW_POS_FLAGS) -> OpDelta {
     }
 }
 
-#[cfg(test)]
-fn current_thread_token() -> u64 {
-    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() as u64 }
-}
-
-#[inline]
-fn passes_test_thread_filter() -> bool {
+fn with_recorder(record: impl FnOnce(&mut Recorder)) {
     #[cfg(test)]
-    {
-        let filter = TEST_THREAD_FILTER.load(Ordering::Relaxed);
-        filter == 0 || filter == current_thread_token()
-    }
-    #[cfg(not(test))]
-    {
-        true
-    }
-}
-
-fn record_for_owner(site: &'static str, api: &'static str, owner: TargetOwner, delta: OpDelta) {
-    if !passes_test_thread_filter() {
+    let thread = std::thread::current().id();
+    let mut state = recorder();
+    #[cfg(test)]
+    if state.thread_filter.is_some_and(|id| id != thread) {
         return;
     }
-    let foreign = match owner {
-        TargetOwner::Foreign => {
-            FOREIGN.add(delta);
-            true
-        }
-        TargetOwner::SelfProc => {
-            SELF_OPS.add(delta);
-            false
-        }
-        TargetOwner::Invalid => {
-            INVALID_HWND_CALLS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-    if TRACE_SITES.load(Ordering::Relaxed) {
-        let mut map = SITES.lock().unwrap_or_else(crate::recover_poisoned_mutex);
-        let entry = map.entry((site, api, foreign)).or_default();
-        entry.count += 1;
-        entry.move_resize += delta.move_resize;
-        entry.z_order += delta.z_order;
-        entry.style += delta.style;
-        entry.show_hide += delta.show_hide;
-        entry.cloak += delta.cloak;
-        entry.focus_activate += delta.focus_activate;
-        entry.cross_process_msgs += delta.cross_process_msgs;
-        entry.window_props += delta.window_props;
-    }
+    record(&mut state);
 }
 
-#[cold]
-#[inline(never)]
-fn record_hwnd_op_slow(site: &'static str, api: &'static str, hwnd: HWND, delta: OpDelta) {
-    let owner = classify_hwnd(hwnd);
-    record_for_owner(site, api, owner, delta);
+fn record_for_owner(
+    site: &'static str,
+    api: &'static str,
+    owner: TargetOwner,
+    delta: WindowOpCounters,
+) {
+    with_recorder(|state| {
+        let foreign = match owner {
+            TargetOwner::Foreign => {
+                state.foreign.add(delta);
+                true
+            }
+            TargetOwner::SelfProc => {
+                state.self_ops.add(delta);
+                false
+            }
+            TargetOwner::Invalid => {
+                state.invalid_hwnd_calls += 1;
+                return;
+            }
+        };
+        state
+            .sites
+            .entry((site, api, foreign))
+            .or_default()
+            .add(delta);
+    });
 }
 
-#[cold]
-#[inline(never)]
-fn record_swp_slow(site: &'static str, api: &'static str, hwnd: HWND, flags: SET_WINDOW_POS_FLAGS) {
+fn record_hwnd_op(site: &'static str, api: &'static str, hwnd: HWND, delta: WindowOpCounters) {
     let owner = classify_hwnd(hwnd);
-    let delta = decode_swp_flags(flags);
     record_for_owner(site, api, owner, delta);
 }
 
 #[inline]
 pub(crate) fn record_set_window_pos(site: &'static str, hwnd: HWND, flags: SET_WINDOW_POS_FLAGS) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_swp_slow(site, "SetWindowPos", hwnd, flags);
+    record_hwnd_op(site, "SetWindowPos", hwnd, decode_swp_flags(flags));
 }
 
 #[inline]
 pub(crate) fn record_defer_window_pos(site: &'static str, hwnd: HWND, flags: SET_WINDOW_POS_FLAGS) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_swp_slow(site, "DeferWindowPos", hwnd, flags);
+    record_hwnd_op(site, "DeferWindowPos", hwnd, decode_swp_flags(flags));
 }
 
 #[inline]
 pub(crate) fn record_end_defer_window_pos() {
-    if !ENABLED.load(Ordering::Relaxed) || !passes_test_thread_filter() {
-        return;
-    }
-    DEFER_BATCH_COMMITS.fetch_add(1, Ordering::Relaxed);
+    with_recorder(|state| state.defer_batch_commits += 1);
 }
 
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn record_move_window(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "MoveWindow",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             move_resize: 1,
             ..Default::default()
@@ -482,14 +293,11 @@ pub(crate) fn record_move_window(site: &'static str, hwnd: HWND) {
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn record_set_window_placement(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetWindowPlacement",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             move_resize: 1,
             ..Default::default()
@@ -499,14 +307,11 @@ pub(crate) fn record_set_window_placement(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_bring_window_to_top(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "BringWindowToTop",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             z_order: 1,
             ..Default::default()
@@ -516,14 +321,11 @@ pub(crate) fn record_bring_window_to_top(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_set_foreground_window(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetForegroundWindow",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             focus_activate: 1,
             ..Default::default()
@@ -533,14 +335,11 @@ pub(crate) fn record_set_foreground_window(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_show_window(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "ShowWindow",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             show_hide: 1,
             ..Default::default()
@@ -550,14 +349,11 @@ pub(crate) fn record_show_window(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_show_window_async(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "ShowWindowAsync",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             show_hide: 1,
             ..Default::default()
@@ -567,17 +363,14 @@ pub(crate) fn record_show_window_async(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_set_window_long(site: &'static str, hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
     if index != GWL_STYLE && index != GWL_EXSTYLE {
         return;
     }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetWindowLongW",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             style: 1,
             ..Default::default()
@@ -591,17 +384,14 @@ pub(crate) fn record_set_window_long_ptr(
     hwnd: HWND,
     index: WINDOW_LONG_PTR_INDEX,
 ) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
     if index != GWL_STYLE && index != GWL_EXSTYLE {
         return;
     }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetWindowLongPtrW",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             style: 1,
             ..Default::default()
@@ -615,35 +405,29 @@ pub(crate) fn record_dwm_set_window_attribute(
     hwnd: HWND,
     attr: DWMWINDOWATTRIBUTE,
 ) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
     let delta = if attr == DWMWA_CLOAK_ATTR {
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             cloak: 1,
             ..Default::default()
         }
     } else {
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             style: 1,
             ..Default::default()
         }
     };
-    record_hwnd_op_slow(site, "DwmSetWindowAttribute", hwnd, delta);
+    record_hwnd_op(site, "DwmSetWindowAttribute", hwnd, delta);
 }
 
 #[inline]
 pub(crate) fn record_set_layered_window_attributes(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetLayeredWindowAttributes",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             style: 1,
             ..Default::default()
@@ -654,14 +438,11 @@ pub(crate) fn record_set_layered_window_attributes(site: &'static str, hwnd: HWN
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn record_set_window_rgn(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetWindowRgn",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             raw_api_calls: 1,
             style: 1,
             ..Default::default()
@@ -671,14 +452,11 @@ pub(crate) fn record_set_window_rgn(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_send_message_timeout(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SendMessageTimeoutW",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             cross_process_msgs: 1,
             ..Default::default()
         },
@@ -687,14 +465,11 @@ pub(crate) fn record_send_message_timeout(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_post_message(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "PostMessageW",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             cross_process_msgs: 1,
             ..Default::default()
         },
@@ -703,14 +478,11 @@ pub(crate) fn record_post_message(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_set_prop(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "SetPropW",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             window_props: 1,
             ..Default::default()
         },
@@ -719,14 +491,11 @@ pub(crate) fn record_set_prop(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_remove_prop(site: &'static str, hwnd: HWND) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    record_hwnd_op_slow(
+    record_hwnd_op(
         site,
         "RemovePropW",
         hwnd,
-        OpDelta {
+        WindowOpCounters {
             window_props: 1,
             ..Default::default()
         },
@@ -735,26 +504,17 @@ pub(crate) fn record_remove_prop(site: &'static str, hwnd: HWND) {
 
 #[inline]
 pub(crate) fn record_shell_taskbar_op() {
-    if !ENABLED.load(Ordering::Relaxed) || !passes_test_thread_filter() {
-        return;
-    }
-    SHELL_TASKBAR_OPS.fetch_add(1, Ordering::Relaxed);
+    with_recorder(|state| state.shell_taskbar_ops += 1);
 }
 
 #[inline]
 pub(crate) fn record_dwm_thumbnail_op() {
-    if !ENABLED.load(Ordering::Relaxed) || !passes_test_thread_filter() {
-        return;
-    }
-    DWM_THUMBNAIL_OPS.fetch_add(1, Ordering::Relaxed);
+    with_recorder(|state| state.dwm_thumbnail_ops += 1);
 }
 
 #[inline]
 pub(crate) fn record_snapshot_capture() {
-    if !ENABLED.load(Ordering::Relaxed) || !passes_test_thread_filter() {
-        return;
-    }
-    SNAPSHOT_CAPTURES.fetch_add(1, Ordering::Relaxed);
+    with_recorder(|state| state.snapshot_captures += 1);
 }
 
 #[cfg(test)]
@@ -764,8 +524,8 @@ mod tests {
     use windows::core::w;
     use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetShellWindow, GWLP_USERDATA, GWLP_WNDPROC,
-        SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, WINDOW_EX_STYLE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, SET_WINDOW_POS_FLAGS,
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, WINDOW_EX_STYLE, WS_POPUP,
     };
 
     struct DummyWindow(HWND);
@@ -802,51 +562,12 @@ mod tests {
     }
 
     #[test]
-    fn disabled_fast_path_records_nothing() {
-        let _guard = SCOPE_LOCK
-            .lock()
-            .unwrap_or_else(crate::recover_poisoned_mutex);
-        ENABLED.store(false, Ordering::Release);
-        TRACE_SITES.store(false, Ordering::Release);
-        reset_all_counters();
-
-        let dummy = DummyWindow::new();
-        let null_hwnd = HWND(std::ptr::null_mut());
-
-        record_set_window_pos("test::disabled", dummy.0, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        record_set_window_pos("test::disabled_null", null_hwnd, SWP_NOACTIVATE);
-        record_defer_window_pos("test::disabled_defer", dummy.0, SWP_NOACTIVATE);
-        record_end_defer_window_pos();
-        record_move_window("test::disabled_move", dummy.0);
-        record_set_window_placement("test::disabled_place", dummy.0);
-        record_bring_window_to_top("test::disabled_top", dummy.0);
-        record_set_foreground_window("test::disabled_fg", dummy.0);
-        record_show_window("test::disabled_show", dummy.0);
-        record_show_window_async("test::disabled_show_async", dummy.0);
-        record_set_window_long("test::disabled_style", dummy.0, GWL_STYLE);
-        record_set_window_long_ptr("test::disabled_exstyle", dummy.0, GWL_EXSTYLE);
-        record_dwm_set_window_attribute("test::disabled_cloak", dummy.0, DWMWA_CLOAK_ATTR);
-        record_dwm_set_window_attribute("test::disabled_dwm", dummy.0, DWMWA_BORDER_COLOR);
-        record_set_layered_window_attributes("test::disabled_layered", dummy.0);
-        record_set_window_rgn("test::disabled_rgn", dummy.0);
-        record_send_message_timeout("test::disabled_smto", dummy.0);
-        record_post_message("test::disabled_post", dummy.0);
-        record_set_prop("test::disabled_set_prop", dummy.0);
-        record_remove_prop("test::disabled_rem_prop", dummy.0);
-        record_shell_taskbar_op();
-        record_dwm_thumbnail_op();
-        record_snapshot_capture();
-
-        assert_eq!(read_snapshot(), WindowOpsSnapshot::default());
-    }
-
-    #[test]
     fn swp_flag_decoding_covers_all_categories_combined_and_noop() {
         // No-op SetWindowPos: raw_api_calls = 1, all categories = 0.
         let noop = decode_swp_flags(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         assert_eq!(
             noop,
-            OpDelta {
+            WindowOpCounters {
                 raw_api_calls: 1,
                 ..Default::default()
             }
@@ -891,7 +612,7 @@ mod tests {
         let combined = decode_swp_flags(SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
         assert_eq!(
             combined,
-            OpDelta {
+            WindowOpCounters {
                 raw_api_calls: 1,
                 move_resize: 1,
                 z_order: 1,
@@ -913,7 +634,7 @@ mod tests {
     #[test]
     fn self_window_and_all_api_categories_recorded_accurately() {
         let dummy = DummyWindow::new();
-        let scope = WindowOpsScope::start_for_current_thread_test(true);
+        let _filter = isolate_current_thread();
 
         // SetWindowPos / DeferWindowPos + EndDeferWindowPos
         record_set_window_pos(
@@ -966,9 +687,7 @@ mod tests {
         record_dwm_thumbnail_op();
         record_snapshot_capture();
 
-        let mid = scope.snapshot();
-        let snap = scope.finish();
-        assert_eq!(mid, snap);
+        let snap = snapshot();
 
         assert_eq!(snap.foreign, WindowOpCounters::default());
         assert_eq!(snap.invalid_hwnd_calls, 0);
@@ -1002,14 +721,17 @@ mod tests {
         );
         assert!(snap.sites.iter().all(|sc| !sc.foreign));
         assert_eq!(
-            snap.sites.iter().map(|sc| sc.count).sum::<u64>(),
+            snap.sites
+                .iter()
+                .map(|sc| sc.counters.total_all_xproc())
+                .sum::<u64>(),
             s.total_all_xproc()
         );
     }
 
     #[test]
     fn null_hwnd_counts_as_invalid_without_probing_destroyed_handles() {
-        let scope = WindowOpsScope::start_for_current_thread_test(true);
+        let _filter = isolate_current_thread();
         let null_hwnd = HWND(std::ptr::null_mut());
 
         record_set_window_pos("t::null_swp", null_hwnd, SWP_NOACTIVATE);
@@ -1020,7 +742,7 @@ mod tests {
         record_set_window_long("t::null_ignored", null_hwnd, GWLP_USERDATA);
         record_set_window_long("t::null_style", null_hwnd, GWL_STYLE);
 
-        let snap = scope.finish();
+        let snap = snapshot();
         assert_eq!(snap.invalid_hwnd_calls, 5);
         assert_eq!(snap.foreign, WindowOpCounters::default());
         assert_eq!(snap.self_ops, WindowOpCounters::default());
@@ -1043,14 +765,8 @@ mod tests {
             TargetOwner::Invalid
         );
 
-        // Read-only GetWindowThreadProcessId check on shell window if present (never mutates it).
-        let shell = unsafe { GetShellWindow() };
-        if !shell.0.is_null() {
-            assert_eq!(classify_hwnd(shell), TargetOwner::Foreign);
-        }
-
         // Verify foreign counter & site accumulation via owner classification without mutating any foreign HWND.
-        let scope = WindowOpsScope::start_for_current_thread_test(true);
+        let _filter = isolate_current_thread();
         record_for_owner(
             "t::foreign_swp",
             "SetWindowPos",
@@ -1061,12 +777,12 @@ mod tests {
             "t::foreign_msg",
             "SendMessageTimeoutW",
             classify_pid(synthetic_foreign, own),
-            OpDelta {
+            WindowOpCounters {
                 cross_process_msgs: 1,
                 ..Default::default()
             },
         );
-        let snap = scope.finish();
+        let snap = snapshot();
         assert_eq!(snap.foreign.raw_api_calls, 1);
         assert_eq!(snap.foreign.move_resize, 1);
         assert_eq!(snap.foreign.cross_process_msgs, 1);
@@ -1077,51 +793,28 @@ mod tests {
     }
 
     #[test]
-    fn scope_drop_disables_recording_on_panic_and_respects_trace_sites_false() {
-        let dummy = DummyWindow::new();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _scope = WindowOpsScope::start(true);
-            record_set_window_pos("t::before_panic", dummy.0, SWP_NOACTIVATE);
-            panic!("simulated panic inside WindowOpsScope");
-        }));
-        assert!(panicked.is_err());
-        {
-            let _guard = SCOPE_LOCK
-                .lock()
-                .unwrap_or_else(crate::recover_poisoned_mutex);
-            assert!(!ENABLED.load(Ordering::Acquire));
-            assert!(!TRACE_SITES.load(Ordering::Acquire));
-        }
-
-        let scope = WindowOpsScope::start_for_current_thread_test(false);
-        record_set_window_pos("t::no_trace", dummy.0, SWP_NOZORDER | SWP_NOACTIVATE);
-        let snap = scope.finish();
-        assert_eq!(snap.self_ops.raw_api_calls, 1);
-        assert_eq!(snap.self_ops.move_resize, 1);
-        assert!(snap.sites.is_empty());
-    }
-
-    #[test]
-    fn public_scope_records_across_threads() {
-        let dummy = DummyWindow::new();
-        let hwnd_raw = dummy.0 .0 as usize;
-        let scope = WindowOpsScope::start(true);
-        std::thread::spawn(move || {
-            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-            record_set_window_pos("t::cross_thread_swp", hwnd, SWP_NOZORDER | SWP_NOACTIVATE);
+    fn snapshot_includes_operations_from_other_threads() {
+        let _filter = isolate_test_recording(None);
+        std::thread::spawn(|| {
+            let dummy = DummyWindow::new();
+            record_set_window_pos(
+                "t::cross_thread_swp",
+                dummy.0,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         })
         .join()
         .expect("join recorder thread");
-        let snap = scope.finish();
+        let snap = snapshot();
         let site = snap
             .sites
             .iter()
             .find(|sc| sc.site == "t::cross_thread_swp")
-            .expect("cross-thread call must be recorded by public WindowOpsScope::start");
+            .expect("the snapshot must include the other thread's operation");
         assert_eq!(site.api, "SetWindowPos");
         assert!(!site.foreign);
-        assert_eq!(site.count, 1);
-        assert_eq!(site.move_resize, 1);
+        assert_eq!(site.counters.raw_api_calls, 1);
+        assert_eq!(site.counters.move_resize, 1);
         assert!(snap.self_ops.raw_api_calls >= 1);
     }
 

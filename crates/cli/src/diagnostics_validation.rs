@@ -468,6 +468,7 @@ fn required_health_and_status_are_not_optional() {
         native_swipes: None,
         daemon_log: None,
         unknown_config_keys: None,
+        window_ops: None,
     };
     assert!(require_health_info(&health).is_ok());
     assert!(require_status_info(&IpcResponse::StatusInfo {
@@ -527,6 +528,7 @@ fn health_info_uses_reported_daemon_rid_not_cli() {
         native_swipes: None,
         daemon_log: None,
         unknown_config_keys: None,
+        window_ops: None,
     };
     let (daemon, cli) = render_integrity_pair(
         Some(&health),

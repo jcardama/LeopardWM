@@ -100,6 +100,7 @@ mod unknown_config_key_health_tests {
             native_swipes: None,
             daemon_log: None,
             unknown_config_keys: Some(bounded),
+            window_ops: None,
         };
         assert!(serde_json::to_vec(&response).unwrap().len() < leopardwm_ipc::MAX_IPC_MESSAGE_SIZE);
         assert_eq!(limit_unknown_config_keys(vec!["short".into()]), ["short"]);
@@ -2454,6 +2455,9 @@ impl AppState {
                 .daemon_log
                 .as_ref()
                 .map(crate::daemon_log::LogHealth::status),
+            window_ops: Some(crate::diagnostic_snapshot::window_ops_report(
+                leopardwm_platform_win32::window_ops::snapshot(),
+            )),
         }
     }
 
