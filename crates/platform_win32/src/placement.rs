@@ -442,6 +442,7 @@ pub(crate) fn lock_cloak_set_tests() -> std::sync::MutexGuard<'static, ()> {
 /// are positioned correctly.
 pub struct PlacementCache {
     positions: HashMap<WindowId, (Rect, Visibility)>,
+    tracked_offscreen: HashSet<WindowId>,
     insets: HashMap<WindowId, (i32, i32, i32, i32)>,
     mover_generations: HashMap<WindowId, u64>,
     frame_prepared: bool,
@@ -457,6 +458,7 @@ impl PlacementCache {
     pub fn new() -> Self {
         Self {
             positions: HashMap::new(),
+            tracked_offscreen: HashSet::new(),
             insets: HashMap::new(),
             mover_generations: mover::generations(),
             frame_prepared: false,
@@ -478,6 +480,9 @@ impl PlacementCache {
     pub fn clear(&mut self) {
         for id in self.positions.keys() {
             forget_offscreen_placement(*id);
+        }
+        for id in self.tracked_offscreen.drain() {
+            forget_offscreen_placement(id);
         }
         self.positions.clear();
         // Keep inset cache — insets are a window property, not position-dependent
@@ -680,6 +685,7 @@ pub fn apply_placements(
         &mut cache,
         post_animation_landing,
         true,
+        true,
         &mut retry_state,
         &owner_deferrals,
     )
@@ -698,6 +704,7 @@ pub fn apply_display_change_placements(
         &mut None,
         post_animation_landing,
         true,
+        false,
         &mut retry_state,
         &owner_deferrals,
     )
@@ -710,12 +717,14 @@ struct LandingRetryState {
     pre_move_windows: HashMap<WindowId, PreMoveWindow>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_placements_inner(
     placements: &[WindowPlacement],
     config: &PlatformConfig,
     cache: &mut Option<&mut PlacementCache>,
     post_animation_landing: bool,
     allow_landing_measurement_retry: bool,
+    allow_offscreen_pin: bool,
     retry_state: &mut LandingRetryState,
     owner_deferrals: &OwnerDeferrals,
 ) -> Result<ApplyPlacementsResult, Win32Error> {
@@ -767,11 +776,13 @@ fn apply_placements_inner(
         maximized_skipped_window_ids,
         async_recovery_window_ids,
         failed_recovery_window_ids,
+        pinned_offscreen_window_ids,
     ) = build_defer_entries(
         placements,
         cache,
         async_flag,
         high_contrast,
+        allow_offscreen_pin,
         force_positioning,
         owner_deferrals,
         &config.monitor_rects,
@@ -800,7 +811,15 @@ fn apply_placements_inner(
                 records.remove(&entry.window_id);
                 if !failed_window_ids.contains(&entry.window_id) {
                     if let Some(rect) = entry.offscreen_rect {
-                        records.insert(entry.window_id, rect);
+                        records.insert(
+                            entry.window_id,
+                            OffscreenRecord {
+                                rect,
+                                visibility: entry.visibility,
+                                insets: entry.insets,
+                                high_contrast,
+                            },
+                        );
                     }
                 }
             }
@@ -862,6 +881,7 @@ fn apply_placements_inner(
             cache,
             post_animation_landing,
             false,
+            allow_offscreen_pin,
             retry_state,
             owner_deferrals,
         );
@@ -880,6 +900,16 @@ fn apply_placements_inner(
             }
             true
         });
+        cache.tracked_offscreen.retain(|id| {
+            if !current_ids.contains(id) {
+                forget_offscreen_placement(*id);
+                return false;
+            }
+            true
+        });
+        cache
+            .tracked_offscreen
+            .extend(pinned_offscreen_window_ids.iter().copied());
         cache.insets.retain(|id, _| current_ids.contains(id));
         let positioned: std::collections::HashSet<u64> = entries
             .iter()
@@ -889,6 +919,9 @@ fn apply_placements_inner(
         for p in placements {
             if positioned.contains(&p.window_id) {
                 cache.positions.insert(p.window_id, (p.rect, p.visibility));
+                if p.visibility == Visibility::Visible {
+                    cache.tracked_offscreen.remove(&p.window_id);
+                }
             }
         }
     }
@@ -1199,7 +1232,15 @@ fn skip_visible_tiled_maximized(
     skip
 }
 
-static OFFSCREEN_PLACEMENTS: std::sync::LazyLock<Mutex<HashMap<WindowId, Rect>>> =
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OffscreenRecord {
+    rect: Rect,
+    visibility: Visibility,
+    insets: (i32, i32, i32, i32),
+    high_contrast: bool,
+}
+
+static OFFSCREEN_PLACEMENTS: std::sync::LazyLock<Mutex<HashMap<WindowId, OffscreenRecord>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn forget_offscreen_placement(window_id: WindowId) {
@@ -1209,8 +1250,99 @@ pub fn forget_offscreen_placement(window_id: WindowId) {
 }
 
 pub fn offscreen_placement_matches(window_id: WindowId) -> Option<bool> {
-    let expected = OFFSCREEN_PLACEMENTS.lock().ok()?.get(&window_id).copied()?;
+    let expected = OFFSCREEN_PLACEMENTS.lock().ok()?.get(&window_id)?.rect;
     crate::get_window_chrome_rect(window_id).map(|actual| actual == expected)
+}
+
+fn cached_insets_without_query(
+    window_id: WindowId,
+    local_cache: Option<&PlacementCache>,
+) -> Option<(i32, i32, i32, i32)> {
+    if let Some(cached) = local_cache.and_then(|cache| cache.insets.get(&window_id).copied()) {
+        return Some(cached);
+    }
+    GLOBAL_INSET_CACHE
+        .lock()
+        .ok()
+        .and_then(|global| global.as_ref().and_then(|map| map.get(&window_id).copied()))
+}
+
+fn can_pin_existing_offscreen_position(
+    placement: &WindowPlacement,
+    cache: Option<&PlacementCache>,
+    high_contrast: bool,
+    allow_offscreen_pin: bool,
+    force_positioning: bool,
+    owner_deferrals: &OwnerDeferrals,
+    monitor_rects: &[Rect],
+) -> bool {
+    if !allow_offscreen_pin
+        || force_positioning
+        || placement.visibility == Visibility::Visible
+        || placement.rect.width <= 0
+        || placement.rect.height <= 0
+        || crate::is_move_offscreen_sentinel_rect(&placement.rect)
+        || monitor_rects.is_empty()
+        || !is_placement_parked(placement.window_id)
+        || mover::is_marked(placement.window_id)
+        || owner_deferrals.pending.contains(&placement.window_id)
+    {
+        return false;
+    }
+    let Some(recorded) = OFFSCREEN_PLACEMENTS
+        .lock()
+        .ok()
+        .and_then(|records| records.get(&placement.window_id).copied())
+    else {
+        return false;
+    };
+    if recorded.visibility != placement.visibility
+        || recorded.high_contrast != high_contrast
+        || crate::is_move_offscreen_sentinel_rect(&recorded.rect)
+    {
+        return false;
+    }
+    if !high_contrast
+        && cached_insets_without_query(placement.window_id, cache)
+            .is_some_and(|insets| insets != recorded.insets)
+    {
+        return false;
+    }
+    let target_frame_rect =
+        visible_rect_to_frame_rect(placement.rect, recorded.insets, high_contrast);
+    if recorded.rect.y != target_frame_rect.y {
+        return false;
+    }
+    if crate::get_window_chrome_rect(placement.window_id) != Some(recorded.rect) {
+        return false;
+    }
+    let visible_actual = frame_rect_to_visible_rect(recorded.rect, recorded.insets, high_contrast);
+    let clearance_rect = if visible_actual.width > 0 && visible_actual.height > 0 {
+        visible_actual
+    } else {
+        recorded.rect
+    };
+    if monitor_rects
+        .iter()
+        .any(|monitor| clearance_rect.intersects(monitor))
+    {
+        return false;
+    }
+    let async_guard = lock_async_positions();
+    let submission = async_guard
+        .as_ref()
+        .and_then(|submissions| submissions.get(&placement.window_id))
+        .copied();
+    drop(async_guard);
+    match (cache.is_some(), submission) {
+        (_, None) => true,
+        (true, Some(sub)) => {
+            !sub.wait_for_owner
+                && sub.size.is_none()
+                && (sub.x, sub.y) == (recorded.rect.x, recorded.rect.y)
+        }
+        (false, Some(_)) => false,
+    }
 }
 
 /// Resolve a position-only placement without exposing extra app-owned width
@@ -1259,11 +1391,13 @@ fn offscreen_frame_origin(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_defer_entries(
     placements: &[WindowPlacement],
     cache: &mut Option<&mut PlacementCache>,
     async_flag: SET_WINDOW_POS_FLAGS,
     high_contrast: bool,
+    allow_offscreen_pin: bool,
     force_positioning: bool,
     owner_deferrals: &OwnerDeferrals,
     monitor_rects: &[Rect],
@@ -1273,12 +1407,14 @@ fn build_defer_entries(
     Vec<WindowId>,
     HashSet<WindowId>,
     HashSet<WindowId>,
+    HashSet<WindowId>,
 ) {
     let mut skipped = 0u32;
     let mut entries: Vec<DeferEntry> = Vec::with_capacity(placements.len());
     let mut maximized_skipped_window_ids = Vec::new();
     let mut async_recovery_window_ids = HashSet::new();
     let mut failed_recovery_window_ids = HashSet::new();
+    let mut pinned_offscreen_window_ids = HashSet::new();
 
     for placement in placements {
         let Ok(hwnd) = window_id_to_hwnd(placement.window_id) else {
@@ -1321,6 +1457,19 @@ fn build_defer_entries(
             })
         {
             skipped += 1;
+            continue;
+        }
+        if can_pin_existing_offscreen_position(
+            placement,
+            cache.as_deref(),
+            high_contrast,
+            allow_offscreen_pin,
+            force_positioning,
+            owner_deferrals,
+            monitor_rects,
+        ) {
+            skipped += 1;
+            pinned_offscreen_window_ids.insert(placement.window_id);
             continue;
         }
 
@@ -1418,6 +1567,7 @@ fn build_defer_entries(
         maximized_skipped_window_ids,
         async_recovery_window_ids,
         failed_recovery_window_ids,
+        pinned_offscreen_window_ids,
     )
 }
 
@@ -3129,7 +3279,6 @@ pub fn visible_rect_to_frame_rect(
     )
 }
 
-#[cfg(test)]
 fn frame_rect_to_visible_rect(
     frame_rect: Rect,
     insets: (i32, i32, i32, i32),
@@ -7178,11 +7327,12 @@ pub(crate) mod tests {
         let mut cache = PlacementCache::new();
         cache.insets.insert(placement.window_id, insets);
         let mut cache_opt = Some(&mut cache);
-        let (entries, skipped, _, _, _) = build_defer_entries(
+        let (entries, skipped, _, _, _, _) = build_defer_entries(
             &[placement],
             &mut cache_opt,
             SET_WINDOW_POS_FLAGS(0),
             high_contrast,
+            true,
             true,
             &OwnerDeferrals::default(),
             &[Rect::new(0, 0, 800, 600)],
@@ -7524,5 +7674,123 @@ pub(crate) mod tests {
             assert_eq!((observed.width, observed.height), (684, 408));
         }
         forget_global_insets(window.id);
+    }
+
+    #[test]
+    fn pinned_offscreen_column_skips_scroll_moves_and_rechecks_drift_and_topology() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let owner = Rect::new(0, 0, 1000, 720);
+        let config = PlatformConfig {
+            monitor_rects: vec![owner],
+        };
+
+        let initial = Rect::new(1000, 8, 240, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                initial,
+                Visibility::OffScreenRight,
+            )],
+            &config,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), initial);
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
+        assert!(is_placement_parked(window.id));
+
+        let before = crate::window_ops::snapshot();
+        let mut cache = PlacementCache::new();
+        for x in [1100, 1200, 1300, 1400, 1500] {
+            let placement = offscreen_placement(
+                window.id,
+                Rect::new(x, 8, 240, 180),
+                Visibility::OffScreenRight,
+            );
+            apply_placements(&[placement], &config, Some(&mut cache), false).unwrap();
+        }
+        let landed_target = offscreen_placement(
+            window.id,
+            Rect::new(1500, 8, 240, 180),
+            Visibility::OffScreenRight,
+        );
+        apply_placements(&[landed_target], &config, None, false).unwrap();
+        let after = crate::window_ops::snapshot();
+
+        assert_eq!(
+            after.self_ops.move_resize - before.self_ops.move_resize,
+            0,
+            "already-offscreen bleed column must skip animation and landing moves while scrolling"
+        );
+        assert_eq!(
+            after.self_ops.raw_api_calls - before.self_ops.raw_api_calls,
+            0
+        );
+        assert_eq!(window.rect(), initial);
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
+        assert!(is_placement_parked(window.id));
+
+        // Vertical row shift must not stay pinned.
+        let shifted_y = offscreen_placement(
+            window.id,
+            Rect::new(1500, 48, 240, 180),
+            Visibility::OffScreenRight,
+        );
+        apply_placements(&[shifted_y], &config, None, false).unwrap();
+        assert_eq!(window.rect(), Rect::new(1500, 48, 240, 180));
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
+
+        // App self-resize off-screen must invalidate pinning and re-record.
+        unsafe {
+            SetWindowPos(
+                window.hwnd,
+                None,
+                1500,
+                48,
+                260,
+                180,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(offscreen_placement_matches(window.id), Some(false));
+        let after_resize = offscreen_placement(
+            window.id,
+            Rect::new(1600, 48, 240, 180),
+            Visibility::OffScreenRight,
+        );
+        apply_placements(&[after_resize], &config, None, false).unwrap();
+        assert_eq!(window.rect(), Rect::new(1600, 48, 260, 180));
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
+
+        // Adding a neighbor monitor over the pinned coordinate must stop pinning.
+        let neighbor_config = PlatformConfig {
+            monitor_rects: vec![owner, Rect::new(1500, 0, 1000, 720)],
+        };
+        let past_neighbor = offscreen_placement(
+            window.id,
+            Rect::new(2600, 48, 240, 180),
+            Visibility::OffScreenRight,
+        );
+        apply_placements(&[past_neighbor], &neighbor_config, None, false).unwrap();
+        assert_eq!(window.rect(), Rect::new(2600, 48, 260, 180));
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
+
+        // Clearing the animation cache still forgets the pinned off-screen record.
+        cache.clear();
+        assert_eq!(offscreen_placement_matches(window.id), None);
     }
 }
