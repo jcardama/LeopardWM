@@ -5190,13 +5190,13 @@ pub(crate) mod tests {
         }
         let first = HiddenPopup::new(48, 48, 160, 120);
         let second = HiddenPopup::new(60, 60, 160, 120);
-        let flags = SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+        let flags = SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER;
         let entries = [
             DeferEntry {
                 hwnd: first.hwnd,
                 x: 240,
                 y: 120,
-                flags: flags | SWP_FRAMECHANGED,
+                flags: flags | SWP_NOSIZE,
                 ..fresh_inset_entry(first.id, 0)
             },
             DeferEntry {
@@ -5207,7 +5207,9 @@ pub(crate) mod tests {
                 hwnd: second.hwnd,
                 x: 340,
                 y: 160,
-                flags,
+                w: 200,
+                h: 140,
+                flags: flags | SWP_FRAMECHANGED,
                 ..fresh_inset_entry(second.id, 0)
             },
         ];
@@ -5218,7 +5220,7 @@ pub(crate) mod tests {
 
         assert_eq!(failures, HashSet::from([0]));
         assert_eq!(first.rect(), Rect::new(240, 120, 160, 120));
-        assert_eq!(second.rect(), Rect::new(340, 160, 160, 120));
+        assert_eq!(second.rect(), Rect::new(340, 160, 200, 140));
         assert_eq!(snap.defer_batch_commits, 0);
         assert!(snap.sites.iter().all(|site| site.api != "DeferWindowPos"));
     }
@@ -5261,8 +5263,10 @@ pub(crate) mod tests {
 
         let scope = crate::window_ops::WindowOpsScope::start(false);
         unsafe {
-            dwm_set_cloak(HWND(std::ptr::null_mut()), true);
-            dwm_set_cloak(foreign, true);
+            for cloaked in [true, false] {
+                dwm_set_cloak(HWND(std::ptr::null_mut()), cloaked);
+                dwm_set_cloak(foreign, cloaked);
+            }
             dwm_set_cloak(own.hwnd, true);
         }
         assert!(app_cloaked(own.hwnd));

@@ -15,12 +15,11 @@ pub(super) fn reseat_offset_surface_children<'a>(
 ) {
     let own_pid = own_pid();
     for (parent, expected) in landed {
-        if !expected.class.starts_with("Chrome_WidgetWin_") {
-            continue;
-        }
         let mut parent_pid = 0;
-        unsafe { GetWindowThreadProcessId(parent, Some(&mut parent_pid)) };
-        if parent_pid == own_pid {
+        if !surface_parent_eligible(&expected.class, own_pid, || {
+            unsafe { GetWindowThreadProcessId(parent, Some(&mut parent_pid)) };
+            parent_pid
+        }) {
             continue;
         }
         let mut previous = None;
@@ -88,13 +87,21 @@ fn client_offset(parent: HWND, child: HWND) -> Option<(i32, i32)> {
     Some((corners[0].x, corners[0].y))
 }
 
+fn surface_parent_eligible(
+    parent_class: &str,
+    own_pid: u32,
+    parent_pid: impl FnOnce() -> u32,
+) -> bool {
+    parent_class.starts_with("Chrome_WidgetWin_") && parent_pid() != own_pid
+}
+
 fn surface_child_needs_reseat(
     parent_class: &str,
     parent_pid: u32,
     own_pid: u32,
     offset: (i32, i32),
 ) -> bool {
-    parent_class.starts_with("Chrome_WidgetWin_") && parent_pid != own_pid && offset != (0, 0)
+    surface_parent_eligible(parent_class, own_pid, || parent_pid) && offset != (0, 0)
 }
 
 #[cfg(test)]
