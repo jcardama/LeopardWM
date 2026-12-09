@@ -64,6 +64,8 @@ fn move_window_offscreen_with_flags(
     ) {
         return Ok(true);
     }
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | extra_flags;
+    crate::window_ops::record_set_window_pos("visibility::move_window_offscreen", hwnd, flags);
     unsafe {
         if let Err(e) = SetWindowPos(
             hwnd,
@@ -72,7 +74,7 @@ fn move_window_offscreen_with_flags(
             MOVE_OFFSCREEN_SENTINEL_COORD,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | extra_flags,
+            flags,
         ) {
             return Err(Win32Error::SetPositionFailed(format!(
                 "Failed to move window {} offscreen: {}",
@@ -101,6 +103,7 @@ pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error
         } else {
             SET_WINDOW_POS_FLAGS(0)
         };
+    crate::window_ops::record_set_window_pos("visibility::position_window", hwnd, flags);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -214,6 +217,7 @@ fn restore_window_if_offscreen_to_work_area(
             } else {
                 SET_WINDOW_POS_FLAGS(0)
             };
+        crate::window_ops::record_set_window_pos("visibility::restore_offscreen", hwnd, flags);
         if let Err(e) = SetWindowPos(
             hwnd,
             None,
@@ -340,6 +344,11 @@ fn emergency_marked_move_with_identity(
                     } else {
                         SET_WINDOW_POS_FLAGS(0)
                     };
+                crate::window_ops::record_set_window_pos(
+                    "visibility::emergency_marked_move",
+                    hwnd,
+                    flags,
+                );
                 if unsafe {
                     SetWindowPos(
                         hwnd,
@@ -436,6 +445,11 @@ fn emergency_sentinel_pass(
                 } else {
                     SET_WINDOW_POS_FLAGS(0)
                 };
+            crate::window_ops::record_set_window_pos(
+                "visibility::emergency_sentinel_restore",
+                hwnd,
+                flags,
+            );
             if SetWindowPos(
                 hwnd,
                 None,
@@ -593,6 +607,7 @@ pub(crate) fn recover_after_placement_mover(
         } else {
             SET_WINDOW_POS_FLAGS(0)
         };
+    crate::window_ops::record_set_window_pos("visibility::recover_after_mover", hwnd, flags);
     match unsafe {
         SetWindowPos(
             hwnd,
@@ -884,7 +899,9 @@ fn restore_minimized_window(window_id: WindowId) -> Result<(), Win32Error> {
         window_id,
         |window_id| unsafe { IsIconic(HWND(window_id as *mut c_void)).as_bool() },
         |window_id| unsafe {
-            let _ = ShowWindow(HWND(window_id as *mut c_void), SW_RESTORE);
+            let hwnd = HWND(window_id as *mut c_void);
+            crate::window_ops::record_show_window("visibility::restore_minimized", hwnd);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         },
         crate::is_window_valid,
     )

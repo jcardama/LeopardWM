@@ -111,6 +111,12 @@ fn position(window: HWND, band: Band, asynchronous: bool) -> bool {
     if asynchronous {
         flags |= SWP_ASYNCWINDOWPOS;
     }
+    let site = if asynchronous {
+        "floating_topmost::emergency_demote"
+    } else {
+        "floating_topmost::set_band"
+    };
+    crate::window_ops::record_set_window_pos(site, window, flags);
     unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, flags).is_ok() }
 }
 
@@ -216,15 +222,18 @@ fn promote_unowned(
     still_valid: impl FnOnce() -> bool,
     write: impl FnOnce(&mut Registry) -> bool,
 ) -> bool {
-    if is_topmost(window)
-        || unsafe {
-            SetPropW(
-                window,
-                RECORD,
-                Some(HANDLE(std::ptr::without_provenance_mut(1))),
-            )
-        }
-        .is_err()
+    if is_topmost(window) {
+        return false;
+    }
+    crate::window_ops::record_set_prop("floating_topmost::mark_prop", window);
+    if unsafe {
+        SetPropW(
+            window,
+            RECORD,
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        )
+    }
+    .is_err()
     {
         return false;
     }
@@ -237,6 +246,7 @@ fn promote_unowned(
     let wrote = still_valid();
     let promoted = wrote && write(registry);
     if !promoted && !(wrote && is_topmost(window)) {
+        crate::window_ops::record_remove_prop("floating_topmost::rollback_prop", window);
         let _ = unsafe { RemovePropW(window, RECORD) };
         registry.owned.retain(|entry| entry.id != id);
     }
@@ -256,6 +266,7 @@ fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason:
         return;
     }
     if !is_topmost(window) {
+        crate::window_ops::record_remove_prop("floating_topmost::clear_stale_prop", window);
         let _ = unsafe { RemovePropW(window, RECORD) };
         registry.owned.remove(index);
         report.cleared.push(id);
@@ -294,6 +305,7 @@ fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason:
         }
     }
     if hwnd(id).is_some() && marked(window) && !is_topmost(window) {
+        crate::window_ops::record_remove_prop("floating_topmost::clear_prop", window);
         let _ = unsafe { RemovePropW(window, RECORD) };
         registry.owned.remove(index);
         report.cleared.push(id);
@@ -501,6 +513,10 @@ pub fn recover(scope: Scope<'_>, outer: Option<Instant>) {
         for id in &ids {
             if let Some(window) = hwnd(*id) {
                 if marked(window) && !is_topmost(window) {
+                    crate::window_ops::record_remove_prop(
+                        "floating_topmost::recover_remove_prop",
+                        window,
+                    );
                     let _ = unsafe { RemovePropW(window, RECORD) };
                 }
             }

@@ -161,6 +161,7 @@ pub fn register_for_window(
 
 fn register_to(dest: HWND, wid: WindowId, host_z: bool) -> Result<ThumbnailHandle, Win32Error> {
     let source = window_id_to_hwnd(wid)?;
+    crate::window_ops::record_dwm_thumbnail_op();
     let raw = unsafe { DwmRegisterThumbnail(dest, source) }.map_err(|e| {
         Win32Error::SetPositionFailed(format!("DwmRegisterThumbnail({:?}): {}", source.0, e))
     })?;
@@ -229,6 +230,7 @@ pub fn update(
         fVisible: BOOL::from(visible),
         fSourceClientAreaOnly: BOOL::from(false),
     };
+    crate::window_ops::record_dwm_thumbnail_op();
     let result = unsafe { DwmUpdateThumbnailProperties(handle, &props) };
     if let Err(e) = result {
         return Err(Win32Error::SetPositionFailed(format!(
@@ -272,6 +274,7 @@ fn unregister_impl(handle: isize, host_z: bool) {
     // above zero on a transient failure would strand the host topmost for
     // the rest of the session and make the health metric lie. Clamp at
     // zero so a double-unregister or failure run can't go negative.
+    crate::window_ops::record_dwm_thumbnail_op();
     if let Err(e) = unsafe { DwmUnregisterThumbnail(handle) } {
         warn!(
             "DwmUnregisterThumbnail({}) failed (handle leaked): {}",
@@ -439,6 +442,11 @@ impl ThumbnailHost {
                             // (also topmost) can show in front during auto-hide
                             // animation. `register` promotes us to topmost when
                             // at least one thumbnail is alive.
+                            crate::window_ops::record_set_window_pos(
+                                "thumbnail::host_init",
+                                h,
+                                SWP_NOACTIVATE,
+                            );
                             let _ = SetWindowPos(
                                 h,
                                 Some(HWND_NOTOPMOST),
@@ -525,16 +533,10 @@ impl ThumbnailHost {
         let hwnd = self.hwnd();
         // Preserve current z-order: if thumbnails are live we're topmost,
         // otherwise non-topmost. Pass SWP_NOZORDER to leave it untouched.
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        crate::window_ops::record_set_window_pos("thumbnail::host_resize", hwnd, flags);
         unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                new_origin.0,
-                new_origin.1,
-                vw,
-                vh,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            let _ = SetWindowPos(hwnd, None, new_origin.0, new_origin.1, vw, vh, flags);
         }
     }
 
@@ -553,16 +555,10 @@ impl ThumbnailHost {
         } else {
             HWND_NOTOPMOST
         };
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        crate::window_ops::record_set_window_pos("thumbnail::host_set_topmost", hwnd, flags);
         unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(z),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
+            let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, flags);
         }
     }
 }

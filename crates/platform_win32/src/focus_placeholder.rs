@@ -132,6 +132,10 @@ impl FocusPlaceholder {
                         return;
                     }
                 };
+                crate::window_ops::record_set_layered_window_attributes(
+                    "focus_placeholder::init_alpha",
+                    placeholder,
+                );
                 if let Err(error) =
                     SetLayeredWindowAttributes(placeholder, COLORREF(0), 0, LWA_ALPHA)
                 {
@@ -212,17 +216,10 @@ impl FocusPlaceholder {
         }
 
         let (x, y) = work_area_center(work_area);
+        let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        crate::window_ops::record_set_window_pos("focus_placeholder::position", hwnd, flags);
         unsafe {
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOP),
-                x,
-                y,
-                1,
-                1,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            )
-            .map_err(|error| {
+            SetWindowPos(hwnd, Some(HWND_TOP), x, y, 1, 1, flags).map_err(|error| {
                 Win32Error::SetPositionFailed(format!(
                     "Could not position focus placeholder: {error}"
                 ))
@@ -252,6 +249,10 @@ impl FocusPlaceholder {
 
         let foreground = unsafe { GetForegroundWindow() };
         let foreground_set = if foreground == expected_hwnd {
+            crate::window_ops::record_set_foreground_window(
+                "focus_placeholder::set_foreground",
+                hwnd,
+            );
             unsafe { SetForegroundWindow(hwnd).as_bool() }
         } else {
             false
@@ -270,6 +271,10 @@ fn restore_foreground_before_destroy(placeholder: HWND) {
         tracing::debug!("Could not release focus placeholder during shutdown: no shell window");
         return;
     }
+    crate::window_ops::record_set_foreground_window(
+        "focus_placeholder::restore_shell_foreground",
+        shell,
+    );
     if unsafe { SetForegroundWindow(shell) }.as_bool() {
         return;
     }
@@ -289,6 +294,10 @@ fn restore_foreground_before_destroy(placeholder: HWND) {
         return;
     }
 
+    crate::window_ops::record_set_foreground_window(
+        "focus_placeholder::restore_shell_foreground_attached",
+        shell,
+    );
     let released = unsafe { SetForegroundWindow(shell) }.as_bool();
     if shell_thread != current_thread
         && !unsafe { AttachThreadInput(current_thread, shell_thread, false) }.as_bool()
@@ -310,15 +319,9 @@ impl Drop for FocusPlaceholder {
             let window_quit_posted = if thread_quit_posted || thread.is_finished() {
                 false
             } else {
-                unsafe {
-                    PostMessageW(
-                        Some(HWND(self.hwnd as *mut c_void)),
-                        WM_STOP,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                    .is_ok()
-                }
+                let hwnd = HWND(self.hwnd as *mut c_void);
+                crate::window_ops::record_post_message("focus_placeholder::drop_stop", hwnd);
+                unsafe { PostMessageW(Some(hwnd), WM_STOP, WPARAM(0), LPARAM(0)).is_ok() }
             };
             if thread_quit_posted || window_quit_posted || thread.is_finished() {
                 let _ = thread.join();

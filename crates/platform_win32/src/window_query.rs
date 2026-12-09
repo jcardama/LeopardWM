@@ -85,6 +85,7 @@ pub fn get_window_icon(hwnd: WindowId) -> Option<isize> {
         let timeout_ms: u32 = 50;
         let probe = |wparam: usize| -> Option<isize> {
             let mut out: usize = 0;
+            crate::window_ops::record_send_message_timeout("window_query::get_window_icon", target);
             let result = SendMessageTimeoutW(
                 target,
                 WM_GETICON,

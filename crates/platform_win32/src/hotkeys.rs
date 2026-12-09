@@ -157,6 +157,7 @@ static SESSION_END_LATCHED: AtomicBool = AtomicBool::new(false);
 const WM_QUIT_SYSEVENT_THREAD: u32 = WM_USER + 1;
 
 fn request_sysevent_thread_shutdown(hwnd: HWND, thread_id: u32) -> bool {
+    crate::window_ops::record_post_message("hotkeys::sysevent_shutdown", hwnd);
     let mut shutdown_signal_sent = unsafe {
         PostMessageW(
             Some(hwnd),

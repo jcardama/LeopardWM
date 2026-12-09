@@ -192,13 +192,10 @@ fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTar
 
 pub(crate) fn post_input(target: OverviewInputTarget, input: OverviewInput) {
     let (wparam, lparam) = encode_input(target, input);
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    crate::window_ops::record_post_message("overview::post_input", hwnd);
     unsafe {
-        if let Err(error) = PostMessageW(
-            Some(HWND(target.hwnd as *mut c_void)),
-            WM_OVERVIEW_NAVIGATE,
-            wparam,
-            lparam,
-        ) {
+        if let Err(error) = PostMessageW(Some(hwnd), WM_OVERVIEW_NAVIGATE, wparam, lparam) {
             tracing::warn!("Failed to post overview input: {error}");
         }
     }
@@ -982,6 +979,7 @@ fn sync_mask() {
     };
     let hwnd = HWND(mask as *mut c_void);
     if caps.is_empty() {
+        crate::window_ops::record_show_window("overview::mask_hide", hwnd);
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -997,6 +995,7 @@ fn sync_mask() {
 /// overlay). Never activates.
 unsafe fn update_mask_window(hwnd: HWND, rect: Rect, caps: &[CornerCap]) {
     let Some(bounds) = caps_bounds(caps, rect.width, rect.height) else {
+        crate::window_ops::record_show_window("overview::mask_hide_empty_bounds", hwnd);
         let _ = ShowWindow(hwnd, SW_HIDE);
         return;
     };
@@ -1041,15 +1040,9 @@ unsafe fn update_mask_window(hwnd: HWND, rect: Rect, caps: &[CornerCap]) {
         Some(&blend),
         ULW_ALPHA,
     );
-    let _ = SetWindowPos(
-        hwnd,
-        Some(HWND_TOPMOST),
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+    let mask_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    crate::window_ops::record_set_window_pos("overview::mask_show", hwnd, mask_flags);
+    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, mask_flags);
     SelectObject(mem_dc, old_bmp);
     let _ = DeleteDC(mem_dc);
     ReleaseDC(None, hdc_screen);
@@ -1195,6 +1188,11 @@ impl OverviewOverlay {
                         Ok(h) => {
                             let mode = enable_backdrop_blur(h);
                             if mode == BackdropMode::AlphaDim {
+                                crate::window_ops::record_set_window_long_ptr(
+                                    "overview::init_alpha_dim_exstyle",
+                                    h,
+                                    GWL_EXSTYLE,
+                                );
                                 SetWindowLongPtrW(
                                     h,
                                     GWL_EXSTYLE,
@@ -1350,6 +1348,7 @@ impl OverviewOverlay {
         if animate {
             build_chrome_steps(monitor_rect.width, monitor_rect.height);
         }
+        crate::window_ops::record_set_window_pos("overview::show", self.hwnd, SWP_SHOWWINDOW);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -1369,18 +1368,17 @@ impl OverviewOverlay {
         // AttachThreadInput/BringWindowToTop fallbacks can reshuffle z and
         // leave the overlay under the app windows while the open glide
         // runs (map visible behind the real windows).
+        let topmost_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        crate::window_ops::record_set_window_pos(
+            "overview::show_reassert_topmost",
+            self.hwnd,
+            topmost_flags,
+        );
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, topmost_flags);
         }
         if animate {
+            crate::window_ops::record_post_message("overview::show_start_anim", self.hwnd);
             unsafe {
                 let _ = PostMessageW(
                     Some(self.hwnd),
@@ -1423,6 +1421,7 @@ impl OverviewOverlay {
             render_overlay(self.hwnd);
             sync_mask();
         }
+        crate::window_ops::record_post_message("overview::replay_input", self.hwnd);
         unsafe {
             if let Err(error) = PostMessageW(
                 Some(self.hwnd),
@@ -1466,6 +1465,7 @@ impl OverviewOverlay {
             s.anim = None;
         }
         sync_mask();
+        crate::window_ops::record_show_window("overview::hide", self.hwnd);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             // Drop any queued repaint so a later composition can't
@@ -1503,6 +1503,7 @@ impl OverviewOverlay {
                 // The glide is starting: the caps' card corners are about
                 // to move out from under them.
                 sync_mask();
+                crate::window_ops::record_post_message("overview::hide_start_anim", self.hwnd);
                 unsafe {
                     let _ = PostMessageW(
                         Some(self.hwnd),
@@ -1682,6 +1683,7 @@ fn user_close(hwnd: HWND) {
             rebuild_faded_chrome_steps();
             // Hide the caps before the glide moves the thumbnails.
             sync_mask();
+            crate::window_ops::record_post_message("overview::user_close_start_anim", hwnd);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_OVERVIEW_START_ANIM, WPARAM(0), LPARAM(0));
             }
@@ -1708,6 +1710,7 @@ impl Drop for OverviewOverlay {
         drop_hover_cache();
         drop_pending_hover_cache();
         // PostThreadMessageW wakes the UI thread if posting to its window fails.
+        crate::window_ops::record_post_message("overview::drop_quit", self.hwnd);
         let posted_via_window = unsafe {
             PostMessageW(
                 Some(self.hwnd),
@@ -1960,6 +1963,7 @@ fn on_anim_tick(hwnd: HWND) {
                 // Hide before unregistering: tearing thumbnails down while visible
                 // makes DWM briefly composite bare map chrome, causing a close flash.
                 complete_close(&STATE, || unsafe {
+                    crate::window_ops::record_show_window("overview::close_anim_hide", hwnd);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     // Drop any repaint queued during the close so a later
                     // composition can't flash the stale map frame.

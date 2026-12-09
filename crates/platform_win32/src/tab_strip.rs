@@ -670,16 +670,10 @@ impl TabStripOverlay {
         drop(reg);
 
         if reuse_render {
+            let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            crate::window_ops::record_set_window_pos("tab_strip::reposition", self.hwnd, flags);
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOP),
-                    strip_x,
-                    strip_y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                );
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), strip_x, strip_y, 0, 0, flags);
             }
             return;
         }
@@ -692,6 +686,7 @@ impl TabStripOverlay {
 
         render_strip_now(self.hwnd, strip_x, strip_y, strip_w, strip_h);
         if !prev_visible {
+            crate::window_ops::record_show_window_async("tab_strip::show", self.hwnd);
             unsafe {
                 let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
             }
@@ -700,6 +695,7 @@ impl TabStripOverlay {
 
     /// Hide the tab strip overlay.
     pub fn hide(&self) {
+        crate::window_ops::record_show_window_async("tab_strip::hide", self.hwnd);
         unsafe {
             let _ = ShowWindowAsync(self.hwnd, SW_HIDE);
         }
@@ -730,16 +726,10 @@ impl TabStripOverlay {
         if !visible {
             return;
         }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        crate::window_ops::record_set_window_pos("tab_strip::raise", self.hwnd, flags);
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOP),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
         }
     }
 
@@ -1507,15 +1497,9 @@ fn render_strip_inner(
         // mid-drag and only re-appear on the next focus change.
         // Visibility is handled by show_overlay_rect; timer and hover
         // repaints must not resurrect a strip after an asynchronous hide.
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        );
+        let pin_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        crate::window_ops::record_set_window_pos("tab_strip::pin_on_paint", hwnd, pin_flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, pin_flags);
         rendered.is_ok()
     }
 }
@@ -1529,6 +1513,7 @@ impl Drop for TabStripOverlay {
         // Try PostMessageW first (the hwnd is still alive in the common
         // case); fall back to PostThreadMessageW if the window has been
         // destroyed externally. Mirrors the pattern in `hotkeys.rs`.
+        crate::window_ops::record_post_message("tab_strip::drop_quit", self.hwnd);
         let posted_via_window = unsafe {
             windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(self.hwnd),
@@ -1646,6 +1631,11 @@ unsafe fn create_tooltip_popup(strip_hwnd: HWND) {
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
             };
             let pref = DWMWCP_DONOTROUND;
+            crate::window_ops::record_dwm_set_window_attribute(
+                "tab_strip::tooltip_corner_pref",
+                popup,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+            );
             let _ = DwmSetWindowAttribute(
                 popup,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -1653,6 +1643,11 @@ unsafe fn create_tooltip_popup(strip_hwnd: HWND) {
                 std::mem::size_of_val(&pref) as u32,
             );
             let policy = DWMNCRP_DISABLED;
+            crate::window_ops::record_dwm_set_window_attribute(
+                "tab_strip::tooltip_nc_policy",
+                popup,
+                DWMWA_NCRENDERING_POLICY,
+            );
             let _ = DwmSetWindowAttribute(
                 popup,
                 DWMWA_NCRENDERING_POLICY,
@@ -1779,6 +1774,7 @@ unsafe fn show_tooltip_popup(strip_hwnd: HWND, text: &str, anchor_screen_rect: R
     // that re-renders with progressively higher SCA. The bitmap itself
     // doesn't change between frames, only the layered blend's alpha.
     render_tooltip_layered(popup, popup_x, popup_y, popup_w, popup_h, text, 0);
+    crate::window_ops::record_show_window("tab_strip::tooltip_show", popup);
     let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
 
     {
@@ -1987,6 +1983,7 @@ unsafe fn hide_tooltip_popup(strip_hwnd: HWND) {
     }
     let popup = HWND(popup_hwnd_raw as *mut c_void);
     let _ = KillTimer(Some(popup), TOOLTIP_FADE_TIMER_ID);
+    crate::window_ops::record_show_window("tab_strip::tooltip_hide", popup);
     let _ = ShowWindow(popup, SW_HIDE);
 }
 
@@ -2652,6 +2649,7 @@ unsafe fn on_tab_context_menu(hwnd: HWND, lparam: LPARAM) -> LRESULT {
 
     // MSDN-documented workaround: without SetForegroundWindow the
     // first click outside the menu may not dismiss it.
+    crate::window_ops::record_set_foreground_window("tab_strip::context_menu_foreground", hwnd);
     let _ = SetForegroundWindow(hwnd);
 
     let cmd = TrackPopupMenu(

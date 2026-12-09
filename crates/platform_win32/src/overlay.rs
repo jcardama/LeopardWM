@@ -162,14 +162,24 @@ impl OverlayWindow {
                 use windows::Win32::UI::WindowsAndMessaging::{
                     SetLayeredWindowAttributes, LWA_ALPHA,
                 };
+                crate::window_ops::record_set_layered_window_attributes(
+                    "overlay::init_alpha",
+                    hwnd,
+                );
                 let _ = SetLayeredWindowAttributes(hwnd, Default::default(), 128, LWA_ALPHA);
 
                 // Enable DWM rounded corners (Windows 11 compositor handles AA).
                 // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
                 let corner_pref: i32 = 2;
+                let corner_attr = DWMWINDOWATTRIBUTE(33);
+                crate::window_ops::record_dwm_set_window_attribute(
+                    "overlay::init_corner_pref",
+                    hwnd,
+                    corner_attr,
+                );
                 let _ = DwmSetWindowAttribute(
                     hwnd,
-                    DWMWINDOWATTRIBUTE(33),
+                    corner_attr,
                     &corner_pref as *const _ as *const c_void,
                     std::mem::size_of::<i32>() as u32,
                 );
@@ -238,7 +248,9 @@ impl OverlayWindow {
             state.rect = Some(rect);
         }
 
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         unsafe {
+            crate::window_ops::record_set_window_pos("overlay::show_snap_target", self.hwnd, flags);
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -246,9 +258,10 @@ impl OverlayWindow {
                 rect.y,
                 rect.width,
                 rect.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                flags,
             );
 
+            crate::window_ops::record_show_window("overlay::show_snap_target", self.hwnd);
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
 
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -292,6 +305,7 @@ impl OverlayWindow {
             state.rect = None;
         }
 
+        crate::window_ops::record_show_window("overlay::hide", self.hwnd);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -299,6 +313,7 @@ impl OverlayWindow {
 
     /// Update the overlay opacity (0–255).
     pub fn set_opacity(&self, alpha: u8) {
+        crate::window_ops::record_set_layered_window_attributes("overlay::set_opacity", self.hwnd);
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
             let _ = SetLayeredWindowAttributes(self.hwnd, Default::default(), alpha, LWA_ALPHA);
@@ -347,6 +362,7 @@ impl OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
+        crate::window_ops::record_post_message("overlay::drop_quit", self.hwnd);
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_QUIT_OVERLAY, WPARAM(0), LPARAM(0));
         }
@@ -426,7 +442,9 @@ pub fn reposition_overlay(hwnd_raw: isize, rect: Rect) {
         state.rect = Some(rect);
     }
 
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
     unsafe {
+        crate::window_ops::record_set_window_pos("overlay::reposition", hwnd, flags);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -434,8 +452,9 @@ pub fn reposition_overlay(hwnd_raw: isize, rect: Rect) {
             rect.y,
             rect.width,
             rect.height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            flags,
         );
+        crate::window_ops::record_show_window("overlay::reposition", hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = InvalidateRect(Some(hwnd), None, true);
     }

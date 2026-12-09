@@ -49,6 +49,11 @@ unsafe fn dwm_set_cloak(hwnd: HWND, cloaked: bool) {
     // (see the off-screen sentinel positioning). Kept as belt-and-suspenders
     // for the rare same-process window.
     let value = BOOL::from(cloaked);
+    crate::window_ops::record_dwm_set_window_attribute(
+        "placement::dwm_set_cloak",
+        hwnd,
+        DWMWA_CLOAK,
+    );
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_CLOAK,
@@ -147,6 +152,11 @@ pub fn set_dwm_transitions_disabled(window_id: WindowId, disabled: bool) {
     };
     unsafe {
         let value = BOOL::from(disabled);
+        crate::window_ops::record_dwm_set_window_attribute(
+            "placement::set_dwm_transitions_disabled",
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -303,6 +313,7 @@ pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> 
     if seal_marked_position(hwnd, window_id, sentinel, sentinel, flags) {
         return Ok(());
     }
+    crate::window_ops::record_set_window_pos("placement::park_window_for_placement", hwnd, flags);
     let moved = unsafe {
         SetWindowPos(
             hwnd,
@@ -311,7 +322,7 @@ pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> 
             crate::MOVE_OFFSCREEN_SENTINEL_COORD,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            flags,
         )
     };
     if let Err(error) = moved {
@@ -1131,6 +1142,7 @@ fn skip_visible_tiled_maximized(
                     return mover::seal(&entry);
                 }
                 origin = observed_async_position(hwnd);
+                crate::window_ops::record_set_window_pos("placement::recover_parked", hwnd, flags);
                 let success = unsafe {
                     SetWindowPos(hwnd, None, placement.rect.x, placement.rect.y, 0, 0, flags)
                         .is_ok()
@@ -1488,6 +1500,7 @@ pub fn wait_for_animation_positions(
 }
 
 pub(crate) fn placement_owner_answers(hwnd: HWND, timeout_ms: u32) -> bool {
+    crate::window_ops::record_send_message_timeout("placement::owner_answers_probe", hwnd);
     unsafe {
         SendMessageTimeoutW(
             hwnd,
@@ -1664,19 +1677,17 @@ fn position_entries_for_pending(
         queued_endpoints,
         frame_generations,
         |entry| unsafe {
-            SetWindowPos(
+            let flags = (if entry.frame_refresh.is_some() {
+                entry.flags
+            } else {
+                entry.flags & !SWP_FRAMECHANGED
+            }) | SWP_ASYNCWINDOWPOS;
+            crate::window_ops::record_set_window_pos(
+                "placement::queue_endpoint",
                 entry.hwnd,
-                None,
-                entry.x,
-                entry.y,
-                entry.w,
-                entry.h,
-                (if entry.frame_refresh.is_some() {
-                    entry.flags
-                } else {
-                    entry.flags & !SWP_FRAMECHANGED
-                }) | SWP_ASYNCWINDOWPOS,
-            )
+                flags,
+            );
+            SetWindowPos(entry.hwnd, None, entry.x, entry.y, entry.w, entry.h, flags)
         },
         position_entries_batch,
     )
@@ -2125,6 +2136,11 @@ fn position_entries_batch(entries: &[DeferEntry]) -> HashSet<u64> {
             match BeginDeferWindowPos(entries.len() as i32) {
                 Err(_) => {
                     for entry in entries {
+                        crate::window_ops::record_set_window_pos(
+                            "placement::position_entries_batch_begin_fallback",
+                            entry.hwnd,
+                            entry.flags,
+                        );
                         if SetWindowPos(
                             entry.hwnd,
                             None,
@@ -2145,6 +2161,11 @@ fn position_entries_batch(entries: &[DeferEntry]) -> HashSet<u64> {
                     let mut batch_ok = true;
                     let mut failed_index = 0;
                     for (index, entry) in entries.iter().enumerate() {
+                        crate::window_ops::record_defer_window_pos(
+                            "placement::position_entries_batch",
+                            entry.hwnd,
+                            entry.flags,
+                        );
                         match DeferWindowPos(
                             hdwp,
                             entry.hwnd,
@@ -2164,8 +2185,14 @@ fn position_entries_batch(entries: &[DeferEntry]) -> HashSet<u64> {
                         }
                     }
                     if batch_ok {
+                        crate::window_ops::record_end_defer_window_pos();
                         if EndDeferWindowPos(hdwp).is_err() {
                             for entry in entries {
+                                crate::window_ops::record_set_window_pos(
+                                    "placement::position_entries_batch_end_fallback",
+                                    entry.hwnd,
+                                    entry.flags,
+                                );
                                 if SetWindowPos(
                                     entry.hwnd,
                                     None,
@@ -2186,12 +2213,18 @@ fn position_entries_batch(entries: &[DeferEntry]) -> HashSet<u64> {
                         // allocated: 100 abandoned batches leaked 100 USER objects; ending them leaked
                         // none. A live daemon held 1628 of 1718 USER objects as HDWPs (#180).
                         // Ending applies prior entries; if End fails, every entry falls back.
+                        crate::window_ops::record_end_defer_window_pos();
                         let fallback = if EndDeferWindowPos(hdwp).is_ok() {
                             &entries[failed_index..]
                         } else {
                             entries
                         };
                         for entry in fallback {
+                            crate::window_ops::record_set_window_pos(
+                                "placement::position_entries_batch_partial_fallback",
+                                entry.hwnd,
+                                entry.flags,
+                            );
                             if SetWindowPos(
                                 entry.hwnd,
                                 None,
@@ -2816,6 +2849,11 @@ fn nudge_sticky_compositor_windows(
         }
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
         unsafe {
+            crate::window_ops::record_set_window_pos(
+                "placement::nudge_sticky_w_minus_1",
+                t.hwnd,
+                flags,
+            );
             if SetWindowPos(t.hwnd, None, t.x, t.y, t.w - 1, t.h, flags).is_err() {
                 continue;
             }
@@ -2828,6 +2866,11 @@ fn nudge_sticky_compositor_windows(
                 rejected.insert(t.window_id);
                 continue;
             }
+            crate::window_ops::record_set_window_pos(
+                "placement::nudge_sticky_restore",
+                t.hwnd,
+                flags,
+            );
             if let Err(e) = SetWindowPos(t.hwnd, None, t.x, t.y, t.w, t.h, flags) {
                 // Restore failed — window is stranded at w-1 (1px narrower)
                 // until the next apply_layout re-places it. Log so the state

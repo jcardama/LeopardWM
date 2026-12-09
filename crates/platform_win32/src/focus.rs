@@ -81,6 +81,7 @@ pub fn restore_window_no_activate(window_id: WindowId) -> Result<(), Win32Error>
             || IsWindow(Some(hwnd)).as_bool(),
             || IsIconic(hwnd).as_bool(),
             || {
+                crate::window_ops::record_show_window("focus::restore_no_activate", hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             },
         )
@@ -199,6 +200,7 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
         }
 
         if IsIconic(hwnd).as_bool() {
+            crate::window_ops::record_show_window("focus::restore_minimized", hwnd);
             let _ = ShowWindow(hwnd, SW_RESTORE);
             if IsIconic(hwnd).as_bool() {
                 return Err(Win32Error::SetPositionFailed(format!(
@@ -252,11 +254,17 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
             }
         }
 
+        crate::window_ops::record_set_foreground_window("focus::set_foreground", hwnd);
         let mut foreground_set = SetForegroundWindow(hwnd).as_bool();
 
         if !foreground_set {
+            crate::window_ops::record_bring_window_to_top("focus::bring_to_top_fallback", hwnd);
             match BringWindowToTop(hwnd) {
                 Ok(()) => {
+                    crate::window_ops::record_set_foreground_window(
+                        "focus::set_foreground_fallback",
+                        hwnd,
+                    );
                     foreground_set = SetForegroundWindow(hwnd).as_bool();
                     if !foreground_set {
                         diagnostics.push(
@@ -315,6 +323,11 @@ pub fn raise_window_no_activate(window_id: WindowId) -> Result<(), Win32Error> {
         if !IsWindow(Some(hwnd)).as_bool() {
             return Err(Win32Error::WindowNotFound(window_id));
         }
+        crate::window_ops::record_set_window_pos(
+            "focus::raise_no_activate",
+            hwnd,
+            RAISE_WINDOW_FLAGS,
+        );
         SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, RAISE_WINDOW_FLAGS).map_err(|e| {
             Win32Error::SetPositionFailed(format!(
                 "Failed to raise window {} without activation: {}",
@@ -332,6 +345,7 @@ pub fn close_window(hwnd: WindowId) -> Result<(), Win32Error> {
     let hwnd = window_id_to_hwnd(hwnd)?;
     unsafe {
         const WM_CLOSE: u32 = 0x0010;
+        crate::window_ops::record_post_message("focus::close_window", hwnd);
         PostMessageW(
             Some(hwnd),
             WM_CLOSE,

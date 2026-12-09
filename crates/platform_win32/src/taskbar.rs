@@ -167,16 +167,19 @@ fn run(rx: mpsc::Receiver<TaskbarCmd>) {
                 // the shell with redundant DeleteTab/AddTab calls.
                 TaskbarCmd::Hide(wid) => {
                     if hidden.insert(wid) {
+                        crate::window_ops::record_shell_taskbar_op();
                         let _ = taskbar.DeleteTab(hwnd_of(wid));
                     }
                 }
                 TaskbarCmd::Show(wid) => {
                     if hidden.remove(&wid) {
+                        crate::window_ops::record_shell_taskbar_op();
                         let _ = taskbar.AddTab(hwnd_of(wid));
                     }
                 }
                 TaskbarCmd::Restore(wid) => {
                     hidden.remove(&wid);
+                    crate::window_ops::record_shell_taskbar_op();
                     let _ = taskbar.AddTab(hwnd_of(wid));
                 }
                 TaskbarCmd::Forget(wid) => {
@@ -187,6 +190,7 @@ fn run(rx: mpsc::Receiver<TaskbarCmd>) {
 
         // Channel closure requests best-effort restoration, including on emergency disconnect.
         for wid in hidden.drain() {
+            crate::window_ops::record_shell_taskbar_op();
             let _ = taskbar.AddTab(hwnd_of(wid));
         }
         drop(taskbar);

@@ -32,9 +32,15 @@ pub fn set_window_border_color(hwnd: WindowId, color: u32) -> Result<bool, Win32
 
         const DWMWA_BORDER_COLOR: u32 = 34;
         let colorref = color;
+        let attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_BORDER_COLOR as i32);
+        crate::window_ops::record_dwm_set_window_attribute(
+            "window_style::set_border_color",
+            hwnd,
+            attr,
+        );
         let result = DwmSetWindowAttribute(
             hwnd,
-            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_BORDER_COLOR as i32),
+            attr,
             &colorref as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
@@ -604,6 +610,7 @@ fn restore_maximized_window_with(
                 if let Some(intent) = intent {
                     intent.started.store(true, Ordering::Release);
                 }
+                crate::window_ops::record_show_window("window_style::restore_maximized_sync", hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         },
@@ -612,6 +619,10 @@ fn restore_maximized_window_with(
                 if let Some(intent) = intent {
                     intent.started.store(true, Ordering::Release);
                 }
+                crate::window_ops::record_show_window_async(
+                    "window_style::restore_maximized_async",
+                    hwnd,
+                );
                 let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             }
         },
@@ -752,20 +763,24 @@ fn apply_window_style_inner(
         };
 
         log_maximizebox_geometry(operation_name, "before_style", hwnd, correlation_id, None);
+        crate::window_ops::record_set_window_long(
+            "window_style::apply_maximizebox",
+            hwnd,
+            GWL_STYLE,
+        );
         SetWindowLongW(hwnd, GWL_STYLE, new_style);
         log_maximizebox_geometry(operation_name, "after_style", hwnd, correlation_id, None);
 
         // Frame recalculation remains synchronous, but runs off the daemon event loop.
         let before = begin_frame_change(window_id, hwnd, identity);
-        let frame_result = SetWindowPos(
+        let frame_flags =
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        crate::window_ops::record_set_window_pos(
+            "window_style::apply_maximizebox_frame",
             hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            frame_flags,
         );
+        let frame_result = SetWindowPos(hwnd, None, 0, 0, 0, 0, frame_flags);
         finish_frame_change(window_id, hwnd, identity, before, frame_result.is_ok());
         log_maximizebox_geometry(
             operation_name,
@@ -916,6 +931,11 @@ fn recover_maximizebox(
         {
             return;
         }
+        crate::window_ops::record_set_window_long(
+            "window_style::recover_maximizebox",
+            hwnd,
+            GWL_STYLE,
+        );
         SetWindowLongW(hwnd, GWL_STYLE, style | MAXIMIZEBOX);
         let responsive = crate::placement::can_recover_placement_owner(window_id, hwnd, deadline);
         // Queue the frame refresh if the owner stopped answering after the style changed.
@@ -927,15 +947,14 @@ fn recover_maximizebox(
             SET_WINDOW_POS_FLAGS(0)
         };
         let before = begin_frame_change(window_id, hwnd, identity);
-        let result = SetWindowPos(
+        let frame_flags =
+            SWP_FRAMECHANGED | dispatch | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        crate::window_ops::record_set_window_pos(
+            "window_style::recover_maximizebox_frame",
             hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | dispatch | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            frame_flags,
         );
+        let result = SetWindowPos(hwnd, None, 0, 0, 0, 0, frame_flags);
         finish_frame_change(
             window_id,
             hwnd,

@@ -314,6 +314,7 @@ impl BorderFrame {
     /// Hide the border frame.
     pub fn hide(&self) {
         self.visible.set(false);
+        crate::window_ops::record_show_window_async("border::hide", self.hwnd);
         unsafe {
             let _ = ShowWindowAsync(self.hwnd, SW_HIDE);
         }
@@ -343,16 +344,10 @@ impl BorderFrame {
         if overlay_needs_render(w, h, width, position) {
             self.render_and_update(x, y, w, h, width, position);
         } else {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+            crate::window_ops::record_set_window_pos("border::move_overlay", self.hwnd, flags);
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    x,
-                    y,
-                    0,
-                    0,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
-                );
+                let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
             }
         }
         self.stack_above_target(target);
@@ -373,23 +368,23 @@ impl BorderFrame {
         );
         unsafe {
             if plan.demote {
-                let _ = SetWindowPos(
+                let demote_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                crate::window_ops::record_set_window_pos(
+                    "border::demote_topmost",
                     self.hwnd,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    demote_flags,
                 );
+                let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, demote_flags);
             }
             let z_flags = if plan.insert_after.is_some() {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             } else {
                 SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             };
+            crate::window_ops::record_set_window_pos("border::stack_z_order", self.hwnd, z_flags);
             let _ = SetWindowPos(self.hwnd, plan.insert_after, 0, 0, 0, 0, z_flags);
             if !self.visible.replace(true) {
+                crate::window_ops::record_show_window_async("border::show", self.hwnd);
                 let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
             }
         }
@@ -597,6 +592,7 @@ impl BorderFrame {
 
 impl Drop for BorderFrame {
     fn drop(&mut self) {
+        crate::window_ops::record_post_message("border::drop_quit", self.hwnd);
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_QUIT, WPARAM(0), LPARAM(0));
         }

@@ -33,6 +33,11 @@ pub(super) fn reseat_offset_surface_children<'a>(
             if !surface_child_still_belongs_to(parent, child, expected) {
                 continue;
             }
+            crate::window_ops::record_set_window_pos(
+                "placement::reseat_surface_child",
+                child,
+                flags,
+            );
             match unsafe { SetWindowPos(child, None, 0, 0, 0, 0, flags) } {
                 Ok(()) => tracing::debug!(
                     "Reseated offset surface child: parent={:?} child={:?} offset={:?}",

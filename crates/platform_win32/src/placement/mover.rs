@@ -306,6 +306,11 @@ fn run() {
                 moved = true;
                 // A probe-to-hang race can stall this one mover, never the animation worker.
                 if let Some(target) = correction.and_then(|work| work.target).or(target) {
+                    crate::window_ops::record_set_window_pos(
+                        "placement::mover_apply",
+                        hwnd,
+                        target.flags,
+                    );
                     if let Err(error) = unsafe {
                         SetWindowPos(
                             hwnd,

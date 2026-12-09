@@ -283,6 +283,11 @@ pub fn show_rename_inline_popup(
         // `strip_corner - 2` (6 px) than the larger `DWMWCP_ROUND`
         // (~8 px) preset. Win11-only; older OSes silently no-op.
         let pref = DWMWCP_ROUNDSMALL;
+        crate::window_ops::record_dwm_set_window_attribute(
+            "dialog::rename_corner_pref",
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -292,6 +297,11 @@ pub fn show_rename_inline_popup(
         // The default Win11 popup border is near-white and too prominent against
         // the tab pill. Use a subdued grey border (COLORREF = 0x00BBGGRR).
         let border: u32 = 0x0050_5050;
+        crate::window_ops::record_dwm_set_window_attribute(
+            "dialog::rename_border_color",
+            hwnd,
+            DWMWA_BORDER_COLOR,
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -299,6 +309,7 @@ pub fn show_rename_inline_popup(
             std::mem::size_of_val(&border) as u32,
         );
 
+        crate::window_ops::record_set_layered_window_attributes("dialog::rename_init_alpha", hwnd);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
         let _ = SetTimer(Some(hwnd), FADE_TIMER_ID, FADE_INTERVAL_MS, None);
         // Force activation so the EDIT receives keyboard input. The
@@ -306,6 +317,7 @@ pub fn show_rename_inline_popup(
         // the user just clicked a menu item (or pressed Enter on a
         // right-click), so Windows is still in the interactive grace
         // period and SetForegroundWindow will succeed.
+        crate::window_ops::record_set_foreground_window("dialog::rename_foreground", hwnd);
         let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
@@ -451,6 +463,11 @@ unsafe fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
 
     let cs = lparam.0 as *const CREATESTRUCTW;
     let ctx_ptr = (*cs).lpCreateParams as isize;
+    crate::window_ops::record_set_window_long_ptr(
+        "dialog::rename_set_userdata",
+        hwnd,
+        GWLP_USERDATA,
+    );
     let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr);
 
     let ctx = &mut *(ctx_ptr as *mut PopupContext);
@@ -510,6 +527,11 @@ unsafe fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         // Subclass the EDIT control so we can intercept Esc/Enter
         // (which the default proc would otherwise consume as a beep
         // and as a "no-op input" respectively).
+        crate::window_ops::record_set_window_long_ptr(
+            "dialog::rename_subclass_edit",
+            edit,
+            GWLP_WNDPROC,
+        );
         let original =
             SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
         if original != 0 {
@@ -702,6 +724,7 @@ unsafe fn on_fade_timer(hwnd: HWND) -> LRESULT {
         // Ease-out cubic — matches the tooltip's fade curve.
         let eased = 1.0 - (1.0 - t).powi(3);
         let alpha = (eased * 255.0).round().clamp(0.0, 255.0) as u8;
+        crate::window_ops::record_set_layered_window_attributes("dialog::rename_fade_alpha", hwnd);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
         if elapsed >= FADE_DURATION_MS {
             let _ = KillTimer(Some(hwnd), FADE_TIMER_ID);
@@ -719,6 +742,7 @@ unsafe fn on_lbutton_down(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     if let Some(ctx) = ctx_from_hwnd(hwnd) {
         let cr = ctx.check_rect;
         if cx >= cr.left && cx < cr.right && cy >= cr.top && cy < cr.bottom {
+            crate::window_ops::record_post_message("dialog::rename_commit", hwnd);
             let _ = PostMessageW(Some(hwnd), WM_INLINE_RENAME_COMMIT, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
@@ -744,6 +768,7 @@ unsafe fn on_activate(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             // elsewhere. Discard. Guard against the initial
             // creation WA_INACTIVE that fires before WA_ACTIVE on
             // some Win32 paths.
+            crate::window_ops::record_post_message("dialog::rename_cancel_deactivate", hwnd);
             let _ = PostMessageW(Some(hwnd), WM_INLINE_RENAME_CANCEL, WPARAM(0), LPARAM(0));
         }
     }
@@ -781,12 +806,14 @@ unsafe extern "system" fn edit_subclass_proc(
         let vk = VIRTUAL_KEY(wparam.0 as u16);
         if vk == VK_ESCAPE {
             if let Ok(parent) = GetParent(hwnd) {
+                crate::window_ops::record_post_message("dialog::rename_cancel_escape", parent);
                 let _ = PostMessageW(Some(parent), WM_INLINE_RENAME_CANCEL, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
         }
         if vk == VK_RETURN {
             if let Ok(parent) = GetParent(hwnd) {
+                crate::window_ops::record_post_message("dialog::rename_commit_return", parent);
                 let _ = PostMessageW(Some(parent), WM_INLINE_RENAME_COMMIT, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
@@ -937,20 +964,29 @@ unsafe fn create_check_tooltip_popup() -> HWND {
     // bitmap bakes in its own AA shadow/corners. Same opt-outs the
     // strip's tooltip uses.
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute as DwmSet, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY as DwmNcRender,
-        DWMWA_WINDOW_CORNER_PREFERENCE as DwmCornerPref, DWMWCP_DONOTROUND,
+        DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWCP_DONOTROUND,
     };
     let pref = DWMWCP_DONOTROUND;
-    let _ = DwmSet(
+    crate::window_ops::record_dwm_set_window_attribute(
+        "dialog::tooltip_corner_pref",
         hwnd,
-        DwmCornerPref,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
         &pref as *const _ as *const c_void,
         std::mem::size_of_val(&pref) as u32,
     );
     let policy = DWMNCRP_DISABLED;
-    let _ = DwmSet(
+    crate::window_ops::record_dwm_set_window_attribute(
+        "dialog::tooltip_nc_policy",
         hwnd,
-        DwmNcRender,
+        DWMWA_NCRENDERING_POLICY,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
         &policy as *const _ as *const c_void,
         std::mem::size_of_val(&policy) as u32,
     );
@@ -1005,10 +1041,12 @@ unsafe fn show_check_tooltip(tt_hwnd: HWND, parent_hwnd: HWND, check_rect: RECT,
     crate::tab_strip::render_tooltip_layered(
         tt_hwnd, popup_x, popup_y, popup_w, popup_h, text, 255,
     );
+    crate::window_ops::record_show_window("dialog::tooltip_show", tt_hwnd);
     let _ = ShowWindow(tt_hwnd, SW_SHOWNOACTIVATE);
 }
 
 unsafe fn hide_check_tooltip(tt_hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    crate::window_ops::record_show_window("dialog::tooltip_hide", tt_hwnd);
     let _ = ShowWindow(tt_hwnd, SW_HIDE);
 }

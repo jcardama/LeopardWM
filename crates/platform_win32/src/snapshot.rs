@@ -178,6 +178,7 @@ unsafe fn capture_into_dibs(
     h: i32,
 ) -> Option<Snapshot> {
     let full = make_dib(screen_dc, w, h)?;
+    crate::window_ops::record_snapshot_capture();
     if !PrintWindow(hwnd, full.dc, PW_RENDERFULLCONTENT).as_bool() {
         release_dib(full);
         return None;

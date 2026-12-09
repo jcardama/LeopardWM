@@ -139,6 +139,7 @@ fn remove_lifetime_token_prop(hwnd: HWND) -> (HANDLE, u32) {
     windows::core::link!("user32.dll" "system" fn RemovePropW(hwnd: HWND, lpstring: windows::core::PCWSTR) -> HANDLE);
     unsafe {
         let previous_error = GetLastError();
+        crate::window_ops::record_remove_prop("window_identity::clear_ignore_token", hwnd);
         SetLastError(WIN32_ERROR(0));
         let handle = RemovePropW(hwnd, IGNORE_TOKEN_PROPERTY);
         let last_error = GetLastError().0;
@@ -153,6 +154,7 @@ fn stamp_lifetime_token(
 ) -> Result<u64, Win32Error> {
     let hwnd = require_live_hwnd(window_id)?;
     let token = mint_token();
+    crate::window_ops::record_set_prop("window_identity::stamp_lifetime_token", hwnd);
     unsafe {
         SetPropW(hwnd, property, Some(handle_from_token(token))).map_err(|error| {
             Win32Error::SetPositionFailed(format!(
