@@ -2,6 +2,17 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.4
+
+### Improvements
+
+- **LeopardWM now sends fewer unnecessary window operations to other apps.** It also avoids redundant updates to its own interface.
+- **`lwm doctor` now reports window operations sent to other apps since LeopardWM started, their per-minute rate, and the busiest call sites.** Diagnostic snapshots include the same totals.
+
+### Fixes
+
+- **LeopardWM now releases the taskbar COM object before COM shuts down when taskbar setup fails.**
+
 ## 0.4.3
 
 ### Features
