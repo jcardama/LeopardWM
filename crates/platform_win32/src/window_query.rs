@@ -570,6 +570,109 @@ mod tests {
     }
 
     #[test]
+    fn icon_probe_falls_back_when_the_window_owner_responds_after_one_timeout() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            LoadIconW, PostMessageW, PostQuitMessage, SetWindowLongPtrW, GWLP_WNDPROC, ICON_SMALL,
+            ICON_SMALL2, IDI_APPLICATION, IDI_WARNING, MSG, WM_CLOSE, WM_GETICON, WS_POPUP,
+        };
+
+        unsafe extern "system" fn fixture_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            match (msg, wp.0 as u32) {
+                (WM_GETICON, ICON_SMALL2) => {
+                    // Do not reply until the caller finishes, but dispatch the fallback
+                    // sent message reentrantly while waiting for the posted close.
+                    let mut close = MSG::default();
+                    unsafe {
+                        let _ = GetMessageW(&mut close, Some(hwnd), WM_CLOSE, WM_CLOSE);
+                        PostQuitMessage(0);
+                        LRESULT(LoadIconW(None, IDI_WARNING).unwrap().0 as isize)
+                    }
+                }
+                (WM_GETICON, ICON_SMALL) => {
+                    LRESULT(unsafe { LoadIconW(None, IDI_APPLICATION).unwrap().0 as isize })
+                }
+                (WM_CLOSE, _) => {
+                    unsafe { PostQuitMessage(0) };
+                    LRESULT(0)
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
+
+        for pump in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let owner = std::thread::spawn(move || unsafe {
+                let hwnd = CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    -10000,
+                    -10000,
+                    120,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                crate::window_ops::record_set_window_long_ptr(
+                    "test::icon_fixture",
+                    hwnd,
+                    GWLP_WNDPROC,
+                );
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fixture_proc as *const () as isize);
+                tx.send(hwnd.0 as usize).unwrap();
+                if pump {
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        DispatchMessageW(&msg);
+                    }
+                } else {
+                    let _ = done_rx.recv();
+                }
+                DestroyWindow(hwnd).unwrap();
+            });
+            let id = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (result, attempts) = {
+                let _filter = crate::window_ops::isolate_current_thread();
+                let result = get_window_icon(id as WindowId);
+                let attempts: u64 = crate::window_ops::snapshot()
+                    .sites
+                    .iter()
+                    .filter(|site| site.site == "window_query::get_window_icon")
+                    .map(|site| site.counters.cross_process_msgs)
+                    .sum();
+                (result, attempts)
+            };
+            if pump {
+                let hwnd = HWND(id as *mut _);
+                crate::window_ops::record_post_message("test::icon_fixture", hwnd);
+                unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+            } else {
+                done_tx.send(()).unwrap();
+            }
+            owner.join().unwrap();
+            assert_eq!(attempts, if pump { 2 } else { 3 });
+            let expected =
+                pump.then(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap().0 as isize });
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
     fn test_window_id_to_hwnd_nonzero_succeeds() {
         assert_eq!(window_id_to_hwnd(12345).unwrap().0 as usize, 12345);
     }

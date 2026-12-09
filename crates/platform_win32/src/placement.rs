@@ -3532,7 +3532,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_landing_stays_after_queued_frames_while_owner_waits_for_sent_messages() {
-        let trajectory = queued_landing_while_owner_waits();
+        let trajectory = queued_landing_while_owner_waits(QueuedLandingScenario::MovingFrames);
         let first_endpoint = trajectory
             .iter()
             .position(|x| *x == 10)
@@ -3549,7 +3549,36 @@ pub(crate) mod tests {
         assert_eq!(queued_landing_rect(true), (20, 100, 200, 200));
     }
 
-    fn queued_landing_while_owner_waits() -> Vec<i32> {
+    #[test]
+    fn reentry_after_parking_outlasts_queued_resize_at_the_same_origin() {
+        if run_in_placement_test_process(
+            "placement::tests::reentry_after_parking_outlasts_queued_resize_at_the_same_origin",
+            |_| {},
+        ) {
+            return;
+        }
+        queued_landing_while_owner_waits(QueuedLandingScenario::SameOriginResizeBeforePark);
+    }
+
+    #[test]
+    fn animation_landing_outlasts_queued_resize_at_the_same_origin() {
+        if run_in_placement_test_process(
+            "placement::tests::animation_landing_outlasts_queued_resize_at_the_same_origin",
+            |_| {},
+        ) {
+            return;
+        }
+        queued_landing_while_owner_waits(QueuedLandingScenario::SameOriginResize);
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueuedLandingScenario {
+        MovingFrames,
+        SameOriginResize,
+        SameOriginResizeBeforePark,
+    }
+
+    fn queued_landing_while_owner_waits(scenario: QueuedLandingScenario) -> Vec<i32> {
         use std::sync::{mpsc, Condvar, Mutex, OnceLock};
         use std::time::{Duration, Instant};
         use windows::core::w;
@@ -3565,6 +3594,9 @@ pub(crate) mod tests {
         static TRAJECTORY: Mutex<Vec<i32>> = Mutex::new(Vec::new());
         static HELPER_WAIT: OnceLock<(Mutex<(bool, bool)>, Condvar)> = OnceLock::new();
         const HELPER_ENTER: u32 = WM_APP + 41;
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak =
+            (!matches!(scenario, QueuedLandingScenario::MovingFrames)).then(lock_cloak_set_tests);
         let helper_wait = HELPER_WAIT.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
         *helper_wait.0.lock().unwrap() = (false, false);
         TRAJECTORY.lock().unwrap().clear();
@@ -3713,7 +3745,9 @@ pub(crate) mod tests {
                 }
                 GetWindowRect(hwnd, &mut rect).unwrap();
                 let queue_empty = GetQueueStatus(QS_ALLINPUT) >> 16 & QS_ALLINPUT.0 == 0;
-                if rect.left == 10 && queue_empty {
+                if (!matches!(scenario, QueuedLandingScenario::MovingFrames) || rect.left == 10)
+                    && queue_empty
+                {
                     let since = settled_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= Duration::from_millis(50) {
                         break;
@@ -3724,7 +3758,12 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             DestroyWindow(hwnd).unwrap();
-            rect.left
+            Rect::new(
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            )
         });
         let window_id = owner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -3744,6 +3783,34 @@ pub(crate) mod tests {
                 assert!(!timeout.timed_out(), "helper did not enter its wait");
             }
             drop(state);
+
+            if !matches!(scenario, QueuedLandingScenario::MovingFrames) {
+                let _cleanup = ClearPlacementOnDrop(window_id);
+                let _membership = CloakMembershipGuard::claim(window_id);
+                let config = PlatformConfig::default();
+                let resize = offscreen_placement(
+                    window_id,
+                    Rect::new(100, 100, 240, 200),
+                    Visibility::Visible,
+                );
+                apply_placements(&[resize], &config, Some(&mut PlacementCache::new()), false)
+                    .unwrap();
+                assert_eq!(
+                    crate::get_window_chrome_rect(window_id),
+                    Some(Rect::new(100, 100, 200, 200))
+                );
+                let park = matches!(scenario, QueuedLandingScenario::SameOriginResizeBeforePark);
+                if park {
+                    park_window_for_placement(window_id).unwrap();
+                }
+                let landing = offscreen_placement(
+                    window_id,
+                    Rect::new(10, 100, 200, 200),
+                    Visibility::Visible,
+                );
+                apply_placements(&[landing], &config, None, !park).unwrap();
+                return;
+            }
 
             let position = |x, flags, landing| {
                 let entry = DeferEntry {
@@ -3787,7 +3854,7 @@ pub(crate) mod tests {
             let _ = helper_result;
             std::panic::resume_unwind(panic);
         }
-        assert_eq!(owner_result.unwrap(), 10);
+        assert_eq!(owner_result.unwrap(), Rect::new(10, 100, 200, 200));
         helper_result.unwrap();
         TRAJECTORY.lock().unwrap().clone()
     }
@@ -5333,6 +5400,131 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn landing_reseats_foreign_surface_without_live_animation_frames() {
+        use std::time::{Duration, Instant};
+        use windows::core::w;
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            PostMessageW, PostQuitMessage, RegisterClassW, MSG, WM_CLOSE, WNDCLASSW, WS_CHILD,
+            WS_POPUP,
+        };
+
+        const HANDLES: &str = "LEOPARDWM_TEST_RESEAT_HANDLES";
+        if let Ok(handles) = std::env::var(HANDLES) {
+            let _owner_sweep = OWNER_SWEEP.read().unwrap();
+            let _cloak = lock_cloak_set_tests();
+            let (parent, child) = handles.split_once(',').unwrap();
+            let parent = parent.parse().unwrap();
+            let child = child.parse().unwrap();
+            let offset = || {
+                let parent = crate::get_window_chrome_rect(parent).unwrap();
+                let child = crate::get_window_chrome_rect(child).unwrap();
+                (child.x - parent.x, child.y - parent.y)
+            };
+            assert_eq!(offset(), (12, 17));
+            let placement = offscreen_placement(
+                parent,
+                Rect::new(-9000, -9000, 240, 180),
+                Visibility::Visible,
+            );
+            apply_placements(&[placement], &PlatformConfig::default(), None, true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let current = offset();
+                if current == (0, 0) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "surface remains offset: {current:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        unsafe extern "system" fn fixture_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_CLOSE {
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || unsafe {
+            let parent_class = w!("Chrome_WidgetWin_LeopardWMSurfaceFixture");
+            let child_class = w!("Intermediate D3D Window");
+            for class in [parent_class, child_class] {
+                assert_ne!(
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(fixture_proc),
+                        lpszClassName: class,
+                        ..Default::default()
+                    }),
+                    0
+                );
+            }
+            let parent = CreateWindowExW(
+                Default::default(),
+                parent_class,
+                None,
+                WS_POPUP,
+                -10000,
+                -10000,
+                240,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = CreateWindowExW(
+                Default::default(),
+                child_class,
+                None,
+                WS_CHILD,
+                12,
+                17,
+                100,
+                80,
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            tx.send((parent.0 as usize, child.0 as usize)).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+            DestroyWindow(parent).unwrap();
+        });
+        let (parent, child) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result =
+            std::panic::catch_unwind(|| {
+                run_in_placement_test_process(
+                "placement::tests::landing_reseats_foreign_surface_without_live_animation_frames",
+                |cmd| { cmd.env(HANDLES, format!("{parent},{child}")); },
+            );
+            });
+        let hwnd = HWND(parent as *mut _);
+        crate::window_ops::record_post_message("test::surface_reseat_fixture", hwnd);
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+        owner.join().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
     fn failed_deferred_batch_does_not_leak_user_objects() {
         use windows::Win32::System::Threading::{
             GetCurrentProcess, GetGuiResources, GR_USEROBJECTS,
@@ -6438,7 +6630,8 @@ pub(crate) mod tests {
     #[test]
     fn maximized_park_recovery_is_measured_at_the_recovered_origin() {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowLongPtrW, GWL_STYLE, WS_MAXIMIZE, WS_POPUP,
+            SetWindowLongPtrW, ShowWindow, GWL_STYLE, SW_SHOWNOACTIVATE, WS_MAXIMIZE, WS_POPUP,
+            WS_VISIBLE,
         };
 
         let _owner_sweep = OWNER_SWEEP.read().unwrap();
@@ -6446,11 +6639,27 @@ pub(crate) mod tests {
         let window = HiddenPopup::new(-10000, -10000, 240, 180);
         let _cleanup = ClearPlacementOnDrop(window.id);
         let _membership = CloakMembershipGuard::claim(window.id);
+        crate::window_ops::record_show_window("test::maximized_recovery_fixture", window.hwnd);
+        unsafe {
+            let _ = ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+        }
         park_window_for_placement(window.id).unwrap();
-        unsafe { SetWindowLongPtrW(window.hwnd, GWL_STYLE, (WS_POPUP | WS_MAXIMIZE).0 as isize) };
+        crate::window_ops::record_set_window_long_ptr(
+            "test::maximized_recovery_fixture",
+            window.hwnd,
+            GWL_STYLE,
+        );
+        unsafe {
+            SetWindowLongPtrW(
+                window.hwnd,
+                GWL_STYLE,
+                (WS_POPUP | WS_VISIBLE | WS_MAXIMIZE).0 as isize,
+            )
+        };
         assert!(unsafe { IsZoomed(window.hwnd).as_bool() });
 
         let target = Rect::new(-9000, -9000, 240, 180);
+        let _filter = crate::window_ops::isolate_current_thread();
         let result = apply_placements(
             &[offscreen_placement(window.id, target, Visibility::Visible)],
             &PlatformConfig::default(),
@@ -6461,7 +6670,400 @@ pub(crate) mod tests {
 
         assert_eq!(result.maximized_skipped_window_ids, [window.id]);
         assert!(!is_placement_parked(window.id));
-        assert_eq!(result.landings[0].actual_outer_rect, Some(target));
+        assert_eq!(result.landings[0].actual_visible_rect, Some(target));
+        let mut frame = RECT::default();
+        unsafe {
+            DwmGetWindowAttribute(
+                window.hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut frame as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            frame,
+            RECT {
+                left: -9000,
+                top: -9000,
+                right: -8760,
+                bottom: -8820
+            }
+        );
+        assert!(!crate::window_ops::snapshot()
+            .sites
+            .iter()
+            .any(|site| site.api == "DeferWindowPos"));
+    }
+
+    #[test]
+    fn reentry_after_a_drained_exit_move_corrects_the_owners_first_return_position() {
+        shifted_return_after_a_drained_exit_move(
+            Rect::new(-9000, -9000, 240, 180),
+            Visibility::Visible,
+            std::time::Duration::from_millis(300),
+            0,
+        );
+    }
+
+    #[test]
+    fn bleed_return_after_a_drained_exit_move_corrects_the_owners_first_position() {
+        shifted_return_after_a_drained_exit_move(
+            Rect::new(1000, 160, 240, 180),
+            Visibility::OffScreenRight,
+            std::time::Duration::from_millis(300),
+            0,
+        );
+    }
+
+    #[test]
+    fn reentry_after_the_exit_endpoint_expires_preserves_the_owners_adjustment() {
+        shifted_return_after_a_drained_exit_move(
+            Rect::new(-9000, -9000, 240, 180),
+            Visibility::Visible,
+            std::time::Duration::from_secs(11),
+            8,
+        );
+    }
+
+    fn shifted_return_after_a_drained_exit_move(
+        target: Rect,
+        visibility: Visibility,
+        submission_age: std::time::Duration,
+        expected_x_shift: i32,
+    ) {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        };
+
+        thread_local! {
+            static ADJUST_ORIGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        unsafe extern "system" fn window_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGING && ADJUST_ORIGIN.replace(false) {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                pos.x += 8;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let config = PlatformConfig {
+            monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+        };
+        let bleed = Rect::new(1000, 8, 240, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                bleed,
+                Visibility::OffScreenRight,
+            )],
+            &config,
+            Some(&mut PlacementCache::new()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), bleed);
+        park_window_for_placement(window.id).unwrap();
+        assert!(crate::is_move_offscreen_sentinel_rect(&window.rect()));
+
+        let submitted = std::time::Instant::now() - submission_age;
+        {
+            let mut guard = lock_async_positions();
+            let submission = guard.as_mut().unwrap().get_mut(&window.id).unwrap();
+            submission.first_submitted = submitted;
+            submission.last_submitted = submitted;
+        }
+        crate::window_ops::record_set_window_long_ptr(
+            "test::return_fixture",
+            window.hwnd,
+            GWLP_WNDPROC,
+        );
+        unsafe { SetWindowLongPtrW(window.hwnd, GWLP_WNDPROC, window_proc as *const () as isize) };
+        ADJUST_ORIGIN.set(true);
+        let result = apply_placements(
+            &[offscreen_placement(window.id, target, visibility)],
+            &config,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !ADJUST_ORIGIN.get(),
+            "the owner must handle the return move"
+        );
+        let expected = Rect {
+            x: target.x + expected_x_shift,
+            ..target
+        };
+        assert!(!result.landings[0].measurement_deferred);
+        assert_eq!(result.landings[0].actual_outer_rect, Some(expected));
+        assert_eq!(window.rect(), expected);
+    }
+
+    #[test]
+    fn landing_refreshes_changed_client_frame_at_same_outer_rect() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, GetClientRect, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC,
+            NCCALCSIZE_PARAMS, SW_SHOWNOACTIVATE, WM_NCCALCSIZE,
+        };
+
+        thread_local! {
+            static CLIENT_TOP: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "system" fn window_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_NCCALCSIZE && wp.0 != 0 {
+                let params = unsafe { &mut *(lp.0 as *mut NCCALCSIZE_PARAMS) };
+                params.rgrc[0].top += CLIENT_TOP.get();
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let _cloak = lock_cloak_set_tests();
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let outer = window.rect();
+        let client_height = || {
+            let mut rect = RECT::default();
+            unsafe { GetClientRect(window.hwnd, &mut rect).unwrap() };
+            rect.bottom - rect.top
+        };
+        unsafe {
+            crate::window_ops::record_set_window_long_ptr(
+                "test::frame_refresh_fixture",
+                window.hwnd,
+                GWLP_WNDPROC,
+            );
+            SetWindowLongPtrW(window.hwnd, GWLP_WNDPROC, window_proc as *const () as isize);
+            crate::window_ops::record_show_window("test::frame_refresh_fixture", window.hwnd);
+            let _ = ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert_eq!(client_height(), outer.height);
+        CLIENT_TOP.set(20);
+        apply_placements(
+            &[offscreen_placement(window.id, outer, Visibility::Visible)],
+            &PlatformConfig::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), outer);
+        assert_eq!(client_height(), outer.height - 20);
+    }
+
+    #[test]
+    fn placement_repark_honors_the_apps_pending_size_change() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        };
+
+        unsafe extern "system" fn window_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGING {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                pos.flags &= !SWP_NOSIZE;
+                pos.cx = 260;
+                pos.cy = 180;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        let sentinel = crate::MOVE_OFFSCREEN_SENTINEL_COORD;
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        park_window_for_placement(window.id).unwrap();
+        assert!(is_placement_parked(window.id));
+        assert_eq!(window.rect(), Rect::new(sentinel, sentinel, 240, 180));
+        crate::window_ops::record_set_window_long_ptr(
+            "test::repark_fixture",
+            window.hwnd,
+            GWLP_WNDPROC,
+        );
+        unsafe { SetWindowLongPtrW(window.hwnd, GWLP_WNDPROC, window_proc as *const () as isize) };
+        park_window_for_placement(window.id).unwrap();
+        assert_eq!(window.rect(), Rect::new(sentinel, sentinel, 260, 180));
+    }
+
+    #[test]
+    fn landing_retry_corrects_a_second_windows_initial_origin_adjustment() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        };
+
+        thread_local! {
+            static ADJUST_ORIGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        unsafe extern "system" fn min_size(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGING {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                if !pos.flags.contains(SWP_NOSIZE) {
+                    pos.cx = pos.cx.max(320);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        unsafe extern "system" fn adjust_origin(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGING && ADJUST_ORIGIN.replace(false) {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                pos.x += 24;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let _cloak = lock_cloak_set_tests();
+        let first = HiddenPopup::new(-10000, -10000, 320, 180);
+        let second = HiddenPopup::new(-10000, -9800, 240, 180);
+        let _first_insets = ForgetGlobalInsetsOnDrop(first.id);
+        let _second_insets = ForgetGlobalInsetsOnDrop(second.id);
+        let _first_cleanup = ClearPlacementOnDrop(first.id);
+        let _second_cleanup = ClearPlacementOnDrop(second.id);
+        unsafe {
+            crate::window_ops::record_set_window_long_ptr(
+                "test::landing_retry_fixture",
+                first.hwnd,
+                GWLP_WNDPROC,
+            );
+            SetWindowLongPtrW(first.hwnd, GWLP_WNDPROC, min_size as *const () as isize);
+            crate::window_ops::record_set_window_long_ptr(
+                "test::landing_retry_fixture",
+                second.hwnd,
+                GWLP_WNDPROC,
+            );
+            SetWindowLongPtrW(
+                second.hwnd,
+                GWLP_WNDPROC,
+                adjust_origin as *const () as isize,
+            );
+        }
+        let target = Rect::new(-9000, -9800, 240, 180);
+        ADJUST_ORIGIN.set(true);
+        let result = apply_placements(
+            &[
+                offscreen_placement(
+                    first.id,
+                    Rect::new(-9000, -10000, 240, 180),
+                    Visibility::Visible,
+                ),
+                offscreen_placement(second.id, target, Visibility::Visible),
+            ],
+            &PlatformConfig::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(result
+            .width_violations
+            .iter()
+            .any(|v| v.window_id == first.id && v.min_width == 320));
+        assert_eq!(second.rect(), target);
+    }
+
+    #[test]
+    fn animation_translation_restores_size_after_the_app_resizes() {
+        use windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE;
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        let mut cache = PlacementCache::new();
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let config = PlatformConfig::default();
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                Rect::new(-9000, -10000, 240, 180),
+                Visibility::Visible,
+            )],
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE;
+        crate::window_ops::record_set_window_pos(
+            "test::animation_translation_fixture",
+            window.hwnd,
+            flags,
+        );
+        unsafe {
+            SetWindowPos(window.hwnd, None, 0, 0, 300, 210, flags).unwrap();
+        }
+        assert_eq!(window.rect(), Rect::new(-9000, -10000, 300, 210));
+        let target = Rect::new(-8500, -10000, 240, 180);
+        apply_placements(
+            &[offscreen_placement(window.id, target, Visibility::Visible)],
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), target);
+    }
+
+    #[test]
+    fn bleed_projection_repositions_a_sentinel_parked_window() {
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let config = PlatformConfig {
+            monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+        };
+        park_window_for_placement(window.id).unwrap();
+        let target = Rect::new(1000, 8, 240, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                target,
+                Visibility::OffScreenRight,
+            )],
+            &config,
+            Some(&mut PlacementCache::new()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), target);
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
     }
 
     fn offscreen_placement(
