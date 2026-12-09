@@ -376,13 +376,15 @@ impl BorderFrame {
                 );
                 let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, demote_flags);
             }
-            let z_flags = if plan.insert_after.is_some() {
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-            } else {
-                SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-            };
-            crate::window_ops::record_set_window_pos("border::stack_z_order", self.hwnd, z_flags);
-            let _ = SetWindowPos(self.hwnd, plan.insert_after, 0, 0, 0, 0, z_flags);
+            if let Some(insert_after) = plan.insert_after {
+                let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                crate::window_ops::record_set_window_pos(
+                    "border::stack_z_order",
+                    self.hwnd,
+                    z_flags,
+                );
+                let _ = SetWindowPos(self.hwnd, Some(insert_after), 0, 0, 0, 0, z_flags);
+            }
             if !self.visible.replace(true) {
                 crate::window_ops::record_show_window_async("border::show", self.hwnd);
                 let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
@@ -619,6 +621,75 @@ mod tests {
 
     fn hwnd(id: usize) -> HWND {
         HWND(id as *mut c_void)
+    }
+
+    #[test]
+    fn stack_above_target_reorders_once_and_leaves_adjacent_border_alone() {
+        struct HiddenWindow(HWND);
+        impl HiddenWindow {
+            fn new() -> Self {
+                Self(unsafe {
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        windows::core::w!("STATIC"),
+                        None,
+                        WS_POPUP,
+                        0,
+                        0,
+                        10,
+                        10,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                })
+            }
+        }
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let overlay = HiddenWindow::new();
+        let target = HiddenWindow::new();
+        unsafe {
+            SetWindowPos(
+                target.0,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_ne!(window_above(target.0), Some(overlay.0));
+        let frame = std::mem::ManuallyDrop::new(BorderFrame {
+            hwnd: overlay.0,
+            visible: Cell::new(true),
+            _thread: None,
+        });
+
+        let scope = crate::window_ops::WindowOpsScope::start(true);
+        frame.stack_above_target(target.0);
+        assert_eq!(window_above(target.0), Some(overlay.0));
+        frame.stack_above_target(target.0);
+        assert_eq!(window_above(target.0), Some(overlay.0));
+        let snapshot = scope.finish();
+        assert_eq!(
+            snapshot
+                .sites
+                .iter()
+                .filter(|site| site.api == "SetWindowPos" && site.site.starts_with("border::"))
+                .map(|site| site.count)
+                .sum::<u64>(),
+            1,
+            "stacking should write only when the order must change"
+        );
     }
 
     #[test]

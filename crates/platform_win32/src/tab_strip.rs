@@ -1983,8 +1983,10 @@ unsafe fn hide_tooltip_popup(strip_hwnd: HWND) {
     }
     let popup = HWND(popup_hwnd_raw as *mut c_void);
     let _ = KillTimer(Some(popup), TOOLTIP_FADE_TIMER_ID);
-    crate::window_ops::record_show_window("tab_strip::tooltip_hide", popup);
-    let _ = ShowWindow(popup, SW_HIDE);
+    if IsWindowVisible(popup).as_bool() {
+        crate::window_ops::record_show_window("tab_strip::tooltip_hide", popup);
+        let _ = ShowWindow(popup, SW_HIDE);
+    }
 }
 
 /// Keep the tooltip non-activating and drive its layered fade on the UI thread.
@@ -2811,6 +2813,85 @@ mod tests {
     use super::*;
 
     const BLUE_COLORREF: u32 = 0x00FF0000;
+
+    #[test]
+    fn hide_tooltip_writes_only_when_visible() {
+        struct Strip(HWND);
+        impl Drop for Strip {
+            fn drop(&mut self) {
+                let mut reg = registry();
+                let popup = reg
+                    .states
+                    .remove(&(self.0 .0 as isize))
+                    .map_or(0, |state| state.tooltip_hwnd_raw);
+                reg.tooltip_owners.remove(&popup);
+                drop(reg);
+                unsafe {
+                    if popup != 0 {
+                        let _ = DestroyWindow(HWND(popup as *mut c_void));
+                    }
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        unsafe {
+            let strip = Strip(
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    windows::core::w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let key = strip.0 .0 as isize;
+            registry().states.insert(key, default_tab_strip_state());
+            create_tooltip_popup(strip.0);
+            let popup = HWND(registry().states[&key].tooltip_hwnd_raw as *mut c_void);
+            assert!(!popup.is_invalid());
+            assert!(!IsWindowVisible(popup).as_bool());
+
+            let scope = crate::window_ops::WindowOpsScope::start(true);
+            hide_tooltip_popup(strip.0);
+            assert!(!IsWindowVisible(popup).as_bool());
+            // No layered pixels are submitted, so this does not draw on the desktop.
+            SetWindowPos(
+                popup,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(IsWindowVisible(popup).as_bool());
+            hide_tooltip_popup(strip.0);
+            assert!(!IsWindowVisible(popup).as_bool());
+            hide_tooltip_popup(strip.0);
+            assert!(!IsWindowVisible(popup).as_bool());
+            let snapshot = scope.finish();
+            assert_eq!(
+                snapshot
+                    .sites
+                    .iter()
+                    .filter(|site| site.site == "tab_strip::tooltip_hide")
+                    .map(|site| site.count)
+                    .sum::<u64>(),
+                1,
+                "only the visible tooltip should require ShowWindow"
+            );
+        }
+    }
 
     #[test]
     fn rounded_fill_preserves_colorref_channels() {
