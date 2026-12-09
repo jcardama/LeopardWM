@@ -20,6 +20,30 @@ impl AppState {
                 .any(|ws_vec| ws_vec.iter().any(|w| w.is_animating()))
     }
 
+    pub(crate) fn kick_animation(
+        &mut self,
+        worker: &animation_worker::AnimationWorkerHandle,
+    ) -> anyhow::Result<bool> {
+        const FIRST_SCROLL_FRAME_MS: u64 = 16;
+        let advance = self.layout_transition.is_none()
+            && self.animation_inflight_request_id.is_none()
+            && self.active_crossfade.is_none()
+            && !self.paused
+            && !self
+                .apply_worker_cancelled
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && self.workspaces.iter().all(|(&monitor, workspaces)| {
+                workspaces.iter().enumerate().all(|(idx, workspace)| {
+                    !workspace.is_animating()
+                        || (idx == self.active_workspace_idx(monitor)
+                            && self.monitors.contains_key(&monitor)
+                            && workspace.can_advance_initial_scroll_frame(FIRST_SCROLL_FRAME_MS))
+                })
+            });
+        self.tick_animations(if advance { FIRST_SCROLL_FRAME_MS } else { 0 });
+        self.send_animation_frame(worker)
+    }
+
     pub(crate) fn tick_animations(&mut self, delta_ms: u64) -> bool {
         let mut still_animating = false;
         let mut scroll_anims_settled = false;

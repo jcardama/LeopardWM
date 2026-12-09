@@ -2022,8 +2022,7 @@ async fn handle_ipc_command(
 
     if should_animate && !*ctx.animation_active {
         let mut state = ctx.state.lock().await;
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+        if let Ok(true) = state.kick_animation(ctx.animation_worker) {
             *ctx.animation_active = true;
             *ctx.last_frame_instant = Some(std::time::Instant::now());
         }
@@ -2169,8 +2168,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             }
 
             if state.is_animating() && !*ctx.animation_active {
-                state.tick_animations(0);
-                if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+                if let Ok(true) = state.kick_animation(ctx.animation_worker) {
                     *ctx.animation_active = true;
                     *ctx.last_frame_instant = Some(std::time::Instant::now());
                 }
@@ -2215,8 +2213,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             }
 
             if state.is_animating() && !*ctx.animation_active {
-                state.tick_animations(0);
-                if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+                if let Ok(true) = state.kick_animation(ctx.animation_worker) {
                     *ctx.animation_active = true;
                     *ctx.last_frame_instant = Some(std::time::Instant::now());
                 }
@@ -2303,8 +2300,7 @@ async fn handle_hotkey_event(
 
     if should_animate && !*ctx.animation_active {
         let mut state = ctx.state.lock().await;
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+        if let Ok(true) = state.kick_animation(ctx.animation_worker) {
             *ctx.animation_active = true;
             *ctx.last_frame_instant = Some(std::time::Instant::now());
         }
@@ -2382,8 +2378,7 @@ async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: Gesture
                     warn!("Gesture command failed: {}", log_text::text(message));
                 }
                 if state.is_animating() && !*ctx.animation_active {
-                    state.tick_animations(0);
-                    if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+                    if let Ok(true) = state.kick_animation(ctx.animation_worker) {
                         *ctx.animation_active = true;
                         *ctx.last_frame_instant = Some(std::time::Instant::now());
                     }
@@ -2854,8 +2849,7 @@ async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
         state.refresh_overview_model();
     }
     if state.is_animating() && !*ctx.animation_active {
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+        if let Ok(true) = state.kick_animation(ctx.animation_worker) {
             *ctx.animation_active = true;
             *ctx.last_frame_instant = Some(std::time::Instant::now());
         }
@@ -3398,8 +3392,7 @@ async fn handle_overview_event(
     }
     let mut state = ctx.state.lock().await;
     if state.is_animating() && !*ctx.animation_active {
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+        if let Ok(true) = state.kick_animation(ctx.animation_worker) {
             *ctx.animation_active = true;
             *ctx.last_frame_instant = Some(std::time::Instant::now());
         }
@@ -3872,8 +3865,7 @@ async fn handle_focus_follows_mouse(
         }
         let applied = state.apply_focus_follows_mouse(window_id);
         if applied && state.is_animating() && !*ctx.animation_active {
-            state.tick_animations(0);
-            if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+            if let Ok(true) = state.kick_animation(ctx.animation_worker) {
                 *ctx.animation_active = true;
                 *ctx.last_frame_instant = Some(std::time::Instant::now());
             }
@@ -3915,8 +3907,7 @@ async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>) {
     state.refresh_reduce_motion();
 
     if state.is_animating() && !*ctx.animation_active {
-        state.tick_animations(0);
-        if let Ok(true) = state.send_animation_frame(ctx.animation_worker) {
+        if let Ok(true) = state.kick_animation(ctx.animation_worker) {
             *ctx.animation_active = true;
             *ctx.last_frame_instant = Some(std::time::Instant::now());
         }

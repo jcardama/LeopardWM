@@ -18540,7 +18540,7 @@ async fn test_animation_worker_receives_endpoint_before_reverse_move_reuses_midp
     let worker =
         animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
             .unwrap();
-    assert!(app.send_animation_frame(&worker).unwrap());
+    assert!(app.kick_animation(&worker).unwrap());
     #[allow(clippy::arc_with_non_send_sync)]
     let state = Arc::new(Mutex::new(app));
     let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
@@ -18589,6 +18589,80 @@ async fn test_animation_worker_receives_endpoint_before_reverse_move_reuses_midp
         app.pending_physical_presentations[&window].physical.rect,
         midpoint
     );
+}
+
+#[tokio::test]
+async fn test_fresh_scroll_omits_only_the_resting_placement_frame() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    for (duration, elapsed, expected) in [
+        (64, 0, &[-16, -32, -48][..]),
+        (64, 8, &[-8, -24, -40, -56][..]),
+        (16, 0, &[0][..]),
+    ] {
+        let window = 0;
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        app.paused = false;
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.set_outer_gaps(0, 0, 0, 0);
+        ws.insert_window(window, Some(2400)).unwrap();
+        ws.set_scroll_offset(0.0);
+        ws.start_scroll_animation(
+            64.0,
+            1920,
+            Some(duration),
+            Some(leopardwm_core_layout::Easing::Linear),
+        );
+        assert!(ws.tick_animation(elapsed));
+
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        assert!(app.kick_animation(&worker).unwrap());
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, true);
+        let mut submitted_x = Vec::new();
+        for _ in 0..4 {
+            if !*ctx.animation_active {
+                break;
+            }
+            submitted_x.push(
+                state.lock().await.pending_physical_presentations[&window]
+                    .physical
+                    .rect
+                    .x,
+            );
+            let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+                tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected worker frame completion");
+            };
+            *ctx.last_frame_instant = None;
+            handle_animation_frame_applied(&mut ctx, frame).await;
+        }
+
+        assert!(!*ctx.animation_active);
+        assert_eq!(state.lock().await.last_placed_layout_rects[&window].x, -64);
+        assert_eq!(
+            submitted_x, expected,
+            "duration={duration}, elapsed={elapsed}"
+        );
+    }
 }
 
 #[tokio::test]

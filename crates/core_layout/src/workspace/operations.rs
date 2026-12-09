@@ -956,6 +956,14 @@ impl Workspace {
         self.rows.iter().any(|r| r.is_animating())
     }
 
+    /// Whether a single advance would touch only fresh scrolls and finish none.
+    pub fn can_advance_initial_scroll_frame(&self, delta_ms: u64) -> bool {
+        self.rows
+            .iter()
+            .filter_map(|row| row.active_animation.as_ref())
+            .all(|animation| animation.elapsed_ms == 0 && animation.duration_ms > delta_ms)
+    }
+
     /// Check if a scroll animation is active on a specific row.
     pub fn is_animating_for_row(&self, row_idx: usize) -> bool {
         self.rows.get(row_idx).is_some_and(|r| r.is_animating())
