@@ -1,14 +1,16 @@
 use crate::{Win32Error, WM_QUIT_LLHOOK_THREAD};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, PostMessageW,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, PostThreadMessageW,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
+    GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
 };
 
 pub(crate) const SELF_INJECTED_INPUT_TAG: usize = 0x4C57_4D49;
@@ -27,9 +29,98 @@ static PRIMARY_PRESS_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// the cursor. Bit 0 = Ctrl, 1 = Alt, 2 = Shift, 3 = Win. Zero disables it.
 static DRAG_MODIFIER_FLAGS: AtomicU8 = AtomicU8::new(0);
 
-/// `SC_MOVE` with the `HTCAPTION` origin, so the system starts a mouse-driven
-/// move loop as if the title bar had been grabbed.
-const SC_MOVE_FROM_CAPTION: usize = 0xF012;
+/// Active modifier-drag state. Updated in the low-level mouse hook and consumed
+/// by a dedicated worker thread so `WH_MOUSE_LL` never blocks on `SetWindowPos`.
+static MODIFIER_DRAG_HWND: AtomicU64 = AtomicU64::new(0);
+static MODIFIER_DRAG_OFFSET_X: AtomicI32 = AtomicI32::new(0);
+static MODIFIER_DRAG_OFFSET_Y: AtomicI32 = AtomicI32::new(0);
+static MODIFIER_DRAG_TARGET_X: AtomicI32 = AtomicI32::new(0);
+static MODIFIER_DRAG_TARGET_Y: AtomicI32 = AtomicI32::new(0);
+static MODIFIER_DRAG_MOVE_PENDING: AtomicBool = AtomicBool::new(false);
+
+enum ModifierDragCmd {
+    Start {
+        hwnd: u64,
+        flags: u8,
+        capture: Option<crate::event_hooks::MoveStartCapture>,
+    },
+    Move,
+    End {
+        hwnd: u64,
+    },
+}
+
+fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
+    static SENDER: OnceLock<std::sync::mpsc::Sender<ModifierDragCmd>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ModifierDragCmd>();
+        let _ = std::thread::Builder::new()
+            .name("modifier-drag-worker".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        ModifierDragCmd::Start {
+                            hwnd,
+                            flags,
+                            capture,
+                        } => {
+                            if flags & 0x08 != 0 {
+                                crate::keyboard_hook::mask_modifier_key(0x5B);
+                            } else if flags & 0x02 != 0 {
+                                crate::keyboard_hook::mask_modifier_key(0x12);
+                            }
+                            let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
+                            unsafe {
+                                let _ = SetForegroundWindow(raw);
+                            }
+                            if let Some(sender) = crate::event_hooks::clone_event_sender() {
+                                let _ =
+                                    sender.send(crate::event_hooks::WindowEvent::MoveSizeStart(
+                                        hwnd, capture,
+                                    ));
+                            }
+                        }
+                        ModifierDragCmd::Move => {
+                            MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
+                            let hwnd = MODIFIER_DRAG_HWND.load(Ordering::Acquire);
+                            if hwnd != 0 {
+                                let x = MODIFIER_DRAG_TARGET_X.load(Ordering::Relaxed);
+                                let y = MODIFIER_DRAG_TARGET_Y.load(Ordering::Relaxed);
+                                let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
+                                unsafe {
+                                    let _ = SetWindowPos(
+                                        raw,
+                                        None,
+                                        x,
+                                        y,
+                                        0,
+                                        0,
+                                        SWP_NOSIZE
+                                            | SWP_NOZORDER
+                                            | SWP_NOACTIVATE
+                                            | SWP_ASYNCWINDOWPOS,
+                                    );
+                                }
+                            }
+                        }
+                        ModifierDragCmd::End { hwnd } => {
+                            MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
+                            if let Some(sender) = crate::event_hooks::clone_event_sender() {
+                                let _ = sender
+                                    .send(crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd));
+                            }
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// True while a modifier-initiated drag (e.g. Win+LMB) is active for `hwnd`.
+pub fn is_modifier_drag_active(hwnd: u64) -> bool {
+    hwnd != 0 && MODIFIER_DRAG_HWND.load(Ordering::Acquire) == hwnd
+}
 
 /// Set the modifier combination (for example "Win" or "Alt+Shift") that drags
 /// the window under the cursor when held with the primary mouse button.
@@ -102,10 +193,10 @@ fn drag_target_window(
     }
 }
 
-/// Start dragging the window under the cursor. Returns true when the press
-/// should be swallowed; the matching button release still reaches the window
-/// so the system's move loop ends normally.
-fn try_start_modifier_drag(pt: windows::Win32::Foundation::POINT) -> bool {
+/// Start dragging the window under the cursor directly from the mouse hook.
+/// Returns true when the press should be swallowed; subsequent mouse moves
+/// reposition the window on a worker thread until the primary button is released.
+fn try_start_modifier_drag(pt: POINT) -> bool {
     let flags = DRAG_MODIFIER_FLAGS.load(Ordering::Relaxed);
     if !drag_modifier_exactly_held(flags) {
         return false;
@@ -113,20 +204,42 @@ fn try_start_modifier_drag(pt: windows::Win32::Foundation::POINT) -> bool {
     let Some(hwnd) = drag_target_window(pt) else {
         return false;
     };
-    let lparam = ((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF);
-    let posted = unsafe {
-        PostMessageW(
-            Some(hwnd),
-            WM_SYSCOMMAND,
-            WPARAM(SC_MOVE_FROM_CAPTION),
-            LPARAM(lparam),
-        )
-    };
-    if posted.is_err() {
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return false;
     }
-    // Win and Alt would otherwise open the Start menu or menu bar on release.
-    crate::keyboard_hook::mask_focus_lock(if flags & 0x08 != 0 { 0x5B } else { 0x12 });
+    let hwnd_id = hwnd.0 as usize as u64;
+    let capture = capture_move_size_start(hwnd_id);
+    MODIFIER_DRAG_OFFSET_X.store(rect.left - pt.x, Ordering::Relaxed);
+    MODIFIER_DRAG_OFFSET_Y.store(rect.top - pt.y, Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_X.store(rect.left, Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_Y.store(rect.top, Ordering::Relaxed);
+    MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
+    MODIFIER_DRAG_HWND.store(hwnd_id, Ordering::Release);
+    let _ = modifier_drag_sender().send(ModifierDragCmd::Start {
+        hwnd: hwnd_id,
+        flags,
+        capture,
+    });
+    true
+}
+
+fn update_modifier_drag(pt: POINT) {
+    let x = pt.x + MODIFIER_DRAG_OFFSET_X.load(Ordering::Relaxed);
+    let y = pt.y + MODIFIER_DRAG_OFFSET_Y.load(Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_X.store(x, Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_Y.store(y, Ordering::Relaxed);
+    if !MODIFIER_DRAG_MOVE_PENDING.swap(true, Ordering::SeqCst) {
+        let _ = modifier_drag_sender().send(ModifierDragCmd::Move);
+    }
+}
+
+fn finish_modifier_drag() -> bool {
+    let hwnd = MODIFIER_DRAG_HWND.swap(0, Ordering::AcqRel);
+    if hwnd == 0 {
+        return false;
+    }
+    let _ = modifier_drag_sender().send(ModifierDragCmd::End { hwnd });
     true
 }
 
@@ -306,6 +419,7 @@ pub struct MousePressHookHandle {
 
 impl Drop for MousePressHookHandle {
     fn drop(&mut self) {
+        let _ = finish_modifier_drag();
         set_mouse_observer_installed(self.generation, false);
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT_LLHOOK_THREAD, WPARAM(0), LPARAM(0));
@@ -372,6 +486,15 @@ unsafe extern "system" fn mouse_press_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if ncode >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
+        if MODIFIER_DRAG_HWND.load(Ordering::Relaxed) != 0 {
+            let mouse = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if mouse.dwExtraInfo != SELF_INJECTED_INPUT_TAG {
+                update_modifier_drag(mouse.pt);
+            }
+        }
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
     if ncode >= 0
         && matches!(
             wparam.0 as u32,
@@ -396,16 +519,18 @@ unsafe extern "system" fn mouse_press_hook_proc(
         if handle_drag_float_mouse(ncode, message, self_injected, swapped) {
             return LRESULT(1);
         }
-        let primary_down = if swapped {
-            WM_RBUTTONDOWN
+        let (primary_down, primary_up) = if swapped {
+            (WM_RBUTTONDOWN, WM_RBUTTONUP)
         } else {
-            WM_LBUTTONDOWN
+            (WM_LBUTTONDOWN, WM_LBUTTONUP)
         };
         if message == primary_down
-            && ncode >= 0
             && !self_injected
             && try_start_modifier_drag(mouse.pt)
         {
+            return LRESULT(1);
+        }
+        if message == primary_up && !self_injected && finish_modifier_drag() {
             return LRESULT(1);
         }
     }
@@ -419,7 +544,7 @@ pub(crate) static PRESS_COUNT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        LLMHF_INJECTED, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        LLMHF_INJECTED, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     };
 
     #[test]
