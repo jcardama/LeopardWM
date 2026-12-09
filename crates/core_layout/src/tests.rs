@@ -5298,7 +5298,7 @@ mod tests {
             .add_floating(2, Rect::new(10, 20, 400, 300))
             .unwrap();
 
-        type Movement = fn(&mut Workspace);
+        type Movement = fn(&mut Workspace) -> bool;
         let movements: [(&str, Movement); 12] = [
             ("column left", Workspace::move_column_left),
             ("column right", Workspace::move_column_right),
@@ -7239,7 +7239,10 @@ mod tests {
         assert_eq!(ws.columns()[1].width(), original_b);
     }
 
-    fn sizing_with_other_maximized_column(command: impl FnOnce(&mut Workspace), target_width: i32) {
+    fn sizing_with_other_maximized_column<R>(
+        command: impl FnOnce(&mut Workspace) -> R,
+        target_width: i32,
+    ) {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(401)).unwrap();
         ws.insert_window(2, Some(500)).unwrap();

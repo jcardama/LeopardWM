@@ -47,6 +47,36 @@ enum FloatingPolicy {
     Unchanged,
 }
 
+enum WorkspaceCommandChange {
+    None,
+    ScrollOnly,
+    Structural,
+}
+
+fn ensure_visible_after_mutation(
+    ws: &mut Workspace,
+    vw: i32,
+    mutated: bool,
+) -> WorkspaceCommandChange {
+    let scroll_before = ws.scroll_offset();
+    let was_animating = ws.is_animating();
+    ws.ensure_focused_visible_animated(vw);
+    if mutated {
+        WorkspaceCommandChange::Structural
+    } else if was_animating || ws.is_animating() || ws.scroll_offset() != scroll_before {
+        WorkspaceCommandChange::ScrollOnly
+    } else {
+        WorkspaceCommandChange::None
+    }
+}
+
+fn floating_rect(ws: &Workspace, hwnd: u64) -> Option<Rect> {
+    ws.floating_windows()
+        .iter()
+        .find(|w| w.id == hwnd)
+        .map(|w| w.rect)
+}
+
 fn limit_unknown_config_keys(keys: Vec<String>) -> Vec<String> {
     const KEY_BYTES_BUDGET: usize = 8 * 1024;
     let total = keys.len();
@@ -362,6 +392,71 @@ impl AppState {
         IpcResponse::Ok
     }
 
+    fn execute_checked_workspace_command(
+        &mut self,
+        sync_focus: bool,
+        f: impl FnOnce(&mut Workspace, i32) -> WorkspaceCommandChange,
+    ) -> IpcResponse {
+        let viewport_width = self.focused_viewport().width;
+        let snapshot = self.snapshot_layout();
+        let change = match self.focused_workspace_mut() {
+            Some(workspace) => f(workspace, viewport_width),
+            None => WorkspaceCommandChange::None,
+        };
+        match change {
+            WorkspaceCommandChange::None => return IpcResponse::Ok,
+            WorkspaceCommandChange::ScrollOnly => {}
+            WorkspaceCommandChange::Structural => {
+                self.start_layout_transition(snapshot);
+            }
+        }
+        if let Err(e) = self.apply_layout() {
+            return IpcResponse::error(format!("Failed to apply layout: {}", e));
+        }
+        self.sync_taskbar_buttons();
+        if sync_focus {
+            self.sync_foreground_window();
+        }
+        IpcResponse::Ok
+    }
+
+    fn execute_strip_mutation(
+        &mut self,
+        sync_focus: bool,
+        log_msg: &'static str,
+        mutate: impl FnOnce(&mut Workspace) -> bool,
+    ) -> IpcResponse {
+        self.execute_checked_workspace_command(sync_focus, |ws, vw| {
+            let changed = mutate(ws);
+            let outcome = ensure_visible_after_mutation(ws, vw, changed);
+            if changed {
+                info!("{log_msg}");
+            }
+            outcome
+        })
+    }
+
+    fn move_window_to_adjacent_row(&mut self, up: bool) -> IpcResponse {
+        self.execute_checked_workspace_command(true, |ws, vw| {
+            let source_row = ws.focused_row();
+            let _ = if up {
+                ws.move_window_to_row_up()
+            } else {
+                ws.move_window_to_row_down()
+            };
+            let moved = ws.focused_row() != source_row;
+            if moved {
+                ws.reconcile_scroll_bounds(vw);
+                info!(
+                    "Moved window to row {} -> row {}",
+                    if up { "up" } else { "down" },
+                    ws.focused_row()
+                );
+            }
+            ensure_visible_after_mutation(ws, vw, moved)
+        })
+    }
+
     fn exit_fullscreen_if_active(&mut self) -> bool {
         let Some(fs_wid) = self
             .focused_workspace()
@@ -418,17 +513,25 @@ impl AppState {
                 info!("Focus end -> column {}", ws.focused_column_index());
             }),
             IpcCommand::MoveColumnToStart => {
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.move_column_to_start();
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Moved column to start");
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let moved = ws.move_column_to_start();
+                    let change = ensure_visible_after_mutation(ws, vw, moved);
+                    if moved {
+                        info!("Moved column to start");
+                    }
+                    change
                 })
             }
-            IpcCommand::MoveColumnToEnd => self.execute_workspace_command(true, false, |ws, vw| {
-                ws.move_column_to_end();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved column to end");
-            }),
+            IpcCommand::MoveColumnToEnd => {
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let moved = ws.move_column_to_end();
+                    let change = ensure_visible_after_mutation(ws, vw, moved);
+                    if moved {
+                        info!("Moved column to end");
+                    }
+                    change
+                })
+            }
             _ => unreachable!("handle_strip_end_command called with a non-strip-end command"),
         }
     }
@@ -551,9 +654,15 @@ impl AppState {
                     debug!("Ignoring {:?} while the floating window is fullscreen", cmd);
                     return Some(IpcResponse::Ok);
                 }
-                Some(self.execute_workspace_command(true, false, |ws, _vw| {
+                Some(self.execute_checked_workspace_command(false, |ws, _vw| {
+                    let before = floating_rect(ws, hwnd);
                     ws.resize_floating(hwnd, delta);
-                    info!("Resized floating window {} by {}", hwnd, delta);
+                    if floating_rect(ws, hwnd) != before {
+                        info!("Resized floating window {} by {}", hwnd, delta);
+                        WorkspaceCommandChange::Structural
+                    } else {
+                        WorkspaceCommandChange::None
+                    }
                 }))
             }
             IpcCommand::QueryFocused => {
@@ -624,52 +733,66 @@ impl AppState {
         };
         let width_presets = self.config.layout.width_presets.clone();
         let height_presets = self.config.layout.height_presets.clone();
-        self.execute_workspace_command(true, false, |ws, _| match cmd {
-            IpcCommand::MoveColumnLeft | IpcCommand::MoveWindowLeft | IpcCommand::NudgeLeft => {
-                ws.move_floating(hwnd, -step, 0, area)
-            }
-            IpcCommand::MoveColumnRight | IpcCommand::MoveWindowRight | IpcCommand::NudgeRight => {
-                ws.move_floating(hwnd, step, 0, area)
-            }
-            IpcCommand::MoveWindowUp => ws.move_floating(hwnd, 0, -step, area),
-            IpcCommand::MoveWindowDown => ws.move_floating(hwnd, 0, step, area),
-            IpcCommand::SetColumnWidth { fraction } => ws.set_floating_size(
-                hwnd,
-                (area.width as f64 * fraction).floor() as i32,
-                true,
-                area,
-            ),
-            IpcCommand::CycleWidth
-            | IpcCommand::CycleWidthUp
-            | IpcCommand::CycleWidthDown
-            | IpcCommand::CycleHeight
-            | IpcCommand::CycleHeightUp
-            | IpcCommand::CycleHeightDown => {
-                let horizontal = matches!(
-                    cmd,
-                    IpcCommand::CycleWidth | IpcCommand::CycleWidthUp | IpcCommand::CycleWidthDown
-                );
-                let cycle = match cmd {
-                    IpcCommand::CycleWidthUp | IpcCommand::CycleHeightUp => PresetCycle::Up,
-                    IpcCommand::CycleWidthDown | IpcCommand::CycleHeightDown => PresetCycle::Down,
-                    _ => PresetCycle::Wrap,
-                };
-                ws.cycle_floating_size(
+        self.execute_checked_workspace_command(false, |ws, _| {
+            let before = floating_rect(ws, hwnd);
+            match cmd {
+                IpcCommand::MoveColumnLeft | IpcCommand::MoveWindowLeft | IpcCommand::NudgeLeft => {
+                    ws.move_floating(hwnd, -step, 0, area)
+                }
+                IpcCommand::MoveColumnRight
+                | IpcCommand::MoveWindowRight
+                | IpcCommand::NudgeRight => ws.move_floating(hwnd, step, 0, area),
+                IpcCommand::MoveWindowUp => ws.move_floating(hwnd, 0, -step, area),
+                IpcCommand::MoveWindowDown => ws.move_floating(hwnd, 0, step, area),
+                IpcCommand::SetColumnWidth { fraction } => ws.set_floating_size(
                     hwnd,
+                    (area.width as f64 * fraction).floor() as i32,
+                    true,
                     area,
-                    if horizontal {
-                        &width_presets
-                    } else {
-                        &height_presets
-                    },
-                    horizontal,
-                    cycle,
-                );
+                ),
+                IpcCommand::CycleWidth
+                | IpcCommand::CycleWidthUp
+                | IpcCommand::CycleWidthDown
+                | IpcCommand::CycleHeight
+                | IpcCommand::CycleHeightUp
+                | IpcCommand::CycleHeightDown => {
+                    let horizontal = matches!(
+                        cmd,
+                        IpcCommand::CycleWidth
+                            | IpcCommand::CycleWidthUp
+                            | IpcCommand::CycleWidthDown
+                    );
+                    let cycle = match cmd {
+                        IpcCommand::CycleWidthUp | IpcCommand::CycleHeightUp => PresetCycle::Up,
+                        IpcCommand::CycleWidthDown | IpcCommand::CycleHeightDown => {
+                            PresetCycle::Down
+                        }
+                        _ => PresetCycle::Wrap,
+                    };
+                    ws.cycle_floating_size(
+                        hwnd,
+                        area,
+                        if horizontal {
+                            &width_presets
+                        } else {
+                            &height_presets
+                        },
+                        horizontal,
+                        cycle,
+                    );
+                }
+                IpcCommand::CenterColumn => ws.center_floating(hwnd, area),
+                IpcCommand::AlignColumnLeft => ws.align_floating(hwnd, area, ColumnAlignment::Left),
+                IpcCommand::AlignColumnRight => {
+                    ws.align_floating(hwnd, area, ColumnAlignment::Right)
+                }
+                _ => unreachable!(),
             }
-            IpcCommand::CenterColumn => ws.center_floating(hwnd, area),
-            IpcCommand::AlignColumnLeft => ws.align_floating(hwnd, area, ColumnAlignment::Left),
-            IpcCommand::AlignColumnRight => ws.align_floating(hwnd, area, ColumnAlignment::Right),
-            _ => unreachable!(),
+            if floating_rect(ws, hwnd) != before {
+                WorkspaceCommandChange::Structural
+            } else {
+                WorkspaceCommandChange::None
+            }
         })
     }
 
@@ -806,42 +929,38 @@ impl AppState {
             | IpcCommand::FocusEnd
             | IpcCommand::MoveColumnToStart
             | IpcCommand::MoveColumnToEnd => self.handle_strip_end_command(cmd),
-            IpcCommand::MoveColumnLeft => self.execute_workspace_command(true, false, |ws, vw| {
-                ws.move_column_left();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved column left");
-            }),
-            IpcCommand::MoveColumnRight => self.execute_workspace_command(true, false, |ws, vw| {
-                ws.move_column_right();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved column right");
-            }),
-            IpcCommand::MoveWindowLeft => self.execute_workspace_command(true, true, |ws, vw| {
-                ws.move_window_left();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved window left");
-            }),
-            IpcCommand::MoveWindowRight => self.execute_workspace_command(true, true, |ws, vw| {
-                ws.move_window_right();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved window right");
-            }),
-            IpcCommand::ExpelToLeft => self.execute_workspace_command(true, true, |ws, vw| {
-                ws.expel_to_left();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Expelled window to left");
-            }),
+            IpcCommand::MoveColumnLeft => {
+                self.execute_strip_mutation(false, "Moved column left", Workspace::move_column_left)
+            }
+            IpcCommand::MoveColumnRight => self.execute_strip_mutation(
+                false,
+                "Moved column right",
+                Workspace::move_column_right,
+            ),
+            IpcCommand::MoveWindowLeft => {
+                self.execute_strip_mutation(true, "Moved window left", Workspace::move_window_left)
+            }
+            IpcCommand::MoveWindowRight => self.execute_strip_mutation(
+                true,
+                "Moved window right",
+                Workspace::move_window_right,
+            ),
+            IpcCommand::ExpelToLeft => self.execute_strip_mutation(
+                true,
+                "Expelled window to left",
+                Workspace::expel_to_left,
+            ),
             IpcCommand::ExpelToRight => self.expel_tiled_focus_to_right(),
-            IpcCommand::ConsumeFromLeft => self.execute_workspace_command(true, true, |ws, vw| {
-                ws.consume_from_left();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Consumed window from left");
-            }),
-            IpcCommand::ConsumeFromRight => self.execute_workspace_command(true, true, |ws, vw| {
-                ws.consume_from_right();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Consumed window from right");
-            }),
+            IpcCommand::ConsumeFromLeft => self.execute_strip_mutation(
+                true,
+                "Consumed window from left",
+                Workspace::consume_from_left,
+            ),
+            IpcCommand::ConsumeFromRight => self.execute_strip_mutation(
+                true,
+                "Consumed window from right",
+                Workspace::consume_from_right,
+            ),
             IpcCommand::MoveWindowUp => self.move_window_vertical(true),
             IpcCommand::MoveWindowDown => self.move_window_vertical(false),
             IpcCommand::FocusRowUp => self.execute_workspace_command(false, true, |ws, vw| {
@@ -862,24 +981,8 @@ impl AppState {
                     info!("Focused row -> row {}", ws.focused_row());
                 })
             }
-            IpcCommand::MoveWindowToRowUp => self.execute_workspace_command(true, true, |ws, vw| {
-                let source_row = ws.focused_row();
-                let _ = ws.move_window_to_row_up();
-                if ws.focused_row() != source_row {
-                    ws.reconcile_scroll_bounds(vw);
-                }
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved window to row up -> row {}", ws.focused_row());
-            }),
-            IpcCommand::MoveWindowToRowDown => self.execute_workspace_command(true, true, |ws, vw| {
-                let source_row = ws.focused_row();
-                let _ = ws.move_window_to_row_down();
-                if ws.focused_row() != source_row {
-                    ws.reconcile_scroll_bounds(vw);
-                }
-                ws.ensure_focused_visible_animated(vw);
-                info!("Moved window to row down -> row {}", ws.focused_row());
-            }),
+            IpcCommand::MoveWindowToRowUp => self.move_window_to_adjacent_row(true),
+            IpcCommand::MoveWindowToRowDown => self.move_window_to_adjacent_row(false),
             IpcCommand::FocusMonitorLeft => self.focus_monitor(cross_selector.unwrap_or(monitor_to_left), "left"),
             IpcCommand::FocusMonitorRight => self.focus_monitor(cross_selector.unwrap_or(monitor_to_right), "right"),
             IpcCommand::FocusMonitorUp => self.focus_monitor(monitor_above, "up"),
@@ -891,10 +994,13 @@ impl AppState {
                 self.move_to_monitor(None, monitor_below, "down")
             }
             IpcCommand::Resize { delta } => {
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.resize_focused_column(delta);
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Resized column by {}", delta);
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let changed = ws.resize_focused_column(delta);
+                    let outcome = ensure_visible_after_mutation(ws, vw, changed);
+                    if changed {
+                        info!("Resized column by {}", delta);
+                    }
+                    outcome
                 })
             }
             IpcCommand::NudgeLeft => self.nudge_tiled(true),
@@ -966,10 +1072,13 @@ impl AppState {
                 if let Err(message) = validate_set_width_fraction(fraction) {
                     return IpcResponse::error(message);
                 }
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.set_focused_column_width_fraction(fraction, vw);
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Set column width fraction to {:.3}", fraction);
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let changed = ws.set_focused_column_width_fraction(fraction, vw);
+                    let outcome = ensure_visible_after_mutation(ws, vw, changed);
+                    if changed {
+                        info!("Set column width fraction to {:.3}", fraction);
+                    }
+                    outcome
                 })
             }
             IpcCommand::CenterColumn => self.execute_workspace_command(false, false, |ws, vw| {
@@ -1001,9 +1110,13 @@ impl AppState {
             | IpcCommand::CycleHeightUp
             | IpcCommand::CycleHeightDown => self.handle_preset_cycle(cmd),
             IpcCommand::EqualizeColumnHeights => {
-                self.execute_workspace_command(true, false, |ws, _vw| {
-                    ws.equalize_focused_column_heights();
-                    info!("Equalized column heights");
+                self.execute_checked_workspace_command(false, |ws, _vw| {
+                    if ws.equalize_focused_column_heights() {
+                        info!("Equalized column heights");
+                        WorkspaceCommandChange::Structural
+                    } else {
+                        WorkspaceCommandChange::None
+                    }
                 })
             }
             IpcCommand::QueryStatus => self.handle_query_status(),
@@ -1054,9 +1167,13 @@ impl AppState {
                 self.toggle_overview();
                 IpcResponse::Ok
             }
-            IpcCommand::ToggleTabbed => self.execute_workspace_command(true, false, |ws, _vw| {
-                ws.toggle_focused_column_tabbed_mode();
-                info!("Toggled tabbed mode on focused column");
+            IpcCommand::ToggleTabbed => self.execute_checked_workspace_command(false, |ws, _vw| {
+                if ws.toggle_focused_column_tabbed_mode() {
+                    info!("Toggled tabbed mode on focused column");
+                    WorkspaceCommandChange::Structural
+                } else {
+                    WorkspaceCommandChange::None
+                }
             }),
             IpcCommand::SetActiveTab { column, tab } => self.handle_set_active_tab(column, tab),
         };
@@ -1103,47 +1220,68 @@ impl AppState {
         match cmd {
             IpcCommand::CycleWidth => {
                 let presets = self.config.layout.width_presets.clone();
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.cycle_width(&presets, vw);
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Cycled column width");
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let changed = ws.cycle_width(&presets, vw);
+                    let outcome = ensure_visible_after_mutation(ws, vw, changed);
+                    if changed {
+                        info!("Cycled column width");
+                    }
+                    outcome
                 })
             }
             IpcCommand::CycleHeight => {
                 let presets = self.config.layout.height_presets.clone();
-                self.execute_workspace_command(true, false, |ws, _vw| {
-                    ws.cycle_height(&presets);
-                    info!("Cycled window height");
+                self.execute_checked_workspace_command(false, |ws, _vw| {
+                    if ws.cycle_height(&presets) {
+                        info!("Cycled window height");
+                        WorkspaceCommandChange::Structural
+                    } else {
+                        WorkspaceCommandChange::None
+                    }
                 })
             }
             IpcCommand::CycleWidthUp => {
                 let presets = self.config.layout.width_presets.clone();
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.cycle_width_up(&presets, vw);
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Cycled column width up");
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let changed = ws.cycle_width_up(&presets, vw);
+                    let outcome = ensure_visible_after_mutation(ws, vw, changed);
+                    if changed {
+                        info!("Cycled column width up");
+                    }
+                    outcome
                 })
             }
             IpcCommand::CycleWidthDown => {
                 let presets = self.config.layout.width_presets.clone();
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.cycle_width_down(&presets, vw);
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Cycled column width down");
+                self.execute_checked_workspace_command(false, |ws, vw| {
+                    let changed = ws.cycle_width_down(&presets, vw);
+                    let outcome = ensure_visible_after_mutation(ws, vw, changed);
+                    if changed {
+                        info!("Cycled column width down");
+                    }
+                    outcome
                 })
             }
             IpcCommand::CycleHeightUp => {
                 let presets = self.config.layout.height_presets.clone();
-                self.execute_workspace_command(true, false, |ws, _vw| {
-                    ws.cycle_height_up(&presets);
-                    info!("Cycled window height up");
+                self.execute_checked_workspace_command(false, |ws, _vw| {
+                    if ws.cycle_height_up(&presets) {
+                        info!("Cycled window height up");
+                        WorkspaceCommandChange::Structural
+                    } else {
+                        WorkspaceCommandChange::None
+                    }
                 })
             }
             IpcCommand::CycleHeightDown => {
                 let presets = self.config.layout.height_presets.clone();
-                self.execute_workspace_command(true, false, |ws, _vw| {
-                    ws.cycle_height_down(&presets);
-                    info!("Cycled window height down");
+                self.execute_checked_workspace_command(false, |ws, _vw| {
+                    if ws.cycle_height_down(&presets) {
+                        info!("Cycled window height down");
+                        WorkspaceCommandChange::Structural
+                    } else {
+                        WorkspaceCommandChange::None
+                    }
                 })
             }
             _ => unreachable!(),
@@ -1493,18 +1631,23 @@ impl AppState {
             return self.handle_move_to_workspace_relative(!up);
         }
         let move_across_rows = self.config.behavior.move_window_across_rows;
-        self.execute_workspace_command(true, true, move |ws, vw| {
+        self.execute_checked_workspace_command(true, move |ws, vw| {
             let source_row = ws.focused_row();
-            if up {
-                ws.move_window_up(move_across_rows);
+            let moved = if up {
+                ws.move_window_up(move_across_rows)
             } else {
-                ws.move_window_down(move_across_rows);
-            }
+                ws.move_window_down(move_across_rows)
+            };
             if ws.focused_row() != source_row {
                 ws.reconcile_scroll_bounds(vw);
                 ws.ensure_focused_visible_animated(vw);
             }
-            info!("Moved window {} in column", if up { "up" } else { "down" });
+            if moved {
+                info!("Moved window {} in column", if up { "up" } else { "down" });
+                WorkspaceCommandChange::Structural
+            } else {
+                WorkspaceCommandChange::None
+            }
         })
     }
 
@@ -2546,10 +2689,13 @@ impl AppState {
     }
 
     fn expel_tiled_focus_to_right(&mut self) -> IpcResponse {
-        self.execute_workspace_command(true, true, |ws, vw| {
-            ws.expel_to_right();
-            ws.ensure_focused_visible_animated(vw);
-            info!("Expelled window to right");
+        self.execute_checked_workspace_command(true, |ws, vw| {
+            let moved = ws.expel_to_right();
+            let change = ensure_visible_after_mutation(ws, vw, moved);
+            if moved {
+                info!("Expelled window to right");
+            }
+            change
         })
     }
 

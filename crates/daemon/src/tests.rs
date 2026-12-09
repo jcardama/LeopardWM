@@ -19071,6 +19071,169 @@ async fn reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cach
     );
 }
 
+#[test]
+fn noop_workspace_commands_skip_transitions_and_apply_layout() {
+    let mut app = AppState::new_with_config(test_config(), test_monitors());
+    app.paused = false;
+    app.reduce_motion = false;
+    app.config.appearance.active_border = true;
+    app.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    let vw = app.focused_viewport().width;
+    {
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(600)).unwrap();
+        ws.insert_window(200, Some(600)).unwrap();
+        let _ = ws.focus_window(100);
+        ws.set_focused_column_width_fraction(0.25, vw);
+    }
+    app.config.layout.width_presets = vec![0.25, 0.5, 0.75];
+    app.previous_focused_hwnd = Some(100);
+    app.apply_layout().unwrap();
+
+    let count_before = app
+        .injected_apply_placements_call_count
+        .load(Ordering::SeqCst);
+    let borders_before = app.border_show_count.load(Ordering::SeqCst);
+    let tabs_before = app.tab_strip_update_count.load(Ordering::SeqCst);
+
+    // At column 0 (1-window column, 1 row, already at minimum width preset).
+    for cmd in [
+        IpcCommand::MoveColumnLeft,
+        IpcCommand::MoveColumnToStart,
+        IpcCommand::MoveWindowLeft,
+        IpcCommand::ExpelToLeft,
+        IpcCommand::ExpelToRight,
+        IpcCommand::ConsumeFromLeft,
+        IpcCommand::MoveWindowUp,
+        IpcCommand::MoveWindowDown,
+        IpcCommand::MoveWindowToRowUp,
+        IpcCommand::MoveWindowToRowDown,
+        IpcCommand::CycleWidthDown,
+        IpcCommand::CycleHeight,
+        IpcCommand::CycleHeightUp,
+        IpcCommand::CycleHeightDown,
+        IpcCommand::EqualizeColumnHeights,
+        IpcCommand::ToggleTabbed,
+        IpcCommand::Resize { delta: 0 },
+    ] {
+        assert!(
+            matches!(app.handle_command(cmd.clone()), IpcResponse::Ok),
+            "no-op {cmd:?} must return Ok"
+        );
+        assert!(
+            app.layout_transition.is_none(),
+            "no-op {cmd:?} must not start a LayoutTransition"
+        );
+        assert!(
+            !app.is_animating(),
+            "no-op {cmd:?} must not start any animation"
+        );
+    }
+
+    // Move focus to last column (col 1) and test right-edge no-ops too.
+    assert!(app
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(200)
+        .is_ok());
+    app.previous_focused_hwnd = Some(200);
+    for cmd in [
+        IpcCommand::MoveColumnRight,
+        IpcCommand::MoveColumnToEnd,
+        IpcCommand::MoveWindowRight,
+        IpcCommand::ConsumeFromRight,
+    ] {
+        assert!(matches!(app.handle_command(cmd.clone()), IpcResponse::Ok));
+        assert!(app.layout_transition.is_none(), "right-edge {cmd:?} no-op");
+        assert!(!app.is_animating(), "right-edge {cmd:?} no-op");
+    }
+
+    // Floating window pinned at left work-area edge: MoveWindowLeft is a no-op.
+    let area = app.monitors[&1].work_area;
+    let float_rect = Rect::new(area.x, area.y, 400, 300);
+    app.focused_workspace_mut()
+        .unwrap()
+        .add_floating(300, float_rect)
+        .unwrap();
+    app.previous_focused_hwnd = Some(300);
+    assert!(matches!(
+        app.handle_command(IpcCommand::MoveWindowLeft),
+        IpcResponse::Ok
+    ));
+    assert!(app.layout_transition.is_none());
+    assert!(matches!(
+        app.handle_command(IpcCommand::AlignColumnLeft),
+        IpcResponse::Ok
+    ));
+    assert!(app.layout_transition.is_none());
+
+    assert_eq!(
+        app.injected_apply_placements_call_count
+            .load(Ordering::SeqCst),
+        count_before,
+        "known no-op commands must not invoke apply_layout"
+    );
+    assert_eq!(app.border_show_count.load(Ordering::SeqCst), borders_before);
+    assert_eq!(
+        app.tab_strip_update_count.load(Ordering::SeqCst),
+        tabs_before
+    );
+
+    // Scrolled-away edge case: MoveColumnLeft at col 0 still scrolls focused
+    // column back into view without starting a LayoutTransition.
+    assert!(app.focused_workspace_mut().unwrap().remove_floating(300));
+    {
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.insert_window(201, Some(1200)).unwrap();
+        ws.insert_window(202, Some(1200)).unwrap();
+        let _ = ws.focus_window(100);
+        ws.set_scroll_offset(800.0);
+    }
+    app.previous_focused_hwnd = Some(100);
+    assert!(matches!(
+        app.handle_command(IpcCommand::MoveColumnLeft),
+        IpcResponse::Ok
+    ));
+    assert!(
+        app.layout_transition.is_none(),
+        "scroll-only recovery on boundary MoveColumnLeft must not start a LayoutTransition"
+    );
+    assert!(
+        app.focused_workspace().unwrap().is_animating(),
+        "boundary MoveColumnLeft while scrolled away must still animate focused column into view"
+    );
+    assert_eq!(
+        app.injected_apply_placements_call_count
+            .load(Ordering::SeqCst),
+        count_before + 1
+    );
+
+    // Real mutation still starts a LayoutTransition and defers placement to animation.
+    app.focused_workspace_mut().unwrap().stop_animation();
+    assert!(matches!(
+        app.handle_command(IpcCommand::MoveColumnRight),
+        IpcResponse::Ok
+    ));
+    assert!(
+        app.layout_transition.is_some(),
+        "real column move must still start a LayoutTransition"
+    );
+    assert_eq!(app.focused_workspace().unwrap().focused_column_index(), 1);
+    // Under reduce_motion, a real mutation applies synchronously.
+    app.layout_transition = None;
+    app.reduce_motion = true;
+    assert!(matches!(
+        app.handle_command(IpcCommand::MoveColumnLeft),
+        IpcResponse::Ok
+    ));
+    assert_eq!(
+        app.injected_apply_placements_call_count
+            .load(Ordering::SeqCst),
+        count_before + 2
+    );
+}
+
 #[tokio::test]
 async fn test_animation_frame_handler_updates_border_once() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());

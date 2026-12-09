@@ -184,7 +184,7 @@ impl Workspace {
         &mut self,
         row_idx: usize,
         except_column: Option<usize>,
-    ) {
+    ) -> bool {
         let row = &mut self.rows[row_idx];
         if let Some(state) = row.maximized_column.take() {
             if let Some((index, column)) = row
@@ -194,11 +194,14 @@ impl Workspace {
                 .find(|(_, column)| column.contains(state.sentinel_window))
             {
                 if Some(index) != except_column {
+                    let prev_width = column.width();
                     column.set_width(state.original_width);
                     column.width_fraction_cache = state.width_fraction_cache;
+                    return column.width() != prev_width;
                 }
             }
         }
+        false
     }
 
     /// Maximize the focused column unconditionally (restoring any other
@@ -250,10 +253,14 @@ impl Workspace {
     }
 
     /// Set the focused column's width as a fraction of usable viewport width.
-    pub fn set_focused_column_width_fraction(&mut self, fraction: f64, viewport_width: i32) {
+    pub fn set_focused_column_width_fraction(
+        &mut self,
+        fraction: f64,
+        viewport_width: i32,
+    ) -> bool {
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
-        self.restore_maximized_column_in_row(fr, Some(foc));
+        let restored = self.restore_maximized_column_in_row(fr, Some(foc));
         let fraction = fraction.clamp(0.1, 1.0);
         let base = self.width_base(viewport_width);
         let gap = self.gap.max(0);
@@ -261,7 +268,11 @@ impl Workspace {
 
         let row = &mut self.rows[fr];
         if let Some(column) = row.columns.get_mut(row.focused_column) {
+            let prev_width = column.width();
             column.set_width(new_width);
+            restored || column.width() != prev_width
+        } else {
+            restored
         }
     }
 
@@ -425,40 +436,49 @@ impl Workspace {
     }
 
     /// Cycle the focused column width through presets, wrapping to the smallest.
-    pub fn cycle_width(&mut self, presets: &[f64], viewport_width: i32) {
-        self.cycle_width_impl(presets, viewport_width, PresetCycle::Wrap);
+    pub fn cycle_width(&mut self, presets: &[f64], viewport_width: i32) -> bool {
+        self.cycle_width_impl(presets, viewport_width, PresetCycle::Wrap)
     }
 
     /// Cycle the focused column width up through the given presets.
-    pub fn cycle_width_up(&mut self, presets: &[f64], viewport_width: i32) {
-        self.cycle_width_impl(presets, viewport_width, PresetCycle::Up);
+    pub fn cycle_width_up(&mut self, presets: &[f64], viewport_width: i32) -> bool {
+        self.cycle_width_impl(presets, viewport_width, PresetCycle::Up)
     }
 
-    pub fn cycle_width_down(&mut self, presets: &[f64], viewport_width: i32) {
-        self.cycle_width_impl(presets, viewport_width, PresetCycle::Down);
+    pub fn cycle_width_down(&mut self, presets: &[f64], viewport_width: i32) -> bool {
+        self.cycle_width_impl(presets, viewport_width, PresetCycle::Down)
     }
 
-    fn cycle_width_impl(&mut self, presets: &[f64], viewport_width: i32, cycle: PresetCycle) {
+    fn cycle_width_impl(
+        &mut self,
+        presets: &[f64],
+        viewport_width: i32,
+        cycle: PresetCycle,
+    ) -> bool {
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
-        self.restore_maximized_column_in_row(fr, Some(foc));
+        let restored = self.restore_maximized_column_in_row(fr, Some(foc));
         if presets.is_empty() {
-            return;
+            return restored;
         }
         let base = self.width_base(viewport_width);
         let gap = self.gap.max(0);
         let Some(column) = self.rows[fr].columns.get(foc) else {
-            return;
+            return restored;
         };
         if base <= 0 {
-            return;
+            return restored;
         }
+        let prev_width = column.width();
         let current_frac =
             self.effective_column_width(column).saturating_add(gap) as f64 / base as f64;
 
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
             let new_width = (base as f64 * frac - gap as f64).floor() as i32;
             self.rows[fr].columns[foc].set_width(new_width);
+            restored || self.rows[fr].columns[foc].width() != prev_width
+        } else {
+            restored
         }
     }
 
@@ -556,36 +576,37 @@ impl Workspace {
 
     /// Cycle the focused window's height through presets, wrapping to the smallest.
     /// No-op for single-window or tabbed columns.
-    pub fn cycle_height(&mut self, presets: &[f64]) {
-        self.cycle_height_impl(presets, PresetCycle::Wrap);
+    pub fn cycle_height(&mut self, presets: &[f64]) -> bool {
+        self.cycle_height_impl(presets, PresetCycle::Wrap)
     }
 
     /// Cycle the focused window's height weight up through the given presets.
     /// Presets are fractions of column height (weight values).
     /// No-op for single-window columns.
-    pub fn cycle_height_up(&mut self, presets: &[f64]) {
-        self.cycle_height_impl(presets, PresetCycle::Up);
+    pub fn cycle_height_up(&mut self, presets: &[f64]) -> bool {
+        self.cycle_height_impl(presets, PresetCycle::Up)
     }
 
-    pub fn cycle_height_down(&mut self, presets: &[f64]) {
-        self.cycle_height_impl(presets, PresetCycle::Down);
+    pub fn cycle_height_down(&mut self, presets: &[f64]) -> bool {
+        self.cycle_height_impl(presets, PresetCycle::Down)
     }
 
-    fn cycle_height_impl(&mut self, presets: &[f64], cycle: PresetCycle) {
+    fn cycle_height_impl(&mut self, presets: &[f64], cycle: PresetCycle) -> bool {
         if presets.is_empty() {
-            return;
+            return false;
         }
         let fr = self.focused_row;
         let col_idx = self.rows[fr].focused_column;
         let win_idx = self.rows[fr].focused_window_in_column;
         let col = match self.rows[fr].columns.get_mut(col_idx) {
             Some(c) => c,
-            None => return,
+            None => return false,
         };
         if col.len() <= 1 || col.is_tabbed() {
-            return;
+            return false;
         }
         col.ensure_height_weights();
+        let before = col.height_weights.clone();
         let current_weight = col.height_weights[win_idx];
 
         let wrapping = matches!(cycle, PresetCycle::Wrap);
@@ -598,16 +619,29 @@ impl Workspace {
                 }
             }
         }
+        col.height_weights
+            .iter()
+            .zip(before.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-9)
     }
 
-    pub fn equalize_focused_column_heights(&mut self) {
+    pub fn equalize_focused_column_heights(&mut self) -> bool {
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
         if let Some(col) = self.rows[fr].columns.get_mut(foc) {
-            if col.is_tabbed() {
-                return;
+            if col.len() <= 1 || col.is_tabbed() {
+                return false;
             }
+            col.ensure_height_weights();
+            let target = 1.0 / col.len() as f64;
+            let already_equal = col
+                .height_weights
+                .iter()
+                .all(|w| (*w - target).abs() <= 1e-9);
             col.equalize_height_weights();
+            !already_equal
+        } else {
+            false
         }
     }
 

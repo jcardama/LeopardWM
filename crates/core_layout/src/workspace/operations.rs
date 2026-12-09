@@ -270,23 +270,32 @@ impl Workspace {
         );
     }
 
-    pub fn resize_focused_column(&mut self, delta: i32) {
+    pub fn resize_focused_column(&mut self, delta: i32) -> bool {
         if delta == 0 {
-            return;
+            return false;
         }
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
-        self.restore_maximized_column_in_row(fr, Some(foc));
+        let restored = self.restore_maximized_column_in_row(fr, Some(foc));
+        let mut changed = restored;
         if let Some(column) = self.rows[fr].columns.get(foc) {
+            let prev_width = column.width();
             let eff_w = self.effective_column_width(column);
             let new_width = eff_w.saturating_add(delta);
             let column = &mut self.rows[fr].columns[foc];
             column.set_width(new_width);
+            if column.width() != prev_width {
+                changed = true;
+            }
             for wid in column.windows() {
-                self.window_min_widths.remove(wid);
-                self.window_min_heights.remove(wid);
+                let removed_w = self.window_min_widths.remove(wid).is_some();
+                let removed_h = self.window_min_heights.remove(wid).is_some();
+                if removed_w || removed_h {
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     fn nearest_active_column_left_in_row(
@@ -325,56 +334,64 @@ impl Workspace {
 
     /// Swap the focused column with the nearest active column to its left,
     /// skipping minimized-only columns without moving them.
-    pub fn move_column_left(&mut self) {
+    pub fn move_column_left(&mut self) -> bool {
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
         if let Some(left) = self.nearest_active_column_left_in_row(fr, foc) {
             self.rows[fr].columns.swap(foc, left);
             self.rows[fr].focused_column = left;
+            true
+        } else {
+            false
         }
     }
 
     /// Swap the focused column with the nearest active column to its right,
     /// skipping minimized-only columns without moving them.
-    pub fn move_column_right(&mut self) {
+    pub fn move_column_right(&mut self) -> bool {
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
         if let Some(right) = self.nearest_active_column_right_in_row(fr, foc) {
             self.rows[fr].columns.swap(foc, right);
             self.rows[fr].focused_column = right;
+            true
+        } else {
+            false
         }
     }
 
     /// Move the focused column to the start of the strip.
-    pub fn move_column_to_start(&mut self) {
+    pub fn move_column_to_start(&mut self) -> bool {
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
-        self.reorder_column(foc, 0);
+        self.reorder_column(foc, 0)
     }
 
     /// Move the focused column to the end of the strip.
-    pub fn move_column_to_end(&mut self) {
+    pub fn move_column_to_end(&mut self) -> bool {
         let fr = self.focused_row;
         let len = self.rows[fr].columns.len();
         if len > 0 {
             let foc = self.rows[fr].focused_column;
-            self.reorder_column(foc, len - 1);
+            self.reorder_column(foc, len - 1)
+        } else {
+            false
         }
     }
 
     /// Move a column from one index to another in the focused row.
-    pub fn reorder_column(&mut self, from: usize, to: usize) {
+    pub fn reorder_column(&mut self, from: usize, to: usize) -> bool {
         let fr = self.focused_row;
-        self.reorder_column_in_row(fr, from, to);
+        self.reorder_column_in_row(fr, from, to)
     }
 
     /// Move a column from one index to another in a specific row.
-    pub fn reorder_column_in_row(&mut self, row_idx: usize, from: usize, to: usize) {
+    pub fn reorder_column_in_row(&mut self, row_idx: usize, from: usize, to: usize) -> bool {
         let Some(row) = self.rows.get_mut(row_idx) else {
-            return;
+            return false;
         };
         if from == to || from >= row.columns.len() || to >= row.columns.len() {
-            return;
+            return false;
         }
         let column = row.columns.remove(from);
         row.columns.insert(to, column);
@@ -389,6 +406,7 @@ impl Workspace {
             row.focused_column += 1;
         }
         self.clamp_focus_indices_for_row(row_idx);
+        true
     }
 
     /// Remove an entire column from the focused row and return it.
@@ -518,21 +536,20 @@ impl Workspace {
     /// exists.
     /// Focus follows the window, including the receiver's active tab; empty source columns are
     /// removed.
-    pub fn move_window_left(&mut self) {
+    pub fn move_window_left(&mut self) -> bool {
         let fr = self.focused_row;
         if self.rows[fr].columns.is_empty() {
-            return;
+            return false;
         }
         let foc = self.rows[fr].focused_column;
         let Some(target_idx) = self.nearest_active_column_left_in_row(fr, foc) else {
-            self.expel_to_left();
-            return;
+            return self.expel_to_left();
         };
         let row = &mut self.rows[fr];
         let source_col = row.focused_column;
         let Some(wid) = row.columns[source_col].remove_at_index(row.focused_window_in_column)
         else {
-            return;
+            return false;
         };
         row.on_window_removed_from_column(source_col, wid);
         if row.columns[source_col].is_empty() {
@@ -542,27 +559,27 @@ impl Workspace {
         row.focused_column = target_idx;
         row.focused_window_in_column = row.columns[target_idx].len() - 1;
         self.sync_active_tab_to_focus();
+        true
     }
 
     /// Join the nearest active column to the right, skipping minimized-only columns.
     /// If none exists, unstack to the right (no-op for a lone window).
     /// Focus follows the moved window. If the source column becomes empty it is removed.
     /// In a Tabbed receiver, the moved window becomes the new active tab.
-    pub fn move_window_right(&mut self) {
+    pub fn move_window_right(&mut self) -> bool {
         let fr = self.focused_row;
         if self.rows[fr].columns.is_empty() {
-            return;
+            return false;
         }
         let foc = self.rows[fr].focused_column;
         let Some(mut target_idx) = self.nearest_active_column_right_in_row(fr, foc) else {
-            self.expel_to_right();
-            return;
+            return self.expel_to_right();
         };
         let row = &mut self.rows[fr];
         let source_col = row.focused_column;
         let Some(wid) = row.columns[source_col].remove_at_index(row.focused_window_in_column)
         else {
-            return;
+            return false;
         };
         row.on_window_removed_from_column(source_col, wid);
         if row.columns[source_col].is_empty() {
@@ -573,14 +590,15 @@ impl Workspace {
         row.focused_column = target_idx;
         row.focused_window_in_column = row.columns[target_idx].len() - 1;
         self.sync_active_tab_to_focus();
+        true
     }
 
     /// Push the focused window out to a new column on the left.
-    pub fn expel_to_left(&mut self) {
+    pub fn expel_to_left(&mut self) -> bool {
         let fr = self.focused_row;
         let row = &mut self.rows[fr];
         if row.columns.is_empty() || row.columns[row.focused_column].len() <= 1 {
-            return;
+            return false;
         }
         let source_col = row.focused_column;
         let (width, cache) = match &row.maximized_column {
@@ -594,7 +612,7 @@ impl Workspace {
         };
         let Some(wid) = row.columns[source_col].remove_at_index(row.focused_window_in_column)
         else {
-            return;
+            return false;
         };
         row.on_window_removed_from_column(source_col, wid);
         let old_len = row.columns[source_col].len();
@@ -605,14 +623,15 @@ impl Workspace {
         new_col.width_fraction_cache = cache;
         row.columns.insert(source_col, new_col);
         row.focused_window_in_column = 0;
+        true
     }
 
     /// Push the focused window out to a new column on the right.
-    pub fn expel_to_right(&mut self) {
+    pub fn expel_to_right(&mut self) -> bool {
         let fr = self.focused_row;
         let row = &mut self.rows[fr];
         if row.columns.is_empty() || row.columns[row.focused_column].len() <= 1 {
-            return;
+            return false;
         }
         let source_col = row.focused_column;
         let (width, cache) = match &row.maximized_column {
@@ -626,7 +645,7 @@ impl Workspace {
         };
         let Some(wid) = row.columns[source_col].remove_at_index(row.focused_window_in_column)
         else {
-            return;
+            return false;
         };
         row.on_window_removed_from_column(source_col, wid);
         let old_len = row.columns[source_col].len();
@@ -638,16 +657,19 @@ impl Workspace {
         row.columns.insert(source_col + 1, new_col);
         row.focused_column += 1;
         row.focused_window_in_column = 0;
+        true
     }
 
     /// Append and focus the first non-minimized window from the nearest
     /// active column to the right, skipping minimized-only columns.
     /// Remove the source column if it empties.
     /// No-op if there is no non-minimized window to the right.
-    pub fn consume_from_right(&mut self) {
+    pub fn consume_from_right(&mut self) -> bool {
         let fr = self.focused_row;
         if let Some(right) = self.nearest_active_column_right(self.rows[fr].focused_column) {
-            self.consume_from_column(right);
+            self.consume_from_column(right)
+        } else {
+            false
         }
     }
 
@@ -655,14 +677,16 @@ impl Workspace {
     /// active column to the left, skipping minimized-only columns.
     /// Remove the source column if it empties.
     /// No-op if there is no non-minimized window to the left.
-    pub fn consume_from_left(&mut self) {
+    pub fn consume_from_left(&mut self) -> bool {
         let fr = self.focused_row;
         if let Some(left) = self.nearest_active_column_left(self.rows[fr].focused_column) {
-            self.consume_from_column(left);
+            self.consume_from_column(left)
+        } else {
+            false
         }
     }
 
-    fn consume_from_column(&mut self, source: usize) {
+    fn consume_from_column(&mut self, source: usize) -> bool {
         let fr = self.focused_row;
         let row = &mut self.rows[fr];
         let Some(window_index) = row.columns[source]
@@ -670,10 +694,10 @@ impl Workspace {
             .iter()
             .position(|wid| !self.minimized_windows.contains(wid))
         else {
-            return;
+            return false;
         };
         let Some(wid) = row.columns[source].remove_at_index(window_index) else {
-            return;
+            return false;
         };
         row.on_window_removed_from_column(source, wid);
         if row.columns[source].is_empty() {
@@ -685,28 +709,30 @@ impl Workspace {
         row.columns[row.focused_column].add_window(wid);
         row.focused_window_in_column = row.columns[row.focused_column].len().saturating_sub(1);
         self.sync_active_tab_to_focus();
+        true
     }
 
     /// Swaps the focused window upward while preserving its active-tab identity.
     /// No-op without a valid focused tiled window or at the top.
-    pub fn move_window_up_in_column(&mut self) {
+    pub fn move_window_up_in_column(&mut self) -> bool {
         let fr = self.focused_row;
         let row = &mut self.rows[fr];
         let Some(column) = row.columns.get_mut(row.focused_column) else {
-            return;
+            return false;
         };
         if row.focused_window_in_column == 0 || row.focused_window_in_column >= column.len() {
-            return;
+            return false;
         }
         let cur = row.focused_window_in_column;
         column.swap_windows(cur, cur - 1);
         row.focused_window_in_column -= 1;
         self.sync_active_tab_to_focus();
+        true
     }
 
     /// Move the focused window up in its column, or to the row above if at the top
     /// of the column and `allow_cross_row` is true.
-    pub fn move_window_up(&mut self, allow_cross_row: bool) {
+    pub fn move_window_up(&mut self, allow_cross_row: bool) -> bool {
         let fr = self.focused_row;
         let at_top = self
             .rows
@@ -715,32 +741,36 @@ impl Workspace {
         if at_top {
             if allow_cross_row && fr > 0 {
                 let _ = self.move_window_to_row_up();
+                self.focused_row != fr
+            } else {
+                false
             }
         } else {
-            self.move_window_up_in_column();
+            self.move_window_up_in_column()
         }
     }
 
     /// Swap the focused window with the one below in the same column.
     /// No-op when there is no focused tiled window or it is already at the bottom.
-    pub fn move_window_down_in_column(&mut self) {
+    pub fn move_window_down_in_column(&mut self) -> bool {
         let fr = self.focused_row;
         let row = &mut self.rows[fr];
         let Some(column) = row.columns.get_mut(row.focused_column) else {
-            return;
+            return false;
         };
         if row.focused_window_in_column >= column.len().saturating_sub(1) {
-            return;
+            return false;
         }
         let cur = row.focused_window_in_column;
         column.swap_windows(cur, cur + 1);
         row.focused_window_in_column += 1;
         self.sync_active_tab_to_focus();
+        true
     }
 
     /// Move the focused window down in its column, or to the row below if at the bottom
     /// of the column and `allow_cross_row` is true.
-    pub fn move_window_down(&mut self, allow_cross_row: bool) {
+    pub fn move_window_down(&mut self, allow_cross_row: bool) -> bool {
         let fr = self.focused_row;
         let at_bottom = self.rows.get(fr).is_some_and(|r| {
             r.columns
@@ -750,9 +780,12 @@ impl Workspace {
         if at_bottom {
             if allow_cross_row && fr + 1 < self.rows.len() {
                 let _ = self.move_window_to_row_down();
+                self.focused_row != fr
+            } else {
+                false
             }
         } else {
-            self.move_window_down_in_column();
+            self.move_window_down_in_column()
         }
     }
 

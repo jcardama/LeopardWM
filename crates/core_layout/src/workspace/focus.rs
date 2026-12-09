@@ -949,22 +949,24 @@ impl Workspace {
         }
     }
 
-    pub fn toggle_focused_column_tabbed_mode(&mut self) {
+    pub fn toggle_focused_column_tabbed_mode(&mut self) -> bool {
         let fr = self.focused_row;
         let cur_focus = self.rows[fr].focused_window_in_column;
         let col_idx = self.rows[fr].focused_column;
         let Some(col) = self.rows[fr].columns.get_mut(col_idx) else {
-            return;
+            return false;
         };
         match col.mode {
             ColumnMode::Vertical => {
                 if col.len() < 2 {
-                    return;
+                    return false;
                 }
                 col.set_tabbed(cur_focus);
+                true
             }
             ColumnMode::Tabbed { .. } => {
                 col.set_vertical();
+                true
             }
         }
     }
