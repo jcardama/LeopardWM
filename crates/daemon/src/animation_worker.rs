@@ -3,6 +3,7 @@
 
 use leopardwm_core_layout::{Rect, WindowPlacement};
 use leopardwm_platform_win32::{PlacementCache, PlatformConfig};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
@@ -19,6 +20,10 @@ pub struct FrameRequest {
     /// each before `DwmFlush`, so live and ghost windows arrive on the
     /// same vsync.
     pub ghost_updates: Vec<GhostFrame>,
+    /// Entrant windows whose transition start rect and current frame rect have
+    /// zero pixels intersecting their owner (or any) monitor. Retained in
+    /// `placements` for cloak/cache membership while skipping inert native moves.
+    pub inert_entrant_ids: HashSet<u64>,
     pub platform_config: PlatformConfig,
     pub physical_request_id: u64,
     pub physical_invalidation_id: u64,
@@ -449,11 +454,11 @@ fn worker_loop(
 
                 // Animation frames use SWP_ASYNCWINDOWPOS, so the sticky-compositor
                 // nudge in `apply_placements` is a no-op; keep it disabled here.
-                let apply_result = leopardwm_platform_win32::apply_placements(
+                let apply_result = leopardwm_platform_win32::apply_animation_placements(
                     &request.placements,
                     &request.platform_config,
-                    Some(&mut placement_cache),
-                    false,
+                    &mut placement_cache,
+                    &request.inert_entrant_ids,
                 );
 
                 // Apply per-frame thumbnail updates for ghost-animated windows.
@@ -836,6 +841,7 @@ mod tests {
                         row_index: 0,
                     }],
                     ghost_updates: Vec::new(),
+                    inert_entrant_ids: HashSet::new(),
                     platform_config: PlatformConfig::default(),
                     physical_request_id: 1,
                     physical_invalidation_id: 4,
@@ -999,6 +1005,7 @@ mod tests {
                 .send_frame(FrameRequest {
                     placements: vec![placement.clone()],
                     ghost_updates: Vec::new(),
+                    inert_entrant_ids: HashSet::new(),
                     platform_config: config.clone(),
                     physical_request_id: req_id,
                     physical_invalidation_id: 7,

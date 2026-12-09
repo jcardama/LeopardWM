@@ -730,6 +730,7 @@ pub fn apply_placements(
     }
     let mut retry_state = LandingRetryState::default();
     let owner_deferrals = probe_placement_owners(placements, false, cache.is_none());
+    let no_inert = HashSet::new();
     apply_placements_inner(
         placements,
         config,
@@ -737,6 +738,35 @@ pub fn apply_placements(
         post_animation_landing,
         true,
         true,
+        &no_inert,
+        &mut retry_state,
+        &owner_deferrals,
+    )
+}
+
+/// Apply an animation frame with an optional set of zero-owner-pixel entrants
+/// whose native moves may be skipped while keeping cloak and cache membership.
+pub fn apply_animation_placements(
+    placements: &[WindowPlacement],
+    config: &PlatformConfig,
+    cache: &mut PlacementCache,
+    inert_entrants: &HashSet<WindowId>,
+) -> Result<ApplyPlacementsResult, Win32Error> {
+    if !cache.frame_prepared {
+        cache.prepare_frame();
+    }
+    cache.frame_prepared = false;
+    let mut retry_state = LandingRetryState::default();
+    let owner_deferrals = probe_placement_owners(placements, false, false);
+    let mut cache_opt = Some(cache);
+    apply_placements_inner(
+        placements,
+        config,
+        &mut cache_opt,
+        false,
+        true,
+        true,
+        inert_entrants,
         &mut retry_state,
         &owner_deferrals,
     )
@@ -749,6 +779,7 @@ pub fn apply_display_change_placements(
 ) -> Result<(ApplyPlacementsResult, HashSet<WindowId>), Win32Error> {
     let mut retry_state = LandingRetryState::default();
     let owner_deferrals = probe_placement_owners(placements, true, true);
+    let no_inert = HashSet::new();
     apply_placements_inner(
         placements,
         config,
@@ -756,6 +787,7 @@ pub fn apply_display_change_placements(
         post_animation_landing,
         true,
         false,
+        &no_inert,
         &mut retry_state,
         &owner_deferrals,
     )
@@ -776,6 +808,7 @@ fn apply_placements_inner(
     post_animation_landing: bool,
     allow_landing_measurement_retry: bool,
     allow_offscreen_pin: bool,
+    inert_entrants: &HashSet<WindowId>,
     retry_state: &mut LandingRetryState,
     owner_deferrals: &OwnerDeferrals,
 ) -> Result<ApplyPlacementsResult, Win32Error> {
@@ -784,7 +817,7 @@ fn apply_placements_inner(
         .map_or_else(mover::generations, |cache| cache.mover_generations.clone());
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
         for p in placements {
-            if p.visibility == Visibility::Visible {
+            if p.visibility == Visibility::Visible && !inert_entrants.contains(&p.window_id) {
                 records.remove(&p.window_id);
             }
         }
@@ -821,14 +854,16 @@ fn apply_placements_inner(
     // overlap and the layout gaps disappear. Zero the insets to keep correct spacing.
     let high_contrast = crate::is_high_contrast_enabled();
     let force_positioning = !allow_landing_measurement_retry;
-    let (
+    let BuiltDeferEntries {
         entries,
         skipped,
         maximized_skipped_window_ids,
         async_recovery_window_ids,
         failed_recovery_window_ids,
         pinned_offscreen_window_ids,
-    ) = build_defer_entries(
+        inert_skipped_window_ids,
+        inert_offscreen_window_ids,
+    } = build_defer_entries(
         placements,
         cache,
         async_flag,
@@ -837,6 +872,7 @@ fn apply_placements_inner(
         force_positioning,
         owner_deferrals,
         &config.monitor_rects,
+        inert_entrants,
     );
     // Uncloak before positioning so DWM composites returning windows at their
     // new rect before the landing measurement. The retry can repeat this safely.
@@ -933,6 +969,7 @@ fn apply_placements_inner(
             post_animation_landing,
             false,
             allow_offscreen_pin,
+            inert_entrants,
             retry_state,
             owner_deferrals,
         );
@@ -962,6 +999,9 @@ fn apply_placements_inner(
             .tracked_offscreen
             .extend(pinned_offscreen_window_ids.iter().copied());
         cache.insets.retain(|id, _| current_ids.contains(id));
+        for id in &inert_skipped_window_ids {
+            cache.positions.remove(id);
+        }
         let positioned: std::collections::HashSet<u64> = entries
             .iter()
             .filter(|e| !failed_window_ids.contains(&e.window_id))
@@ -988,7 +1028,12 @@ fn apply_placements_inner(
     // peeking through outer gaps where same-process cloaking is supported.
     // Event hooks filter cloak events through is_placement_cloaked().
     // Preserve the OR with GHOST_CLOAKED when pruning placement membership.
-    sync_cloak_state(&entries, placements, &failed_window_ids);
+    sync_cloak_state(
+        &entries,
+        &inert_offscreen_window_ids,
+        placements,
+        &failed_window_ids,
+    );
 
     // DirectComposition swap-chain repair.
     //
@@ -1481,7 +1526,54 @@ fn cached_position_matches(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+struct BuiltDeferEntries {
+    entries: Vec<DeferEntry>,
+    skipped: u32,
+    maximized_skipped_window_ids: Vec<WindowId>,
+    async_recovery_window_ids: HashSet<WindowId>,
+    failed_recovery_window_ids: HashSet<WindowId>,
+    pinned_offscreen_window_ids: HashSet<WindowId>,
+    inert_skipped_window_ids: HashSet<WindowId>,
+    inert_offscreen_window_ids: HashSet<WindowId>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_skip_inert_entrant(
+    placement: &WindowPlacement,
+    is_zoomed: bool,
+    cache: Option<&PlacementCache>,
+    high_contrast: bool,
+    force_positioning: bool,
+    owner_deferrals: &OwnerDeferrals,
+    monitor_rects: &[Rect],
+    inert_entrants: &HashSet<WindowId>,
+) -> bool {
+    if force_positioning
+        || cache.is_none()
+        || !inert_entrants.contains(&placement.window_id)
+        || monitor_rects.is_empty()
+        || mover::is_marked(placement.window_id)
+        || owner_deferrals.pending.contains(&placement.window_id)
+        || (is_zoomed && !is_placement_parked(placement.window_id))
+    {
+        return false;
+    }
+    let Some(actual) = crate::get_window_chrome_rect(placement.window_id) else {
+        return false;
+    };
+    let insets = cached_insets_without_query(placement.window_id, cache).unwrap_or((0, 0, 0, 0));
+    let visible_actual = frame_rect_to_visible_rect(actual, insets, high_contrast);
+    let clearance_rect = if visible_actual.width > 0 && visible_actual.height > 0 {
+        visible_actual
+    } else {
+        actual
+    };
+    !monitor_rects
+        .iter()
+        .any(|monitor| clearance_rect.intersects(monitor))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_defer_entries(
     placements: &[WindowPlacement],
     cache: &mut Option<&mut PlacementCache>,
@@ -1491,20 +1583,16 @@ fn build_defer_entries(
     force_positioning: bool,
     owner_deferrals: &OwnerDeferrals,
     monitor_rects: &[Rect],
-) -> (
-    Vec<DeferEntry>,
-    u32,
-    Vec<WindowId>,
-    HashSet<WindowId>,
-    HashSet<WindowId>,
-    HashSet<WindowId>,
-) {
+    inert_entrants: &HashSet<WindowId>,
+) -> BuiltDeferEntries {
     let mut skipped = 0u32;
     let mut entries: Vec<DeferEntry> = Vec::with_capacity(placements.len());
     let mut maximized_skipped_window_ids = Vec::new();
     let mut async_recovery_window_ids = HashSet::new();
     let mut failed_recovery_window_ids = HashSet::new();
     let mut pinned_offscreen_window_ids = HashSet::new();
+    let mut inert_skipped_window_ids = HashSet::new();
+    let mut inert_offscreen_window_ids = HashSet::new();
 
     for placement in placements {
         let Ok(hwnd) = window_id_to_hwnd(placement.window_id) else {
@@ -1516,6 +1604,23 @@ fn build_defer_entries(
             }
             IsZoomed(hwnd).as_bool()
         };
+        if can_skip_inert_entrant(
+            placement,
+            is_zoomed,
+            cache.as_deref(),
+            high_contrast,
+            force_positioning,
+            owner_deferrals,
+            monitor_rects,
+            inert_entrants,
+        ) {
+            skipped += 1;
+            inert_skipped_window_ids.insert(placement.window_id);
+            if placement.visibility != Visibility::Visible {
+                inert_offscreen_window_ids.insert(placement.window_id);
+            }
+            continue;
+        }
         let mut async_recovery = false;
         let mut failed_recovery = false;
         if skip_visible_tiled_maximized(
@@ -1650,14 +1755,16 @@ fn build_defer_entries(
         }
     }
 
-    (
+    BuiltDeferEntries {
         entries,
         skipped,
         maximized_skipped_window_ids,
         async_recovery_window_ids,
         failed_recovery_window_ids,
         pinned_offscreen_window_ids,
-    )
+        inert_skipped_window_ids,
+        inert_offscreen_window_ids,
+    }
 }
 
 fn uncloak_becoming_visible(entries: &[DeferEntry]) {
@@ -2990,6 +3097,7 @@ fn report_axis_size_outcome(
 
 fn sync_cloak_state(
     entries: &[DeferEntry],
+    inert_offscreen_window_ids: &HashSet<WindowId>,
     placements: &[WindowPlacement],
     failed_window_ids: &HashSet<u64>,
 ) {
@@ -2997,7 +3105,7 @@ fn sync_cloak_state(
         let mut cloaked = lock_cloaked();
         let set = cloaked.get_or_insert_with(HashSet::new);
 
-        let cloak: Vec<WindowId> = entries
+        let mut cloak: Vec<WindowId> = entries
             .iter()
             .filter(|e| {
                 !failed_window_ids.contains(&e.window_id)
@@ -3006,6 +3114,11 @@ fn sync_cloak_state(
             })
             .map(|e| e.window_id)
             .collect();
+        for &wid in inert_offscreen_window_ids {
+            if !failed_window_ids.contains(&wid) && set.insert(wid) {
+                cloak.push(wid);
+            }
+        }
 
         let current_ids: HashSet<u64> = placements.iter().map(|p| p.window_id).collect();
         let uncloak: Vec<WindowId> = set
@@ -7426,7 +7539,7 @@ pub(crate) mod tests {
         let mut cache = PlacementCache::new();
         cache.insets.insert(placement.window_id, insets);
         let mut cache_opt = Some(&mut cache);
-        let (entries, skipped, _, _, _, _) = build_defer_entries(
+        let built = build_defer_entries(
             &[placement],
             &mut cache_opt,
             SET_WINDOW_POS_FLAGS(0),
@@ -7435,9 +7548,11 @@ pub(crate) mod tests {
             true,
             &OwnerDeferrals::default(),
             &[Rect::new(0, 0, 800, 600)],
+            &HashSet::new(),
         );
-        assert_eq!(skipped, 0);
-        let entry = entries
+        assert_eq!(built.skipped, 0);
+        let entry = built
+            .entries
             .first()
             .expect("hidden HWND fixture must produce a defer entry");
         (entry.x, entry.y, entry.w, entry.h)
@@ -7979,5 +8094,139 @@ pub(crate) mod tests {
         assert_eq!(window.rect().width, target.width + 40);
         apply_placements(&request, &config, Some(&mut cache), false).unwrap();
         assert_eq!(window.rect(), target);
+    }
+
+    #[test]
+    fn inert_zero_owner_pixel_entrants_skip_moves_and_preserve_cloak_membership() {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
+
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let entrant_visible = HiddenPopup::new(-10000, -10000, 240, 180);
+        let entrant_maximized = HiddenPopup::new(-10000, -10000, 240, 180);
+        let entrant_offscreen = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _c1 = ClearPlacementOnDrop(entrant_visible.id);
+        let _c2 = ClearPlacementOnDrop(entrant_maximized.id);
+        let _c3 = ClearPlacementOnDrop(entrant_offscreen.id);
+        let _m1 = CloakMembershipGuard::claim(entrant_visible.id);
+        let _m2 = CloakMembershipGuard::claim(entrant_maximized.id);
+        let _m3 = CloakMembershipGuard::claim(entrant_offscreen.id);
+        let _i1 = ForgetGlobalInsetsOnDrop(entrant_visible.id);
+        let _i2 = ForgetGlobalInsetsOnDrop(entrant_maximized.id);
+        let _i3 = ForgetGlobalInsetsOnDrop(entrant_offscreen.id);
+
+        unsafe {
+            let _ = ShowWindow(entrant_maximized.hwnd, SW_MAXIMIZE);
+        }
+        park_window_for_placement(entrant_visible.id).unwrap();
+        park_window_for_placement(entrant_maximized.id).unwrap();
+        park_window_for_placement(entrant_offscreen.id).unwrap();
+        assert!(is_placement_parked(entrant_visible.id));
+        assert!(is_placement_parked(entrant_maximized.id));
+        assert!(is_placement_parked(entrant_offscreen.id));
+
+        let config = PlatformConfig {
+            monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+        };
+        let mut cache = PlacementCache::new();
+        let inert = HashSet::from([
+            entrant_visible.id,
+            entrant_maximized.id,
+            entrant_offscreen.id,
+        ]);
+        let off_monitor_frame = [
+            WindowPlacement {
+                window_id: entrant_visible.id,
+                rect: Rect::new(0, 900, 240, 180),
+                visibility: Visibility::Visible,
+                column_index: 0,
+                row_index: 0,
+            },
+            WindowPlacement {
+                window_id: entrant_maximized.id,
+                rect: Rect::new(300, 900, 240, 180),
+                visibility: Visibility::Visible,
+                column_index: 1,
+                row_index: 0,
+            },
+            WindowPlacement {
+                window_id: entrant_offscreen.id,
+                rect: Rect::new(1200, 900, 240, 180),
+                visibility: Visibility::OffScreenRight,
+                column_index: 2,
+                row_index: 0,
+            },
+        ];
+
+        let before = crate::window_ops::snapshot();
+        apply_animation_placements(&off_monitor_frame, &config, &mut cache, &inert).unwrap();
+        let after = crate::window_ops::snapshot();
+
+        assert_eq!(
+            after.self_ops.move_resize - before.self_ops.move_resize,
+            0,
+            "zero-owner-pixel entrants parked off-monitor must skip inert SetWindowPos calls"
+        );
+        assert!(
+            is_placement_parked(entrant_visible.id),
+            "visible inert entrant must keep parked/cloak membership until entering the monitor"
+        );
+        assert!(
+            is_placement_parked(entrant_maximized.id),
+            "maximized inert entrant must defer sentinel recovery until entering the monitor"
+        );
+        assert!(
+            is_placement_parked(entrant_offscreen.id),
+            "off-screen inert entrant must keep parked/cloak membership"
+        );
+        assert!(!cache.positions.contains_key(&entrant_visible.id));
+        assert!(!cache.positions.contains_key(&entrant_maximized.id));
+        assert!(!cache.positions.contains_key(&entrant_offscreen.id));
+
+        // Next frame: visible and maximized entrants reach the monitor and leave the inert set.
+        let visible_target = Rect::new(20, 40, 240, 180);
+        let on_monitor_frame = [
+            WindowPlacement {
+                window_id: entrant_visible.id,
+                rect: visible_target,
+                visibility: Visibility::Visible,
+                column_index: 0,
+                row_index: 0,
+            },
+            WindowPlacement {
+                window_id: entrant_maximized.id,
+                rect: Rect::new(300, 40, 240, 180),
+                visibility: Visibility::Visible,
+                column_index: 1,
+                row_index: 0,
+            },
+            WindowPlacement {
+                window_id: entrant_offscreen.id,
+                rect: Rect::new(1200, 40, 240, 180),
+                visibility: Visibility::OffScreenRight,
+                column_index: 2,
+                row_index: 0,
+            },
+        ];
+        let still_inert = HashSet::from([entrant_offscreen.id]);
+        apply_animation_placements(&on_monitor_frame, &config, &mut cache, &still_inert).unwrap();
+
+        assert!(!is_placement_parked(entrant_visible.id));
+        assert_eq!(entrant_visible.rect(), visible_target);
+        assert!(
+            !is_placement_parked(entrant_maximized.id),
+            "maximized entrant must recover from sentinel as soon as it enters the monitor"
+        );
+        assert!(!crate::is_move_offscreen_sentinel_rect(
+            &entrant_maximized.rect()
+        ));
+        assert!(is_placement_parked(entrant_offscreen.id));
     }
 }

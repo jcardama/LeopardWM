@@ -67,7 +67,7 @@ fn rects_equal(a: Rect, b: Rect) -> bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
-fn rects_overlap_positive(a: Rect, b: Rect) -> bool {
+pub(crate) fn rects_overlap_positive(a: Rect, b: Rect) -> bool {
     overlap_len(
         a.x as i64,
         edge_end(a.x, a.width),
@@ -421,7 +421,7 @@ impl AppState {
         self.bump_physical_invalidation();
     }
 
-    fn owner_id_for_window(&self, window_id: u64) -> Option<MonitorId> {
+    pub(crate) fn owner_id_for_window(&self, window_id: u64) -> Option<MonitorId> {
         self.find_window_workspace(window_id)
             .map(|(monitor_id, _)| monitor_id)
             .or_else(|| {

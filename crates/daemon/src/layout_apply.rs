@@ -440,6 +440,40 @@ impl AppState {
         self.prepare_projected_animation_frame(placements)
     }
 
+    fn collect_inert_entrant_ids(
+        &self,
+        live_placements: &[leopardwm_core_layout::WindowPlacement],
+    ) -> std::collections::HashSet<u64> {
+        let mut inert = std::collections::HashSet::new();
+        let Some(ref transition) = self.layout_transition else {
+            return inert;
+        };
+        for placement in live_placements {
+            let wid = placement.window_id;
+            if transition.exit_rects.contains_key(&wid) {
+                continue;
+            }
+            let Some(&start_rect) = transition.start_rects.get(&wid) else {
+                continue;
+            };
+            let Some(owner_id) = self.owner_id_for_window(wid) else {
+                continue;
+            };
+            let Some(owner_rect) = self.monitors.get(&owner_id).map(|m| m.rect) else {
+                continue;
+            };
+            if !crate::physical_placement::rects_overlap_positive(start_rect, owner_rect)
+                && !crate::physical_placement::rects_overlap_positive(placement.rect, owner_rect)
+                && !self.monitors.values().any(|monitor| {
+                    crate::physical_placement::rects_overlap_positive(placement.rect, monitor.rect)
+                })
+            {
+                inert.insert(wid);
+            }
+        }
+        inert
+    }
+
     fn prepare_projected_animation_frame(
         &mut self,
         placements: Vec<leopardwm_core_layout::WindowPlacement>,
@@ -449,6 +483,7 @@ impl AppState {
             self.layout_transition.as_ref(),
             &self.ghost_handles,
         );
+        let inert_entrant_ids = self.collect_inert_entrant_ids(&live_placements);
         self.arm_moved_or_resized_suppression(
             live_placements.iter().map(|placement| placement.window_id),
         );
@@ -456,6 +491,7 @@ impl AppState {
         animation_worker::FrameRequest {
             placements: live_placements,
             ghost_updates,
+            inert_entrant_ids,
             platform_config: self.placement_platform_config(),
             physical_request_id,
             physical_invalidation_id,

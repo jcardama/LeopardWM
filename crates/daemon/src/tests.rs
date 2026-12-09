@@ -18702,6 +18702,79 @@ async fn test_animation_worker_receives_endpoint_before_reverse_move_reuses_midp
     );
 }
 
+#[test]
+fn workspace_switch_marks_only_zero_owner_pixel_entrants_inert_while_keeping_membership() {
+    let mut app = AppState::new_with_config(test_config(), test_monitors());
+    app.paused = false;
+    app.reduce_motion = false;
+    app.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    // Workspace 1: exiting visible window 100.
+    app.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(900))
+        .unwrap();
+    // Workspace 2: visible col 200 (tabbed with hidden tab 201), col 202 (on-screen),
+    // and off-screen column 203.
+    app.ensure_workspace_exists(1, 2);
+    {
+        let ws2 = &mut app.workspaces.get_mut(&1).unwrap()[1];
+        ws2.insert_window(200, Some(1000)).unwrap();
+        ws2.insert_window_in_column(201, 0).unwrap();
+        ws2.toggle_focused_column_tabbed_mode();
+        ws2.insert_window(202, Some(1000)).unwrap();
+        ws2.insert_window(203, Some(1000)).unwrap();
+        let _ = ws2.focus_window(200);
+    }
+
+    assert!(matches!(
+        app.switch_workspace_on_monitor(1, 2, None, false, None),
+        IpcResponse::Ok
+    ));
+    assert!(app.layout_transition.is_some());
+
+    let viewport = app.layout_viewport(1);
+    let mut placements = app.workspaces[&1][1].compute_placements_animated(viewport);
+    crate::physical_placement::park_offscreen_avoiding_neighbors(
+        &mut placements,
+        1,
+        &app.monitors,
+        app.config.layout.offscreen_mode,
+    );
+    if let Some(ref transition) = app.layout_transition {
+        AppState::apply_transition_interpolation(transition, &mut placements);
+        app.repark_interpolated_nonvisible(&mut placements);
+    }
+    let request = app.prepare_animation_frame(placements, &std::collections::HashSet::new());
+    let ids: std::collections::HashSet<u64> =
+        request.placements.iter().map(|p| p.window_id).collect();
+    for expected in [100u64, 200, 201, 202, 203] {
+        assert!(
+            ids.contains(&expected),
+            "window {expected} must stay in FrameRequest.placements to preserve cloak/cache membership"
+        );
+    }
+    assert!(
+        !request.inert_entrant_ids.contains(&100),
+        "exiting window must never be marked inert"
+    );
+    assert!(
+        !request.inert_entrant_ids.contains(&200),
+        "visible entrant on owner monitor must not be marked inert once it intersects the monitor"
+    );
+    assert!(
+        !request.inert_entrant_ids.contains(&202),
+        "visible second column intersecting the monitor must not be marked inert"
+    );
+    assert!(
+        request.inert_entrant_ids.contains(&201),
+        "hidden inactive tab entrant must be marked inert"
+    );
+    assert!(
+        request.inert_entrant_ids.contains(&203),
+        "off-screen column entrant must be marked inert"
+    );
+}
+
 #[tokio::test]
 async fn test_animation_frame_handler_updates_border_once() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
@@ -18927,6 +19000,7 @@ async fn test_animation_worker_paces_current_move_before_reporting_frame() {
                     row_index: 0,
                 }],
                 ghost_updates: Vec::new(),
+                inert_entrant_ids: std::collections::HashSet::new(),
                 platform_config: leopardwm_platform_win32::PlatformConfig::default(),
                 physical_request_id: 1,
                 physical_invalidation_id: 1,
