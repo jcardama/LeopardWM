@@ -78,10 +78,9 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
                                 let _ = SetForegroundWindow(raw);
                             }
                             if let Some(sender) = crate::event_hooks::clone_event_sender() {
-                                let _ =
-                                    sender.send(crate::event_hooks::WindowEvent::MoveSizeStart(
-                                        hwnd, capture,
-                                    ));
+                                let _ = sender.send(
+                                    crate::event_hooks::WindowEvent::MoveSizeStart(hwnd, capture),
+                                );
                             }
                         }
                         ModifierDragCmd::Move => {
@@ -120,8 +119,8 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
                             MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
                             last_pos = None;
                             if let Some(sender) = crate::event_hooks::clone_event_sender() {
-                                let _ = sender
-                                    .send(crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd));
+                                let _ =
+                                    sender.send(crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd));
                             }
                         }
                     }
@@ -149,15 +148,18 @@ pub fn set_drag_modifier(modifier: &str) {
 }
 
 fn parse_drag_modifier(modifier: &str) -> u8 {
+    let trimmed = modifier.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return 0;
+    }
     let mut flags = 0;
-    for part in modifier.split('+') {
-        match part.trim().to_lowercase().as_str() {
+    for part in trimmed.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
             "ctrl" | "control" => flags |= 0x01,
             "alt" | "menu" => flags |= 0x02,
             "shift" => flags |= 0x04,
             "win" | "super" => flags |= 0x08,
-            // An unknown token would silently widen the trigger, so reject all.
-            "" | "none" => {}
+            // An unknown or empty token would silently widen the trigger, so reject all.
             _ => return 0,
         }
     }
@@ -538,10 +540,7 @@ unsafe extern "system" fn mouse_press_hook_proc(
         } else {
             (WM_LBUTTONDOWN, WM_LBUTTONUP)
         };
-        if message == primary_down
-            && !self_injected
-            && try_start_modifier_drag(mouse.pt)
-        {
+        if message == primary_down && !self_injected && try_start_modifier_drag(mouse.pt) {
             return LRESULT(1);
         }
         if message == primary_up && !self_injected && finish_modifier_drag() {
@@ -557,9 +556,7 @@ pub(crate) static PRESS_COUNT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        LLMHF_INJECTED, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{LLMHF_INJECTED, WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
 
     #[test]
     fn drag_modifier_parsing_rejects_unknown_tokens() {
@@ -571,6 +568,8 @@ mod tests {
             ("Alt", 0x02),
             ("Ctrl+Alt", 0x03),
             ("alt + shift", 0x06),
+            ("Win+none", 0),
+            ("Ctrl+", 0),
             ("Win+Banana", 0),
             ("banana", 0),
         ] {

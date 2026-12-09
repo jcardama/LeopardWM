@@ -523,6 +523,7 @@ assert.equal(scrollSettings.saves.at(-1).config.hotkeys.scroll_modifier, 'Ctrl+A
 
 const dragSettings = commandFixture({ saving: true });
 dragSettings.addCombo('cb-behavior-plain_drag_action', 'merge');
+dragSettings.fields['behavior-drag_modifier'] = eventElement();
 const dragDocument = dragSettings.ctx.document;
 const originalGetElement = dragDocument.getElementById;
 const initFields = {};
@@ -534,10 +535,15 @@ dragSettings.ctx.refreshDefaultWidthPresetOptions = () => {};
 dragSettings.ctx.renderFailedHotkeys = () => {};
 dragSettings.ctx.updateScrollLabels = () => {};
 dragSettings.ctx.init({ layout: { width_presets: [], height_presets: [] }, appearance: {},
-  behavior: { plain_drag_action: 'reorder' }, gestures: {}, snap_hints: {} });
+  behavior: { plain_drag_action: 'reorder', drag_modifier: 'Win' }, gestures: {}, snap_hints: {} });
 dragSettings.ctx.autoSave(0);
 dragSettings.flush();
 assert.equal(dragSettings.saves.at(-1).config.behavior.plain_drag_action, 'reorder');
+assert.equal(dragSettings.saves.at(-1).config.behavior.drag_modifier, 'Win');
+dragSettings.fields['behavior-drag_modifier'].value = '';
+dragSettings.ctx.autoSave(0);
+dragSettings.flush();
+assert.equal(dragSettings.saves.at(-1).config.behavior.drag_modifier, 'none');
 
 const shortcuts = commandFixture({ saving: true });
 shortcuts.ctx.configSnapshot.glazewm_compat = { port: 17000 };

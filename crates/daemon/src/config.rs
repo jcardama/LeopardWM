@@ -1100,6 +1100,56 @@ fn normalize_focus_lock_modifier(modifier: &str) -> Option<String> {
     }
 }
 
+fn validate_drag_modifier(behavior: &mut BehaviorConfig, warnings: &mut Vec<ConfigWarning>) {
+    let drag_modifier = behavior.drag_modifier.trim();
+    let canonical = normalize_drag_modifier(drag_modifier);
+    behavior.drag_modifier = canonical.unwrap_or_else(|| {
+        warnings.push(ConfigWarning {
+            field: "behavior.drag_modifier".to_string(),
+            message: format!("Invalid drag_modifier '{drag_modifier}', reset to none"),
+        });
+        default_drag_modifier()
+    });
+}
+
+fn normalize_drag_modifier(modifier: &str) -> Option<String> {
+    let trimmed = modifier.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some("none".to_string());
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    for part in trimmed.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "menu" => alt = true,
+            "shift" => shift = true,
+            "win" | "super" => win = true,
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
+    }
+}
+
 fn default_active_border_color() -> String {
     "4285F4".to_string()
 }
@@ -1858,6 +1908,7 @@ impl Config {
             default_focus_lock_modifier()
         });
         warnings.extend(focus_lock_hotkey_warning(&self.behavior, &self.hotkeys));
+        validate_drag_modifier(&mut self.behavior, &mut warnings);
 
         if self.behavior.focus_follows_mouse && self.behavior.focus_follows_mouse_delay_ms < 50 {
             warnings.push(ConfigWarning {
@@ -2856,6 +2907,44 @@ mod tests {
             let serialized = toml::to_string(&config).unwrap();
             let reloaded: Config = toml::from_str(&serialized).unwrap();
             assert_eq!(reloaded.behavior.plain_drag_action, action);
+        }
+    }
+
+    #[test]
+    fn drag_modifier_defaults_and_validates() {
+        let omitted: Config = toml::from_str("[behavior]").unwrap();
+        assert_eq!(omitted.behavior.drag_modifier, "none");
+
+        for (input, expected) in [
+            ("", "none"),
+            ("none", "none"),
+            ("NONE", "none"),
+            ("win", "Win"),
+            ("super", "Win"),
+            ("alt", "Alt"),
+            ("shift + alt", "Alt+Shift"),
+            ("Ctrl+Alt", "Ctrl+Alt"),
+            ("win+ctrl", "Ctrl+Win"),
+        ] {
+            let mut config: Config =
+                toml::from_str(&format!("[behavior]\ndrag_modifier = \"{input}\"")).unwrap();
+            let warnings = config.validate();
+            assert!(
+                !warnings.iter().any(|w| w.field == "behavior.drag_modifier"),
+                "unexpected warning for {input:?}: {warnings:?}"
+            );
+            assert_eq!(config.behavior.drag_modifier, expected, "{input:?}");
+        }
+
+        for invalid in ["banana", "Win+Banana", "Win+none", "Ctrl+"] {
+            let mut config: Config =
+                toml::from_str(&format!("[behavior]\ndrag_modifier = \"{invalid}\"")).unwrap();
+            let warnings = config.validate();
+            assert!(
+                warnings.iter().any(|w| w.field == "behavior.drag_modifier"),
+                "expected warning for {invalid:?}"
+            );
+            assert_eq!(config.behavior.drag_modifier, "none", "{invalid:?}");
         }
     }
 
