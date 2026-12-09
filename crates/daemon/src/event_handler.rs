@@ -3310,8 +3310,11 @@ impl AppState {
 
         // Distinguish resize (border drag) from move (title bar drag).
         // Only create drag state for moves — resizes should not trigger
-        // the drag-and-drop overlay.
-        if leopardwm_platform_win32::is_cursor_on_resize_border(hwnd) {
+        // the drag-and-drop overlay. Modifier-drags (e.g. Win+LMB) are always
+        // moves even if initiated near a window edge.
+        if !leopardwm_platform_win32::is_modifier_drag_active(hwnd)
+            && leopardwm_platform_win32::is_cursor_on_resize_border(hwnd)
+        {
             debug!("Detected resize (not move) for window {}, tracking", hwnd);
             self.resize_hwnd = Some(hwnd);
             return;
