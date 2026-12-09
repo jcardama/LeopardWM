@@ -396,12 +396,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn recent_snapshot_is_reused_until_missing_or_expired() {
-        let dir = std::env::temp_dir().join(format!("lwm-snapshot-cache-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let mut cache = SnapshotCache::default();
-        let input = SnapshotInput {
+    fn snapshot_fixture(dir: &std::path::Path) -> SnapshotInput {
+        SnapshotInput {
             requester: "test".into(),
             requester_version: "1.0.0".into(),
             requester_integrity: None,
@@ -419,9 +415,54 @@ mod tests {
             workspaces: None,
             known_titles: vec![],
             userprofile: None,
-            log_dir: dir.clone(),
+            log_dir: dir.into(),
             timestamp: SystemTime::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn healthy_daemon_snapshot_reports_window_operations_without_a_health_finding() {
+        // Config and thumbnail health include process-global state shared by other tests.
+        if crate::tests::run_in_placement_test_process(
+            "diagnostic_snapshot::tests::healthy_daemon_snapshot_reports_window_operations_without_a_health_finding",
+        ) {
+            return;
+        }
+        let state = AppState::new_with_config(crate::config::Config::default(), vec![]);
+        let dir =
+            std::env::temp_dir().join(format!("lwm-snapshot-health-{}", uuid::Uuid::new_v4()));
+        let mut input = snapshot_fixture(&dir);
+        input.daemon_version = Some("1.0.0".into());
+        input.daemon_uptime = Some(120);
+        input.health = Some(diagnostic_health_rows(&state));
+        input.foreign_window_ops = Some(window_op_counts(WindowOpCounters {
+            raw_api_calls: 7,
+            move_resize: 3,
+            z_order: 1,
+            cross_process_msgs: 2,
+            ..Default::default()
+        }));
+
+        let report = diagnostic_snapshot::render(&input);
+        let (_, health) = report.split_once("## Health\n").unwrap();
+        let (health, _) = health.split_once("\n## ").unwrap();
+        assert!(
+            health.lines().any(|line| line == "No problems found"),
+            "{health}"
+        );
+        assert!(
+            health.lines().any(|line| line
+                == "Window operations: 4 foreign primary ops (2.0/min), 9 foreign calls"),
+            "{health}"
+        );
+    }
+
+    #[test]
+    fn recent_snapshot_is_reused_until_missing_or_expired() {
+        let dir = std::env::temp_dir().join(format!("lwm-snapshot-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut cache = SnapshotCache::default();
+        let input = snapshot_fixture(&dir);
         let write = || Ok(diagnostic_snapshot::write(&input, &dir)?);
         let first = cache.get_or_write(write).unwrap();
         let second = cache.get_or_write(write).unwrap();

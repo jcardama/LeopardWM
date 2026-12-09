@@ -42,7 +42,7 @@ fn crash_report_preserves_existing_file_in_temp_root() {
     assert_eq!(new_contents.as_deref(), Some(&b"new report"[..]));
 }
 
-fn run_in_placement_test_process(test_name: &str) -> bool {
+pub(super) fn run_in_placement_test_process(test_name: &str) -> bool {
     const CHILD_ENV: &str = "LEOPARDWM_TEST_PLACEMENT_CHILD";
     if std::env::var(CHILD_ENV).as_deref() == Ok(test_name) {
         return false;

@@ -617,7 +617,7 @@ mod tests {
             }
         }
 
-        for pump in [true, false] {
+        let probe = |pump| {
             let (tx, rx) = mpsc::channel();
             let (done_tx, done_rx) = mpsc::channel();
             let owner = std::thread::spawn(move || unsafe {
@@ -673,24 +673,31 @@ mod tests {
             } else {
                 done_tx.send(()).unwrap();
             }
-            let serviced = owner.join().unwrap();
-            match (pump, attempts) {
-                (true, 2) => {
+            (result, attempts, owner.join().unwrap())
+        };
+
+        const MAX_PUMPING_TRIALS: usize = 4;
+        let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap().0 as isize };
+        for trial in 1..=MAX_PUMPING_TRIALS {
+            let (result, attempts, serviced) = probe(true);
+            match (attempts, result) {
+                (2, Some(icon)) => {
                     assert!(serviced.contains(&ICON_SMALL), "serviced {serviced:?}");
-                    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap().0 as isize };
-                    assert_eq!(result, Some(fallback));
+                    assert_eq!(icon, fallback);
+                    break;
                 }
-                // The fallback can time out before the owner handles it or replies.
-                (true, 3) => assert_eq!(result, None, "serviced {serviced:?}"),
-                (false, 3) => {
-                    assert!(serviced.is_empty(), "serviced {serviced:?}");
-                    assert_eq!(result, None);
-                }
-                _ => {
-                    panic!("unexpected probe count {attempts} (pump={pump}, serviced {serviced:?})")
-                }
+                // A late fallback reply is inconclusive, not a successful trial.
+                (3, None) if trial < MAX_PUMPING_TRIALS => continue,
+                _ => panic!(
+                    "no successful fallback on trial {trial}: {attempts} attempts, result {result:?}, serviced {serviced:?}"
+                ),
             }
         }
+
+        let (result, attempts, serviced) = probe(false);
+        assert_eq!(attempts, 3);
+        assert_eq!(result, None);
+        assert!(serviced.is_empty(), "serviced {serviced:?}");
     }
 
     #[test]
