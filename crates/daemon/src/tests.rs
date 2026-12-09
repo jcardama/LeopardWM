@@ -18502,6 +18502,96 @@ fn test_protected_only_animation_frame_dispatches_and_settles_transition() {
 }
 
 #[tokio::test]
+async fn test_animation_worker_receives_endpoint_before_reverse_move_reuses_midpoint() {
+    async fn next_frame(rx: &mut mpsc::Receiver<DaemonEvent>) -> animation_worker::FrameResult {
+        let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected worker frame completion");
+        };
+        frame
+    }
+
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let window = 0;
+    let start = Rect::new(100, 100, 400, 300);
+    let midpoint = Rect::new(200, 100, 400, 300);
+    let endpoint = Rect::new(300, 100, 400, 300);
+    let mut app = AppState::new_with_config(test_config(), test_monitors());
+    app.paused = false;
+    app.config.behavior.swap_chain_ghost_animation = false;
+    app.config.animation.easing = leopardwm_core_layout::Easing::Linear;
+    app.focused_workspace_mut()
+        .unwrap()
+        .add_floating(window, start)
+        .unwrap();
+    let before = app.snapshot_layout();
+    assert!(app
+        .focused_workspace_mut()
+        .unwrap()
+        .update_floating(window, endpoint));
+    app.start_layout_transition_with_duration(before, 32);
+
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    assert!(app.send_animation_frame(&worker).unwrap());
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, true);
+    assert_eq!(
+        state.lock().await.pending_physical_presentations[&window]
+            .physical
+            .rect,
+        midpoint
+    );
+    handle_animation_frame_applied(&mut ctx, next_frame(&mut event_rx).await).await;
+    let endpoint_request = {
+        let app = state.lock().await;
+        let id = app
+            .animation_inflight_request_id
+            .expect("the worker must receive the endpoint before the reverse move");
+        assert_eq!(
+            app.pending_physical_presentations[&window].physical.rect,
+            endpoint
+        );
+        id
+    };
+    let frame = next_frame(&mut event_rx).await;
+    assert_eq!(frame.physical_request_id, endpoint_request);
+    handle_animation_frame_applied(&mut ctx, frame).await;
+    assert!(!*ctx.animation_active);
+
+    let mut app = state.lock().await;
+    let before_reverse = app.snapshot_layout();
+    assert!(app
+        .focused_workspace_mut()
+        .unwrap()
+        .update_floating(window, start));
+    app.start_layout_transition_with_duration(before_reverse, 32);
+    assert!(app.send_animation_frame(&worker).unwrap());
+    assert_eq!(
+        app.pending_physical_presentations[&window].physical.rect,
+        midpoint
+    );
+}
+
+#[tokio::test]
 async fn test_animation_frame_handler_updates_border_once() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.paused = false;
