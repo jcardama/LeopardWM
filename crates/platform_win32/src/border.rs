@@ -631,7 +631,7 @@ unsafe extern "system" fn border_frame_proc(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::c_void;
 
@@ -690,14 +690,49 @@ mod tests {
         }
     }
 
-    fn visible_style(hwnd: HWND) -> bool {
+    pub(crate) fn with_paused_owner<T, H: Send>(
+        create: impl FnOnce() -> (T, H) + Send,
+        submit: impl FnOnce(H),
+        check: impl FnOnce(&T) + Send,
+    ) {
+        std::thread::scope(|scope| {
+            let (ready, handles) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            scope.spawn(move || {
+                let (fixture, ids) = create();
+                if ready.send(ids).is_ok() && paused.recv().is_ok() {
+                    pump_owner();
+                    check(&fixture);
+                }
+            });
+            submit(handles.recv().unwrap());
+            resume.send(()).unwrap();
+        });
+    }
+
+    fn pump_owner() {
         unsafe {
-            // Service the posted ShowWindowAsync request on this fixture's owning thread.
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = DispatchMessageW(&msg);
             }
-            GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0
+        }
+    }
+
+    pub(crate) fn native_visible(hwnd: HWND) -> bool {
+        unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
+    }
+
+    fn visible_style(hwnd: HWND) -> bool {
+        pump_owner();
+        native_visible(hwnd)
+    }
+
+    pub(crate) fn native_origin(hwnd: HWND) -> (i32, i32) {
+        unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).unwrap();
+            (rect.left, rect.top)
         }
     }
 
@@ -773,25 +808,77 @@ mod tests {
         assert_eq!(crate::window_ops::snapshot().self_ops.show_hide, 1);
     }
 
+    fn show_fixture_border(frame: &BorderFrame, target: u64, (x, y): (i32, i32)) {
+        frame.show_final_overlay(
+            leopardwm_core_layout::Rect::new(x, y, 80, 60),
+            2,
+            BorderPosition::Outside,
+            0xabcdef,
+            8.0,
+            target,
+        );
+    }
+
+    #[test]
+    fn border_return_move_wins_over_queued_move_away() {
+        const A: (i32, i32) = (20, 30);
+        with_paused_owner(
+            || {
+                let fixture = BorderFixture::new();
+                let ids = (fixture.frame.hwnd.0 as usize, fixture.target.0 as u64);
+                // Prime the shared pixels, then establish the initial native origin.
+                show_fixture_border(&fixture.frame, ids.1, A);
+                show_fixture_border(&fixture.frame, ids.1, A);
+                assert_eq!(native_origin(fixture.frame.hwnd), A);
+                (fixture, ids)
+            },
+            |(overlay, target)| {
+                let frame = std::mem::ManuallyDrop::new(BorderFrame {
+                    hwnd: hwnd(overlay),
+                    visible: Cell::new(true),
+                    last_move: Cell::new(None),
+                    _thread: None,
+                });
+                show_fixture_border(&frame, target, A);
+                show_fixture_border(&frame, target, (70, 90));
+                assert_eq!(native_origin(frame.hwnd), A, "owner must still be paused");
+                show_fixture_border(&frame, target, A);
+            },
+            |fixture| assert_eq!(native_origin(fixture.frame.hwnd), A),
+        );
+    }
+
+    #[test]
+    fn border_hide_wins_over_queued_show() {
+        with_paused_owner(
+            || {
+                let fixture = BorderFixture::new();
+                fixture.frame.hide();
+                assert!(!visible_style(fixture.frame.hwnd));
+                let ids = (fixture.frame.hwnd.0 as usize, fixture.target.0 as usize);
+                (fixture, ids)
+            },
+            |(overlay, target)| {
+                let frame = std::mem::ManuallyDrop::new(BorderFrame {
+                    hwnd: hwnd(overlay),
+                    visible: Cell::new(false),
+                    last_move: Cell::new(None),
+                    _thread: None,
+                });
+                frame.stack_above_target(hwnd(target));
+                assert!(!native_visible(frame.hwnd), "show must still be queued");
+                frame.hide();
+            },
+            |fixture| assert!(!native_visible(fixture.frame.hwnd)),
+        );
+    }
+
     #[test]
     fn settled_border_skips_moves_but_repairs_native_displacement() {
         let fixture = BorderFixture::new();
-        let show = || {
-            fixture.frame.show_final_overlay(
-                leopardwm_core_layout::Rect::new(20, 30, 80, 60),
-                2,
-                BorderPosition::Outside,
-                0xabcdef,
-                8.0,
-                fixture.target.0 as u64,
-            );
-        };
+        let show = || show_fixture_border(&fixture.frame, fixture.target.0 as u64, (20, 30));
         let hwnd = fixture.frame.hwnd;
-        let origin = || unsafe {
-            let mut rect = RECT::default();
-            GetWindowRect(hwnd, &mut rect).unwrap();
-            (rect.left, rect.top)
-        };
+        let origin = || native_origin(hwnd);
         // The non-layered fixture exercises positioning, not bitmap rendering.
         show();
         show();

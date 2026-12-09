@@ -699,7 +699,7 @@ impl TabStripOverlay {
         let needs_move = self.last_move.get() != Some((x, y))
             || unsafe { GetWindowRect(self.hwnd, &mut rect).is_err() }
             || (rect.left, rect.top) != (x, y);
-        let needs_raise = self.needs_raise();
+        let needs_raise = !crate::focus::is_first_in_z_order_band(self.hwnd);
         if !needs_move && !needs_raise {
             return;
         }
@@ -726,13 +726,6 @@ impl TabStripOverlay {
         if needs_move {
             self.last_move.set(submitted.then_some((x, y)));
         }
-    }
-
-    fn needs_raise(&self) -> bool {
-        let is_topmost =
-            |hwnd| unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
-        unsafe { GetWindow(self.hwnd, GW_HWNDPREV).ok() }
-            .is_some_and(|above| !is_topmost(above) || is_topmost(self.hwnd))
     }
 
     /// Hide the tab strip overlay.
@@ -770,7 +763,8 @@ impl TabStripOverlay {
                 .map(|s| s.visible)
                 .unwrap_or(false)
         };
-        if !visible || !self.needs_raise() {
+        // The drag owner can raise its window before our queued request lands.
+        if !visible {
             return;
         }
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
@@ -2858,6 +2852,8 @@ mod tests {
     }
 
     use super::*;
+    use crate::border::tests::{native_origin, native_visible, with_paused_owner};
+    use leopardwm_core_layout::Rect;
 
     const BLUE_COLORREF: u32 = 0x00FF0000;
 
@@ -2903,13 +2899,17 @@ mod tests {
             registry()
                 .states
                 .insert(hwnd.0 as isize, default_tab_strip_state());
-            Self(std::mem::ManuallyDrop::new(TabStripOverlay {
-                hwnd,
-                last_move: Cell::new(None),
-                thread_id: 0,
-                _thread: None,
-            }))
+            Self(fixture_strip(hwnd))
         }
+    }
+
+    fn fixture_strip(hwnd: HWND) -> std::mem::ManuallyDrop<TabStripOverlay> {
+        std::mem::ManuallyDrop::new(TabStripOverlay {
+            hwnd,
+            last_move: Cell::new(None),
+            thread_id: 0,
+            _thread: None,
+        })
     }
 
     impl Drop for StripFixture {
@@ -2941,51 +2941,98 @@ mod tests {
         assert_eq!(crate::window_ops::snapshot().self_ops.show_hide, 1);
     }
 
+    fn fixture_tabs() -> Vec<TabLabel> {
+        vec![TabLabel {
+            title: "Editor".into(),
+            icon: None,
+        }]
+    }
+
+    fn show_fixture_strip(strip: &TabStripOverlay, (x, y): (i32, i32)) {
+        strip.show_overlay_rect(
+            Rect::new(x, y, 80, 30),
+            fixture_tabs(),
+            0,
+            TabStripColors::default(),
+            0,
+            0,
+            0,
+            0,
+            1.0,
+            TabCloseAction::CloseWindow,
+        );
+    }
+
+    fn seed_fixture_render(hwnd: HWND) {
+        // Seed matching pixels: the non-layered fixture tests the native move path only.
+        let mut reg = registry();
+        let state = reg.states.get_mut(&(hwnd.0 as isize)).unwrap();
+        state.tabs = fixture_tabs();
+        state.strip_w = 80;
+        state.strip_h = 30;
+        state.visible = true;
+        state.close_min_tab_w_px = CLOSE_BTN_MIN_TAB_W_LOGICAL;
+        state.title_min_tab_w_px = TITLE_VISIBLE_MIN_TAB_W_LOGICAL;
+        state.rendered_content = Some(state.content());
+    }
+
+    #[test]
+    fn strip_return_move_wins_over_queued_move_away() {
+        const A: (i32, i32) = (20, 30);
+        with_paused_owner(
+            || {
+                let parent = HiddenParent::new();
+                let fixture = StripFixture::new(&parent);
+                let hwnd = fixture.0.hwnd;
+                seed_fixture_render(hwnd);
+                show_fixture_strip(&fixture.0, A);
+                assert_eq!(native_origin(hwnd), A);
+                ((fixture, parent), hwnd.0 as usize)
+            },
+            |id| {
+                let strip = fixture_strip(HWND(id as *mut c_void));
+                show_fixture_strip(&strip, A);
+                show_fixture_strip(&strip, (70, 90));
+                assert_eq!(native_origin(strip.hwnd), A, "owner must still be paused");
+                show_fixture_strip(&strip, A);
+            },
+            |(fixture, _parent)| assert_eq!(native_origin(fixture.0.hwnd), A),
+        );
+    }
+
+    #[test]
+    fn strip_hide_wins_over_queued_show() {
+        with_paused_owner(
+            || {
+                let parent = HiddenParent::new();
+                let fixture = StripFixture::new(&parent);
+                let hwnd = fixture.0.hwnd;
+                unsafe {
+                    crate::window_ops::record_show_window("tab_strip_test::hide", hwnd);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                assert!(!native_visible(hwnd));
+                ((fixture, parent), hwnd.0 as usize)
+            },
+            |id| {
+                let strip = fixture_strip(HWND(id as *mut c_void));
+                show_fixture_strip(&strip, (20, 30));
+                assert!(!native_visible(strip.hwnd), "show must still be queued");
+                strip.hide();
+            },
+            |(fixture, _parent)| assert!(!native_visible(fixture.0.hwnd)),
+        );
+    }
+
     #[test]
     fn settled_strip_skips_moves_but_repairs_native_displacement() {
-        use leopardwm_core_layout::Rect;
-
         let parent = HiddenParent::new();
         let fixture = StripFixture::new(&parent);
         let strip = &fixture.0;
         let hwnd = strip.hwnd;
-        let tabs = vec![TabLabel {
-            title: "Editor".into(),
-            icon: None,
-        }];
-        let colors = TabStripColors::default();
-        let desired = Rect::new(20, 30, 80, 30);
-        {
-            // Seed matching pixels: the non-layered fixture tests the native move path only.
-            let mut reg = registry();
-            let state = reg.states.get_mut(&(hwnd.0 as isize)).unwrap();
-            state.tabs = tabs.clone();
-            state.strip_w = desired.width;
-            state.strip_h = desired.height;
-            state.visible = true;
-            state.close_min_tab_w_px = CLOSE_BTN_MIN_TAB_W_LOGICAL;
-            state.title_min_tab_w_px = TITLE_VISIBLE_MIN_TAB_W_LOGICAL;
-            state.rendered_content = Some(state.content());
-        }
-        let show = || {
-            strip.show_overlay_rect(
-                desired,
-                tabs.clone(),
-                0,
-                colors,
-                0,
-                0,
-                0,
-                0,
-                1.0,
-                TabCloseAction::CloseWindow,
-            );
-        };
-        let origin = || unsafe {
-            let mut rect = RECT::default();
-            GetWindowRect(hwnd, &mut rect).unwrap();
-            (rect.left, rect.top)
-        };
+        seed_fixture_render(hwnd);
+        let show = || show_fixture_strip(strip, (20, 30));
+        let origin = || native_origin(hwnd);
         show();
         assert_eq!(origin(), (20, 30));
 
@@ -3011,7 +3058,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_raise_reorders_an_overlapping_sibling_then_skips_repeated_raises() {
+    fn drag_raise_reorders_an_overlapping_sibling_and_resubmits_when_already_first() {
         let parent = HiddenParent::new();
         let target = StripFixture::new(&parent);
         let sibling = StripFixture::new(&parent);
@@ -3045,7 +3092,7 @@ mod tests {
             target.0.hwnd
         );
         target.0.raise();
-        assert_eq!(crate::window_ops::snapshot().self_ops.z_order, 1);
+        assert_eq!(crate::window_ops::snapshot().self_ops.z_order, 2);
     }
 
     #[test]

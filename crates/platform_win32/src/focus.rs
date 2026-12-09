@@ -6,9 +6,10 @@ use leopardwm_core_layout::WindowId;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP,
-    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    BringWindowToTop, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SET_WINDOW_POS_FLAGS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
 };
 
 /// The current OS foreground window as a `WindowId`, if any. This is
@@ -186,6 +187,13 @@ fn restore_window_no_activate_with(
     Ok(())
 }
 
+pub(crate) fn is_first_in_z_order_band(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    let is_topmost =
+        |window| unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    unsafe { GetWindow(hwnd, GW_HWNDPREV).ok() }
+        .is_none_or(|above| is_topmost(above) && !is_topmost(hwnd))
+}
+
 /// Set the foreground window using Win32 SetForegroundWindow.
 ///
 /// Uses AttachThreadInput trick to reliably set foreground even when
@@ -229,7 +237,8 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
         // place but remain behind the foreground app.
         let foreground_thread = {
             let fg = GetForegroundWindow();
-            if !was_minimized && fg == hwnd {
+            // Fullscreen callers also use this path to raise an obscured foreground window.
+            if !was_minimized && fg == hwnd && is_first_in_z_order_band(hwnd) {
                 return Ok(true);
             }
             if fg.0.is_null() {

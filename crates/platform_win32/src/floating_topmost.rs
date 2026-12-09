@@ -1015,6 +1015,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fullscreen_foreground_reassertion_checks_same_band_occlusion() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindow, GW_HWNDNEXT, GW_HWNDPREV, HWND_TOP, WS_CHILD,
+        };
+
+        run_isolated(
+            "fullscreen_foreground_reassertion_checks_same_band_occlusion",
+            || {
+                let mut fixture = Fixture::enter();
+                let peer = window(fixture.window(None));
+                let target = fixture.window(None);
+                let target_hwnd = window(target);
+                let raise = |hwnd, after| unsafe {
+                    crate::window_ops::record_set_window_pos(
+                        "focus_test::order",
+                        hwnd,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        hwnd,
+                        Some(after),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
+                };
+
+                let _ = crate::set_foreground_window(target.id);
+                if crate::get_foreground_window() == Some(target.id) {
+                    raise(peer, HWND_TOP);
+                    assert_eq!(
+                        unsafe { GetWindow(target_hwnd, GW_HWNDPREV) }.unwrap(),
+                        peer
+                    );
+                    assert_eq!(crate::get_foreground_window(), Some(target.id));
+                    assert!(crate::set_foreground_window(target.id).unwrap());
+                    assert_eq!(
+                        unsafe { GetWindow(target_hwnd, GW_HWNDNEXT) }.unwrap(),
+                        peer
+                    );
+                } else {
+                    eprintln!("Private desktop denied foreground; checking sibling z-order only");
+                    let child = || unsafe {
+                        CreateWindowExW(
+                            Default::default(),
+                            w!("STATIC"),
+                            None,
+                            WS_CHILD | WS_VISIBLE,
+                            0,
+                            0,
+                            20,
+                            20,
+                            Some(target_hwnd),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                    };
+                    let first = child();
+                    let second = child();
+                    raise(first, HWND_TOP);
+                    assert!(crate::focus::is_first_in_z_order_band(first));
+                    raise(second, HWND_TOP);
+                    assert!(!crate::focus::is_first_in_z_order_band(first));
+                }
+            },
+        );
+    }
+
     // A queued park must still land after an in-flight app move, even when the
     // window is already at the sentinel at the time of submission.
     #[test]
