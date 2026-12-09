@@ -57,8 +57,8 @@ pub use hotkeys::*;
 pub use keyboard_hook::*;
 pub use mouse_hook::*;
 pub use user_press::{
-    arm_drag_float, disarm_drag_float, install_mouse_press_hook, set_drag_modifier,
-    user_press_count, MousePressHookHandle,
+    arm_drag_float, disarm_drag_float, install_mouse_press_hook, is_modifier_drag_active,
+    set_drag_modifier, user_press_count, MousePressHookHandle,
 };
 
 pub use elevation::{
