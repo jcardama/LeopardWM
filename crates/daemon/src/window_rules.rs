@@ -585,7 +585,11 @@ fn monitor_matches_rule_name(rule: &str, device_name: &str, is_primary: bool) ->
     if rule.eq_ignore_ascii_case("primary") {
         return is_primary;
     }
-    let short = |s: &str| s.trim().trim_start_matches(r"\.\").to_ascii_lowercase();
+    let short = |s: &str| {
+        s.trim()
+            .trim_start_matches(['\\', '.'])
+            .to_ascii_lowercase()
+    };
     !rule.is_empty() && short(rule) == short(device_name)
 }
 
@@ -597,6 +601,23 @@ mod open_on_monitor_tests {
     fn matches_primary_and_device_names_loosely() {
         assert!(monitor_matches_rule_name("primary", r"\.\DISPLAY5", true));
         assert!(!monitor_matches_rule_name("primary", r"\.\DISPLAY1", false));
+        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", false));
+        // Real Win32 device names start with two backslashes.
+        assert!(monitor_matches_rule_name(
+            "DISPLAY6",
+            r"\\.\DISPLAY6",
+            false
+        ));
+        assert!(!monitor_matches_rule_name(
+            "DISPLAY6",
+            r"\\.\DISPLAY1",
+            false
+        ));
+        assert!(monitor_matches_rule_name(
+            r"\\.\DISPLAY6",
+            r"\\.\DISPLAY6",
+            false
+        ));
         assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", false));
         assert!(monitor_matches_rule_name("display1", r"\.\DISPLAY1", false));
         assert!(monitor_matches_rule_name(
