@@ -582,14 +582,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{MutexGuard, RwLockReadGuard};
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, ShowWindow, MSG,
-        PM_NOREMOVE, PM_REMOVE, SW_HIDE, SW_SHOW, WM_APP, WM_QUIT, WM_WINDOWPOSCHANGED,
-        WM_WINDOWPOSCHANGING, WNDCLASSW, WS_POPUP, WS_VISIBLE,
+        GetWindowRect, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, ShowWindow,
+        MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_QUIT,
+        WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_POPUP, WS_VISIBLE,
     };
 
     #[link(name = "user32")]
@@ -828,6 +828,8 @@ mod tests {
 
     // Each fixture child process runs one test, so these owner controls are private to it.
     const HANG: u32 = WM_APP;
+    const CHECK_POSITION: u32 = WM_APP + 1;
+    static CHECKED_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     static HOLD_WINDOW: AtomicUsize = AtomicUsize::new(0);
     static HOLD_MS: AtomicU64 = AtomicU64::new(0);
     static HELD: AtomicBool = AtomicBool::new(false);
@@ -843,6 +845,12 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == CHECK_POSITION {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
+                *CHECKED_POSITION.lock().unwrap() = Some((rect.left, rect.top));
+            }
+        }
         if message == WM_WINDOWPOSCHANGED
             && REASSERT.load(Ordering::SeqCst) > 0
             && !is_topmost(window)
@@ -1005,6 +1013,45 @@ mod tests {
                 let _ = helper.join();
             }
         }
+    }
+
+    // A queued park must still land after an in-flight app move, even when the
+    // window is already at the sentinel at the time of submission.
+    #[test]
+    fn queued_park_wins_over_an_in_flight_app_move() {
+        use crate::MOVE_OFFSCREEN_SENTINEL_COORD;
+
+        run_isolated("queued_park_wins_over_an_in_flight_app_move", || {
+            let fixture = Fixture::enter();
+            let owner = Owner::spawn(&fixture);
+            let hwnd = window(owner.target);
+            let id = owner.target.id;
+            crate::move_window_offscreen(id).unwrap();
+            owner.hold_next_reposition();
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    120,
+                    120,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
+                )
+                .unwrap();
+            }
+            pump_until(|| HELD.load(Ordering::SeqCst));
+            crate::queue_window_offscreen(id).unwrap();
+            // Sample after the owner has dispatched both position requests.
+            unsafe { PostMessageW(Some(hwnd), CHECK_POSITION, WPARAM(0), LPARAM(0)) }.unwrap();
+            RELEASE.store(true, Ordering::SeqCst);
+            pump_until(|| CHECKED_POSITION.lock().unwrap().is_some());
+            assert_eq!(
+                *CHECKED_POSITION.lock().unwrap(),
+                Some((MOVE_OFFSCREEN_SENTINEL_COORD, MOVE_OFFSCREEN_SENTINEL_COORD))
+            );
+            crate::placement::cancel_window_placement_moves(&[id]);
+        });
     }
 
     // Dropping one target clears only its own recorded topmost state.
@@ -1204,6 +1251,35 @@ mod tests {
                 assert!(!is_topmost(window(a)) && !is_topmost(window(b)));
             }
         });
+    }
+
+    // Adding a float preserves the managed floats' relative order and raises
+    // both above an unrelated window already in the topmost band.
+    #[test]
+    fn adding_a_float_restores_owned_floats_above_an_unrelated_topmost_window() {
+        run_isolated(
+            "adding_a_float_restores_owned_floats_above_an_unrelated_topmost_window",
+            || {
+                let mut fixture = Fixture::enter();
+                let existing = fixture.window(None);
+                let added = fixture.window(None);
+                let unrelated = fixture.window(None);
+                reconcile(&[existing], false, "test");
+                assert!(app_position(window(unrelated), Band::Top));
+                let order = || {
+                    z_order()
+                        .into_iter()
+                        .filter(|id| [existing.id, added.id, unrelated.id].contains(id))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(order(), [unrelated.id, existing.id, added.id]);
+
+                reconcile(&[existing, added], false, "test");
+
+                assert_eq!(order(), [existing.id, added.id, unrelated.id]);
+                assert!(is_topmost(window(existing)) && is_topmost(window(added)));
+            },
+        );
     }
 
     #[test]
