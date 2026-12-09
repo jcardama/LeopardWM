@@ -9,9 +9,10 @@ use windows::core::w;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetPropW, GetTopWindow, GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible,
-    RemovePropW, SetPropW, SetWindowPos, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+    GetPropW, GetTopWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, RemovePropW, SetPropW, SetWindowPos, GWL_EXSTYLE, GW_HWNDNEXT,
+    GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, WS_EX_TOPMOST,
 };
 
 const RECORD: windows::core::PCWSTR = w!("LeopardWMFloatingTopmost");
@@ -127,10 +128,11 @@ fn set_band(_registry: &mut Registry, window: HWND, band: Band) -> bool {
     position(window, band, false)
 }
 
-/// Whether the window and every top-level window it currently owns answer the bounded probe.
-/// A band change reaches owned windows synchronously, so one stuck thread blocks the write.
+/// Probe once per GUI thread in the owner tree. A band change reaches owned windows
+/// synchronously, so one stuck thread can block the write.
 fn tree_answers(window: HWND) -> bool {
     let all = crate::collect_all_top_level_window_ids();
+    let mut probed_threads = HashSet::new();
     all.error.is_none()
         && std::iter::once(window)
             .chain(
@@ -139,7 +141,12 @@ fn tree_answers(window: HWND) -> bool {
                     .filter_map(hwnd)
                     .filter(|candidate| is_owned_by(*candidate, window)),
             )
-            .all(|member| crate::placement::placement_owner_answers(member, 50))
+            .all(|member| {
+                let thread = unsafe { GetWindowThreadProcessId(member, None) };
+                thread != 0
+                    && (!probed_threads.insert(thread)
+                        || crate::placement::placement_owner_answers(member, 50))
+            })
 }
 
 fn emergency_demote(id: WindowId) {
@@ -1185,6 +1192,31 @@ mod tests {
                 assert!(!is_topmost(window(a)) && !is_topmost(window(b)));
             }
         });
+    }
+
+    #[test]
+    fn promotion_probes_a_float_and_its_same_thread_popup_once() {
+        run_isolated(
+            "promotion_probes_a_float_and_its_same_thread_popup_once",
+            || {
+                let mut fixture = Fixture::enter();
+                let root = fixture.window(None);
+                let popup = fixture.window(Some(window(root)));
+                let _ops = crate::window_ops::isolate_current_thread();
+
+                reconcile(&[root], false, "test");
+
+                assert!(is_topmost(window(root)) && is_topmost(window(popup)));
+                assert!(is_owned_by(window(popup), window(root)));
+                let probes = crate::window_ops::snapshot()
+                    .sites
+                    .iter()
+                    .filter(|site| site.site == "placement::owner_answers_probe")
+                    .map(|site| site.counters.cross_process_msgs)
+                    .sum::<u64>();
+                assert_eq!(probes, 1);
+            },
+        );
     }
 
     // A replaced managed lifetime cannot promote the same HWND using an old target.
