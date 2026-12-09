@@ -1197,6 +1197,7 @@ impl AppState {
 
             // Match once: the action and the per-app open extras both come from
             // the same first-matching rule (or the defaults when none matches).
+            let switch_default = self.config.behavior.switch_to_rule_workspace;
             let matched = self.admission_rule(&win_info, &executable);
             let rule_matched = matched.is_some();
             let action = matched
@@ -1221,7 +1222,7 @@ impl AppState {
                         r.row,
                         r.sticky,
                         r.open_on_monitor.clone(),
-                        r.switch_to_workspace,
+                        r.switch_to_workspace.unwrap_or(switch_default),
                     )
                 })
                 .unwrap_or((None, false, None, None, None, false, None, false));
