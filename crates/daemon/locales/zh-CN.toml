@@ -103,6 +103,7 @@
 "settings.behavior.fixed_size_windows.description" = "选择有标题栏和最小化按钮，但没有调整大小边框和最大化按钮的窗口如何打开。窗口规则优先"
 "settings.text.opening_monitor" = "打开时所在显示器"
 "settings.text.focused_monitor" = "焦点所在显示器"
+"settings.text.cursor_monitor" = "鼠标所在显示器"
 "settings.text.live_previews" = "实时预览"
 "settings.text.snapshots" = "快照"
 "settings.text.placeholder_icons" = "占位图标"

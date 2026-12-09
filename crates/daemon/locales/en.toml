@@ -103,6 +103,7 @@
 "settings.behavior.fixed_size_windows.description" = "Choose how windows with a title bar and minimize button but no resize frame or maximize button open. Window rules take precedence"
 "settings.text.opening_monitor" = "Opening monitor"
 "settings.text.focused_monitor" = "Focused monitor"
+"settings.text.cursor_monitor" = "Monitor under cursor"
 "settings.text.live_previews" = "Live previews"
 "settings.text.snapshots" = "Snapshots"
 "settings.text.placeholder_icons" = "Placeholder icons"

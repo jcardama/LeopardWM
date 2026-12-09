@@ -148,13 +148,38 @@ impl AppState {
     }
 
     pub(crate) fn preferred_new_window_monitor(&self, sticky: bool) -> Option<MonitorId> {
-        if self.config.behavior.new_window_monitor == config::NewWindowMonitor::Focused
-            && !sticky
-            && self.monitors.contains_key(&self.focused_monitor)
-        {
-            Some(self.focused_monitor)
-        } else {
-            None
+        if sticky {
+            return None;
+        }
+        match self.config.behavior.new_window_monitor {
+            config::NewWindowMonitor::Opening => None,
+            config::NewWindowMonitor::Focused => self
+                .monitors
+                .contains_key(&self.focused_monitor)
+                .then_some(self.focused_monitor),
+            config::NewWindowMonitor::Cursor => {
+                #[cfg(not(test))]
+                let cursor = leopardwm_platform_win32::get_cursor_pos();
+                #[cfg(test)]
+                let cursor: Option<(i32, i32)> = None;
+                cursor
+                    .and_then(|(x, y)| {
+                        self.monitors
+                            .values()
+                            .find(|m| {
+                                x >= m.rect.x
+                                    && x < m.rect.x + m.rect.width
+                                    && y >= m.rect.y
+                                    && y < m.rect.y + m.rect.height
+                            })
+                            .map(|m| m.id)
+                    })
+                    .or_else(|| {
+                        self.monitors
+                            .contains_key(&self.focused_monitor)
+                            .then_some(self.focused_monitor)
+                    })
+            }
         }
     }
 
