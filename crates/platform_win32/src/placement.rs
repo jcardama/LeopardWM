@@ -434,6 +434,16 @@ pub(crate) fn lock_cloak_set_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(crate::recover_poisoned_mutex)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedPosition {
+    rect: Rect,
+    visibility: Visibility,
+    /// Outer rect observed at synchronous landing (`sync_landed`). Requires live
+    /// native validation before skipping so post-landing app self-moves or
+    /// resizes are restored on the first animation frame.
+    verify_outer_rect: Option<Rect>,
+}
+
 /// Cache of last-applied window placements and border insets.
 ///
 /// The position cache skips redundant SetWindowPos calls during animations.
@@ -441,7 +451,7 @@ pub(crate) fn lock_cloak_set_tests() -> std::sync::MutexGuard<'static, ()> {
 /// returning from off-screen (where DWM may lose track of extended frame bounds)
 /// are positioned correctly.
 pub struct PlacementCache {
-    positions: HashMap<WindowId, (Rect, Visibility)>,
+    positions: HashMap<WindowId, CachedPosition>,
     tracked_offscreen: HashSet<WindowId>,
     insets: HashMap<WindowId, (i32, i32, i32, i32)>,
     mover_generations: HashMap<WindowId, u64>,
@@ -475,6 +485,47 @@ impl PlacementCache {
         }
         self.mover_generations = generations;
         self.frame_prepared = true;
+    }
+
+    /// Seed the position cache from confirmed synchronous landings.
+    ///
+    /// Replaces prior worker positions so a reverse animation cannot hit a
+    /// stale penultimate frame, while keeping insets and `OFFSCREEN_PLACEMENTS`
+    /// intact. Seeded entries require live native outer-rect validation on hit.
+    pub fn sync_landed(&mut self, landings: &[PlacementLanding], skipped_window_ids: &[WindowId]) {
+        self.positions.clear();
+        self.mover_generations = mover::generations();
+        for landing in landings {
+            if landing.failed
+                || landing.unreadable
+                || landing.measurement_deferred
+                || landing.requested_visibility != Visibility::Visible
+                || skipped_window_ids.contains(&landing.window_id)
+                || mover::is_marked(landing.window_id)
+            {
+                continue;
+            }
+            let (Some(actual_vis), Some(actual_outer)) =
+                (landing.actual_visible_rect, landing.actual_outer_rect)
+            else {
+                continue;
+            };
+            let req = landing.requested_rect;
+            if (actual_vis.x - req.x).abs() <= VISIBLE_SIZE_TOLERANCE
+                && (actual_vis.y - req.y).abs() <= VISIBLE_SIZE_TOLERANCE
+                && (actual_vis.width - req.width).abs() <= VISIBLE_SIZE_TOLERANCE
+                && (actual_vis.height - req.height).abs() <= VISIBLE_SIZE_TOLERANCE
+            {
+                self.positions.insert(
+                    landing.window_id,
+                    CachedPosition {
+                        rect: req,
+                        visibility: Visibility::Visible,
+                        verify_outer_rect: Some(actual_outer),
+                    },
+                );
+            }
+        }
     }
 
     pub fn clear(&mut self) {
@@ -918,7 +969,14 @@ fn apply_placements_inner(
             .collect();
         for p in placements {
             if positioned.contains(&p.window_id) {
-                cache.positions.insert(p.window_id, (p.rect, p.visibility));
+                cache.positions.insert(
+                    p.window_id,
+                    CachedPosition {
+                        rect: p.rect,
+                        visibility: p.visibility,
+                        verify_outer_rect: None,
+                    },
+                );
                 if p.visibility == Visibility::Visible {
                     cache.tracked_offscreen.remove(&p.window_id);
                 }
@@ -1391,6 +1449,38 @@ fn offscreen_frame_origin(
     }
 }
 
+fn has_async_position(window_id: WindowId) -> bool {
+    lock_async_positions()
+        .as_ref()
+        .is_some_and(|submissions| submissions.contains_key(&window_id))
+}
+
+fn cached_position_matches(
+    cache: &PlacementCache,
+    placement: &WindowPlacement,
+    is_zoomed: bool,
+    owner_deferrals: &OwnerDeferrals,
+) -> bool {
+    let Some(cached) = cache.positions.get(&placement.window_id).copied() else {
+        return false;
+    };
+    if cached.rect != placement.rect || cached.visibility != placement.visibility {
+        return false;
+    }
+    match cached.verify_outer_rect {
+        None => true,
+        Some(expected_outer) => {
+            placement.visibility == Visibility::Visible
+                && !is_zoomed
+                && !is_placement_parked(placement.window_id)
+                && !mover::is_marked(placement.window_id)
+                && !owner_deferrals.pending.contains(&placement.window_id)
+                && !has_async_position(placement.window_id)
+                && crate::get_window_chrome_rect(placement.window_id) == Some(expected_outer)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_defer_entries(
     placements: &[WindowPlacement],
@@ -1452,8 +1542,7 @@ fn build_defer_entries(
         if !force_positioning
             && frame_refresh.is_none()
             && cache.as_deref().is_some_and(|cache| {
-                cache.positions.get(&placement.window_id)
-                    == Some(&(placement.rect, placement.visibility))
+                cached_position_matches(cache, placement, is_zoomed, owner_deferrals)
             })
         {
             skipped += 1;
@@ -6549,9 +6638,14 @@ pub(crate) mod tests {
             row_index: 0,
         };
         let mut cache = PlacementCache::new();
-        cache
-            .positions
-            .insert(parked, (visible_tiled.rect, Visibility::Visible));
+        cache.positions.insert(
+            parked,
+            CachedPosition {
+                rect: visible_tiled.rect,
+                visibility: Visibility::Visible,
+                verify_outer_rect: None,
+            },
+        );
 
         mark_placement_parked(parked);
         apply_placements(&[], &PlatformConfig::default(), None, false)
@@ -6631,9 +6725,14 @@ pub(crate) mod tests {
             &mut failed_recovery,
         ));
 
-        cache
-            .positions
-            .insert(wid, (visible_tiled.rect, Visibility::Visible));
+        cache.positions.insert(
+            wid,
+            CachedPosition {
+                rect: visible_tiled.rect,
+                visibility: Visibility::Visible,
+                verify_outer_rect: None,
+            },
+        );
         mark_placement_parked(wid);
         assert!(skip_visible_tiled_maximized(
             &visible_tiled,
@@ -7792,5 +7891,93 @@ pub(crate) mod tests {
         // Clearing the animation cache still forgets the pinned off-screen record.
         cache.clear();
         assert_eq!(offscreen_placement_matches(window.id), None);
+    }
+
+    #[test]
+    fn sync_landed_skips_unchanged_first_frame_and_restores_self_moved_or_resized_window() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let target = Rect::new(-9800, -10000, 240, 180);
+        let request = [WindowPlacement {
+            window_id: window.id,
+            rect: target,
+            visibility: Visibility::Visible,
+            column_index: 0,
+            row_index: 0,
+        }];
+        let config = PlatformConfig::default();
+
+        let landed = apply_placements(&request, &config, None, false).unwrap();
+        assert_eq!(window.rect(), target);
+
+        let mut cache = PlacementCache::new();
+        cache.sync_landed(&landed.landings, &landed.maximized_skipped_window_ids);
+
+        // Live-validated hit skips Frame 0 completely when the window stayed put.
+        let before_hit = crate::window_ops::snapshot();
+        apply_placements(&request, &config, Some(&mut cache), false).unwrap();
+        let after_hit = crate::window_ops::snapshot();
+        assert_eq!(
+            after_hit.self_ops.move_resize - before_hit.self_ops.move_resize,
+            0,
+            "live-validated SyncLanded entry must skip redundant Frame 0 SetWindowPos"
+        );
+        assert_eq!(window.rect(), target);
+
+        // If the app moves itself after landing, live validation detects it and restores target.
+        unsafe {
+            SetWindowPos(
+                window.hwnd,
+                None,
+                target.x + 96,
+                target.y,
+                target.width,
+                target.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(window.rect().x, target.x + 96);
+        let before_move_restore = crate::window_ops::snapshot();
+        apply_placements(&request, &config, Some(&mut cache), false).unwrap();
+        let after_move_restore = crate::window_ops::snapshot();
+        assert_eq!(
+            after_move_restore.self_ops.move_resize - before_move_restore.self_ops.move_resize,
+            1
+        );
+        assert_eq!(window.rect(), target);
+
+        // Re-sync after another landing, then verify self-resize also misses and restores size.
+        let landed_again = apply_placements(&request, &config, None, false).unwrap();
+        cache.sync_landed(
+            &landed_again.landings,
+            &landed_again.maximized_skipped_window_ids,
+        );
+        unsafe {
+            SetWindowPos(
+                window.hwnd,
+                None,
+                target.x,
+                target.y,
+                target.width + 40,
+                target.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(window.rect().width, target.width + 40);
+        apply_placements(&request, &config, Some(&mut cache), false).unwrap();
+        assert_eq!(window.rect(), target);
     }
 }

@@ -887,6 +887,19 @@ impl AppState {
                         Ok(LayoutApplyOutcome::Completed) => result,
                     }
                 } else {
+                    if result.is_ok()
+                        && self.physical_invalidation_id.load(Ordering::SeqCst)
+                            == physical_invalidation_id
+                    {
+                        if let Some(ref control) = self.animation_worker_control {
+                            control.send_sync_landed(
+                                landings,
+                                maximized_skipped_window_ids,
+                                self.physical_invalidation_id.clone(),
+                                physical_invalidation_id,
+                            );
+                        }
+                    }
                     result
                 }
             }

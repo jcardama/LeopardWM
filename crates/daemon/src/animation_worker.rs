@@ -92,6 +92,15 @@ enum WorkerCommand {
     /// Remove one target from a shared in-flight crossfade without stopping
     /// the remaining targets in the epoch.
     DropCrossfadeTarget { epoch: u64, window_id: u64 },
+    /// Seed the placement cache from confirmed synchronous landings so the
+    /// first animation frame skips stationary windows whose live outer rect
+    /// still matches, and reverse animations cannot hit stale midpoints.
+    SyncLanded {
+        landings: Vec<leopardwm_platform_win32::PlacementLanding>,
+        skipped_window_ids: Vec<u64>,
+        physical_invalidation: Arc<AtomicU64>,
+        physical_invalidation_id: u64,
+    },
     /// Invalidate the placement cache (e.g., after a theme/display change
     /// so stale inset-expanded positions don't survive as cache hits).
     ClearCache,
@@ -160,6 +169,22 @@ impl AnimationWorkerControl {
         let _ = self
             .command_tx
             .send(WorkerCommand::DropCrossfadeTarget { epoch, window_id });
+    }
+
+    /// Seed the worker's placement cache from a confirmed synchronous landing.
+    pub fn send_sync_landed(
+        &self,
+        landings: Vec<leopardwm_platform_win32::PlacementLanding>,
+        skipped_window_ids: Vec<u64>,
+        physical_invalidation: Arc<AtomicU64>,
+        physical_invalidation_id: u64,
+    ) {
+        let _ = self.command_tx.send(WorkerCommand::SyncLanded {
+            landings,
+            skipped_window_ids,
+            physical_invalidation,
+            physical_invalidation_id,
+        });
     }
 
     #[cfg(test)]
@@ -327,6 +352,17 @@ fn worker_loop(
                 debug!("Animation worker: shutdown requested");
                 break;
             }
+            WorkerCommand::SyncLanded {
+                landings,
+                skipped_window_ids,
+                physical_invalidation,
+                physical_invalidation_id,
+            } => {
+                if physical_invalidation.load(Ordering::SeqCst) == physical_invalidation_id {
+                    placement_cache.sync_landed(&landings, &skipped_window_ids);
+                }
+                continue;
+            }
             WorkerCommand::ClearCache => {
                 placement_cache.clear();
                 placement_cache.clear_insets();
@@ -351,6 +387,7 @@ fn worker_loop(
                 run_crossfade(
                     &command_rx,
                     &event_tx,
+                    &mut placement_cache,
                     epoch,
                     entries,
                     frames,
@@ -486,9 +523,11 @@ fn drop_crossfade_target(entries: &mut Vec<CrossfadeEntry>, window_id: u64) -> b
 ///
 /// Unregister entries before `CrossfadeComplete` releases the daemon
 /// same-source re-registration barrier. Unwinding also unregisters via Drop.
+#[allow(clippy::too_many_arguments)]
 fn run_crossfade(
     command_rx: &std_mpsc::Receiver<WorkerCommand>,
     event_tx: &tokio::sync::mpsc::Sender<super::DaemonEvent>,
+    placement_cache: &mut PlacementCache,
     epoch: u64,
     entries: Vec<CrossfadeEntry>,
     frames: u32,
@@ -520,6 +559,16 @@ fn run_crossfade(
                 }
             }
             Ok(WorkerCommand::DropCrossfadeTarget { .. }) => {}
+            Ok(WorkerCommand::SyncLanded {
+                landings,
+                skipped_window_ids,
+                physical_invalidation: sync_invalidation,
+                physical_invalidation_id,
+            }) => {
+                if sync_invalidation.load(Ordering::SeqCst) == physical_invalidation_id {
+                    placement_cache.sync_landed(&landings, &skipped_window_ids);
+                }
+            }
             Ok(WorkerCommand::AbortCrossfade {
                 epoch: e,
                 #[cfg(test)]
@@ -894,5 +943,109 @@ mod tests {
             observed_idle,
             "fresh 1ms probes can observe idle after prior work finishes; this is retry evidence, not a progress guarantee"
         );
+    }
+
+    #[test]
+    fn sync_landed_skips_unchanged_frame_and_recovers_after_app_move() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+
+        if crate::tests::run_in_placement_test_process(
+            "animation_worker::tests::sync_landed_skips_unchanged_frame_and_recovers_after_app_move",
+        ) {
+            return;
+        }
+        let window = PumpingWindow::new();
+        let home = window.settled_position();
+        let target = Rect::new(home.0 + 320, home.1, 300, 200);
+        let placement = WindowPlacement {
+            window_id: window.window_id,
+            rect: target,
+            visibility: leopardwm_core_layout::Visibility::Visible,
+            column_index: 0,
+            row_index: 0,
+        };
+        let config = PlatformConfig::default();
+        let landed = leopardwm_platform_win32::apply_placements(
+            std::slice::from_ref(&placement),
+            &config,
+            None,
+            false,
+        )
+        .expect("synchronous landing");
+        assert_eq!(window.settled_position(), (target.x, target.y));
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let worker = AnimationWorkerHandle::spawn(event_tx, Arc::new(AtomicBool::new(false)))
+            .expect("spawn animation worker");
+        let control = worker.control();
+        let invalidation = Arc::new(AtomicU64::new(7));
+        control.send_sync_landed(
+            landed.landings,
+            landed.maximized_skipped_window_ids,
+            Arc::clone(&invalidation),
+            7,
+        );
+        assert!(control.wait_for_barrier(Duration::from_secs(2)));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let dispatch = Arc::new(AtomicU64::new(1));
+        let mut run_frame = |req_id: u64| {
+            dispatch.store(req_id, Ordering::SeqCst);
+            worker
+                .send_frame(FrameRequest {
+                    placements: vec![placement.clone()],
+                    ghost_updates: Vec::new(),
+                    platform_config: config.clone(),
+                    physical_request_id: req_id,
+                    physical_invalidation_id: 7,
+                    physical_dispatch_request_id: Arc::clone(&dispatch),
+                    physical_invalidation: Arc::clone(&invalidation),
+                })
+                .expect("queue frame");
+            let event = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), event_rx.recv()).await
+            });
+            let Ok(Some(super::super::DaemonEvent::AnimationFrameApplied(result))) = event else {
+                panic!("worker must report frame");
+            };
+            assert!(result.apply_result.is_ok());
+        };
+
+        let before_hit = leopardwm_platform_win32::window_ops::snapshot();
+        run_frame(1);
+        let after_hit = leopardwm_platform_win32::window_ops::snapshot();
+        assert_eq!(
+            after_hit.self_ops.move_resize - before_hit.self_ops.move_resize,
+            0,
+            "SyncLanded must skip Frame 0 SetWindowPos when live outer rect matches"
+        );
+
+        unsafe {
+            SetWindowPos(
+                HWND(window.window_id as *mut _),
+                None,
+                target.x + 80,
+                target.y,
+                target.width,
+                target.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(window.settled_position(), (target.x + 80, target.y));
+
+        let before_restore = leopardwm_platform_win32::window_ops::snapshot();
+        run_frame(2);
+        let after_restore = leopardwm_platform_win32::window_ops::snapshot();
+        assert_eq!(
+            after_restore.self_ops.move_resize - before_restore.self_ops.move_resize,
+            1,
+            "app self-move after landing must miss live validation and restore target"
+        );
+        assert_eq!(window.settled_position(), (target.x, target.y));
     }
 }
