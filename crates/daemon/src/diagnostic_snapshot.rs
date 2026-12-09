@@ -65,7 +65,15 @@ fn window_op_counts(counters: WindowOpCounters) -> WindowOpCounts {
     }
 }
 
-pub(crate) fn window_ops_report(snapshot: WindowOpsSnapshot) -> WindowOpsReport {
+pub(crate) fn window_ops_report(mut snapshot: WindowOpsSnapshot) -> WindowOpsReport {
+    snapshot.sites.retain(|site| site.foreign);
+    snapshot.sites.sort_unstable_by_key(|site| {
+        (
+            std::cmp::Reverse(site.counters.total_all_xproc()),
+            site.site,
+            site.api,
+        )
+    });
     WindowOpsReport {
         foreign: window_op_counts(snapshot.foreign),
         own_process: window_op_counts(snapshot.self_ops),
@@ -77,7 +85,6 @@ pub(crate) fn window_ops_report(snapshot: WindowOpsSnapshot) -> WindowOpsReport 
         top_foreign_sites: snapshot
             .sites
             .into_iter()
-            .filter(|site| site.foreign)
             .take(10)
             .map(|site| WindowOpSite {
                 site: site.site.into(),
@@ -333,19 +340,48 @@ mod tests {
     fn window_ops_report_keeps_the_ten_busiest_foreign_sites() {
         use leopardwm_platform_win32::window_ops::SiteCount;
 
-        let sites = (1..=12)
-            .rev()
-            .map(|count| SiteCount {
-                site: "test::position",
-                api: "SetWindowPos",
-                foreign: count != 12,
-                counters: WindowOpCounters {
-                    raw_api_calls: count,
-                    move_resize: count,
-                    ..Default::default()
-                },
-            })
-            .collect();
+        let sites = [
+            ("least", 1),
+            ("fourth", 8),
+            ("own", 12),
+            ("tenth", 2),
+            ("fifth", 7),
+            ("ninth", 3),
+            ("third", 9),
+            ("eighth", 4),
+            ("messages", 11),
+            ("seventh", 5),
+            ("second", 10),
+            ("sixth", 6),
+        ]
+        .into_iter()
+        .map(|(site, count)| {
+            let (api, counters) = if site == "messages" {
+                (
+                    "PostMessageW",
+                    WindowOpCounters {
+                        cross_process_msgs: count,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    "SetWindowPos",
+                    WindowOpCounters {
+                        raw_api_calls: count,
+                        move_resize: count,
+                        ..Default::default()
+                    },
+                )
+            };
+            SiteCount {
+                site,
+                api,
+                foreign: site != "own",
+                counters,
+            }
+        })
+        .collect();
         let report = window_ops_report(WindowOpsSnapshot {
             sites,
             ..Default::default()
@@ -354,9 +390,20 @@ mod tests {
             report
                 .top_foreign_sites
                 .iter()
-                .map(|site| site.counts.move_resize)
+                .map(|site| (site.site.as_str(), site.counts.total_calls()))
                 .collect::<Vec<_>>(),
-            [11, 10, 9, 8, 7, 6, 5, 4, 3, 2]
+            [
+                ("messages", 11),
+                ("second", 10),
+                ("third", 9),
+                ("fourth", 8),
+                ("fifth", 7),
+                ("sixth", 6),
+                ("seventh", 5),
+                ("eighth", 4),
+                ("ninth", 3),
+                ("tenth", 2),
+            ]
         );
     }
 

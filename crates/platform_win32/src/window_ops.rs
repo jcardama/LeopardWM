@@ -99,39 +99,28 @@ fn recorder() -> std::sync::MutexGuard<'static, Recorder> {
         .unwrap_or_else(crate::recover_poisoned_mutex)
 }
 
-/// Read process-lifetime totals and call sites, sorted by descending call count.
+/// Read process-lifetime totals and unordered call sites.
 pub fn snapshot() -> WindowOpsSnapshot {
-    let mut snapshot = {
-        let state = recorder();
-        WindowOpsSnapshot {
-            foreign: state.foreign,
-            self_ops: state.self_ops,
-            invalid_hwnd_calls: state.invalid_hwnd_calls,
-            defer_batch_commits: state.defer_batch_commits,
-            shell_taskbar_ops: state.shell_taskbar_ops,
-            dwm_thumbnail_ops: state.dwm_thumbnail_ops,
-            snapshot_captures: state.snapshot_captures,
-            sites: state
-                .sites
-                .iter()
-                .map(|(&(site, api, foreign), &counters)| SiteCount {
-                    site,
-                    api,
-                    foreign,
-                    counters,
-                })
-                .collect(),
-        }
-    };
-    snapshot.sites.sort_unstable_by_key(|site| {
-        (
-            std::cmp::Reverse(site.counters.total_all_xproc()),
-            site.site,
-            site.api,
-            site.foreign,
-        )
-    });
-    snapshot
+    let state = recorder();
+    WindowOpsSnapshot {
+        foreign: state.foreign,
+        self_ops: state.self_ops,
+        invalid_hwnd_calls: state.invalid_hwnd_calls,
+        defer_batch_commits: state.defer_batch_commits,
+        shell_taskbar_ops: state.shell_taskbar_ops,
+        dwm_thumbnail_ops: state.dwm_thumbnail_ops,
+        snapshot_captures: state.snapshot_captures,
+        sites: state
+            .sites
+            .iter()
+            .map(|(&(site, api, foreign), &counters)| SiteCount {
+                site,
+                api,
+                foreign,
+                counters,
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -747,49 +736,6 @@ mod tests {
         assert_eq!(snap.foreign, WindowOpCounters::default());
         assert_eq!(snap.self_ops, WindowOpCounters::default());
         assert!(snap.sites.is_empty());
-    }
-
-    #[test]
-    fn process_classification_distinguishes_foreign_self_and_invalid() {
-        let own = own_pid();
-        let synthetic_foreign = if own == u32::MAX { 1 } else { own + 1 };
-
-        assert_eq!(classify_pid(0, own), TargetOwner::Invalid);
-        assert_eq!(classify_pid(own, own), TargetOwner::SelfProc);
-        assert_eq!(classify_pid(synthetic_foreign, own), TargetOwner::Foreign);
-
-        let dummy = DummyWindow::new();
-        assert_eq!(classify_hwnd(dummy.0), TargetOwner::SelfProc);
-        assert_eq!(
-            classify_hwnd(HWND(std::ptr::null_mut())),
-            TargetOwner::Invalid
-        );
-
-        // Verify foreign counter & site accumulation via owner classification without mutating any foreign HWND.
-        let _filter = isolate_current_thread();
-        record_for_owner(
-            "t::foreign_swp",
-            "SetWindowPos",
-            classify_pid(synthetic_foreign, own),
-            decode_swp_flags(SWP_NOZORDER | SWP_NOACTIVATE),
-        );
-        record_for_owner(
-            "t::foreign_msg",
-            "SendMessageTimeoutW",
-            classify_pid(synthetic_foreign, own),
-            WindowOpCounters {
-                cross_process_msgs: 1,
-                ..Default::default()
-            },
-        );
-        let snap = snapshot();
-        assert_eq!(snap.foreign.raw_api_calls, 1);
-        assert_eq!(snap.foreign.move_resize, 1);
-        assert_eq!(snap.foreign.cross_process_msgs, 1);
-        assert_eq!(snap.foreign.total_all_xproc(), 2);
-        assert_eq!(snap.self_ops, WindowOpCounters::default());
-        assert_eq!(snap.sites.len(), 2);
-        assert!(snap.sites.iter().all(|sc| sc.foreign));
     }
 
     #[test]

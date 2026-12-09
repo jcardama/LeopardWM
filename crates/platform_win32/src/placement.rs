@@ -5181,6 +5181,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn window_ops_records_a_live_foreign_window() {
+        use crate::window_ops::{self, WindowOpCounters};
+
+        const FIXTURE_ENV: &str = "LEOPARDWM_TEST_WINDOW_OPS_FOREIGN_FIXTURE";
+        let mut fixture = None;
+        if run_in_placement_test_process(
+            "placement::tests::window_ops_records_a_live_foreign_window",
+            |command| {
+                let window = fixture.insert(HiddenPopup::new(48, 48, 160, 120));
+                command.env(FIXTURE_ENV, window.id.to_string());
+            },
+        ) {
+            return;
+        }
+
+        let _filter = window_ops::isolate_current_thread();
+        let foreign =
+            window_id_to_hwnd(std::env::var(FIXTURE_ENV).unwrap().parse().unwrap()).unwrap();
+        window_ops::record_set_window_pos("t::foreign_swp", foreign, SWP_NOZORDER | SWP_NOACTIVATE);
+        window_ops::record_post_message("t::foreign_post", foreign);
+
+        let snapshot = window_ops::snapshot();
+        assert_eq!(
+            snapshot.foreign,
+            WindowOpCounters {
+                raw_api_calls: 1,
+                move_resize: 1,
+                cross_process_msgs: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(snapshot.self_ops, WindowOpCounters::default());
+        assert_eq!(snapshot.invalid_hwnd_calls, 0);
+        assert_eq!(snapshot.sites.len(), 2);
+        assert!(snapshot.sites.iter().all(|site| site.foreign));
+        assert!(snapshot.sites.iter().any(|site| {
+            site.site == "t::foreign_swp"
+                && site.api == "SetWindowPos"
+                && site.counters.move_resize == 1
+        }));
+        assert!(snapshot.sites.iter().any(|site| {
+            site.site == "t::foreign_post"
+                && site.api == "PostMessageW"
+                && site.counters.cross_process_msgs == 1
+        }));
+    }
+
+    #[test]
     fn async_position_batch_moves_valid_windows_without_committing_a_deferred_batch() {
         let _filter = crate::window_ops::isolate_current_thread();
         if run_in_placement_test_process(

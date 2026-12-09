@@ -111,31 +111,45 @@ pub(crate) async fn run_ipc_server(event_tx: mpsc::Sender<DaemonEvent>) {
     }
 }
 
-async fn write_response_frame<W>(writer: &mut W, response: &IpcResponse) -> Result<()>
+async fn write_response_frame<W>(writer: &mut W, mut response: IpcResponse) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut response_json = match serde_json::to_string(response) {
-        Ok(json) => json + "\n",
-        Err(e) => {
-            warn!("Failed to serialize IPC response: {}", e);
-            "{\"status\":\"error\",\"message\":\"Internal serialization error\"}\n".to_string()
+    const SERIALIZATION_ERROR: &str =
+        r#"{"status":"error","message":"Internal serialization error"}"#;
+    let mut response_json = loop {
+        match serde_json::to_string(&response) {
+            Ok(json) if json.len() < MAX_IPC_MESSAGE_SIZE => break json,
+            Ok(_) => {
+                if let IpcResponse::HealthInfo { window_ops, .. } = &mut response {
+                    match window_ops {
+                        Some(report) if !report.top_foreign_sites.is_empty() => {
+                            report.top_foreign_sites.clear();
+                            continue;
+                        }
+                        Some(_) => {
+                            *window_ops = None;
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+                warn!(
+                    "IPC response exceeded {} bytes; returning bounded error response instead",
+                    MAX_IPC_MESSAGE_SIZE
+                );
+                break serde_json::to_string(&IpcResponse::error(
+                    "IPC response exceeded maximum size; narrow query scope and retry",
+                ))
+                .unwrap_or_else(|_| SERIALIZATION_ERROR.to_string());
+            }
+            Err(e) => {
+                warn!("Failed to serialize IPC response: {}", e);
+                break SERIALIZATION_ERROR.to_string();
+            }
         }
     };
-
-    if response_json.len() > MAX_IPC_MESSAGE_SIZE {
-        warn!(
-            "IPC response exceeded {} bytes; returning bounded error response instead",
-            MAX_IPC_MESSAGE_SIZE
-        );
-        response_json = serde_json::to_string(&IpcResponse::error(
-            "IPC response exceeded maximum size; narrow query scope and retry",
-        ))
-        .unwrap_or_else(|_| {
-            "{\"status\":\"error\",\"message\":\"Internal serialization error\"}".to_string()
-        });
-        response_json.push('\n');
-    }
+    response_json.push('\n');
 
     tokio::time::timeout(
         IPC_WRITE_TIMEOUT,
@@ -194,7 +208,7 @@ async fn handle_client(
         } else {
             "IPC command must be newline-terminated"
         };
-        write_response_frame(&mut writer, &IpcResponse::error(msg)).await?;
+        write_response_frame(&mut writer, IpcResponse::error(msg)).await?;
         return Ok(());
     }
 
@@ -205,7 +219,7 @@ async fn handle_client(
         Ok(cmd) => cmd,
         Err(e) => {
             let response = IpcResponse::error(format!("Invalid command: {}", e));
-            write_response_frame(&mut writer, &response).await?;
+            write_response_frame(&mut writer, response).await?;
             return Ok(());
         }
     };
@@ -256,7 +270,7 @@ where
         .is_err()
     {
         let response = IpcResponse::error("Daemon is shutting down");
-        write_response_frame(&mut writer, &response).await?;
+        write_response_frame(&mut writer, response).await?;
         return Ok(());
     }
 
@@ -266,7 +280,7 @@ where
         Err(_) => response_for_ipc_wait_failure(&response_cmd, true),
     };
 
-    write_response_frame(&mut writer, &response).await?;
+    write_response_frame(&mut writer, response).await?;
     Ok(())
 }
 
@@ -304,7 +318,7 @@ where
         .is_err()
     {
         let response = IpcResponse::error("Daemon is shutting down");
-        let _ = write_response_frame(&mut writer, &response).await;
+        let _ = write_response_frame(&mut writer, response).await;
         return Ok(());
     }
 
@@ -313,7 +327,7 @@ where
         Ok(Err(_)) => {
             let _ = write_response_frame(
                 &mut writer,
-                &IpcResponse::error("Failed to get subscribe response from daemon"),
+                IpcResponse::error("Failed to get subscribe response from daemon"),
             )
             .await;
             return Ok(());
@@ -321,7 +335,7 @@ where
         Err(_) => {
             let _ = write_response_frame(
                 &mut writer,
-                &IpcResponse::error("Timed out waiting for subscribe response"),
+                IpcResponse::error("Timed out waiting for subscribe response"),
             )
             .await;
             return Ok(());
@@ -352,7 +366,7 @@ where
         ack
     };
 
-    if write_response_frame(&mut writer, &ack).await.is_err() {
+    if write_response_frame(&mut writer, ack).await.is_err() {
         return Ok(());
     }
 
@@ -458,6 +472,78 @@ pub(crate) fn join_with_timeout(
             return false;
         }
         std::thread::sleep(JOIN_WITH_TIMEOUT_POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod response_frame_tests {
+    use super::*;
+    use leopardwm_ipc::{
+        ElevationBlockReason, ElevationBlockedWindow, WindowOpCounts, WindowOpSite, WindowOpsReport,
+    };
+
+    #[tokio::test]
+    async fn near_limit_health_frame_preserves_legacy_fields_before_window_ops() {
+        let full_report = WindowOpsReport {
+            foreign: WindowOpCounts {
+                raw_api_calls: 25,
+                move_resize: 25,
+                ..Default::default()
+            },
+            top_foreign_sites: vec![WindowOpSite {
+                site: "placement::position_entries_async".into(),
+                api: "SetWindowPos".into(),
+                counts: WindowOpCounts {
+                    raw_api_calls: 25,
+                    move_resize: 25,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let totals_only = WindowOpsReport {
+            top_foreign_sites: Vec::new(),
+            ..full_report.clone()
+        };
+        let health = |title: &str, window_ops| IpcResponse::HealthInfo {
+            healthy: true,
+            uptime_seconds: 60,
+            total_windows: 1,
+            monitors: 1,
+            paused: false,
+            thumbnail_register_balance: 0,
+            elevation_blocked_windows: vec![(42, title.into())],
+            daemon_integrity: Some(8192),
+            elevation_blocked_records: Some(vec![ElevationBlockedWindow {
+                hwnd: 42,
+                title: title.into(),
+                reason: ElevationBlockReason::HigherIntegrity,
+            }]),
+            native_swipes: None,
+            daemon_log: None,
+            unknown_config_keys: None,
+            window_ops,
+        };
+
+        for (case, report) in [
+            ("full report", Some(full_report.clone())),
+            ("totals only", Some(totals_only)),
+            ("no telemetry", None),
+        ] {
+            let empty_title_bytes = serde_json::to_vec(&health("", report.clone()))
+                .unwrap()
+                .len();
+            let title = "a".repeat((MAX_IPC_MESSAGE_SIZE - 1 - empty_title_bytes) / 2);
+            let expected = health(&title, report);
+            let mut frame = Vec::new();
+            write_response_frame(&mut frame, health(&title, Some(full_report.clone())))
+                .await
+                .unwrap();
+            assert!(frame.len() <= MAX_IPC_MESSAGE_SIZE);
+            assert_eq!(frame.last(), Some(&b'\n'));
+            let decoded = serde_json::from_slice::<IpcResponse>(&frame).unwrap();
+            assert!(decoded == expected, "incorrect HealthInfo frame for {case}");
+        }
     }
 }
 
