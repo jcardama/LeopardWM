@@ -828,6 +828,17 @@ fn apply_placements_inner(
     // measurements; first-pass suspect marks may carry, but first-pass
     // violation/cache/nudge finalization does not.
     let detection = if async_flag == SET_WINDOW_POS_FLAGS(0) {
+        // Recovering a parked maximized window can move it outside the batch.
+        if !maximized_skipped_window_ids.is_empty()
+            || entries
+                .iter()
+                .any(|entry| !async_deferrals.pending.contains(&entry.window_id))
+        {
+            // Wait for composition, not for an owner thread's queued moves.
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
         detect_size_violations(
             &entries,
             &failed_window_ids,
@@ -2579,13 +2590,6 @@ fn detect_size_violations(
     allow_landing_measurement_retry: bool,
     high_contrast: bool,
 ) -> SizeViolationDetection {
-    // Synchronize with composition, but do not treat this as an owner-thread
-    // queue barrier: a delayed animation frame can still yield stale bounds.
-    // Oversize measurements use the bounded placement retry below.
-    unsafe {
-        let _ = DwmFlush();
-    }
-
     let mut measurements = Vec::new();
     for entry in entries {
         if entry.column_index == usize::MAX
@@ -6429,6 +6433,35 @@ pub(crate) mod tests {
             use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
+    }
+
+    #[test]
+    fn maximized_park_recovery_is_measured_at_the_recovered_origin() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowLongPtrW, GWL_STYLE, WS_MAXIMIZE, WS_POPUP,
+        };
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        park_window_for_placement(window.id).unwrap();
+        unsafe { SetWindowLongPtrW(window.hwnd, GWL_STYLE, (WS_POPUP | WS_MAXIMIZE).0 as isize) };
+        assert!(unsafe { IsZoomed(window.hwnd).as_bool() });
+
+        let target = Rect::new(-9000, -9000, 240, 180);
+        let result = apply_placements(
+            &[offscreen_placement(window.id, target, Visibility::Visible)],
+            &PlatformConfig::default(),
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.maximized_skipped_window_ids, [window.id]);
+        assert!(!is_placement_parked(window.id));
+        assert_eq!(result.landings[0].actual_outer_rect, Some(target));
     }
 
     fn offscreen_placement(
