@@ -761,7 +761,6 @@ impl AppState {
                     "Overview workspace switch failed: {}",
                     leopardwm_ipc::log_text::text(message)
                 );
-                return;
             }
         } else {
             let workspace = self.focused_workspace_mut().unwrap();
@@ -779,12 +778,13 @@ impl AppState {
                 return;
             }
             self.sync_taskbar_buttons();
+            // Tiled focus flows through the workspace; floating focus is
+            // tracked via previous_focused_hwnd (same split as elsewhere).
+            // Cross-workspace switches already aligned and synced `wid` inside
+            // `switch_workspace_on_monitor`.
+            self.previous_focused_hwnd = floating.then_some(wid);
+            self.sync_foreground_window();
         }
-        // Tiled focus flows through the workspace; floating focus is
-        // tracked via previous_focused_hwnd (same split as elsewhere).
-        self.previous_focused_hwnd = floating.then_some(wid);
-        let _ = leopardwm_platform_win32::set_foreground_window(wid);
-        self.sync_foreground_window();
     }
 
     pub(crate) fn refresh_overview_model(&mut self) {

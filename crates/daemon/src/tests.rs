@@ -23805,6 +23805,150 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
 }
 
 #[test]
+fn proven_duplicate_focus_activations_are_dropped_across_overview_follow_and_sticky_switch() {
+    if run_in_placement_test_process(
+        "tests::proven_duplicate_focus_activations_are_dropped_across_overview_follow_and_sticky_switch",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let cloaked_owner =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 300));
+    cloaked_owner.resume();
+    leopardwm_platform_win32::park_window_for_placement(cloaked_owner.window_id).unwrap();
+    assert!(leopardwm_platform_win32::is_placement_cloaked(
+        cloaked_owner.window_id
+    ));
+
+    // 1. Overview activation must not issue a raw SetForegroundWindow on a cloaked HWND.
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.config.appearance.active_border = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(cloaked_owner.window_id, Some(600))
+        .unwrap();
+    let ops_before = leopardwm_platform_win32::window_ops::snapshot();
+    state.activate_overview_window(cloaked_owner.window_id);
+    let ops_after = leopardwm_platform_win32::window_ops::snapshot();
+    assert_eq!(
+        ops_after.self_ops.focus_activate - ops_before.self_ops.focus_activate,
+        0,
+        "overview activation must not call raw set_foreground_window on a cloaked target"
+    );
+    assert_eq!(state.previous_focused_hwnd, Some(cloaked_owner.window_id));
+
+    // 2. Cross-workspace overview activation of a floating window syncs once
+    //    (after overview hide) instead of syncing tiled focus and then re-syncing.
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.config.appearance.active_border = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(600))
+        .unwrap();
+    state.ensure_workspace_exists(1, 2);
+    {
+        let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+        ws2.insert_window(200, Some(600)).unwrap();
+        ws2.add_floating(201, Rect::new(200, 100, 400, 300))
+            .unwrap();
+    }
+    state.previous_focused_hwnd = Some(100);
+    state.overview_open = false;
+    let shows_before = state.border_show_count.load(Ordering::SeqCst);
+    state.activate_overview_window(201);
+    assert_eq!(
+        state.border_show_count.load(Ordering::SeqCst) - shows_before,
+        1,
+        "cross-workspace overview activation must sync focus/border once for the selected float"
+    );
+    assert_eq!(state.previous_focused_hwnd, Some(201));
+    assert_eq!(state.last_border_show_hwnd.load(Ordering::SeqCst), 201);
+
+    // 3. MoveToWorkspace with follow_window_to_workspace must not activate a
+    //    surviving peer on the leaving workspace before switching.
+    let mut config = test_config();
+    config.behavior.follow_window_to_workspace = true;
+    config.appearance.active_border = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    {
+        let ws1 = state.focused_workspace_mut().unwrap();
+        ws1.insert_window(100, Some(600)).unwrap();
+        ws1.insert_window(101, Some(600)).unwrap();
+        ws1.focus_window(100).unwrap();
+    }
+    state.previous_focused_hwnd = Some(100);
+    let mut rx = state.event_broadcaster.subscribe();
+    let shows_before = state.border_show_count.load(Ordering::SeqCst);
+    assert!(matches!(
+        state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }),
+        IpcResponse::Ok
+    ));
+    let mut focused_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let leopardwm_ipc::IpcEvent::FocusedWindowChanged { hwnd, .. } = ev {
+            focused_events.push(hwnd);
+        }
+    }
+    assert!(
+        !focused_events.contains(&Some(101)),
+        "follow_window_to_workspace must not briefly focus leaving peer 101: {focused_events:?}"
+    );
+    assert_eq!(
+        state.border_show_count.load(Ordering::SeqCst) - shows_before,
+        1
+    );
+    assert_eq!(state.previous_focused_hwnd, Some(100));
+    assert_eq!(state.last_border_show_hwnd.load(Ordering::SeqCst), 100);
+
+    // 4. Switching workspace with a focused sticky window syncs focus/border
+    //    once directly to the sticky window instead of tiled then sticky.
+    let mut config = test_config();
+    config.appearance.active_border = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    {
+        let ws1 = state.focused_workspace_mut().unwrap();
+        ws1.insert_window(100, Some(600)).unwrap();
+        ws1.add_floating(500, Rect::new(50, 50, 300, 300)).unwrap();
+    }
+    state.sticky_windows.insert(500);
+    state.ensure_workspace_exists(1, 2);
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(200, Some(600))
+        .unwrap();
+    state.previous_focused_hwnd = Some(500);
+    let shows_before = state.border_show_count.load(Ordering::SeqCst);
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    ));
+    assert_eq!(
+        state.border_show_count.load(Ordering::SeqCst) - shows_before,
+        1,
+        "workspace switch with focused sticky window must sync border/focus once"
+    );
+    assert_eq!(state.previous_focused_hwnd, Some(500));
+    assert_eq!(state.last_border_show_hwnd.load(Ordering::SeqCst), 500);
+}
+
+#[test]
 fn test_empty_workspace_switch_releases_hidden_console_foreground() {
     use windows::core::w;
     use windows::Win32::Foundation::HWND;

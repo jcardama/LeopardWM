@@ -53,6 +53,13 @@ enum WorkspaceCommandChange {
     Structural,
 }
 
+#[derive(Clone, Copy)]
+enum MoveFocusAction {
+    SyncNow,
+    DeferToFollow,
+    Suppress,
+}
+
 fn ensure_visible_after_mutation(
     ws: &mut Workspace,
     vw: i32,
@@ -380,7 +387,12 @@ impl AppState {
         if let Some(snapshot) = snapshot {
             self.start_layout_transition(snapshot);
         }
-        if let Err(e) = self.apply_layout() {
+        let apply_result = if sync_focus {
+            self.apply_layout_before_focus_sync()
+        } else {
+            self.apply_layout()
+        };
+        if let Err(e) = apply_result {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         // The command may have scrolled a column off-viewport (or back in);
@@ -410,7 +422,12 @@ impl AppState {
                 self.start_layout_transition(snapshot);
             }
         }
-        if let Err(e) = self.apply_layout() {
+        let apply_result = if sync_focus {
+            self.apply_layout_before_focus_sync()
+        } else {
+            self.apply_layout()
+        };
+        if let Err(e) = apply_result {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         self.sync_taskbar_buttons();
@@ -2195,33 +2212,39 @@ impl AppState {
             self.abort_layout_transition();
         }
 
-        if let Err(e) = self.apply_layout() {
+        if let Err(e) = self.apply_layout_before_focus_sync() {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         // Hide the now-inactive workspace's windows from the taskbar (cloak).
         // Mid-slide windows are skipped here and cloaked when the transition
         // settles (see tick_animations).
         self.sync_taskbar_buttons();
-        self.restore_workspace_floating_focus(monitor, idx);
-        self.sync_foreground_window();
-        // If a summoned scratchpad lives on this workspace, restore
-        // its focus (it would otherwise stay visible but lose focus
-        // to a tiled window on the switch back).
+        // Resolve the single winning focus target (explicit focus_target or
+        // saved floating focus, overridden by shown scratchpad and then by a
+        // focused sticky window) before calling sync_foreground_window() once,
+        // avoiding sequential activations of intermediate windows.
+        if let Some(target) = focus_target {
+            if monitor == self.focused_monitor {
+                let target_floating = self
+                    .workspaces
+                    .get(&monitor)
+                    .and_then(|v| v.get(idx))
+                    .is_some_and(|ws| ws.is_floating(target));
+                self.previous_focused_hwnd = target_floating.then_some(target);
+            }
+        } else {
+            self.restore_workspace_floating_focus(monitor, idx);
+        }
         let allows_refocus = |hwnd| focus_target.is_none() || focus_target == hwnd;
         if allows_refocus(self.scratchpad.map(|scratchpad| scratchpad.window_id)) {
-            self.refocus_scratchpad_if_active();
+            let _ = self.prepare_scratchpad_refocus();
         }
-        // The user was focused on a pinned window: it followed the switch
-        // (re-homed above), so focus stays on it. Re-assert again at the
-        // animation landing — a spurious foreground event from the
-        // destination's windows mid-slide (e.g. a fullscreen window
-        // activating) can clobber previous_focused_hwnd before the
-        // landing re-sync.
         if let Some(hwnd) = sticky_focus.filter(|hwnd| allows_refocus(Some(*hwnd))) {
-            if self.refocus_sticky_window(hwnd) && self.layout_transition.is_some() {
+            if self.prepare_sticky_refocus(hwnd) && self.layout_transition.is_some() {
                 self.pending_sticky_refocus = Some(hwnd);
             }
         }
+        self.sync_foreground_window();
         if self.previous_focused_hwnd.is_none() {
             // Routine sync only releases foreground for empty selections. On an explicit
             // switch, also release it if the destination has windows but no focus target.
@@ -2315,16 +2338,30 @@ impl AppState {
     ) -> IpcResponse {
         let monitor = self.focused_monitor;
         let current_idx = self.active_workspace_idx(monitor);
-        let response = self.move_window_to_workspace(monitor, current_idx, hwnd, index, true);
-        if !self.config.behavior.follow_window_to_workspace || !(1..=9).contains(&index) {
+        let will_follow = self.config.behavior.follow_window_to_workspace
+            && (1..=9).contains(&index)
+            && usize::from(index - 1) != current_idx;
+        let focus_action = if will_follow {
+            MoveFocusAction::DeferToFollow
+        } else {
+            MoveFocusAction::SyncNow
+        };
+        let response = self.move_window_to_workspace_with_focus(
+            monitor,
+            current_idx,
+            hwnd,
+            index,
+            focus_action,
+        );
+        if !will_follow {
             return response;
         }
         let idx = usize::from(index - 1);
         let target = self.workspaces.get(&monitor).and_then(|v| v.get(idx));
-        if idx == current_idx || !target.is_some_and(|ws| ws.contains_window(hwnd)) {
-            return response;
-        }
-        if !matches!(response, IpcResponse::Ok) {
+        if !matches!(response, IpcResponse::Ok)
+            || !target.is_some_and(|ws| ws.contains_window(hwnd))
+        {
+            self.sync_foreground_window();
             return response;
         }
         if target.is_some_and(|ws| ws.is_floating(hwnd)) {
@@ -2351,6 +2388,28 @@ impl AppState {
         focused_hwnd: u64,
         index: u8,
         sync_focus: bool,
+    ) -> IpcResponse {
+        let focus_action = if sync_focus {
+            MoveFocusAction::SyncNow
+        } else {
+            MoveFocusAction::Suppress
+        };
+        self.move_window_to_workspace_with_focus(
+            monitor,
+            current_idx,
+            focused_hwnd,
+            index,
+            focus_action,
+        )
+    }
+
+    fn move_window_to_workspace_with_focus(
+        &mut self,
+        monitor: MonitorId,
+        current_idx: usize,
+        focused_hwnd: u64,
+        index: u8,
+        focus_action: MoveFocusAction,
     ) -> IpcResponse {
         if !(1..=9).contains(&index) {
             return IpcResponse::error("Workspace index must be 1-9");
@@ -2557,16 +2616,22 @@ impl AppState {
         }
 
         let started_transition = self.start_layout_transition(snapshot);
-        if started_transition && !sync_focus {
+        if started_transition && matches!(focus_action, MoveFocusAction::Suppress) {
             if let Some(transition) = &mut self.layout_transition {
                 transition.suppress_landing_focus_resync = true;
             }
         }
-        if let Err(e) = self.apply_layout() {
+        let apply_result = match focus_action {
+            MoveFocusAction::SyncNow | MoveFocusAction::DeferToFollow => {
+                self.apply_layout_before_focus_sync()
+            }
+            MoveFocusAction::Suppress => self.apply_layout(),
+        };
+        if let Err(e) = apply_result {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         self.sync_taskbar_buttons();
-        if sync_focus {
+        if matches!(focus_action, MoveFocusAction::SyncNow) {
             self.sync_foreground_window();
         }
         info!("Moved window {} to workspace {}", focused_hwnd, index);

@@ -265,10 +265,9 @@ impl AppState {
         }
     }
 
-    /// Preserve sticky focus across a workspace switch. Tiled focus must agree
-    /// with previous_focused_hwnd; floating focus is retained by both the
-    /// immediate and animation-landing foreground sync passes.
-    pub(crate) fn refocus_sticky_window(&mut self, wid: u64) -> bool {
+    /// Align workspace and tracked focus to a live sticky window on the focused
+    /// monitor's active workspace without issuing a separate OS activation.
+    pub(crate) fn prepare_sticky_refocus(&mut self, wid: u64) -> bool {
         if !self.sticky_windows.contains(&wid) {
             return false;
         }
@@ -280,7 +279,10 @@ impl AppState {
             .and_then(|v| v.get(active))
             .map(|ws| {
                 let floating = ws.is_floating(wid);
-                (floating, !floating && ws.contains_window(wid))
+                (
+                    floating,
+                    !floating && ws.contains_window(wid) && !ws.is_minimized(wid),
+                )
             })
             .unwrap_or((false, false));
         if !floating_here && !tiled_here {
@@ -298,6 +300,16 @@ impl AppState {
             }
         }
         self.previous_focused_hwnd = Some(wid);
+        true
+    }
+
+    /// Preserve sticky focus across a workspace switch. Tiled focus must agree
+    /// with previous_focused_hwnd; floating focus is retained by both the
+    /// immediate and animation-landing foreground sync passes.
+    pub(crate) fn refocus_sticky_window(&mut self, wid: u64) -> bool {
+        if !self.prepare_sticky_refocus(wid) {
+            return false;
+        }
         self.show_border(wid);
         #[cfg(not(test))]
         {

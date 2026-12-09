@@ -530,10 +530,12 @@ impl AppState {
     /// visible but focus lands on a tiled window, so it needs an explicit
     /// re-focus. No-op if there's no shown scratchpad on the active
     /// workspace.
-    pub(crate) fn refocus_scratchpad_if_active(&mut self) {
-        let Some(sp) = self.scratchpad else { return };
+    /// Align workspace and tracked focus to a shown scratchpad on the active
+    /// workspace without issuing a separate OS activation.
+    pub(crate) fn prepare_scratchpad_refocus(&mut self) -> Option<u64> {
+        let sp = self.scratchpad?;
         if !sp.shown {
-            return;
+            return None;
         }
         let wid = sp.window_id;
         let active = self.active_workspace_idx(self.focused_monitor);
@@ -543,15 +545,12 @@ impl AppState {
             .and_then(|v| v.get(active))
             .is_some_and(|ws| ws.contains_window(wid));
         if !on_active_workspace {
-            return;
+            return None;
         }
         if let Some(ws) = self.focused_workspace_mut() {
             let _ = ws.focus_window(wid);
         }
         self.previous_focused_hwnd = Some(wid);
-        #[cfg(not(test))]
-        {
-            let _ = leopardwm_platform_win32::set_foreground_window(wid);
-        }
+        Some(wid)
     }
 }
