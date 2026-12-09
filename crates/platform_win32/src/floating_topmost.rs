@@ -1,3 +1,4 @@
+use crate::enumeration::TopLevelWindowIdCollection;
 use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
 use leopardwm_core_layout::WindowId;
 use std::collections::HashSet;
@@ -130,14 +131,14 @@ fn set_band(_registry: &mut Registry, window: HWND, band: Band) -> bool {
 
 /// Probe once per GUI thread in the owner tree. A band change reaches owned windows
 /// synchronously, so one stuck thread can block the write.
-fn tree_answers(window: HWND) -> bool {
-    let all = crate::collect_all_top_level_window_ids();
+fn tree_answers(window: HWND, all: &TopLevelWindowIdCollection) -> bool {
     let mut probed_threads = HashSet::new();
     all.error.is_none()
         && std::iter::once(window)
             .chain(
                 all.window_ids
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter_map(hwnd)
                     .filter(|candidate| is_owned_by(*candidate, window)),
             )
@@ -260,7 +261,13 @@ fn promote_unowned(
     promoted
 }
 
-fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason: &str) {
+fn clear_one(
+    registry: &mut Registry,
+    id: WindowId,
+    report: &mut Report,
+    reason: &str,
+    snapshot: &mut Option<TopLevelWindowIdCollection>,
+) {
     let Some(index) = registry.owned.iter().position(|entry| entry.id == id) else {
         return;
     };
@@ -283,7 +290,10 @@ fn clear_one(registry: &mut Registry, id: WindowId, report: &mut Report, reason:
         report.retry = true;
         return;
     }
-    let answers = tree_answers(window);
+    let answers = tree_answers(
+        window,
+        snapshot.get_or_insert_with(crate::collect_all_top_level_window_ids),
+    );
     if hwnd(id).is_none() || !marked(window) || has_topmost_owner(window) {
         report.retry = true;
         return;
@@ -351,8 +361,9 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
         .owned
         .retain(|entry| hwnd(entry.id).is_some_and(marked));
     if !clear.is_empty() {
+        let mut snapshot = None;
         for id in order_clears(clear, &z_order()) {
-            clear_one(&mut registry, id, &mut report, reason);
+            clear_one(&mut registry, id, &mut report, reason, &mut snapshot);
         }
     }
     if !RECOVERING.load(Ordering::SeqCst) {
@@ -394,7 +405,7 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
                         report.skipped.push((id, "already topmost"));
                         continue;
                     }
-                    if !tree_answers(window) {
+                    if !tree_answers(window, &all) {
                         report.retry = true;
                         report.skipped.push((id, "unresponsive owner"));
                         continue;
@@ -437,9 +448,10 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
         }
     }
     if RECOVERING.load(Ordering::SeqCst) {
+        let mut snapshot = None;
         let ids = order_clears(registry.owned.iter().map(|entry| entry.id), &z_order());
         for id in ids {
-            clear_one(&mut registry, id, &mut report, reason);
+            clear_one(&mut registry, id, &mut report, reason, &mut snapshot);
         }
     }
     report.owned = registry.owned.len();
