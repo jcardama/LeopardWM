@@ -8,9 +8,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetSystemMetrics, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, PostThreadMessageW,
     SetForegroundWindow, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
-    GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+    GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
 };
 
 pub(crate) const SELF_INJECTED_INPUT_TAG: usize = 0x4C57_4D49;
@@ -57,6 +57,9 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
         let _ = std::thread::Builder::new()
             .name("modifier-drag-worker".into())
             .spawn(move || {
+                let mut last_pos: Option<(u64, i32, i32)> = None;
+                let mut last_move_at = std::time::Instant::now();
+                let min_interval = std::time::Duration::from_millis(6);
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         ModifierDragCmd::Start {
@@ -64,6 +67,7 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
                             flags,
                             capture,
                         } => {
+                            last_pos = None;
                             if flags & 0x08 != 0 {
                                 crate::keyboard_hook::mask_modifier_key(0x5B);
                             } else if flags & 0x02 != 0 {
@@ -81,12 +85,24 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
                             }
                         }
                         ModifierDragCmd::Move => {
+                            let elapsed = last_move_at.elapsed();
+                            if elapsed < min_interval {
+                                std::thread::sleep(min_interval - elapsed);
+                            }
                             MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
                             let hwnd = MODIFIER_DRAG_HWND.load(Ordering::Acquire);
                             if hwnd != 0 {
                                 let x = MODIFIER_DRAG_TARGET_X.load(Ordering::Relaxed);
                                 let y = MODIFIER_DRAG_TARGET_Y.load(Ordering::Relaxed);
+                                if last_pos == Some((hwnd, x, y)) {
+                                    continue;
+                                }
+                                last_pos = Some((hwnd, x, y));
+                                last_move_at = std::time::Instant::now();
                                 let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
+                                // Synchronous SetWindowPos on this dedicated worker thread
+                                // backpressures to the target window's actual frame rate
+                                // instead of flooding its message queue with SWP_ASYNCWINDOWPOS.
                                 unsafe {
                                     let _ = SetWindowPos(
                                         raw,
@@ -95,16 +111,14 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
                                         y,
                                         0,
                                         0,
-                                        SWP_NOSIZE
-                                            | SWP_NOZORDER
-                                            | SWP_NOACTIVATE
-                                            | SWP_ASYNCWINDOWPOS,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                                     );
                                 }
                             }
                         }
                         ModifierDragCmd::End { hwnd } => {
                             MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
+                            last_pos = None;
                             if let Some(sender) = crate::event_hooks::clone_event_sender() {
                                 let _ = sender
                                     .send(crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd));
