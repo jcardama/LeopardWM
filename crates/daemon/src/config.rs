@@ -874,6 +874,12 @@ pub struct BehaviorConfig {
     #[serde(default)]
     pub plain_drag_action: DragAction,
 
+    /// Hold these keys (for example "Win" or "Alt+Shift") and drag with the
+    /// primary mouse button anywhere inside a window to move it, instead of
+    /// grabbing the title bar. "none" disables it.
+    #[serde(default = "default_drag_modifier")]
+    pub drag_modifier: String,
+
     /// Taskbar button visibility policy. Inactive workspaces hide all buttons
     /// unless ShowAll is selected. On the active workspace, HideOffscreen
     /// keeps buttons for visible, floating, and minimized windows.
@@ -991,6 +997,7 @@ impl Default for BehaviorConfig {
             floating_above_tiled: false,
             new_window_placement: NewWindowPlacement::default(),
             plain_drag_action: DragAction::default(),
+            drag_modifier: default_drag_modifier(),
             taskbar_buttons: TaskbarButtons::default(),
             workspace_edge_wrap: WorkspaceEdgeWrap::Off,
             invalid_workspace_edge_wrap: None,
@@ -1372,6 +1379,10 @@ fn default_scroll_up() -> String {
 
 fn default_scroll_down() -> String {
     "focus_prev".to_string()
+}
+
+fn default_drag_modifier() -> String {
+    "none".to_string()
 }
 
 fn default_scroll_modifier() -> String {
