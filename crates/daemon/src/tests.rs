@@ -23520,6 +23520,172 @@ fn newly_visible_overview_tab_ignores_older_tab_strip_icon() {
 }
 
 #[test]
+fn same_refresh_icon_scope_deduplicates_tab_and_overview_probes_and_skips_hidden_tabs() {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, LoadIconW, SendMessageW, ICON_SMALL, IDI_APPLICATION,
+        IDI_WARNING, WINDOW_EX_STYLE, WM_SETICON, WS_POPUP,
+    };
+
+    if run_in_placement_test_process(
+        "tests::same_refresh_icon_scope_deduplicates_tab_and_overview_probes_and_skips_hidden_tabs",
+    ) {
+        return;
+    }
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let create_window = |x| {
+        TestWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                x,
+                100,
+                500,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+    };
+    let active = create_window(100);
+    let hidden = create_window(700);
+    let active_id = active.0 .0 as u64;
+    let hidden_id = hidden.0 .0 as u64;
+
+    let icon_a = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize;
+    let icon_b = unsafe { LoadIconW(None, IDI_WARNING) }.unwrap().0 as isize;
+    let set_icon = |hwnd: HWND, icon: isize| unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon)),
+        );
+    };
+    set_icon(active.0, icon_a);
+    set_icon(hidden.0, icon_a);
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    let (tx, _rx) = std::sync::mpsc::channel();
+    state.tab_strip_action_tx = Some(tx);
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    {
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(active_id, Some(600)).unwrap();
+        ws.insert_window_in_column(hidden_id, 0).unwrap();
+        ws.focus_window(active_id).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+    }
+
+    let icon_msg_count = || {
+        leopardwm_platform_win32::window_ops::snapshot()
+            .sites
+            .iter()
+            .filter(|s| s.site.starts_with("window_query::get_window_icon"))
+            .map(|s| s.counters.cross_process_msgs)
+            .sum::<u64>()
+    };
+
+    // 1. Back-to-back update_tab_strip() inside one handle_command (apply_layout
+    //    + sync_foreground_window) must probe each tab only once, while still
+    //    reconciling both strip updates.
+    let msgs_before = icon_msg_count();
+    let updates_before = state.tab_strip_update_count.load(Ordering::SeqCst);
+    assert!(matches!(
+        state.handle_command(IpcCommand::FocusLeft),
+        IpcResponse::Ok
+    ));
+    let msgs_after_cmd = icon_msg_count();
+    assert_eq!(
+        state.tab_strip_update_count.load(Ordering::SeqCst) - updates_before,
+        2,
+        "apply_layout + sync_foreground_window both still reconcile the tab strip"
+    );
+    // Each window answers on ICON_SMALL2 or ICON_SMALL (1-2 msgs per probe);
+    // 2 tabs probed once each <= 4 msgs (without scope: 2x = 8 msgs).
+    let single_pass_msgs = msgs_after_cmd - msgs_before;
+    assert!(
+        single_pass_msgs > 0 && single_pass_msgs <= 4,
+        "expected 1 icon probe per tab across apply_layout+sync_foreground_window, got {single_pass_msgs} msgs"
+    );
+    assert!(state.refresh_icon_observations.is_none());
+
+    // 2. A separate refresh after an icon change observes the new icon.
+    set_icon(active.0, icon_b);
+    assert!(matches!(
+        state.handle_command(IpcCommand::FocusLeft),
+        IpcResponse::Ok
+    ));
+    assert_eq!(state.tab_icon_cache.get(&active_id), Some(&Some(icon_b)));
+
+    // 3. Overview build prefetches ONLY card-yielding windows (not hidden tabs).
+    state.overview_icon_cache.clear();
+    let msgs_before_overview = icon_msg_count();
+    let (_, model) = state.build_overview_model().expect("overview model");
+    let msgs_after_overview = icon_msg_count();
+    assert_eq!(
+        state.overview_icon_cache.get(&active_id),
+        Some(&Some(icon_b))
+    );
+    assert!(
+        !state.overview_icon_cache.contains_key(&hidden_id),
+        "overview must not prefetch icons for hidden inactive tabs"
+    );
+    let overview_msgs = msgs_after_overview - msgs_before_overview;
+    assert!(
+        overview_msgs > 0 && overview_msgs <= 2,
+        "expected overview to probe only the single active tab card, got {overview_msgs} msgs"
+    );
+    assert_eq!(
+        model.rows[0]
+            .cards
+            .iter()
+            .find(|c| c.window_id == active_id)
+            .unwrap()
+            .icon,
+        Some(icon_b)
+    );
+
+    // 4. Within one refresh scope, overview reuses the observation captured by
+    //    update_tab_strip() in the same turn with zero extra WM_GETICON probes.
+    state.overview_icon_cache.clear();
+    let msgs_in_scope_before = icon_msg_count();
+    state.with_icon_refresh_scope(|state| {
+        state.update_tab_strip();
+        let after_tabs = icon_msg_count();
+        let _ = state.build_overview_model().expect("overview model");
+        let after_overview = icon_msg_count();
+        assert_eq!(
+            after_overview - after_tabs,
+            0,
+            "overview build in the same refresh scope must reuse the fresh tab observation"
+        );
+    });
+    assert!(icon_msg_count() > msgs_in_scope_before);
+    assert_eq!(
+        state.overview_icon_cache.get(&active_id),
+        Some(&Some(icon_b))
+    );
+}
+
+#[test]
 fn selecting_overview_card_restarts_same_target_scroll_duration() {
     if run_in_placement_test_process(
         "tests::selecting_overview_card_restarts_same_target_scroll_duration",

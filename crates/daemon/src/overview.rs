@@ -218,10 +218,15 @@ impl AppState {
         let ws_vec = self.workspaces.get(&monitor)?;
         let active_idx = self.active_workspace_idx(monitor);
 
+        let focused_wid = self
+            .focused_floating_window()
+            .or_else(|| ws_vec.get(active_idx).and_then(|ws| ws.focused_window()));
+
         // Only windows that yield cards count: a workspace whose every
         // window is minimized would render an empty ghost row. The same
-        // pass collects every card-eligible window id for the icon
-        // prefetch below.
+        // pass collects only the card-yielding window ids (skipping hidden
+        // inactive tabs and non-fullscreen tiled windows behind fullscreen)
+        // for the icon prefetch below.
         let mut non_empty: Vec<usize> = Vec::new();
         let mut icon_wids: Vec<u64> = Vec::new();
         for (i, ws) in ws_vec.iter().enumerate() {
@@ -230,9 +235,47 @@ impl AppState {
                 continue;
             }
             non_empty.push(i);
-            icon_wids.extend(ids.into_iter().filter(|&wid| {
-                wid != crate::state::DRAG_PLACEHOLDER_HWND && !ws.is_minimized(wid)
-            }));
+            let selected_wid = match selection {
+                Some(wid) => ws.contains_window(wid).then_some(wid),
+                None if i == active_idx => focused_wid,
+                None => None,
+            };
+            let fullscreen = ws
+                .fullscreen_window_id()
+                .filter(|&wid| ws.contains_window(wid) && !ws.is_minimized(wid))
+                .filter(|&wid| {
+                    selected_wid.is_none_or(|selected| selected == wid || ws.is_floating(selected))
+                });
+            if let Some(fs_wid) = fullscreen {
+                icon_wids.push(fs_wid);
+            } else {
+                for row in ws.rows() {
+                    for col in row.columns() {
+                        if col.is_tabbed() {
+                            if let Some(wid) = col
+                                .effective_visible_tab(|w| ws.is_minimized(w))
+                                .and_then(|tab| col.get(tab))
+                                .filter(|&w| w != crate::state::DRAG_PLACEHOLDER_HWND)
+                            {
+                                icon_wids.push(wid);
+                            }
+                        } else {
+                            for &wid in col.windows() {
+                                if wid != crate::state::DRAG_PLACEHOLDER_HWND
+                                    && !ws.is_minimized(wid)
+                                {
+                                    icon_wids.push(wid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for float in ws.floating_windows() {
+                if !ws.is_minimized(float.id) && Some(float.id) != fullscreen {
+                    icon_wids.push(float.id);
+                }
+            }
         }
         if non_empty.is_empty() {
             return None;
@@ -241,18 +284,24 @@ impl AppState {
         // workspaces: a `get_window_icon` miss costs up to three 50ms
         // `SendMessageTimeoutW` probes against a hung app, so rebuilds
         // (one per window event while the overview is open) must not
-        // re-probe every card.
+        // re-probe every card. Reuse an observation only when it came from
+        // the current synchronous refresh scope.
         for wid in icon_wids {
-            self.overview_icon_cache
-                .entry(wid)
-                .or_insert_with(|| leopardwm_platform_win32::get_window_icon(wid));
+            if self.overview_icon_cache.contains_key(&wid) {
+                continue;
+            }
+            let icon = if let Some(scoped) = self.refresh_icon_observations.as_mut() {
+                *scoped
+                    .entry(wid)
+                    .or_insert_with(|| leopardwm_platform_win32::get_window_icon(wid))
+            } else {
+                leopardwm_platform_win32::get_window_icon(wid)
+            };
+            self.overview_icon_cache.insert(wid, icon);
         }
         let ws_vec = self.workspaces.get(&monitor)?;
 
         let geoms = layout_overview_rows(work_area.width, work_area.height, non_empty.len());
-        let focused_wid = self
-            .focused_floating_window()
-            .or_else(|| ws_vec.get(active_idx).and_then(|ws| ws.focused_window()));
         let accent_width = self.config.appearance.active_border_width.max(1);
 
         let mut rows = Vec::with_capacity(non_empty.len());
@@ -673,6 +722,10 @@ impl AppState {
     }
 
     pub(crate) fn activate_overview_window(&mut self, wid: u64) {
+        self.with_icon_refresh_scope(|state| state.activate_overview_window_inner(wid));
+    }
+
+    fn activate_overview_window_inner(&mut self, wid: u64) {
         // Resolve the target workspace BEFORE hiding so the close
         // animation zooms toward the activated workspace's row.
         let target = self.find_window_workspace(wid);

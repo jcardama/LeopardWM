@@ -514,6 +514,10 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) tab_strip_update_count: AtomicUsize,
     pub(crate) tab_icon_cache: std::collections::HashMap<u64, Option<isize>>,
+    /// Transient icon observations scoped to a single synchronous refresh turn
+    /// (`with_icon_refresh_scope`). Never persists across turns so separate
+    /// refreshes always observe live icon changes.
+    pub(crate) refresh_icon_observations: Option<std::collections::HashMap<u64, Option<isize>>>,
     /// Tab strip overlays — one per tabbed column across all visible
     /// workspaces. Keyed by `(monitor, workspace_idx, row_idx, column_idx)`.
     /// `helpers.rs::update_tab_strip` reconciles this map against the
@@ -1141,6 +1145,7 @@ impl AppState {
             #[cfg(test)]
             tab_strip_update_count: AtomicUsize::new(0),
             tab_icon_cache: std::collections::HashMap::new(),
+            refresh_icon_observations: None,
             tab_strip_overlays: std::collections::HashMap::new(),
             tab_strip_action_tx: None,
             overview_open: false,

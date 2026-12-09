@@ -70,7 +70,41 @@ fn tab_icon(
     icon
 }
 
+fn tab_icon_with_scope(
+    cache: &mut std::collections::HashMap<u64, Option<isize>>,
+    scoped: Option<&mut std::collections::HashMap<u64, Option<isize>>>,
+    hwnd: u64,
+    refresh: bool,
+    query: impl FnOnce(u64) -> Option<isize>,
+) -> Option<isize> {
+    if refresh {
+        if let Some(scoped) = scoped {
+            if let Some(&icon) = scoped.get(&hwnd) {
+                cache.insert(hwnd, icon);
+                return icon;
+            }
+            let icon = tab_icon(cache, hwnd, true, query);
+            scoped.insert(hwnd, icon);
+            return icon;
+        }
+    }
+    tab_icon(cache, hwnd, refresh, query)
+}
+
 impl AppState {
+    /// Deduplicate icon probes (`WM_GETICON`) across back-to-back refreshes in
+    /// the same synchronous turn (`apply_layout` + `sync_foreground_window`, or
+    /// window event + overview rebuild) without ever reusing stale observations
+    /// from an earlier turn.
+    pub(crate) fn with_icon_refresh_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.refresh_icon_observations.is_some() {
+            return f(self);
+        }
+        self.refresh_icon_observations = Some(std::collections::HashMap::new());
+        let result = f(self);
+        self.refresh_icon_observations = None;
+        result
+    }
     /// Read high contrast live so toggling it overrides the configured border
     /// color immediately, without waiting for a config reload.
     fn high_contrast_enabled(&self) -> bool {
@@ -463,6 +497,7 @@ impl AppState {
         }
 
         let mut icon_cache = std::mem::take(&mut self.tab_icon_cache);
+        let mut scoped_icons = self.refresh_icon_observations.take();
 
         // GDI COLORREF uses 0xBBGGRR, while config hex strings are RGB.
         let app = &self.config.appearance;
@@ -559,8 +594,9 @@ impl AppState {
                                 .cloned()
                                 .or_else(|| self.lookup_window_info(w).map(|info| info.title))
                                 .unwrap_or_default(),
-                            icon: tab_icon(
+                            icon: tab_icon_with_scope(
                                 &mut icon_cache,
+                                scoped_icons.as_mut(),
                                 w,
                                 refresh_icons,
                                 leopardwm_platform_win32::get_window_icon,
@@ -581,6 +617,7 @@ impl AppState {
         }
 
         self.tab_icon_cache = icon_cache;
+        self.refresh_icon_observations = scoped_icons;
 
         // Dropping an undesired overlay tears down its thread, HWNDs, and tooltip.
         self.tab_strip_overlays

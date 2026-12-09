@@ -876,6 +876,10 @@ impl AppState {
     }
 
     pub(crate) fn handle_command(&mut self, cmd: IpcCommand) -> IpcResponse {
+        self.with_icon_refresh_scope(|state| state.handle_command_inner(cmd))
+    }
+
+    fn handle_command_inner(&mut self, cmd: IpcCommand) -> IpcResponse {
         // Capture focus before dispatch refreshes previous_focused_hwnd: mouse
         // follows focus (#43) must not warp when navigation leaves focus unchanged.
         let focus_before = (self.config.behavior.mouse_follows_focus && is_focus_navigation(&cmd))

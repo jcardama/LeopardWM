@@ -2161,13 +2161,15 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
                     return;
                 }
             }
-            state.handle_window_event(win_event);
+            state.with_icon_refresh_scope(|state| {
+                state.handle_window_event(win_event);
 
-            // Keep an open overview in sync with window lifecycle changes
-            // (e.g. a card middle-click close completing asynchronously).
-            if state.overview_open {
-                state.refresh_overview_model();
-            }
+                // Keep an open overview in sync with window lifecycle changes
+                // (e.g. a card middle-click close completing asynchronously).
+                if state.overview_open {
+                    state.refresh_overview_model();
+                }
+            });
 
             if state.is_animating() && !*ctx.animation_active {
                 kick_animation_locked(
@@ -2527,6 +2529,27 @@ async fn handle_release_all_windows(ctx: &mut EventLoopCtx<'_>) {
     }
 }
 
+async fn set_tray_center_columns(
+    ctx: &mut EventLoopCtx<'_>,
+    mode: config::CenterColumnsConfig,
+    label: &str,
+) {
+    let mut state = ctx.state.lock().await;
+    if state.config.layout.center_columns.center_columns != mode {
+        state.config.layout.center_columns.center_columns = mode;
+        info!("Tray: Center columns set to {label}");
+        let cfg = state.config.clone();
+        state.with_icon_refresh_scope(|state| {
+            state.apply_config(cfg);
+            if let Err(e) = state.apply_layout() {
+                warn!("Layout apply after center columns change failed: {}", e);
+            }
+        });
+        let _ = state.config.save();
+    }
+    sync_tray_after_quick_toggle(ctx.tray_manager, &mut state);
+}
+
 async fn handle_tray_event(ctx: &mut EventLoopCtx<'_>, tray_event: tray::TrayEvent) {
     match tray_event {
         tray::TrayEvent::Refresh => {
@@ -2762,53 +2785,13 @@ async fn handle_tray_event(ctx: &mut EventLoopCtx<'_>, tray_event: tray::TrayEve
             sync_tray_after_quick_toggle(ctx.tray_manager, &mut state);
         }
         tray::TrayEvent::SetCenterColumnsOff => {
-            let mut state = ctx.state.lock().await;
-            if state.config.layout.center_columns.center_columns != config::CenterColumnsConfig::Off
-            {
-                state.config.layout.center_columns.center_columns =
-                    config::CenterColumnsConfig::Off;
-                info!("Tray: Center columns set to Off");
-                let cfg = state.config.clone();
-                state.apply_config(cfg);
-                if let Err(e) = state.apply_layout() {
-                    warn!("Layout apply after center columns change failed: {}", e);
-                }
-                let _ = state.config.save();
-            }
-            sync_tray_after_quick_toggle(ctx.tray_manager, &mut state);
+            set_tray_center_columns(ctx, config::CenterColumnsConfig::Off, "Off").await;
         }
         tray::TrayEvent::SetCenterColumnsSingle => {
-            let mut state = ctx.state.lock().await;
-            if state.config.layout.center_columns.center_columns
-                != config::CenterColumnsConfig::Single
-            {
-                state.config.layout.center_columns.center_columns =
-                    config::CenterColumnsConfig::Single;
-                info!("Tray: Center columns set to Single");
-                let cfg = state.config.clone();
-                state.apply_config(cfg);
-                if let Err(e) = state.apply_layout() {
-                    warn!("Layout apply after center columns change failed: {}", e);
-                }
-                let _ = state.config.save();
-            }
-            sync_tray_after_quick_toggle(ctx.tray_manager, &mut state);
+            set_tray_center_columns(ctx, config::CenterColumnsConfig::Single, "Single").await;
         }
         tray::TrayEvent::SetCenterColumnsFit => {
-            let mut state = ctx.state.lock().await;
-            if state.config.layout.center_columns.center_columns != config::CenterColumnsConfig::Fit
-            {
-                state.config.layout.center_columns.center_columns =
-                    config::CenterColumnsConfig::Fit;
-                info!("Tray: Center columns set to Fit");
-                let cfg = state.config.clone();
-                state.apply_config(cfg);
-                if let Err(e) = state.apply_layout() {
-                    warn!("Layout apply after center columns change failed: {}", e);
-                }
-                let _ = state.config.save();
-            }
-            sync_tray_after_quick_toggle(ctx.tray_manager, &mut state);
+            set_tray_center_columns(ctx, config::CenterColumnsConfig::Fit, "Fit").await;
         }
         tray::TrayEvent::SetPlacementNewColumn => {
             let mut state = ctx.state.lock().await;
@@ -3353,9 +3336,11 @@ async fn handle_overview_event(
         }
         OverviewEvent::SwitchWorkspace(idx) => {
             let mut s = ctx.state.lock().await;
-            s.hide_overview_animated(Some(idx));
-            let resp = s.handle_command(IpcCommand::SwitchWorkspace {
-                index: (idx + 1) as u8,
+            let resp = s.with_icon_refresh_scope(|s| {
+                s.hide_overview_animated(Some(idx));
+                s.handle_command(IpcCommand::SwitchWorkspace {
+                    index: (idx + 1) as u8,
+                })
             });
             if let IpcResponse::Error { message } = resp {
                 warn!(
@@ -3778,141 +3763,144 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
             // window every time the layout is re-applied.
             state.post_animation_nudge_pending = true;
             let landing_suppress_focus_resync = state.pending_suppress_landing_focus_resync;
-            let landing_ok = matches!(
-                state.apply_layout(),
-                Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
-            );
-            if !landing_ok {
-                warn!(
-                    "Final landing layout was not completed; dropping any active ghosts \
-                     without crossfade"
+            state.with_icon_refresh_scope(|state| {
+                let landing_ok = matches!(
+                    state.apply_layout(),
+                    Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
                 );
-            }
+                if !landing_ok {
+                    warn!(
+                        "Final landing layout was not completed; dropping any active ghosts \
+                         without crossfade"
+                    );
+                }
 
-            // Expose a source only after a successful current landing. A
-            // failed, parked, or invalidated landing remains blocked rather
-            // than briefly revealing the stale live HWND when its thumbnail
-            // is removed. A landing that timed out has paused tiling, which
-            // already released every source, so none is blocked again.
-            let mut exposed_ghosts = Vec::with_capacity(surviving.len());
-            if landing_ok {
-                for wid in &surviving {
-                    if state.physical_landing_is_safe_to_expose(*wid) {
-                        leopardwm_platform_win32::unmark_ghost_cloaked(*wid);
-                        leopardwm_platform_win32::apply_cloak_state(*wid);
-                        exposed_ghosts.push(*wid);
-                    } else {
-                        warn!(
-                            "Ghost source {} remains blocked after an unconfirmed physical landing",
-                            wid
-                        );
-                        state.ghost_sources_pending_safe_landing.insert(*wid);
+                // Expose a source only after a successful current landing. A
+                // failed, parked, or invalidated landing remains blocked rather
+                // than briefly revealing the stale live HWND when its thumbnail
+                // is removed. A landing that timed out has paused tiling, which
+                // already released every source, so none is blocked again.
+                let mut exposed_ghosts = Vec::with_capacity(surviving.len());
+                if landing_ok {
+                    for wid in &surviving {
+                        if state.physical_landing_is_safe_to_expose(*wid) {
+                            leopardwm_platform_win32::unmark_ghost_cloaked(*wid);
+                            leopardwm_platform_win32::apply_cloak_state(*wid);
+                            exposed_ghosts.push(*wid);
+                        } else {
+                            warn!(
+                                "Ghost source {} remains blocked after an unconfirmed physical landing",
+                                wid
+                            );
+                            state.ghost_sources_pending_safe_landing.insert(*wid);
+                        }
+                    }
+                    let pending: Vec<u64> = state
+                        .ghost_sources_pending_safe_landing
+                        .iter()
+                        .copied()
+                        .collect();
+                    for wid in pending {
+                        if state.physical_landing_is_safe_to_expose(wid) {
+                            leopardwm_platform_win32::unmark_ghost_cloaked(wid);
+                            leopardwm_platform_win32::apply_cloak_state(wid);
+                            state.ghost_sources_pending_safe_landing.remove(&wid);
+                        }
+                    }
+                } else if !state.paused {
+                    state
+                        .ghost_sources_pending_safe_landing
+                        .extend(surviving.iter().copied());
+                }
+
+                // Crossfade only a current, confirmed physical destination. Stored
+                // logical thumbnail destinations are not reused after projection.
+                if landing_ok && !exposed_ghosts.is_empty() {
+                    state.crossfade_epoch_counter =
+                        state.crossfade_epoch_counter.saturating_add(1);
+                    let epoch = state.crossfade_epoch_counter;
+                    let mut entries: Vec<animation_worker::CrossfadeEntry> =
+                        Vec::with_capacity(exposed_ghosts.len());
+                    let mut sources: std::collections::HashSet<u64> =
+                        std::collections::HashSet::with_capacity(exposed_ghosts.len());
+                    let host_origin = leopardwm_platform_win32::thumbnail::host().origin();
+                    for wid in &exposed_ghosts {
+                        if let Some(entry) = state.ghost_handles.remove(wid) {
+                            let dest = state
+                                .expected_physical_rect(*wid)
+                                .map(|rect| {
+                                    leopardwm_platform_win32::thumbnail::screen_to_host_client(
+                                        rect,
+                                        host_origin,
+                                    )
+                                })
+                                .unwrap_or(entry.final_dest_client_rect);
+                            entries.push(animation_worker::CrossfadeEntry {
+                                window_id: *wid,
+                                handle_isize: entry.take_isize(),
+                                dest_client_rect: dest,
+                                #[cfg(test)]
+                                dropped: None,
+                            });
+                            sources.insert(*wid);
+                        }
+                    }
+                    state.ghost_handles.clear();
+                    let entry_count = entries.len();
+                    state
+                        .crossfade_sources
+                        .insert(epoch, (sources, std::time::Instant::now()));
+                    state.active_crossfade = Some(crate::state::CrossfadeState { epoch });
+                    debug!(
+                        "ghost: crossfade epoch {} dispatched for {} source(s)",
+                        epoch, entry_count
+                    );
+                    let physical_invalidation_id = state
+                        .physical_invalidation_id
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if let Err(e) = ctx
+                        .animation_worker
+                        .send_crossfade_with_physical_invalidation(
+                            epoch,
+                            entries,
+                            8,
+                            Some((
+                                state.physical_invalidation_id.clone(),
+                                physical_invalidation_id,
+                            )),
+                        )
+                    {
+                        warn!("Failed to send crossfade to worker: {}", e);
+                        // No worker: clear state so next transition
+                        // isn't stuck waiting for a CrossfadeComplete
+                        // that will never arrive.
+                        state.active_crossfade = None;
+                        state.crossfade_sources.remove(&epoch);
+                    }
+                } else {
+                    // Hard cut: drop handles immediately. Each
+                    // GhostEntry::Drop calls unregister_raw.
+                    state.ghost_handles.clear();
+                }
+
+                // Re-sync OS foreground to match the workspace's focus.
+                // During animation, SetWindowPos can trigger spurious
+                // EVENT_SYSTEM_FOREGROUND events that override
+                // focused_column. This re-asserts the correct focus
+                // after the animation has settled.
+                let pending_sticky = state.pending_sticky_refocus.take();
+                state.finish_animation_landing_focus_resync(landing_suppress_focus_resync);
+                // A workspace switch left a focused pinned window behind
+                // it: those same spurious foreground events can have
+                // clobbered previous_focused_hwnd mid-slide, making the
+                // sync above land on the destination's tiled focus.
+                // Re-assert the pinned window's focus.
+                if !state.paused {
+                    if let Some(wid) = pending_sticky {
+                        state.refocus_sticky_window(wid);
                     }
                 }
-                let pending: Vec<u64> = state
-                    .ghost_sources_pending_safe_landing
-                    .iter()
-                    .copied()
-                    .collect();
-                for wid in pending {
-                    if state.physical_landing_is_safe_to_expose(wid) {
-                        leopardwm_platform_win32::unmark_ghost_cloaked(wid);
-                        leopardwm_platform_win32::apply_cloak_state(wid);
-                        state.ghost_sources_pending_safe_landing.remove(&wid);
-                    }
-                }
-            } else if !state.paused {
-                state
-                    .ghost_sources_pending_safe_landing
-                    .extend(surviving.iter().copied());
-            }
-
-            // Crossfade only a current, confirmed physical destination. Stored
-            // logical thumbnail destinations are not reused after projection.
-            if landing_ok && !exposed_ghosts.is_empty() {
-                state.crossfade_epoch_counter = state.crossfade_epoch_counter.saturating_add(1);
-                let epoch = state.crossfade_epoch_counter;
-                let mut entries: Vec<animation_worker::CrossfadeEntry> =
-                    Vec::with_capacity(exposed_ghosts.len());
-                let mut sources: std::collections::HashSet<u64> =
-                    std::collections::HashSet::with_capacity(exposed_ghosts.len());
-                let host_origin = leopardwm_platform_win32::thumbnail::host().origin();
-                for wid in &exposed_ghosts {
-                    if let Some(entry) = state.ghost_handles.remove(wid) {
-                        let dest = state
-                            .expected_physical_rect(*wid)
-                            .map(|rect| {
-                                leopardwm_platform_win32::thumbnail::screen_to_host_client(
-                                    rect,
-                                    host_origin,
-                                )
-                            })
-                            .unwrap_or(entry.final_dest_client_rect);
-                        entries.push(animation_worker::CrossfadeEntry {
-                            window_id: *wid,
-                            handle_isize: entry.take_isize(),
-                            dest_client_rect: dest,
-                            #[cfg(test)]
-                            dropped: None,
-                        });
-                        sources.insert(*wid);
-                    }
-                }
-                state.ghost_handles.clear();
-                let entry_count = entries.len();
-                state
-                    .crossfade_sources
-                    .insert(epoch, (sources, std::time::Instant::now()));
-                state.active_crossfade = Some(crate::state::CrossfadeState { epoch });
-                debug!(
-                    "ghost: crossfade epoch {} dispatched for {} source(s)",
-                    epoch, entry_count
-                );
-                let physical_invalidation_id = state
-                    .physical_invalidation_id
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if let Err(e) = ctx
-                    .animation_worker
-                    .send_crossfade_with_physical_invalidation(
-                        epoch,
-                        entries,
-                        8,
-                        Some((
-                            state.physical_invalidation_id.clone(),
-                            physical_invalidation_id,
-                        )),
-                    )
-                {
-                    warn!("Failed to send crossfade to worker: {}", e);
-                    // No worker: clear state so next transition
-                    // isn't stuck waiting for a CrossfadeComplete
-                    // that will never arrive.
-                    state.active_crossfade = None;
-                    state.crossfade_sources.remove(&epoch);
-                }
-            } else {
-                // Hard cut: drop handles immediately. Each
-                // GhostEntry::Drop calls unregister_raw.
-                state.ghost_handles.clear();
-            }
-
-            // Re-sync OS foreground to match the workspace's focus.
-            // During animation, SetWindowPos can trigger spurious
-            // EVENT_SYSTEM_FOREGROUND events that override
-            // focused_column. This re-asserts the correct focus
-            // after the animation has settled.
-            let pending_sticky = state.pending_sticky_refocus.take();
-            state.finish_animation_landing_focus_resync(landing_suppress_focus_resync);
-            // A workspace switch left a focused pinned window behind
-            // it: those same spurious foreground events can have
-            // clobbered previous_focused_hwnd mid-slide, making the
-            // sync above land on the destination's tiled focus.
-            // Re-assert the pinned window's focus.
-            if !state.paused {
-                if let Some(wid) = pending_sticky {
-                    state.refocus_sticky_window(wid);
-                }
-            }
+            });
         }
         debug!("All animations complete");
     }
