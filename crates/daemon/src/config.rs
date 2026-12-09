@@ -790,6 +790,12 @@ pub struct BehaviorConfig {
     #[serde(default = "default_false")]
     pub focus_follows_mouse: bool,
 
+    /// With `layout.fit_unfocused`, don't focus a column on hover while it is
+    /// shrunk to fit; a click focuses it and restores its width. Avoids
+    /// accidental hovers re-expanding a full-width window. Default false.
+    #[serde(default = "default_false")]
+    pub focus_follows_mouse_skip_shrunk: bool,
+
     #[serde(default)]
     pub keep_awake: bool,
 
@@ -937,6 +943,7 @@ impl Default for BehaviorConfig {
             track_focus_changes: true,
             log_level: default_log_level(),
             focus_follows_mouse: false,
+            focus_follows_mouse_skip_shrunk: false,
             keep_awake: false,
             focus_follows_mouse_delay_ms: default_focus_delay(),
             focus_lock_modifier: default_focus_lock_modifier(),
