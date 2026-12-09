@@ -3024,6 +3024,34 @@ fn test_application_fullscreen_entry_removes_only_its_ghost_transition_state() {
 }
 
 #[test]
+fn active_drag_observes_fullscreen_even_inside_preview_interval() {
+    if run_in_placement_test_process(
+        "tests::active_drag_observes_fullscreen_even_inside_preview_interval",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let owner = display_change_regression::PlacementOwner::spawn_at(state.monitors[&1].rect);
+    owner.resume();
+    let hwnd = owner.window_id;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(hwnd, Some(500))
+        .unwrap();
+    seed_drag_session(&mut state, hwnd);
+    state.clear_drag_placeholder();
+    // Keep the preview throttle engaged without depending on thread scheduling.
+    state.drag_state.as_mut().unwrap().last_hint_update =
+        Some(std::time::Instant::now() + Duration::from_secs(60));
+
+    state.handle_window_event(WindowEvent::MovedOrResized(hwnd));
+
+    assert!(state.is_application_fullscreen(hwnd));
+}
+
+#[test]
 fn test_application_fullscreen_window_skips_ghost_registration() {
     use crate::state::ApplicationFullscreenState;
     use std::collections::HashMap;
@@ -4002,6 +4030,41 @@ fn safe_band_drag_fixture() -> AppState {
         source_column_width: None,
     });
     state
+}
+
+#[test]
+fn unchanged_drag_target_recalculates_preview_after_height_weights_change() {
+    let mut state = safe_band_drag_fixture();
+    state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window_in_column(201, 1)
+        .unwrap();
+    let x = state.snapshot_layout()[&200].x + 10;
+    state.update_drag_hint_at(100, x, 900, 1, false);
+    let preview = state.snapshot_layout()[&DRAG_PLACEHOLDER_HWND];
+    let ws = state.focused_workspace_mut().unwrap();
+    let (row, col, slot) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+    assert_eq!(slot, 2);
+    let column = ws.column_mut_for_row(row, col).unwrap();
+    assert!(column.set_height_weights(vec![0.39, 0.39, 0.22]));
+    assert_ne!(
+        state.snapshot_layout()[&DRAG_PLACEHOLDER_HWND].height,
+        preview.height
+    );
+    let target_before = state.drag_state.as_ref().unwrap().last_drop_target;
+
+    state.update_drag_hint_at(100, x, 900, 1, false);
+
+    assert_eq!(
+        state.drag_state.as_ref().unwrap().last_drop_target,
+        target_before
+    );
+    assert_eq!(state.snapshot_layout()[&DRAG_PLACEHOLDER_HWND], preview);
 }
 
 #[test]
@@ -7626,6 +7689,38 @@ fn floating_drag_consecutive_hints_track_column_identity() {
             assert!(!ws.is_floating(hwnd), "{name}");
         }
     }
+}
+
+#[test]
+fn returning_tiled_drag_defers_native_placement_to_animation() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = false;
+    state.config.behavior.swap_chain_ghost_animation = false;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    let width = state.viewport_width_for(1);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(0, Some(500)).unwrap();
+    ws.ensure_focused_visible(width);
+
+    state.snap_back_tiled(1, 0);
+
+    assert_eq!(
+        state
+            .injected_apply_placements_call_count
+            .load(Ordering::SeqCst),
+        0
+    );
+    let duration = state.config.animation.layout_duration_ms;
+    state.tick_animations(duration);
+    state.apply_layout_forced().unwrap();
+    assert_eq!(
+        state
+            .injected_apply_placements_call_count
+            .load(Ordering::SeqCst),
+        1
+    );
 }
 
 #[test]
@@ -22517,6 +22612,133 @@ fn test_focusing_monitor_with_empty_selection_releases_its_parked_foreground() {
         state.foreground_release_requests,
         vec![(200, Rect::new(1920, 0, 1920, 1040))]
     );
+}
+
+#[test]
+fn tab_strip_refresh_retires_departed_icons_even_without_a_strip() {
+    for paused in [false, true] {
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        state.tab_strip_action_tx = Some(tx);
+        state.paused = paused;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(500)).unwrap();
+        ws.insert_window(200, Some(500)).unwrap();
+        state
+            .tab_icon_cache
+            .extend([(100, Some(1)), (200, Some(2))]);
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .remove_window(200)
+            .unwrap();
+
+        state.update_tab_strip_for_animation();
+
+        assert!(!state.tab_icon_cache.contains_key(&200), "paused={paused}");
+        assert_eq!(state.tab_icon_cache.get(&100), Some(&Some(1)));
+    }
+}
+
+#[test]
+fn newly_visible_overview_tab_ignores_older_tab_strip_icon() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadIconW, SendMessageW, ICON_SMALL, IDI_APPLICATION, IDI_WARNING, WM_SETICON,
+    };
+
+    if run_in_placement_test_process(
+        "tests::newly_visible_overview_tab_ignores_older_tab_strip_icon",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let active = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let hidden = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
+    active.resume();
+    hidden.resume();
+    let hwnd = HWND(hidden.window_id as *mut _);
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(active.window_id, Some(500)).unwrap();
+    ws.insert_window_in_column(hidden.window_id, 0).unwrap();
+    ws.focus_window(active.window_id).unwrap();
+    ws.toggle_focused_column_tabbed_mode();
+    let old_icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize;
+    let new_icon = unsafe { LoadIconW(None, IDI_WARNING) }.unwrap().0 as isize;
+    let set_icon = |icon| unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon)),
+        )
+    };
+    set_icon(old_icon);
+    let old_observation = leopardwm_platform_win32::get_window_icon(hidden.window_id);
+    assert_eq!(old_observation, Some(old_icon));
+    state
+        .tab_icon_cache
+        .insert(hidden.window_id, old_observation);
+    set_icon(new_icon);
+
+    let (_, model) = state.build_overview_model().unwrap();
+    assert!(model
+        .rows
+        .iter()
+        .flat_map(|row| &row.cards)
+        .all(|card| card.window_id != hidden.window_id));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .focus_window(hidden.window_id)
+        .unwrap();
+    let (_, model) = state.build_overview_model().unwrap();
+    let card = model
+        .rows
+        .iter()
+        .flat_map(|row| &row.cards)
+        .find(|card| card.window_id == hidden.window_id)
+        .unwrap();
+    assert_eq!(card.icon, Some(new_icon));
+}
+
+#[test]
+fn selecting_overview_card_restarts_same_target_scroll_duration() {
+    if run_in_placement_test_process(
+        "tests::selecting_overview_card_restarts_same_target_scroll_duration",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let first = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let target = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
+    first.resume();
+    target.resume();
+    let mut config = test_config();
+    config.layout.centering_mode = crate::config::CenteringModeConfig::Center;
+    config.animation.scroll_duration_ms = 200;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.reduce_motion = false;
+    state.paused = false;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    let width = state.viewport_width_for(1);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_reduce_motion(false);
+    ws.insert_window(first.window_id, Some(1400)).unwrap();
+    ws.insert_window(target.window_id, Some(1400)).unwrap();
+    ws.focus_window(target.window_id).unwrap();
+    ws.set_scroll_offset(0.0);
+    ws.ensure_focused_visible_animated(width);
+    assert!(ws.tick_animation(100));
+    state.overview_open = true;
+
+    state.activate_overview_window(target.window_id);
+
+    let ws = state.focused_workspace_mut().unwrap();
+    assert!(ws.tick_animation(110));
+    assert!(!ws.tick_animation(90));
 }
 
 #[test]
