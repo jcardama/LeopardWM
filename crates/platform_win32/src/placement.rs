@@ -322,6 +322,11 @@ pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> 
     if seal_marked_position(hwnd, window_id, sentinel, sentinel, flags) {
         return Ok(());
     }
+    let pre_park_rect = crate::get_window_chrome_rect(window_id);
+    let pre_park_submission = lock_async_positions()
+        .as_ref()
+        .and_then(|submissions| submissions.get(&window_id))
+        .copied();
     crate::window_ops::record_set_window_pos("placement::park_window_for_placement", hwnd, flags);
     let moved = unsafe {
         SetWindowPos(
@@ -346,6 +351,29 @@ pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> 
             "Failed to park window {} for placement: {}",
             window_id, error
         )));
+    }
+    if let Some(snapshot) = pre_park_submission {
+        // Retire only full-rect (`size: Some`) exit-slide submissions that had
+        // already drained to a distinct origin before parking. Keep `SWP_NOSIZE`
+        // bleed moves, `wait_for_owner` display deferrals, same-origin resizes,
+        // and any undrained submissions intact for deferred landing rechecks and
+        // the 10 s expiry path.
+        if !snapshot.wait_for_owner
+            && snapshot
+                .origin
+                .is_some_and(|origin| origin != (snapshot.x, snapshot.y))
+            && snapshot.size.is_some_and(|(w, h)| {
+                pre_park_rect == Some(Rect::new(snapshot.x, snapshot.y, w, h))
+            })
+        {
+            let mut guard = lock_async_positions();
+            if let Some(submissions) = guard.as_mut() {
+                if submissions.get(&window_id) == Some(&snapshot) {
+                    credit_applied_queued_move(window_id, snapshot);
+                    submissions.remove(&window_id);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -8228,5 +8256,92 @@ pub(crate) mod tests {
             &entrant_maximized.rect()
         ));
         assert!(is_placement_parked(entrant_offscreen.id));
+    }
+
+    #[test]
+    fn drained_full_rect_exit_submission_retires_on_park_without_reprobe_or_queue_endpoint() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let config = PlatformConfig::default();
+
+        // Simulate a workspace-switch exit slide: async full-rect Visible move
+        // to a distinct origin that drains before park_window_for_placement runs.
+        let exit_rect = Rect::new(-10000, -10800, 240, 180);
+        let mut cache = PlacementCache::new();
+        apply_placements(
+            &[WindowPlacement {
+                window_id: window.id,
+                rect: exit_rect,
+                visibility: Visibility::Visible,
+                column_index: 0,
+                row_index: 0,
+            }],
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), exit_rect);
+        assert!(lock_async_positions()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&window.id)));
+
+        park_window_for_placement(window.id).unwrap();
+        assert!(
+            lock_async_positions()
+                .as_ref()
+                .is_none_or(|m| !m.contains_key(&window.id)),
+            "drained full-rect exit submission must retire when parked"
+        );
+
+        let before = crate::window_ops::snapshot();
+        let target = Rect::new(-9000, -9000, 240, 180);
+        let result = apply_placements(
+            &[WindowPlacement {
+                window_id: window.id,
+                rect: target,
+                visibility: Visibility::Visible,
+                column_index: 0,
+                row_index: 0,
+            }],
+            &config,
+            None,
+            false,
+        )
+        .unwrap();
+        let after = crate::window_ops::snapshot();
+
+        let site_calls = |snap: &crate::window_ops::WindowOpsSnapshot, name: &str| -> u64 {
+            snap.sites
+                .iter()
+                .filter(|s| s.site == name)
+                .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+                .sum()
+        };
+        assert_eq!(
+            site_calls(&after, "placement::queue_endpoint")
+                - site_calls(&before, "placement::queue_endpoint"),
+            0,
+            "retired drained exit must not issue a redundant queue_endpoint SetWindowPos"
+        );
+        assert_eq!(
+            site_calls(&after, "placement::owner_answers_probe")
+                - site_calls(&before, "placement::owner_answers_probe"),
+            0,
+            "retired drained exit must not re-probe the owner with SendMessageTimeoutW"
+        );
+        assert!(!result.landings[0].measurement_deferred);
+        assert_eq!(window.rect(), target);
     }
 }
