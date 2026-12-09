@@ -331,6 +331,25 @@ impl Workspace {
         }
     }
 
+    /// Whether `fit_unfocused` is currently drawing this window's column
+    /// narrower than its real width (it is clipped by the viewport edge).
+    pub fn is_fit_clipped(&self, window_id: WindowId, viewport: Rect) -> bool {
+        if !self.fit_unfocused {
+            return false;
+        }
+        let Some((row_idx, col_idx, _)) = self.find_window_location_rc(window_id) else {
+            return false;
+        };
+        let Some(column) = self.rows.get(row_idx).and_then(|r| r.columns.get(col_idx)) else {
+            return false;
+        };
+        let full = self.effective_column_width(column);
+        self.compute_placements_animated(viewport)
+            .iter()
+            .find(|p| p.window_id == window_id)
+            .is_some_and(|p| p.visibility == Visibility::Visible && p.rect.width < full)
+    }
+
     /// Compute placements for all windows, using animated scroll offset if active.
     ///
     /// This is similar to `compute_placements` but uses `effective_scroll_offset()`
