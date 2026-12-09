@@ -3025,36 +3025,51 @@ mod tests {
     }
 
     #[test]
-    fn settled_strip_skips_moves_but_repairs_native_displacement() {
+    fn settled_strip_repairs_native_displacement_and_z_order_only_when_needed() {
         let parent = HiddenParent::new();
         let fixture = StripFixture::new(&parent);
+        let sibling = StripFixture::new(&parent);
         let strip = &fixture.0;
         let hwnd = strip.hwnd;
+        let sibling_hwnd = sibling.0.hwnd;
         seed_fixture_render(hwnd);
         let show = || show_fixture_strip(strip, (20, 30));
         let origin = || native_origin(hwnd);
         show();
         assert_eq!(origin(), (20, 30));
 
+        let move_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE;
+        crate::window_ops::record_set_window_pos("test::displace_strip", hwnd, move_flags);
+        unsafe { SetWindowPos(hwnd, None, 70, 90, 0, 0, move_flags).unwrap() };
+        assert_eq!(origin(), (70, 90));
+        {
+            let _ops = crate::window_ops::isolate_current_thread();
+            show();
+            assert_eq!(origin(), (20, 30));
+            assert_eq!(crate::window_ops::snapshot().self_ops.move_resize, 1);
+        }
+
+        let raise_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        crate::window_ops::record_set_window_pos("test::raise_sibling", sibling_hwnd, raise_flags);
+        unsafe { SetWindowPos(sibling_hwnd, Some(HWND_TOP), 0, 0, 0, 0, raise_flags).unwrap() };
+        assert_eq!(
+            unsafe { GetWindow(hwnd, GW_HWNDPREV) }.unwrap(),
+            sibling_hwnd
+        );
+
         let _ops = crate::window_ops::isolate_current_thread();
         show();
-        assert_eq!(crate::window_ops::snapshot().self_ops.move_resize, 0);
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                70,
-                90,
-                0,
-                0,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
-            )
-            .unwrap();
-        }
-        assert_eq!(origin(), (70, 90));
-        show();
+        assert_eq!(
+            unsafe { GetWindow(sibling_hwnd, GW_HWNDPREV) }.ok(),
+            Some(hwnd)
+        );
         assert_eq!(origin(), (20, 30));
-        assert_eq!(crate::window_ops::snapshot().self_ops.move_resize, 1);
+        let repaired = crate::window_ops::snapshot().self_ops;
+        assert_eq!(repaired.move_resize, 0);
+        assert_eq!(repaired.z_order, 1);
+
+        show();
+        assert_eq!(crate::window_ops::snapshot().self_ops, repaired);
     }
 
     #[test]

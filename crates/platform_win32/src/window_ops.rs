@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{GetLastError, SetLastError, HWND};
 use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -245,8 +245,10 @@ fn record_for_owner(
 }
 
 fn record_hwnd_op(site: &'static str, api: &'static str, hwnd: HWND, delta: WindowOpCounters) {
+    let last_error = unsafe { GetLastError() };
     let owner = classify_hwnd(hwnd);
     record_for_owner(site, api, owner, delta);
+    unsafe { SetLastError(last_error) };
 }
 
 #[inline]
@@ -716,6 +718,20 @@ mod tests {
                 .sum::<u64>(),
             s.total_all_xproc()
         );
+    }
+
+    #[test]
+    fn recording_an_invalid_window_preserves_the_callers_last_error() {
+        use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_ACCESS_DENIED};
+        use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+        let _filter = isolate_current_thread();
+        // HWND_MESSAGE is a reserved pseudo-handle, not a window with an owner.
+        for hwnd in [HWND::default(), HWND_MESSAGE] {
+            unsafe { SetLastError(ERROR_ACCESS_DENIED) };
+            record_post_message("t::invalid_last_error", hwnd);
+            assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED, "{hwnd:?}");
+        }
     }
 
     #[test]

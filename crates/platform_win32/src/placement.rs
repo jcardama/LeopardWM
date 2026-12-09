@@ -6837,6 +6837,7 @@ pub(crate) mod tests {
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
 
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
         let _cloak = lock_cloak_set_tests();
         let window = HiddenPopup::new(-10000, -10000, 240, 180);
         let _insets = ForgetGlobalInsetsOnDrop(window.id);
@@ -6947,6 +6948,7 @@ pub(crate) mod tests {
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
 
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
         let _cloak = lock_cloak_set_tests();
         let first = HiddenPopup::new(-10000, -10000, 320, 180);
         let second = HiddenPopup::new(-10000, -9800, 240, 180);
@@ -7083,6 +7085,9 @@ pub(crate) mod tests {
         }
 
         let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
         let _cloak = lock_cloak_set_tests();
         for cached in [false, true] {
             let window = HiddenPopup::new(-10000, -10000, 240, 180);
@@ -7123,6 +7128,9 @@ pub(crate) mod tests {
     #[test]
     fn bleed_projection_repositions_a_sentinel_parked_window() {
         let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
         let _cloak = lock_cloak_set_tests();
         let window = HiddenPopup::new(-10000, -10000, 240, 180);
         let _cleanup = ClearPlacementOnDrop(window.id);

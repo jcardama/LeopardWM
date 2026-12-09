@@ -50,6 +50,7 @@ pub struct SnapshotInput {
     pub windows_version: String,
     pub monitors: Option<Vec<Monitor>>,
     pub health: Option<Vec<HealthRow>>,
+    pub foreign_window_ops: Option<crate::WindowOpCounts>,
     pub config_path: PathBuf,
     pub config_status: ConfigLoadStatus,
     pub config_text: Option<String>,
@@ -364,6 +365,17 @@ pub fn render(input: &SnapshotInput) -> String {
             }
         }
     }
+    if let Some(foreign) = input.foreign_window_ops {
+        let rate = input
+            .daemon_uptime
+            .and_then(|uptime| foreign.primary_ops_per_minute(uptime))
+            .map_or_else(String::new, |rate| format!(" ({rate:.1}/min)"));
+        out.push_str(&format!(
+            "Window operations: {} foreign primary ops{rate}, {} foreign calls\n",
+            foreign.primary_ops(),
+            foreign.total_calls(),
+        ));
+    }
     sections.push(("Health", std::mem::take(&mut out)));
     out.push_str(&format!(
         "Source: {}\n",
@@ -500,6 +512,7 @@ mod tests {
             windows_version: "Windows".into(),
             monitors: None,
             health: None,
+            foreign_window_ops: None,
             config_path: dir.join("config.toml"),
             config_status: ConfigLoadStatus::Loaded,
             config_text: Some("[behavior]\ngap = 7\n".into()),
@@ -899,6 +912,28 @@ mod tests {
         }
         fs::remove_dir_all(dir).unwrap();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn healthy_snapshot_reports_the_verdict_and_window_operation_counts() {
+        let (dir, mut input) = fixture();
+        input.daemon_version = Some("1.0.0".into());
+        input.daemon_uptime = Some(120);
+        input.health = Some(vec![]);
+        input.foreign_window_ops = Some(crate::WindowOpCounts {
+            raw_api_calls: 7,
+            move_resize: 3,
+            z_order: 1,
+            cross_process_msgs: 2,
+            ..Default::default()
+        });
+        let report = render(&input);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(report.contains("No problems found"), "{report}");
+        assert!(
+            report.contains("Window operations: 4 foreign primary ops (2.0/min), 9 foreign calls"),
+            "{report}"
+        );
     }
 
     #[test]

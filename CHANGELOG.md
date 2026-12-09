@@ -7,7 +7,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Improvements
 
 - **LeopardWM now sends fewer unnecessary window operations to other apps.** It also avoids redundant updates to its own interface.
-- **`lwm doctor` now reports window operations sent to other apps since LeopardWM started, their per-minute rate, and the busiest call sites.** Diagnostic snapshots include the same totals.
+- **`lwm doctor` now reports window operations sent to other apps since LeopardWM started and the busiest call sites.** Diagnostic snapshots show foreign primary operations and total foreign calls. Both reports show the per-minute rate for foreign primary operations.
 
 ### Fixes
 

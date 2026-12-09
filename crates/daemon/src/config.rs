@@ -5404,6 +5404,7 @@ mod tests {
             windows_version: "test".into(),
             monitors: None,
             health: Some(rows),
+            foreign_window_ops: None,
             config_path: path,
             config_status: ConfigLoadStatus::Loaded,
             config_text: None,

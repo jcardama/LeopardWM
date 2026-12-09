@@ -674,6 +674,7 @@ pub(crate) async fn handle_collect_logs() -> Result<()> {
                     .collect()
             }),
         health: None,
+        foreign_window_ops: None,
         config_path,
         config_status,
         config_text,

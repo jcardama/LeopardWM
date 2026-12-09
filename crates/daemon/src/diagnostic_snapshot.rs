@@ -95,7 +95,7 @@ pub(crate) fn window_ops_report(mut snapshot: WindowOpsSnapshot) -> WindowOpsRep
     }
 }
 
-fn diagnostic_health_rows(state: &AppState, uptime_seconds: u64) -> Vec<HealthRow> {
+fn diagnostic_health_rows(state: &AppState) -> Vec<HealthRow> {
     let mut rows = config_health_rows(
         crate::config::config_rejection(),
         crate::config::unknown_config_keys().len(),
@@ -142,18 +142,6 @@ fn diagnostic_health_rows(state: &AppState, uptime_seconds: u64) -> Vec<HealthRo
             hint: None,
         });
     }
-    let foreign = window_op_counts(window_ops::snapshot().foreign);
-    let rate = foreign
-        .primary_ops_per_minute(uptime_seconds)
-        .map_or_else(String::new, |rate| format!(" ({rate:.1}/min)"));
-    rows.push(HealthRow {
-        summary: format!(
-            "Window operations: {} foreign primary ops{rate}, {} foreign calls",
-            foreign.primary_ops(),
-            foreign.total_calls(),
-        ),
-        hint: None,
-    });
     rows.sort_by(|a, b| a.summary.cmp(&b.summary));
     rows
 }
@@ -316,7 +304,8 @@ fn write_diagnostic_snapshot(
         unavailable_reason: "daemon not running".into(),
         windows_version: leopardwm_platform_win32::get_windows_version(),
         monitors: Some(monitors),
-        health: Some(diagnostic_health_rows(state, uptime_seconds)),
+        health: Some(diagnostic_health_rows(state)),
+        foreign_window_ops: Some(window_op_counts(window_ops::snapshot().foreign)),
         config_path,
         config_status,
         config_text: Some(toml::to_string(&state.config)?),
@@ -423,6 +412,7 @@ mod tests {
             windows_version: "test".into(),
             monitors: None,
             health: None,
+            foreign_window_ops: None,
             config_path: dir.join("config.toml"),
             config_status: ConfigLoadStatus::NotFound,
             config_text: None,

@@ -571,6 +571,7 @@ mod tests {
 
     #[test]
     fn icon_probe_falls_back_when_the_window_owner_responds_after_one_timeout() {
+        use std::cell::RefCell;
         use std::sync::mpsc;
         use std::time::Duration;
         use windows::core::w;
@@ -581,12 +582,19 @@ mod tests {
             ICON_SMALL2, IDI_APPLICATION, IDI_WARNING, MSG, WM_CLOSE, WM_GETICON, WS_POPUP,
         };
 
+        thread_local! {
+            static SERVICED_PROBES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+
         unsafe extern "system" fn fixture_proc(
             hwnd: HWND,
             msg: u32,
             wp: WPARAM,
             lp: LPARAM,
         ) -> LRESULT {
+            if msg == WM_GETICON {
+                SERVICED_PROBES.with(|probes| probes.borrow_mut().push(wp.0 as u32));
+            }
             match (msg, wp.0 as u32) {
                 (WM_GETICON, ICON_SMALL2) => {
                     // Do not reply until the caller finishes, but dispatch the fallback
@@ -644,6 +652,7 @@ mod tests {
                     let _ = done_rx.recv();
                 }
                 DestroyWindow(hwnd).unwrap();
+                SERVICED_PROBES.take()
             });
             let id = rx.recv_timeout(Duration::from_secs(3)).unwrap();
             let (result, attempts) = {
@@ -664,11 +673,23 @@ mod tests {
             } else {
                 done_tx.send(()).unwrap();
             }
-            owner.join().unwrap();
-            assert_eq!(attempts, if pump { 2 } else { 3 });
-            let expected =
-                pump.then(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap().0 as isize });
-            assert_eq!(result, expected);
+            let serviced = owner.join().unwrap();
+            match (pump, attempts) {
+                (true, 2) => {
+                    assert!(serviced.contains(&ICON_SMALL), "serviced {serviced:?}");
+                    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap().0 as isize };
+                    assert_eq!(result, Some(fallback));
+                }
+                // The fallback can time out before the owner handles it or replies.
+                (true, 3) => assert_eq!(result, None, "serviced {serviced:?}"),
+                (false, 3) => {
+                    assert!(serviced.is_empty(), "serviced {serviced:?}");
+                    assert_eq!(result, None);
+                }
+                _ => {
+                    panic!("unexpected probe count {attempts} (pump={pump}, serviced {serviced:?})")
+                }
+            }
         }
     }
 
