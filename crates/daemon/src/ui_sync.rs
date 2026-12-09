@@ -434,14 +434,31 @@ impl AppState {
         #[cfg(test)]
         self.tab_strip_update_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let managed: std::collections::HashSet<_> =
-            self.all_managed_window_ids().into_iter().collect();
-        self.tab_icon_cache.retain(|hwnd, _| managed.contains(hwnd));
+        if !self.tab_icon_cache.is_empty() {
+            let managed: std::collections::HashSet<_> =
+                self.all_managed_window_ids().into_iter().collect();
+            self.tab_icon_cache.retain(|hwnd, _| managed.contains(hwnd));
+        }
         if self.tab_strip_action_tx.is_none() {
             return;
         }
         if self.paused {
             self.tab_strip_overlays.clear();
+            return;
+        }
+        if self.tab_strip_overlays.is_empty()
+            && !self.workspaces.iter().any(|(&monitor, workspaces)| {
+                workspaces
+                    .get(self.active_workspace_idx(monitor))
+                    .is_some_and(|ws| {
+                        !ws.is_fullscreen()
+                            && ws
+                                .rows()
+                                .iter()
+                                .any(|row| row.columns().iter().any(|col| col.is_tabbed()))
+                    })
+            })
+        {
             return;
         }
 
