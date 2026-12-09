@@ -22742,6 +22742,87 @@ fn selecting_overview_card_restarts_same_target_scroll_duration() {
 }
 
 #[test]
+fn overview_activation_updates_only_the_final_focus_border_after_layout() {
+    use crate::ui_sync::BorderDecision;
+
+    if run_in_placement_test_process(
+        "tests::overview_activation_updates_only_the_final_focus_border_after_layout",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let old = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let next = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
+    old.resume();
+    next.resume();
+    let mut border_updates = Vec::new();
+    for (reduce_motion, select_old) in [(true, false), (false, false), (false, true)] {
+        let selected = if select_old {
+            old.window_id
+        } else {
+            next.window_id
+        };
+
+        let mut config = test_config();
+        config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
+        config.layout.offscreen_mode = crate::config::OffscreenMode::Bleed;
+        config.animation.scroll_duration_ms = 200;
+        config.appearance.active_border = true;
+        config.appearance.active_border_position = "inside".into();
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.reduce_motion = reduce_motion;
+        state.paused = false;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.set_reduce_motion(reduce_motion);
+        ws.insert_window(old.window_id, Some(1100)).unwrap();
+        ws.insert_window(next.window_id, Some(1150)).unwrap();
+        ws.focus_window(old.window_id).unwrap();
+        ws.set_scroll_offset(0.0);
+        state.previous_focused_hwnd = Some(old.window_id);
+        state.overview_open = true;
+
+        let shows_before = state.border_show_count.load(Ordering::Relaxed);
+        state.activate_overview_window(selected);
+
+        assert!(!state.overview_open);
+        assert_eq!(state.previous_focused_hwnd, Some(selected));
+        assert_eq!(
+            state.focused_workspace().unwrap().focused_window(),
+            Some(selected)
+        );
+        assert_eq!(
+            state.last_border_show_hwnd.load(Ordering::Relaxed),
+            selected
+        );
+        assert_eq!(state.is_animating(), !reduce_motion && !select_old);
+        let selected_rect = state.compute_window_layout_rect(selected).unwrap();
+        if reduce_motion {
+            let old_rect = state.compute_window_layout_rect(old.window_id).unwrap();
+            assert!(
+                old_rect.x < 0 && old_rect.x + old_rect.width > 0,
+                "{old_rect:?}"
+            );
+        }
+        assert!(matches!(
+            *state.last_border_decision.lock().unwrap(),
+            Some(BorderDecision::Show { .. })
+        ));
+        assert_eq!(
+            state.compute_tiled_border_overlay_rect(
+                selected,
+                selected_rect,
+                state.scaled_border_width(selected)
+            ),
+            Some(selected_rect)
+        );
+        border_updates.push(state.border_show_count.load(Ordering::Relaxed) - shows_before);
+    }
+    // Closing the overview and syncing the selection each update the border;
+    // the layout between them must not update it a third time.
+    assert_eq!(border_updates, [2, 2, 2]);
+}
+
+#[test]
 fn test_empty_workspace_switch_releases_hidden_console_foreground() {
     use windows::core::w;
     use windows::Win32::Foundation::HWND;

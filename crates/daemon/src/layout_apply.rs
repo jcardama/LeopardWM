@@ -659,14 +659,22 @@ impl AppState {
     }
 
     pub(crate) fn apply_layout(&mut self) -> Result<LayoutApplyOutcome> {
-        self.apply_layout_inner(false)
+        self.apply_layout_inner(false, true)
     }
 
     pub(crate) fn apply_layout_forced(&mut self) -> Result<LayoutApplyOutcome> {
-        self.apply_layout_inner(true)
+        self.apply_layout_inner(true, true)
     }
 
-    fn apply_layout_inner(&mut self, force: bool) -> Result<LayoutApplyOutcome> {
+    pub(crate) fn apply_layout_before_focus_sync(&mut self) -> Result<LayoutApplyOutcome> {
+        self.apply_layout_inner(false, false)
+    }
+
+    fn apply_layout_inner(
+        &mut self,
+        force: bool,
+        refresh_focus_border: bool,
+    ) -> Result<LayoutApplyOutcome> {
         self.reap_finished_pending_apply_workers_with_recovery();
         self.repin_sticky_floating_windows();
 
@@ -773,7 +781,7 @@ impl AppState {
             self.applying_layout = false;
             self.display_change_apply_retry_used = false;
             self.display_change_apply_retry = None;
-            self.finalize_layout_success();
+            self.finalize_layout_success(refresh_focus_border);
             return Ok(LayoutApplyOutcome::Completed);
         }
 
@@ -865,7 +873,7 @@ impl AppState {
                 {
                     self.reapplying_after_violation = true;
                     self.applying_layout = false;
-                    let reapply = self.apply_layout();
+                    let reapply = self.apply_layout_inner(false, refresh_focus_border);
                     self.reapplying_after_violation = false;
                     match reapply {
                         Err(e) => {
@@ -952,7 +960,7 @@ impl AppState {
         }
 
         if result.is_ok() && !deferred_by_recovery_barrier {
-            self.finalize_layout_success();
+            self.finalize_layout_success(refresh_focus_border);
         }
 
         if deferred_by_recovery_barrier {
@@ -1479,7 +1487,7 @@ impl AppState {
         constraints_changed
     }
 
-    fn finalize_layout_success(&mut self) {
+    fn finalize_layout_success(&mut self, refresh_focus_border: bool) {
         let completed_idle_recovery = self.pending_idle_layout_reapply;
         self.pending_idle_layout_reapply = false;
         self.idle_layout_reapply_failures = 0;
@@ -1490,8 +1498,8 @@ impl AppState {
         if completed_idle_recovery && self.pending_suppress_landing_focus_resync {
             self.pending_suppress_landing_focus_resync = false;
         }
-        if let Some(hwnd) = self.previous_focused_hwnd {
-            if self.config.appearance.active_border {
+        if refresh_focus_border && self.config.appearance.active_border {
+            if let Some(hwnd) = self.previous_focused_hwnd {
                 self.show_border(hwnd);
             }
         }

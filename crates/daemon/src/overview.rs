@@ -720,7 +720,7 @@ impl AppState {
             if !floating && !revealed {
                 workspace.ensure_focused_visible_animated(viewport_width);
             }
-            if let Err(error) = self.apply_layout() {
+            if let Err(error) = self.apply_layout_before_focus_sync() {
                 warn!("Overview layout application failed: {}", error);
                 return;
             }
