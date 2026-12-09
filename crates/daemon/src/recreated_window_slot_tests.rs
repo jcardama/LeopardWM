@@ -300,6 +300,7 @@ fn rule(action: WindowAction, sticky: bool) -> WindowRule {
         column_width: Some(0.2),
         open_in_column: Some(8),
         open_on_monitor: None,
+        switch_to_workspace: false,
         row: None,
         sticky,
         ..Default::default()

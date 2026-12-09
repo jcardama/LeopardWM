@@ -1120,6 +1120,7 @@ impl AppState {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn admit_window_after_replaced_departure(
         &mut self,
         hwnd: u64,
@@ -1209,6 +1210,7 @@ impl AppState {
                 rule_row,
                 rule_sticky,
                 rule_monitor,
+                rule_switch,
             ) = matched
                 .map(|r| {
                     (
@@ -1219,9 +1221,10 @@ impl AppState {
                         r.row,
                         r.sticky,
                         r.open_on_monitor.clone(),
+                        r.switch_to_workspace,
                     )
                 })
-                .unwrap_or((None, false, None, None, None, false, None));
+                .unwrap_or((None, false, None, None, None, false, None, false));
 
             if action == config::WindowAction::Ignore {
                 debug!(
@@ -1472,6 +1475,20 @@ impl AppState {
                                 );
                             }
                         }
+                    }
+                    if rule_switch
+                        && opens_in_background
+                        && kind == AdmissionKind::Automatic
+                        && !layout_failed
+                        && !rule_sticky
+                    {
+                        let _ = self.switch_workspace_on_monitor(
+                            monitor_id,
+                            (target_idx + 1) as u8,
+                            None,
+                            true,
+                            Some(hwnd),
+                        );
                     }
                     return if layout_failed {
                         AdmitOutcome::AdmittedPlacementFailed
