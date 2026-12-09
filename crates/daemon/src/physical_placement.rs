@@ -290,6 +290,25 @@ pub(crate) fn offscreen_park_rect(
     Rect::new(i32_sat(x), i32_sat(y), window.width, window.height)
 }
 
+fn park_rect_with_native_insets(
+    window: Rect,
+    monitor_rects: &[Rect],
+    native_insets: impl FnOnce() -> (i32, i32, i32, i32),
+) -> Rect {
+    let sentinel = leopardwm_platform_win32::MOVE_OFFSCREEN_SENTINEL_COORD;
+    // The platform's frame-inset reader rejects values above 64 px per edge.
+    const MAX_COMBINED_INSET: i64 = 2 * 64;
+    let max_outer_width = i64::from(window.width.max(1)) + MAX_COMBINED_INSET;
+    let max_outer_height = i64::from(window.height.max(1)) + MAX_COMBINED_INSET;
+    if monitor_rects.iter().all(|monitor| {
+        i64::from(monitor.x) - max_outer_width >= i64::from(sentinel)
+            && i64::from(monitor.y) - max_outer_height >= i64::from(sentinel)
+    }) {
+        return Rect::new(sentinel, sentinel, window.width, window.height);
+    }
+    offscreen_park_rect(window, monitor_rects, native_insets())
+}
+
 pub(crate) fn park_offscreen_avoiding_neighbors(
     placements: &mut [WindowPlacement],
     owner_id: MonitorId,
@@ -309,8 +328,9 @@ pub(crate) fn park_offscreen_avoiding_neighbors(
             .filter(|(id, _)| **id != owner_id)
             .any(|(_, monitor)| placement.rect.intersects(&monitor.rect));
         if mode == OffscreenMode::Park || bleeds {
-            placement.rect =
-                offscreen_park_rect(placement.rect, &rects, native_insets(placement.window_id));
+            placement.rect = park_rect_with_native_insets(placement.rect, &rects, || {
+                native_insets(placement.window_id)
+            });
         }
     }
 }
@@ -334,7 +354,7 @@ fn decide_physical_rect(
 ) -> PhysicalDecision {
     match project_physical_rect(window, owner, monitor_rects) {
         PhysicalDecision::Parked { .. } => PhysicalDecision::Parked {
-            rect: offscreen_park_rect(window, monitor_rects, native_insets()),
+            rect: park_rect_with_native_insets(window, monitor_rects, native_insets),
         },
         PhysicalDecision::Unchanged | PhysicalDecision::Constrained { .. } => {
             PhysicalDecision::Unchanged
@@ -658,11 +678,9 @@ impl AppState {
                 PhysicalDecision::Unchanged
             } else if should_park {
                 PhysicalDecision::Parked {
-                    rect: offscreen_park_rect(
-                        logical.rect,
-                        &rects,
-                        native_insets(logical.window_id),
-                    ),
+                    rect: park_rect_with_native_insets(logical.rect, &rects, || {
+                        native_insets(logical.window_id)
+                    }),
                 }
             } else {
                 decide_physical_rect(logical.rect, owner, &rects, || {
@@ -2298,6 +2316,34 @@ mod tests {
                 }),
                 PhysicalDecision::Unchanged
             );
+        }
+    }
+
+    #[test]
+    fn clamped_parking_uses_insets_only_when_they_can_move_the_sentinel() {
+        let sentinel = leopardwm_platform_win32::MOVE_OFFSCREEN_SENTINEL_COORD;
+        let edge = sentinel + 400 + 128;
+        for (x, y, expected_x, expected_y, expected_queries) in [
+            (0, 0, sentinel, sentinel, 0),
+            (edge, edge, sentinel, sentinel, 0),
+            (edge - 1, edge, sentinel - 1, sentinel, 1),
+            (edge, edge - 1, sentinel, sentinel - 1, 1),
+        ] {
+            let owner = Rect::new(x, y, 500, 500);
+            let neighbor = Rect::new(x + 500, y, 500, 500);
+            let window = Rect::new(neighbor.x, y, 400, 400);
+            let queries = std::cell::Cell::new(0);
+            let parked = decide_physical_rect(window, owner, &[owner, neighbor], || {
+                queries.set(queries.get() + 1);
+                (64, 64, 64, 64)
+            });
+            assert_eq!(
+                parked,
+                PhysicalDecision::Parked {
+                    rect: Rect::new(expected_x, expected_y, 400, 400),
+                }
+            );
+            assert_eq!(queries.get(), expected_queries, "monitor origin ({x}, {y})");
         }
     }
 
