@@ -140,6 +140,10 @@ focus_follows_mouse = false
 # Plain drag merges a window (default) or reorders its column. Shift drag
 # does the opposite, including moves across monitors or rows.
 # plain_drag_action = "merge" # "merge" or "reorder"
+# Hold these keys and drag with the left mouse button anywhere inside a window
+# to move it (niri-style), instead of grabbing the title bar. Examples:
+# "Win", "Alt", "Alt+Shift". Exactly these modifiers must be held. "none" disables.
+# drag_modifier = "none"
 
 # Taskbar buttons: "hide_offscreen" (default, hide inactive workspaces and
 # scrolled-offscreen windows), "hide_inactive_workspaces" (keep every button

@@ -1,12 +1,14 @@
 use crate::{Win32Error, WM_QUIT_LLHOOK_THREAD};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    SM_SWAPBUTTON, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetSystemMetrics,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_XBUTTONDOWN,
 };
 
 pub(crate) const SELF_INJECTED_INPUT_TAG: usize = 0x4C57_4D49;
@@ -20,6 +22,113 @@ static DRAG_FLOAT_ARMED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SWALLOW_SECONDARY_UP: AtomicBool = AtomicBool::new(false);
 static PRIMARY_BUTTON_HELD: AtomicBool = AtomicBool::new(false);
 static PRIMARY_PRESS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Modifier keys that, held with the primary mouse button, drag the window under
+/// the cursor. Bit 0 = Ctrl, 1 = Alt, 2 = Shift, 3 = Win. Zero disables it.
+static DRAG_MODIFIER_FLAGS: AtomicU8 = AtomicU8::new(0);
+
+/// `SC_MOVE` with the `HTCAPTION` origin, so the system starts a mouse-driven
+/// move loop as if the title bar had been grabbed.
+const SC_MOVE_FROM_CAPTION: usize = 0xF012;
+
+/// Set the modifier combination (for example "Win" or "Alt+Shift") that drags
+/// the window under the cursor when held with the primary mouse button.
+/// "none", empty, and unrecognised values disable it.
+pub fn set_drag_modifier(modifier: &str) {
+    let flags = parse_drag_modifier(modifier);
+    DRAG_MODIFIER_FLAGS.store(flags, Ordering::Relaxed);
+    tracing::debug!(
+        "Drag modifier set to: {} (flags=0x{flags:02x})",
+        leopardwm_ipc::log_text::text(modifier)
+    );
+}
+
+fn parse_drag_modifier(modifier: &str) -> u8 {
+    let mut flags = 0;
+    for part in modifier.split('+') {
+        match part.trim().to_lowercase().as_str() {
+            "ctrl" | "control" => flags |= 0x01,
+            "alt" | "menu" => flags |= 0x02,
+            "shift" => flags |= 0x04,
+            "win" | "super" => flags |= 0x08,
+            // An unknown token would silently widen the trigger, so reject all.
+            "" | "none" => {}
+            _ => return 0,
+        }
+    }
+    flags
+}
+
+/// True when exactly the configured modifiers are down, so other chords such
+/// as Win+Shift+click are left alone.
+fn drag_modifier_exactly_held(flags: u8) -> bool {
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    flags != 0
+        && down(0x11) == (flags & 0x01 != 0)
+        && down(0x12) == (flags & 0x02 != 0)
+        && down(0x10) == (flags & 0x04 != 0)
+        && (down(0x5B) || down(0x5C)) == (flags & 0x08 != 0)
+}
+
+fn is_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "#32768"
+    )
+}
+
+/// The top-level window to drag for a press at `pt`, if it is an ordinary app window.
+fn drag_target_window(
+    pt: windows::Win32::Foundation::POINT,
+) -> Option<windows::Win32::Foundation::HWND> {
+    unsafe {
+        let hit = WindowFromPoint(pt);
+        if hit.0.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        if root.0.is_null() || !IsWindowVisible(root).as_bool() || IsIconic(root).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let mut class = [0u16; 64];
+        let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(root, &mut class);
+        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        (!is_shell_class(&class)).then_some(root)
+    }
+}
+
+/// Start dragging the window under the cursor. Returns true when the press
+/// should be swallowed; the matching button release still reaches the window
+/// so the system's move loop ends normally.
+fn try_start_modifier_drag(pt: windows::Win32::Foundation::POINT) -> bool {
+    let flags = DRAG_MODIFIER_FLAGS.load(Ordering::Relaxed);
+    if !drag_modifier_exactly_held(flags) {
+        return false;
+    }
+    let Some(hwnd) = drag_target_window(pt) else {
+        return false;
+    };
+    let lparam = ((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF);
+    let posted = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_MOVE_FROM_CAPTION),
+            LPARAM(lparam),
+        )
+    };
+    if posted.is_err() {
+        return false;
+    }
+    // Win and Alt would otherwise open the Start menu or menu bar on release.
+    crate::keyboard_hook::mask_focus_lock(if flags & 0x08 != 0 { 0x5B } else { 0x12 });
+    true
+}
 
 pub(crate) fn capture_move_size_start(hwnd: u64) -> Option<crate::event_hooks::MoveStartCapture> {
     // Read the generation before the held flag: a release and new press between
@@ -281,12 +390,22 @@ unsafe extern "system" fn mouse_press_hook_proc(
         )
     {
         let mouse = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        if handle_drag_float_mouse(
-            ncode,
-            wparam.0 as u32,
-            mouse.dwExtraInfo == SELF_INJECTED_INPUT_TAG,
-            GetSystemMetrics(SM_SWAPBUTTON) != 0,
-        ) {
+        let self_injected = mouse.dwExtraInfo == SELF_INJECTED_INPUT_TAG;
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let message = wparam.0 as u32;
+        if handle_drag_float_mouse(ncode, message, self_injected, swapped) {
+            return LRESULT(1);
+        }
+        let primary_down = if swapped {
+            WM_RBUTTONDOWN
+        } else {
+            WM_LBUTTONDOWN
+        };
+        if message == primary_down
+            && ncode >= 0
+            && !self_injected
+            && try_start_modifier_drag(mouse.pt)
+        {
             return LRESULT(1);
         }
     }
@@ -302,6 +421,31 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         LLMHF_INJECTED, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     };
+
+    #[test]
+    fn drag_modifier_parsing_rejects_unknown_tokens() {
+        for (value, expected) in [
+            ("none", 0),
+            ("", 0),
+            ("Win", 0x08),
+            ("super", 0x08),
+            ("Alt", 0x02),
+            ("Ctrl+Alt", 0x03),
+            ("alt + shift", 0x06),
+            ("Win+Banana", 0),
+            ("banana", 0),
+        ] {
+            assert_eq!(parse_drag_modifier(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn shell_windows_are_never_drag_targets() {
+        for class in ["Shell_TrayWnd", "Progman", "WorkerW"] {
+            assert!(is_shell_class(class));
+        }
+        assert!(!is_shell_class("Notepad"));
+    }
 
     #[test]
     fn drag_float_mouse_decisions_respect_buttons_and_hook_boundaries() {

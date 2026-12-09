@@ -202,6 +202,7 @@ impl AppState {
         );
         leopardwm_platform_win32::set_scroll_modifier(&self.config.hotkeys.scroll_modifier);
         leopardwm_platform_win32::set_wheel_swipes(self.config.gestures.wheel_swipes);
+        leopardwm_platform_win32::set_drag_modifier(&self.config.behavior.drag_modifier);
 
         self.refresh_high_contrast();
 
