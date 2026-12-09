@@ -1,11 +1,10 @@
 //! Chromium/Electron app quirk (GitHub #196): a move that races the GPU thread's
 //! resize of its `Intermediate D3D Window` child can leave the drawn content offset.
 
-use super::PreMoveWindow;
+use super::{own_pid, PreMoveWindow};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, SetLastError, HWND, POINT, RECT, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetAncestor, GetWindowRect, GetWindowThreadProcessId, SetWindowPos, GA_PARENT,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -14,10 +13,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub(super) fn reseat_offset_surface_children<'a>(
     landed: impl IntoIterator<Item = (HWND, &'a PreMoveWindow)>,
 ) {
-    let own_pid = unsafe { GetCurrentProcessId() };
+    let own_pid = own_pid();
     for (parent, expected) in landed {
+        if !expected.class.starts_with("Chrome_WidgetWin_") {
+            continue;
+        }
         let mut parent_pid = 0;
         unsafe { GetWindowThreadProcessId(parent, Some(&mut parent_pid)) };
+        if parent_pid == own_pid {
+            continue;
+        }
         let mut previous = None;
         while let Ok(child) =
             unsafe { FindWindowExW(Some(parent), previous, w!("Intermediate D3D Window"), None) }

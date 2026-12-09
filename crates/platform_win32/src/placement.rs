@@ -10,19 +10,27 @@ use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
 use leopardwm_ipc::log_text;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWINDOWATTRIBUTE,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClassNameW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, SendMessageTimeoutW, SetWindowPos,
     SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_NULL,
 };
+
+static OWN_PID: OnceLock<u32> = OnceLock::new();
+
+#[inline]
+fn own_pid() -> u32 {
+    *OWN_PID.get_or_init(|| unsafe { GetCurrentProcessId() })
+}
 
 /// Undocumented but well-known DWM attribute for cloaking windows.
 /// Cloaked windows remain composed by DWM (surface stays alive) but are
@@ -42,12 +50,13 @@ const DWMWA_TRANSITIONS_FORCEDISABLED: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(3
 /// OR-cloak invariant (or recovery paths that want to force-uncloak
 /// regardless) should call this directly.
 unsafe fn dwm_set_cloak(hwnd: HWND, cloaked: bool) {
-    // NOTE: DWMWA_CLOAK only succeeds on windows owned by the calling
-    // process; cloaking another process's window returns E_ACCESSDENIED
-    // (0x80070005). LeopardWM manages external windows, so this is a no-op
-    // for them and hiding relies on physically moving windows off-screen
-    // (see the off-screen sentinel positioning). Kept as belt-and-suspenders
-    // for the rare same-process window.
+    // DWMWA_CLOAK only succeeds on windows owned by the calling process.
+    // External windows remain hidden by off-screen sentinel parking instead.
+    let mut pid = 0;
+    let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if tid == 0 || pid != own_pid() {
+        return;
+    }
     let value = BOOL::from(cloaked);
     crate::window_ops::record_dwm_set_window_attribute(
         "placement::dwm_set_cloak",
@@ -2128,10 +2137,44 @@ fn clear_queued_recovery(window_id: WindowId) {
     }
 }
 
+fn position_entries_async(entries: &[DeferEntry], failed_window_ids: &mut HashSet<u64>) {
+    for entry in entries {
+        crate::window_ops::record_set_window_pos(
+            "placement::position_entries_async",
+            entry.hwnd,
+            entry.flags,
+        );
+        if unsafe {
+            SetWindowPos(
+                entry.hwnd,
+                None,
+                entry.x,
+                entry.y,
+                entry.w,
+                entry.h,
+                entry.flags,
+            )
+        }
+        .is_err()
+        {
+            failed_window_ids.insert(entry.window_id);
+        }
+    }
+}
+
 fn position_entries_batch(entries: &[DeferEntry]) -> HashSet<u64> {
     let mut failed_window_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
     if !entries.is_empty() {
+        // DeferWindowPos rejects SWP_ASYNCWINDOWPOS. For an all-async batch,
+        // the base fallback sends every entry directly in the same order.
+        if entries
+            .iter()
+            .all(|entry| entry.flags.contains(SWP_ASYNCWINDOWPOS))
+        {
+            position_entries_async(entries, &mut failed_window_ids);
+            return failed_window_ids;
+        }
         unsafe {
             match BeginDeferWindowPos(entries.len() as i32) {
                 Err(_) => {
@@ -5104,16 +5147,20 @@ pub(crate) mod tests {
         }
     }
 
-    fn run_in_placement_test_process(test_name: &str) -> bool {
+    fn run_in_placement_test_process(
+        test_name: &str,
+        configure: impl FnOnce(&mut std::process::Command),
+    ) -> bool {
         const CHILD_ENV: &str = "LEOPARDWM_TEST_PLACEMENT_CHILD";
         if std::env::var(CHILD_ENV).as_deref() == Ok(test_name) {
             return false;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", test_name, "--nocapture"])
-            .env(CHILD_ENV, test_name)
-            .spawn()
-            .unwrap();
+            .env(CHILD_ENV, test_name);
+        configure(&mut command);
+        let mut child = command.spawn().unwrap();
         let started = std::time::Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -5134,6 +5181,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn async_position_batch_moves_valid_windows_without_committing_a_deferred_batch() {
+        if run_in_placement_test_process(
+            "placement::tests::async_position_batch_moves_valid_windows_without_committing_a_deferred_batch",
+            |_| {},
+        ) {
+            return;
+        }
+        let first = HiddenPopup::new(48, 48, 160, 120);
+        let second = HiddenPopup::new(60, 60, 160, 120);
+        let flags = SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+        let entries = [
+            DeferEntry {
+                hwnd: first.hwnd,
+                x: 240,
+                y: 120,
+                flags: flags | SWP_FRAMECHANGED,
+                ..fresh_inset_entry(first.id, 0)
+            },
+            DeferEntry {
+                flags,
+                ..fresh_inset_entry(0, 0)
+            },
+            DeferEntry {
+                hwnd: second.hwnd,
+                x: 340,
+                y: 160,
+                flags,
+                ..fresh_inset_entry(second.id, 0)
+            },
+        ];
+
+        let scope = crate::window_ops::WindowOpsScope::start(true);
+        let failures = position_entries_batch(&entries);
+        let snap = scope.finish();
+
+        assert_eq!(failures, HashSet::from([0]));
+        assert_eq!(first.rect(), Rect::new(240, 120, 160, 120));
+        assert_eq!(second.rect(), Rect::new(340, 160, 160, 120));
+        assert_eq!(snap.defer_batch_commits, 0);
+        assert!(snap.sites.iter().all(|site| site.api != "DeferWindowPos"));
+    }
+
+    #[test]
+    fn dwm_cloak_skips_foreign_and_invalid_windows_but_preserves_own_cloak() {
+        use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
+
+        const FOREIGN_FIXTURE: &str = "LEOPARDWM_TEST_FOREIGN_CLOAK_FIXTURE";
+        let own = HiddenPopup::new(48, 48, 160, 120);
+        if run_in_placement_test_process(
+            "placement::tests::dwm_cloak_skips_foreign_and_invalid_windows_but_preserves_own_cloak",
+            |command| {
+                command.env(FOREIGN_FIXTURE, own.id.to_string());
+            },
+        ) {
+            return;
+        }
+        let foreign =
+            window_id_to_hwnd(std::env::var(FOREIGN_FIXTURE).unwrap().parse().unwrap()).unwrap();
+        let mut foreign_pid = 0;
+        assert_ne!(
+            unsafe { GetWindowThreadProcessId(foreign, Some(&mut foreign_pid)) },
+            0
+        );
+        assert_ne!(foreign_pid, std::process::id());
+        let app_cloaked = |hwnd| {
+            let mut flags = 0u32;
+            unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut flags as *mut u32).cast(),
+                    std::mem::size_of_val(&flags) as u32,
+                )
+                .unwrap();
+            }
+            flags & 1 != 0
+        };
+
+        let scope = crate::window_ops::WindowOpsScope::start(false);
+        unsafe {
+            dwm_set_cloak(HWND(std::ptr::null_mut()), true);
+            dwm_set_cloak(foreign, true);
+            dwm_set_cloak(own.hwnd, true);
+        }
+        assert!(app_cloaked(own.hwnd));
+        assert!(!app_cloaked(foreign));
+        unsafe { dwm_set_cloak(own.hwnd, false) };
+        assert!(!app_cloaked(own.hwnd));
+        let snap = scope.finish();
+
+        assert_eq!(snap.foreign.cloak, 0);
+        assert_eq!(snap.invalid_hwnd_calls, 0);
+        assert_eq!(snap.self_ops.cloak, 2);
+    }
+
+    #[test]
     fn failed_deferred_batch_does_not_leak_user_objects() {
         use windows::Win32::System::Threading::{
             GetCurrentProcess, GetGuiResources, GR_USEROBJECTS,
@@ -5141,6 +5284,7 @@ pub(crate) mod tests {
 
         if run_in_placement_test_process(
             "placement::tests::failed_deferred_batch_does_not_leak_user_objects",
+            |_| {},
         ) {
             return;
         }
