@@ -25,6 +25,21 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_column_keeps_its_strip_position_in_layout_geometry() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        for (id, width) in [(1, 900), (2, 400), (3, 400)] {
+            ws.insert_window(id, Some(width)).unwrap();
+        }
+        ws.set_scroll_offset(0.0);
+
+        let viewport = Rect::new(0, 0, 1000, 800);
+        let placements = ws.compute_placements_animated(viewport);
+        let third = placements.iter().find(|p| p.window_id == 3).unwrap();
+        assert_eq!(third.visibility, Visibility::OffScreenRight);
+        assert_eq!(third.rect.x, 1300);
+    }
+
+    #[test]
     fn visible_column_query_skips_minimized_and_detects_edges() {
         let mut ws = Workspace::new();
         assert!(!ws.has_visible_column(true));

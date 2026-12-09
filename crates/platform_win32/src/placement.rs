@@ -7039,6 +7039,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn first_animation_frame_restores_position_after_the_app_moves() {
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let config = PlatformConfig::default();
+        let target = Rect::new(-9000, -10000, 240, 180);
+        let request = [offscreen_placement(window.id, target, Visibility::Visible)];
+        let landing = apply_placements(&request, &config, None, false).unwrap();
+        assert_eq!(landing.landings[0].actual_visible_rect, Some(target));
+
+        let moved = target.x + 96;
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
+        crate::window_ops::record_set_window_pos("test::landing_then_app_move", window.hwnd, flags);
+        unsafe { SetWindowPos(window.hwnd, None, moved, target.y, 0, 0, flags).unwrap() };
+        assert_eq!(window.rect().x, moved);
+
+        let mut cache = PlacementCache::new();
+        apply_placements(&request, &config, Some(&mut cache), false).unwrap();
+        assert_eq!(window.rect(), target);
+    }
+
+    #[test]
+    fn exact_sentinel_park_allows_the_app_to_adjust_its_position() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        };
+
+        unsafe extern "system" fn constrain_origin(
+            hwnd: HWND,
+            message: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGING {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                pos.x = pos.x.max(crate::MOVE_OFFSCREEN_SENTINEL_COORD + 24);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let _cloak = lock_cloak_set_tests();
+        for cached in [false, true] {
+            let window = HiddenPopup::new(-10000, -10000, 240, 180);
+            let _cleanup = ClearPlacementOnDrop(window.id);
+            let _membership = CloakMembershipGuard::claim(window.id);
+            let _insets = ForgetGlobalInsetsOnDrop(window.id);
+            let config = PlatformConfig::default();
+            park_window_for_placement(window.id).unwrap();
+            let target = window.rect();
+            assert!(crate::is_move_offscreen_sentinel_rect(&target));
+            let request = [offscreen_placement(
+                window.id,
+                target,
+                Visibility::OffScreenRight,
+            )];
+            apply_placements(&request, &config, None, false).unwrap();
+            assert_eq!(offscreen_placement_matches(window.id), Some(true));
+
+            crate::window_ops::record_set_window_long_ptr(
+                "test::sentinel_window_constrains_origin",
+                window.hwnd,
+                GWLP_WNDPROC,
+            );
+            unsafe {
+                SetWindowLongPtrW(
+                    window.hwnd,
+                    GWLP_WNDPROC,
+                    constrain_origin as *const () as isize,
+                );
+            }
+            let mut cache = PlacementCache::new();
+            apply_placements(&request, &config, cached.then_some(&mut cache), false).unwrap();
+            assert_eq!(window.rect().x, target.x + 24, "cached={cached}");
+            assert_eq!(offscreen_placement_matches(window.id), Some(false));
+        }
+    }
+
+    #[test]
     fn bleed_projection_repositions_a_sentinel_parked_window() {
         let _owner_sweep = OWNER_SWEEP.read().unwrap();
         let _cloak = lock_cloak_set_tests();

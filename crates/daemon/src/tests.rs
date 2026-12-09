@@ -3918,6 +3918,41 @@ fn test_hidden_still_visible_skips_departure_cleanup() {
     assert!(state.window_managed_at.contains_key(&100));
 }
 
+#[test]
+fn minimizing_the_last_column_does_not_refocus_a_peer_at_landing() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let peer = ResizeTestWindow::new(500);
+    let minimized = ResizeTestWindow::new(500);
+    let mut config = test_config();
+    config.behavior.swap_chain_ghost_animation = false;
+    config.appearance.active_border = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.reduce_motion = false;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_reduce_motion(true);
+    ws.insert_window(peer.id(), Some(500)).unwrap();
+    ws.insert_window(minimized.id(), Some(500)).unwrap();
+    ws.focus_window(peer.id()).unwrap();
+    ws.set_scroll_offset(0.0);
+    let before = state.snapshot_layout();
+    let peer_rect = before[&peer.id()];
+    state.start_layout_transition_with_duration(before, 150);
+
+    state.reconcile_minimized_without_departure(minimized.id());
+    assert_eq!(
+        state.snapshot_layout(),
+        HashMap::from([(peer.id(), peer_rect)])
+    );
+    state.tick_animations(1_000);
+    state.finish_animation_landing_focus_resync(state.pending_suppress_landing_focus_resync);
+
+    assert_eq!(
+        state.previous_focused_hwnd, None,
+        "landing must leave focus outside the tiler"
+    );
+}
+
 struct ResizeTestWindow(windows::Win32::Foundation::HWND);
 
 impl ResizeTestWindow {
