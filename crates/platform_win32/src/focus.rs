@@ -199,7 +199,8 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
             return Err(Win32Error::WindowNotFound(window_id));
         }
 
-        if IsIconic(hwnd).as_bool() {
+        let was_minimized = IsIconic(hwnd).as_bool();
+        if was_minimized {
             crate::window_ops::record_show_window("focus::restore_minimized", hwnd);
             let _ = ShowWindow(hwnd, SW_RESTORE);
             if IsIconic(hwnd).as_bool() {
@@ -228,6 +229,9 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
         // place but remain behind the foreground app.
         let foreground_thread = {
             let fg = GetForegroundWindow();
+            if !was_minimized && fg == hwnd {
+                return Ok(true);
+            }
             if fg.0.is_null() {
                 0
             } else {
