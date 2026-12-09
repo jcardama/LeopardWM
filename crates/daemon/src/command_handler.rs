@@ -2014,6 +2014,29 @@ impl AppState {
         focus_target_monitor: bool,
         focus_target: Option<u64>,
     ) -> IpcResponse {
+        self.switch_workspace_carrying(
+            monitor,
+            index,
+            relative_forward,
+            focus_target_monitor,
+            focus_target,
+            None,
+        )
+    }
+
+    /// Like `switch_workspace_on_monitor`, for a switch that follows a window
+    /// move. `carried` is the source workspace's placements captured before
+    /// the window left, so the outgoing slide starts from the pre-move layout
+    /// instead of a separate hide-and-relayout pass (which flashed the desktop).
+    fn switch_workspace_carrying(
+        &mut self,
+        monitor: MonitorId,
+        index: u8,
+        relative_forward: Option<bool>,
+        focus_target_monitor: bool,
+        focus_target: Option<u64>,
+        carried: Option<Vec<WindowPlacement>>,
+    ) -> IpcResponse {
         self.preserve_deferred_floating_moves();
         let idx = (index - 1) as usize;
         let target_was_focused = monitor == self.focused_monitor;
@@ -2103,7 +2126,10 @@ impl AppState {
             None => -slide_height,
         };
 
-        let mut old_placements = self.workspace_placements(monitor, current_idx);
+        let mut old_placements = match carried {
+            Some(placements) => placements,
+            None => self.workspace_placements(monitor, current_idx),
+        };
 
         // Overview snapshot mode: grab the outgoing windows NOW, while
         // they are still on screen, so their cards show a real frame
@@ -2354,6 +2380,15 @@ impl AppState {
         } else {
             MoveFocusAction::SyncNow
         };
+        // When following, skip the intermediate "window gone from source"
+        // layout pass; the workspace slide below presents the move in one go.
+        let old_placements = will_follow.then(|| {
+            let mut placements = self.workspace_placements(monitor, current_idx);
+            // The moved window enters from the slide edge like the rest of
+            // the destination, so it is not part of the outgoing set.
+            placements.retain(|p| p.window_id != hwnd);
+            placements
+        });
         let response = self.move_window_to_workspace_with_focus(
             monitor,
             current_idx,
@@ -2371,7 +2406,7 @@ impl AppState {
             return response;
         }
         self.prepare_window_focus_for_workspace_switch(monitor, idx, hwnd);
-        self.switch_workspace_on_monitor(monitor, index, direction, false, Some(hwnd))
+        self.switch_workspace_carrying(monitor, index, direction, false, Some(hwnd), old_placements)
     }
 
     /// Update floating/tiled focus and scroll on `target_idx` so switching to
@@ -2426,6 +2461,10 @@ impl AppState {
         )
     }
 
+    /// When `focus_action` is `MoveFocusAction::DeferToFollow`, moves the
+    /// window in the layout model only: no offscreen park, relayout, or focus
+    /// sync. The caller must follow with a workspace switch that presents the
+    /// result.
     fn move_window_to_workspace_with_focus(
         &mut self,
         monitor: MonitorId,
@@ -2617,6 +2656,14 @@ impl AppState {
             );
         } else if is_floating {
             self.move_origins.remove(&focused_hwnd);
+        }
+
+        if matches!(focus_action, MoveFocusAction::DeferToFollow) {
+            info!(
+                "Moved window {} to workspace {} (deferred)",
+                focused_hwnd, index
+            );
+            return IpcResponse::Ok;
         }
 
         if idx != self.active_workspace_idx(monitor) {
