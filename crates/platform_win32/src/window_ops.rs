@@ -1080,13 +1080,18 @@ mod tests {
     fn scope_drop_disables_recording_on_panic_and_respects_trace_sites_false() {
         let dummy = DummyWindow::new();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _scope = WindowOpsScope::start(false);
+            let _scope = WindowOpsScope::start(true);
             record_set_window_pos("t::before_panic", dummy.0, SWP_NOACTIVATE);
             panic!("simulated panic inside WindowOpsScope");
         }));
         assert!(panicked.is_err());
-        assert!(!ENABLED.load(Ordering::Acquire));
-        assert!(!TRACE_SITES.load(Ordering::Acquire));
+        {
+            let _guard = SCOPE_LOCK
+                .lock()
+                .unwrap_or_else(crate::recover_poisoned_mutex);
+            assert!(!ENABLED.load(Ordering::Acquire));
+            assert!(!TRACE_SITES.load(Ordering::Acquire));
+        }
 
         let scope = WindowOpsScope::start_for_current_thread_test(false);
         record_set_window_pos("t::no_trace", dummy.0, SWP_NOZORDER | SWP_NOACTIVATE);
