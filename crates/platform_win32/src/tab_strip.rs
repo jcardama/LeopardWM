@@ -8,6 +8,7 @@
 //! labels, while per-pixel alpha preserves transparent rounded corners;
 //! `SourceConstantAlpha` applies the configured opacity.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{mpsc, LazyLock, Mutex, MutexGuard};
@@ -341,6 +342,7 @@ pub struct TabStripHit {
 /// The daemon repositions it during layout and animation updates.
 pub struct TabStripOverlay {
     hwnd: HWND,
+    last_move: Cell<Option<(i32, i32)>>,
     /// Win32 thread id of the UI thread — kept for the PostThreadMessageW
     /// fallback in Drop, used when PostMessageW on the hwnd fails (e.g.,
     /// if the window has already been destroyed by an external path).
@@ -477,6 +479,7 @@ impl TabStripOverlay {
 
             Ok(Self {
                 hwnd: HWND(hwnd_raw as *mut c_void),
+                last_move: Cell::new(None),
                 thread_id,
                 _thread: Some(thread),
             })
@@ -670,14 +673,12 @@ impl TabStripOverlay {
         drop(reg);
 
         if reuse_render {
-            let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-            crate::window_ops::record_set_window_pos("tab_strip::reposition", self.hwnd, flags);
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), strip_x, strip_y, 0, 0, flags);
-            }
+            self.reposition(strip_x, strip_y);
             return;
         }
 
+        // A render can move the strip before an earlier async position lands.
+        self.last_move.set(None);
         if transition.is_some() && prev_active != new_active {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), HIGHLIGHT_ANIM_TIMER_ID, 16, None);
@@ -691,6 +692,47 @@ impl TabStripOverlay {
                 let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
             }
         }
+    }
+
+    fn reposition(&self, x: i32, y: i32) {
+        let mut rect = RECT::default();
+        let needs_move = self.last_move.get() != Some((x, y))
+            || unsafe { GetWindowRect(self.hwnd, &mut rect).is_err() }
+            || (rect.left, rect.top) != (x, y);
+        let needs_raise = self.needs_raise();
+        if !needs_move && !needs_raise {
+            return;
+        }
+        let mut flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if !needs_move {
+            flags |= SWP_NOMOVE;
+        }
+        if !needs_raise {
+            flags |= SWP_NOZORDER;
+        }
+        crate::window_ops::record_set_window_pos("tab_strip::reposition", self.hwnd, flags);
+        let submitted = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                needs_raise.then_some(HWND_TOP),
+                x,
+                y,
+                0,
+                0,
+                flags,
+            )
+            .is_ok()
+        };
+        if needs_move {
+            self.last_move.set(submitted.then_some((x, y)));
+        }
+    }
+
+    fn needs_raise(&self) -> bool {
+        let is_topmost =
+            |hwnd| unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        unsafe { GetWindow(self.hwnd, GW_HWNDPREV).ok() }
+            .is_some_and(|above| !is_topmost(above) || is_topmost(self.hwnd))
     }
 
     /// Hide the tab strip overlay.
@@ -728,7 +770,7 @@ impl TabStripOverlay {
                 .map(|s| s.visible)
                 .unwrap_or(false)
         };
-        if !visible {
+        if !visible || !self.needs_raise() {
             return;
         }
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
@@ -2819,12 +2861,33 @@ mod tests {
 
     const BLUE_COLORREF: u32 = 0x00FF0000;
 
-    struct StripFixture {
-        _parent: HiddenParent,
-        strip: std::mem::ManuallyDrop<TabStripOverlay>,
+    fn fixture_window(style: WINDOW_STYLE, parent: Option<HWND>) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                None,
+                style,
+                0,
+                0,
+                80,
+                30,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
     }
 
     struct HiddenParent(HWND);
+
+    impl HiddenParent {
+        fn new() -> Self {
+            Self(fixture_window(WS_POPUP, None))
+        }
+    }
 
     impl Drop for HiddenParent {
         fn drop(&mut self) {
@@ -2832,51 +2895,35 @@ mod tests {
         }
     }
 
+    struct StripFixture(std::mem::ManuallyDrop<TabStripOverlay>);
+
     impl StripFixture {
-        fn new() -> Self {
-            let create = |style, parent| unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    windows::core::w!("STATIC"),
-                    None,
-                    style,
-                    0,
-                    0,
-                    80,
-                    30,
-                    parent,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap()
-            };
-            let parent = HiddenParent(create(WS_POPUP, None));
-            let hwnd = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        fn new(parent: &HiddenParent) -> Self {
+            let hwnd = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
             registry()
                 .states
                 .insert(hwnd.0 as isize, default_tab_strip_state());
-            Self {
-                _parent: parent,
-                strip: std::mem::ManuallyDrop::new(TabStripOverlay {
-                    hwnd,
-                    thread_id: 0,
-                    _thread: None,
-                }),
-            }
+            Self(std::mem::ManuallyDrop::new(TabStripOverlay {
+                hwnd,
+                last_move: Cell::new(None),
+                thread_id: 0,
+                _thread: None,
+            }))
         }
     }
 
     impl Drop for StripFixture {
         fn drop(&mut self) {
-            registry().states.remove(&(self.strip.hwnd.0 as isize));
+            registry().states.remove(&(self.0.hwnd.0 as isize));
+            unsafe { DestroyWindow(self.0.hwnd).unwrap() };
         }
     }
 
     #[test]
     fn strip_hide_retries_native_visibility_but_skips_an_already_hidden_strip() {
-        let fixture = StripFixture::new();
-        let strip = &fixture.strip;
+        let parent = HiddenParent::new();
+        let fixture = StripFixture::new(&parent);
+        let strip = &fixture.0;
         let native_visible = || unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, Some(strip.hwnd), 0, 0, PM_REMOVE).as_bool() {
@@ -2892,6 +2939,113 @@ mod tests {
         strip.hide();
         assert!(!native_visible());
         assert_eq!(crate::window_ops::snapshot().self_ops.show_hide, 1);
+    }
+
+    #[test]
+    fn settled_strip_skips_moves_but_repairs_native_displacement() {
+        use leopardwm_core_layout::Rect;
+
+        let parent = HiddenParent::new();
+        let fixture = StripFixture::new(&parent);
+        let strip = &fixture.0;
+        let hwnd = strip.hwnd;
+        let tabs = vec![TabLabel {
+            title: "Editor".into(),
+            icon: None,
+        }];
+        let colors = TabStripColors::default();
+        let desired = Rect::new(20, 30, 80, 30);
+        {
+            // Seed matching pixels: the non-layered fixture tests the native move path only.
+            let mut reg = registry();
+            let state = reg.states.get_mut(&(hwnd.0 as isize)).unwrap();
+            state.tabs = tabs.clone();
+            state.strip_w = desired.width;
+            state.strip_h = desired.height;
+            state.visible = true;
+            state.close_min_tab_w_px = CLOSE_BTN_MIN_TAB_W_LOGICAL;
+            state.title_min_tab_w_px = TITLE_VISIBLE_MIN_TAB_W_LOGICAL;
+            state.rendered_content = Some(state.content());
+        }
+        let show = || {
+            strip.show_overlay_rect(
+                desired,
+                tabs.clone(),
+                0,
+                colors,
+                0,
+                0,
+                0,
+                0,
+                1.0,
+                TabCloseAction::CloseWindow,
+            );
+        };
+        let origin = || unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).unwrap();
+            (rect.left, rect.top)
+        };
+        show();
+        assert_eq!(origin(), (20, 30));
+
+        let _ops = crate::window_ops::isolate_current_thread();
+        show();
+        assert_eq!(crate::window_ops::snapshot().self_ops.move_resize, 0);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                70,
+                90,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            )
+            .unwrap();
+        }
+        assert_eq!(origin(), (70, 90));
+        show();
+        assert_eq!(origin(), (20, 30));
+        assert_eq!(crate::window_ops::snapshot().self_ops.move_resize, 1);
+    }
+
+    #[test]
+    fn strip_raise_reorders_an_overlapping_sibling_then_skips_repeated_raises() {
+        let parent = HiddenParent::new();
+        let target = StripFixture::new(&parent);
+        let sibling = StripFixture::new(&parent);
+        {
+            let mut reg = registry();
+            for hwnd in [target.0.hwnd, sibling.0.hwnd] {
+                reg.states.get_mut(&(hwnd.0 as isize)).unwrap().visible = true;
+            }
+        }
+        unsafe {
+            SetWindowPos(
+                sibling.0.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            unsafe { GetWindow(target.0.hwnd, GW_HWNDPREV) }.unwrap(),
+            sibling.0.hwnd
+        );
+
+        let _ops = crate::window_ops::isolate_current_thread();
+        target.0.raise();
+        assert_eq!(
+            unsafe { GetWindow(sibling.0.hwnd, GW_HWNDPREV) }.unwrap(),
+            target.0.hwnd
+        );
+        target.0.raise();
+        assert_eq!(crate::window_ops::snapshot().self_ops.z_order, 1);
     }
 
     #[test]
