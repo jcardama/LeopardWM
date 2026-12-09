@@ -2815,7 +2815,7 @@ mod tests {
     const BLUE_COLORREF: u32 = 0x00FF0000;
 
     #[test]
-    fn hide_tooltip_writes_only_when_visible() {
+    fn hide_tooltip_cancels_fade_and_writes_only_when_visible() {
         struct Strip(HWND);
         impl Drop for Strip {
             fn drop(&mut self) {
@@ -2863,20 +2863,42 @@ mod tests {
             let scope = crate::window_ops::WindowOpsScope::start(true);
             hide_tooltip_popup(strip.0);
             assert!(!IsWindowVisible(popup).as_bool());
-            // No layered pixels are submitted, so this does not draw on the desktop.
-            SetWindowPos(
-                popup,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .unwrap();
+            // The fade starts at zero alpha and no fade ticks are pumped on this thread.
+            let anchor = RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            };
+            show_tooltip_popup(strip.0, "Close", anchor);
             assert!(IsWindowVisible(popup).as_bool());
+            {
+                let reg = registry();
+                assert!(reg.states[&key].tooltip_fade_start.is_some());
+                assert_eq!(reg.states[&key].tooltip_anchor_rect, Some(anchor));
+            }
+            KillTimer(Some(popup), TOOLTIP_FADE_TIMER_ID).expect("show must start the fade timer");
+            assert_ne!(
+                SetTimer(
+                    Some(popup),
+                    TOOLTIP_FADE_TIMER_ID,
+                    TOOLTIP_FADE_INTERVAL_MS,
+                    None
+                ),
+                0,
+                "the fade timer must be armed before hide"
+            );
             hide_tooltip_popup(strip.0);
             assert!(!IsWindowVisible(popup).as_bool());
+            {
+                let reg = registry();
+                assert!(reg.states[&key].tooltip_fade_start.is_none());
+                assert!(reg.states[&key].tooltip_anchor_rect.is_none());
+            }
+            assert!(
+                KillTimer(Some(popup), TOOLTIP_FADE_TIMER_ID).is_err(),
+                "hide must cancel the fade timer"
+            );
             hide_tooltip_popup(strip.0);
             assert!(!IsWindowVisible(popup).as_bool());
             let snapshot = scope.finish();

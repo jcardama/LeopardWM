@@ -624,40 +624,38 @@ mod tests {
     }
 
     #[test]
-    fn stack_above_target_reorders_once_and_leaves_adjacent_border_alone() {
-        struct HiddenWindow(HWND);
-        impl HiddenWindow {
-            fn new() -> Self {
-                Self(unsafe {
-                    CreateWindowExW(
-                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                        windows::core::w!("STATIC"),
-                        None,
-                        WS_POPUP,
-                        0,
-                        0,
-                        10,
-                        10,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap()
-                })
-            }
-        }
-        impl Drop for HiddenWindow {
+    fn stack_above_target_reorders_once_and_shows_an_adjacent_hidden_border() {
+        struct Parent(HWND);
+        impl Drop for Parent {
             fn drop(&mut self) {
                 let _ = unsafe { DestroyWindow(self.0) };
             }
         }
-
-        let overlay = HiddenWindow::new();
-        let target = HiddenWindow::new();
+        let create = |style, parent| unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                None,
+                style,
+                0,
+                0,
+                10,
+                10,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        // Sibling z-order is independent of the desktop, and the hidden parent
+        // keeps the children offscreen even when their own WS_VISIBLE bit is set.
+        let parent = Parent(create(WS_POPUP, None));
+        let overlay = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let target = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
         unsafe {
             SetWindowPos(
-                target.0,
+                target,
                 Some(HWND_TOP),
                 0,
                 0,
@@ -667,29 +665,51 @@ mod tests {
             )
             .unwrap();
         }
-        assert_ne!(window_above(target.0), Some(overlay.0));
+        assert_ne!(window_above(target), Some(overlay));
         let frame = std::mem::ManuallyDrop::new(BorderFrame {
-            hwnd: overlay.0,
+            hwnd: overlay,
             visible: Cell::new(true),
             _thread: None,
         });
+        let visible_style = || unsafe {
+            // Service the posted ShowWindowAsync request on this fixture's owning thread.
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(overlay), 0, 0, PM_REMOVE).as_bool() {
+                let _ = DispatchMessageW(&msg);
+            }
+            (GetWindowLongW(overlay, GWL_STYLE) as u32) & WS_VISIBLE.0 != 0
+        };
 
         let scope = crate::window_ops::WindowOpsScope::start(true);
-        frame.stack_above_target(target.0);
-        assert_eq!(window_above(target.0), Some(overlay.0));
-        frame.stack_above_target(target.0);
-        assert_eq!(window_above(target.0), Some(overlay.0));
-        let snapshot = scope.finish();
-        assert_eq!(
-            snapshot
-                .sites
-                .iter()
-                .filter(|site| site.api == "SetWindowPos" && site.site.starts_with("border::"))
-                .map(|site| site.count)
-                .sum::<u64>(),
-            1,
-            "stacking should write only when the order must change"
+        frame.stack_above_target(target);
+        assert_eq!(window_above(target), Some(overlay));
+        frame.stack_above_target(target);
+        assert_eq!(window_above(target), Some(overlay));
+        frame.hide();
+        assert!(!visible_style());
+        assert_eq!(window_above(target), Some(overlay));
+        frame.stack_above_target(target);
+        assert!(
+            visible_style(),
+            "an adjacent hidden border must still be shown"
         );
+        assert_eq!(window_above(target), Some(overlay));
+        let snapshot = scope.finish();
+        for (api, site_prefix) in [
+            ("SetWindowPos", "border::"),
+            ("ShowWindowAsync", "border::show"),
+        ] {
+            assert_eq!(
+                snapshot
+                    .sites
+                    .iter()
+                    .filter(|site| site.api == api && site.site.starts_with(site_prefix))
+                    .map(|site| site.count)
+                    .sum::<u64>(),
+                1,
+                "expected exactly one {api} at {site_prefix}"
+            );
+        }
     }
 
     #[test]
