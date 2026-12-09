@@ -3024,31 +3024,77 @@ fn test_application_fullscreen_entry_removes_only_its_ghost_transition_state() {
 }
 
 #[test]
-fn active_drag_observes_fullscreen_even_inside_preview_interval() {
+fn active_drag_refreshes_topmost_foreground_even_inside_preview_interval() {
+    use crate::floating_topmost::ForegroundProbe;
+    use leopardwm_platform_win32::floating_topmost::FloatTarget;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+
     if run_in_placement_test_process(
-        "tests::active_drag_observes_fullscreen_even_inside_preview_interval",
+        "tests::active_drag_refreshes_topmost_foreground_even_inside_preview_interval",
     ) {
         return;
     }
     let _desktop = display_change_regression::FixtureDesktop::enter();
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
-    let owner = display_change_regression::PlacementOwner::spawn_at(state.monitors[&1].rect);
-    owner.resume();
-    let hwnd = owner.window_id;
-    state
-        .focused_workspace_mut()
-        .unwrap()
-        .insert_window(hwnd, Some(500))
-        .unwrap();
+    let tiled = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let float_rect = Rect::new(700, 100, 500, 500);
+    let floating = display_change_regression::PlacementOwner::spawn_at(float_rect);
+    tiled.resume();
+    floating.resume();
+    let hwnd = tiled.window_id;
+    let float = floating.window_id;
+    let mut config = test_config();
+    config.behavior.floating_above_tiled = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    let workspace = state.focused_workspace_mut().unwrap();
+    workspace.insert_window(hwnd, Some(500)).unwrap();
+    workspace.add_floating(float, float_rect).unwrap();
+    state.managed_lifetime_tokens.insert(float, 1);
     seed_drag_session(&mut state, hwnd);
     state.clear_drag_placeholder();
     // Keep the preview throttle engaged without depending on thread scheduling.
     state.drag_state.as_mut().unwrap().last_hint_update =
         Some(std::time::Instant::now() + Duration::from_secs(60));
+    let sample_foreground = |state: &mut AppState| {
+        let (chrome_rect, dwm_rect) = state.application_fullscreen_geometry(hwnd);
+        state.injected_topmost_foreground = Some(ForegroundProbe {
+            hwnd,
+            chrome_rect,
+            dwm_rect,
+            zoomed: false,
+            shell_desktop: false,
+        });
+    };
+    sample_foreground(&mut state);
+    state.reconcile_floating_topmost(false);
+    assert_eq!(
+        state.topmost_memo,
+        Some(vec![FloatTarget {
+            id: float,
+            lifetime: 1
+        }])
+    );
 
+    let screen = state.monitors[&1].rect;
+    unsafe {
+        SetWindowPos(
+            HWND(hwnd as *mut _),
+            None,
+            screen.x,
+            screen.y,
+            screen.width,
+            screen.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+        .unwrap();
+    }
+    sample_foreground(&mut state);
     state.handle_window_event(WindowEvent::MovedOrResized(hwnd));
+    state.reconcile_floating_topmost(false);
 
     assert!(state.is_application_fullscreen(hwnd));
+    assert_eq!(state.topmost_memo, Some(Vec::new()));
 }
 
 #[test]
@@ -7693,33 +7739,47 @@ fn floating_drag_consecutive_hints_track_column_identity() {
 
 #[test]
 fn returning_tiled_drag_defers_native_placement_to_animation() {
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    if run_in_placement_test_process(
+        "tests::returning_tiled_drag_defers_native_placement_to_animation",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let drop_rect = Rect::new(100, 100, 500, 500);
+    let owner = display_change_regression::PlacementOwner::spawn_at(drop_rect);
+    owner.resume();
+    let hwnd = owner.window_id;
+    let mut config = test_config();
+    config.behavior.swap_chain_ghost_animation = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
     state.paused = false;
     state.reduce_motion = false;
-    state.config.behavior.swap_chain_ghost_animation = false;
-    state.injected_apply_placements_behavior =
-        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
     let width = state.viewport_width_for(1);
     let ws = state.focused_workspace_mut().unwrap();
-    ws.insert_window(0, Some(500)).unwrap();
+    ws.set_reduce_motion(false);
+    ws.insert_window(hwnd, Some(500)).unwrap();
     ws.ensure_focused_visible(width);
+    let tile_rect = state.compute_window_layout_rect(hwnd).unwrap();
+    assert_ne!(drop_rect, tile_rect);
 
     state.snap_back_tiled(1, 0);
 
+    let transition = state
+        .layout_transition
+        .as_ref()
+        .expect("snap-back must start a transition");
+    assert!(transition.start_rects.contains_key(&hwnd));
     assert_eq!(
-        state
-            .injected_apply_placements_call_count
-            .load(Ordering::SeqCst),
-        0
+        leopardwm_platform_win32::get_window_visible_rect(hwnd),
+        Some(drop_rect)
     );
-    let duration = state.config.animation.layout_duration_ms;
-    state.tick_animations(duration);
-    state.apply_layout_forced().unwrap();
+    let remaining = transition.duration_ms - transition.elapsed_ms;
+    state.tick_animations(remaining);
+    assert!(state.layout_transition.is_none());
+    assert!(event_loop_equivalent_final_landing(&mut state));
     assert_eq!(
-        state
-            .injected_apply_placements_call_count
-            .load(Ordering::SeqCst),
-        1
+        leopardwm_platform_win32::get_window_visible_rect(hwnd),
+        Some(tile_rect)
     );
 }
 
@@ -22642,27 +22702,51 @@ fn tab_strip_refresh_retires_departed_icons_even_without_a_strip() {
 
 #[test]
 fn newly_visible_overview_tab_ignores_older_tab_strip_icon() {
+    use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        LoadIconW, SendMessageW, ICON_SMALL, IDI_APPLICATION, IDI_WARNING, WM_SETICON,
+        CreateWindowExW, DestroyWindow, LoadIconW, SendMessageW, ICON_SMALL, IDI_APPLICATION,
+        IDI_WARNING, WINDOW_EX_STYLE, WM_SETICON, WS_POPUP,
     };
 
-    if run_in_placement_test_process(
-        "tests::newly_visible_overview_tab_ignores_older_tab_strip_icon",
-    ) {
-        return;
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
     }
+
     let _desktop = display_change_regression::FixtureDesktop::enter();
-    let active = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
-    let hidden = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
-    active.resume();
-    hidden.resume();
-    let hwnd = HWND(hidden.window_id as *mut _);
+    // Same-thread WM_GETICON dispatch does not need an owner to answer within the probe timeout.
+    let create_window = |x| {
+        TestWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                x,
+                100,
+                500,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+    };
+    let active = create_window(100);
+    let hidden = create_window(700);
+    let hwnd = hidden.0;
+    let active_id = active.0 .0 as u64;
+    let hidden_id = hwnd.0 as u64;
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let ws = state.focused_workspace_mut().unwrap();
-    ws.insert_window(active.window_id, Some(500)).unwrap();
-    ws.insert_window_in_column(hidden.window_id, 0).unwrap();
-    ws.focus_window(active.window_id).unwrap();
+    ws.insert_window(active_id, Some(500)).unwrap();
+    ws.insert_window_in_column(hidden_id, 0).unwrap();
+    ws.focus_window(active_id).unwrap();
     ws.toggle_focused_column_tabbed_mode();
     let old_icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize;
     let new_icon = unsafe { LoadIconW(None, IDI_WARNING) }.unwrap().0 as isize;
@@ -22675,11 +22759,9 @@ fn newly_visible_overview_tab_ignores_older_tab_strip_icon() {
         )
     };
     set_icon(old_icon);
-    let old_observation = leopardwm_platform_win32::get_window_icon(hidden.window_id);
+    let old_observation = leopardwm_platform_win32::get_window_icon(hidden_id);
     assert_eq!(old_observation, Some(old_icon));
-    state
-        .tab_icon_cache
-        .insert(hidden.window_id, old_observation);
+    state.tab_icon_cache.insert(hidden_id, old_observation);
     set_icon(new_icon);
 
     let (_, model) = state.build_overview_model().unwrap();
@@ -22687,18 +22769,18 @@ fn newly_visible_overview_tab_ignores_older_tab_strip_icon() {
         .rows
         .iter()
         .flat_map(|row| &row.cards)
-        .all(|card| card.window_id != hidden.window_id));
+        .all(|card| card.window_id != hidden_id));
     state
         .focused_workspace_mut()
         .unwrap()
-        .focus_window(hidden.window_id)
+        .focus_window(hidden_id)
         .unwrap();
     let (_, model) = state.build_overview_model().unwrap();
     let card = model
         .rows
         .iter()
         .flat_map(|row| &row.cards)
-        .find(|card| card.window_id == hidden.window_id)
+        .find(|card| card.window_id == hidden_id)
         .unwrap();
     assert_eq!(card.icon, Some(new_icon));
 }
