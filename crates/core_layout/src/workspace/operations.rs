@@ -69,6 +69,73 @@ impl Workspace {
             .max(0)
     }
 
+    /// Find the only active column when its right edge meets the visible strip.
+    pub fn lone_right_aligned_column(&self, row_idx: usize, viewport_width: i32) -> Option<usize> {
+        if self.fullscreen_window.is_some() {
+            return None;
+        }
+        let row = self.rows.get(row_idx)?;
+        let mut active = row
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| self.is_column_active(c));
+        let (index, column) = active.next()?;
+        if active.next().is_some() {
+            return None;
+        }
+        let width = self.effective_column_width(column);
+        let visible = self.visible_width(viewport_width);
+        let target = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |a| a.target());
+        (width < visible
+            && i64::from(self.column_x_for_row(row_idx, index)) + i64::from(width)
+                - i64::from(target.round() as i32)
+                == i64::from(visible))
+        .then_some(index)
+    }
+
+    /// Insert before a right-aligned column while preserving its target screen position.
+    /// Returns whether the inserted column is fully visible.
+    pub fn insert_window_left_of_right_aligned(
+        &mut self,
+        window_id: WindowId,
+        width: Option<i32>,
+        row_idx: usize,
+        column_idx: usize,
+        viewport_width: i32,
+        take_focus: bool,
+    ) -> Result<bool, LayoutError> {
+        let keep_fit = self.center_columns == CenterColumns::Fit
+            && self.fit_release_for_row(row_idx, viewport_width)
+                == Some(crate::row::FitEdge::Right);
+        let row = &self.rows[row_idx];
+        let target = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |a| a.target());
+        let old_x = self.column_x_for_row(row_idx, column_idx);
+        if take_focus {
+            self.insert_window_at_row_column(window_id, row_idx, width, column_idx)?;
+        } else {
+            self.insert_window_at_row_column_no_focus(window_id, row_idx, width, column_idx)?;
+        }
+        let new_x = self.column_x_for_row(row_idx, column_idx + 1);
+        let offset = target + f64::from(new_x - old_x);
+        self.rows[row_idx].active_animation = None;
+        self.rows[row_idx].scroll_offset = offset;
+        if keep_fit && self.total_width_for_row(row_idx) <= self.visible_width(viewport_width) {
+            let signature = self.fit_signature(row_idx, viewport_width, crate::row::FitEdge::Right);
+            *self.rows[row_idx].fit_release.borrow_mut() = Some(signature);
+        }
+        let x = i64::from(self.column_x_for_row(row_idx, column_idx))
+            - i64::from(offset.round() as i32);
+        let width = self.effective_column_width(&self.rows[row_idx].columns[column_idx]);
+        Ok(x >= 0 && x + i64::from(width) <= i64::from(self.visible_width(viewport_width)))
+    }
+
     pub(super) fn scroll_bounds_for_row(
         &self,
         row_idx: usize,

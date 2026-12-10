@@ -21628,6 +21628,86 @@ fn test_failed_maximized_admission_restore_keeps_settling_grace() {
 }
 
 #[test]
+fn right_aligned_admission_keeps_existing_column_still_in_center_mode() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let monitor = state.focused_monitor;
+    let viewport = state.viewport_width_for(monitor);
+    let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[0];
+    workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Off);
+    workspace.set_centering_mode(leopardwm_core_layout::CenteringMode::Center);
+    workspace.set_center_past_edges(true);
+    workspace.set_reduce_motion(true);
+    workspace.set_default_column_width(300);
+    workspace.insert_window(1, Some(300)).unwrap();
+    workspace
+        .align_focused_column_animated(leopardwm_core_layout::ColumnAlignment::Right, viewport);
+    let old_x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
+    state
+        .injected_window_info
+        .insert(100, make_test_window_info(100));
+    let outcome = state.try_admit_window_at_with_native_ops(
+        100,
+        crate::event_handler::AdmissionKind::Automatic,
+        None,
+        |_| false,
+        |_| Ok(true),
+    );
+    assert_eq!(outcome, crate::event_handler::AdmitOutcome::Admitted);
+    let workspace = &state.workspaces[&monitor][0];
+    assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
+    assert_eq!(
+        workspace.column_x(1) - workspace.scroll_offset().round() as i32,
+        old_x
+    );
+}
+
+#[test]
+fn right_aligned_admission_keeps_workspace_focus_policy() {
+    use crate::event_handler::{AdmissionKind, AdmitOutcome};
+    for (background, focus_new) in [(false, false), (true, false), (true, true)] {
+        let mut config = test_config();
+        config.behavior.focus_new_windows = focus_new;
+        if background {
+            config.window_rules = vec![tile_open_on_workspace_rule("TestWindowClass", 2)];
+        }
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let monitor = state.focused_monitor;
+        let viewport = state.viewport_width_for(monitor);
+        let target = usize::from(background);
+        state.ensure_workspace_exists(monitor, target);
+        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[target];
+        workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Off);
+        workspace.set_center_past_edges(true);
+        workspace.set_reduce_motion(true);
+        workspace.set_default_column_width(300);
+        workspace.insert_window(1, Some(300)).unwrap();
+        workspace
+            .align_focused_column_animated(leopardwm_core_layout::ColumnAlignment::Right, viewport);
+        state
+            .injected_window_info
+            .insert(100, make_test_window_info(100));
+        assert_eq!(
+            state.try_admit_window_at_with_native_ops(
+                100,
+                AdmissionKind::Automatic,
+                None,
+                |_| false,
+                |_| Ok(true)
+            ),
+            AdmitOutcome::Admitted
+        );
+        let workspace = &state.workspaces[&monitor][target];
+        assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
+        assert_eq!(workspace.column_for_row(0, 1).unwrap().windows(), &[1]);
+        assert_eq!(
+            workspace.focused_window(),
+            Some(if background { 100 } else { 1 })
+        );
+        assert_eq!(state.active_workspace_idx(monitor), 0);
+    }
+}
+
+#[test]
 fn test_non_maximized_tiled_admission_keeps_normal_column_width() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let monitor = state.focused_monitor;

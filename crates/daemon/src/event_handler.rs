@@ -64,6 +64,8 @@ fn insert_admitted_tile(
     in_column: bool,
     take_focus: bool,
     recreated_slot: Option<&crate::recreated_window_slot::RecreatedWindowSlot>,
+    viewport_width: i32,
+    skip_reveal: &mut bool,
 ) -> bool {
     if let Some(slot) = recreated_slot {
         slot.insert(workspace, hwnd, take_focus).is_ok()
@@ -120,6 +122,23 @@ fn insert_admitted_tile(
             }
         }
         ok
+    } else if let Some(column) =
+        workspace.lone_right_aligned_column(workspace.focused_row(), viewport_width)
+    {
+        match workspace.insert_window_left_of_right_aligned(
+            hwnd,
+            width,
+            workspace.focused_row(),
+            column,
+            viewport_width,
+            take_focus,
+        ) {
+            Ok(fully_visible) => {
+                *skip_reveal = fully_visible;
+                true
+            }
+            Err(_) => false,
+        }
     } else if take_focus {
         workspace.insert_window(hwnd, width).is_ok()
     } else {
@@ -1120,6 +1139,7 @@ impl AppState {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn admit_window_after_replaced_departure(
         &mut self,
         hwnd: u64,
@@ -1325,6 +1345,7 @@ impl AppState {
                 .get_mut(&monitor_id)
                 .and_then(|v| v.get_mut(target_idx))
             {
+                let mut skip_reveal = false;
                 let added = match action {
                     config::WindowAction::Float => {
                         let rect = floating_rect.unwrap_or(default_float_rect);
@@ -1347,6 +1368,8 @@ impl AppState {
                             in_column,
                             take_workspace_focus,
                             recreated_slot.as_ref(),
+                            viewport_width,
+                            &mut skip_reveal,
                         );
                         if ok
                             && recreated_slot.is_none()
@@ -1354,6 +1377,7 @@ impl AppState {
                             && workspace.focused_window() == Some(hwnd)
                         {
                             workspace.maximize_focused_column(viewport_width);
+                            skip_reveal = false;
                         }
                         ok
                     }
@@ -1387,8 +1411,10 @@ impl AppState {
                         if matches!(action, config::WindowAction::Float) {
                             self.previous_focused_hwnd = Some(hwnd);
                         }
-                        workspace.ensure_focused_visible_animated(viewport_width);
-                    } else if kind == AdmissionKind::ExplicitReadmit {
+                        if !skip_reveal {
+                            workspace.ensure_focused_visible_animated(viewport_width);
+                        }
+                    } else if kind == AdmissionKind::ExplicitReadmit && !skip_reveal {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     }
                     self.record_managed_lifetime(hwnd, admitted_at_event_ms);
@@ -4734,6 +4760,165 @@ mod edit_config_match_tests {
         assert!(!title_names_config_file("config.toml", ""));
     }
 
+    fn right_aligned_workspace() -> super::Workspace {
+        let mut ws = super::Workspace::with_gaps(10, 0);
+        ws.set_center_past_edges(true);
+        ws.set_reduce_motion(true);
+        ws.insert_window(1, Some(300)).unwrap();
+        ws.align_focused_column_animated(leopardwm_core_layout::ColumnAlignment::Right, 1000);
+        ws
+    }
+
+    #[test]
+    fn default_admission_inserts_left_once_and_preserves_focus_policy() {
+        for take_focus in [false, true] {
+            let mut ws = right_aligned_workspace();
+            let mut skip_reveal = false;
+            assert!(super::insert_admitted_tile(
+                &mut ws,
+                2,
+                Some(200),
+                None,
+                None,
+                false,
+                take_focus,
+                None,
+                1000,
+                &mut skip_reveal
+            ));
+            assert!(skip_reveal);
+            assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[2]);
+            assert_eq!(ws.column_for_row(0, 1).unwrap().windows(), &[1]);
+            assert_eq!(ws.scroll_offset(), -490.0);
+            assert_eq!(ws.focused_window(), Some(if take_focus { 2 } else { 1 }));
+            assert!(super::insert_admitted_tile(
+                &mut ws, 3, None, None, None, false, true, None, 1000, &mut false
+            ));
+            let expected = if take_focus { [2, 3, 1] } else { [2, 1, 3] };
+            for (index, id) in expected.into_iter().enumerate() {
+                assert_eq!(ws.column_for_row(0, index).unwrap().windows(), &[id]);
+            }
+        }
+    }
+
+    #[test]
+    fn ineligible_rows_keep_normal_admission_order() {
+        use leopardwm_core_layout::{CenterColumns, ColumnAlignment, Rect};
+        for case in ["centered", "off", "multiple", "minimized", "floating"] {
+            let mut ws = super::Workspace::with_gaps(10, 0);
+            ws.set_reduce_motion(true);
+            if case == "floating" {
+                ws.add_floating(9, Rect::new(0, 0, 200, 200)).unwrap();
+            } else {
+                ws.insert_window(1, Some(300)).unwrap();
+                if case == "centered" {
+                    ws.set_center_columns(CenterColumns::Single);
+                } else if case == "multiple" {
+                    ws.insert_window(3, Some(300)).unwrap();
+                    ws.set_center_past_edges(true);
+                } else if case == "minimized" {
+                    assert!(ws.mark_minimized(1));
+                }
+                ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+            }
+            assert!(super::insert_admitted_tile(
+                &mut ws, 2, None, None, None, false, true, None, 1000, &mut false
+            ));
+            let last = ws.column_count() - 1;
+            assert_eq!(
+                ws.column_for_row(0, last).unwrap().windows(),
+                &[2],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_left_admission_requests_reveal() {
+        let mut ws = right_aligned_workspace();
+        let mut skip_reveal = false;
+        assert!(super::insert_admitted_tile(
+            &mut ws,
+            2,
+            Some(800),
+            None,
+            None,
+            false,
+            true,
+            None,
+            1000,
+            &mut skip_reveal
+        ));
+        assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[2]);
+        assert!(!skip_reveal);
+        ws.ensure_focused_visible_animated(1000);
+        let x = ws.column_x(0) - ws.scroll_offset().round() as i32;
+        assert!((0..=200).contains(&x));
+    }
+
+    #[test]
+    fn admission_placement_overrides_right_alignment() {
+        for (slot, row, in_column) in [
+            (Some(1), None, false),
+            (None, Some(0), false),
+            (None, None, true),
+        ] {
+            let mut ws = right_aligned_workspace();
+            let mut skip_reveal = false;
+            assert!(super::insert_admitted_tile(
+                &mut ws,
+                2,
+                None,
+                slot,
+                row,
+                in_column,
+                true,
+                None,
+                1000,
+                &mut skip_reveal
+            ));
+            assert!(!skip_reveal);
+            assert_eq!(
+                ws.column_for_row(0, 0).unwrap().windows(),
+                if in_column { &[1, 2][..] } else { &[1][..] }
+            );
+            if !in_column {
+                assert_eq!(ws.column_for_row(0, 1).unwrap().windows(), &[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn admission_uses_only_the_focused_row_and_skips_minimized_columns() {
+        let mut ws = right_aligned_workspace();
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window_in_row(3, 1, Some(200)).unwrap();
+        ws.focus_row(0);
+        assert!(super::insert_admitted_tile(
+            &mut ws, 2, None, None, None, false, true, None, 1000, &mut false
+        ));
+        assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[2]);
+
+        let mut ws = right_aligned_workspace();
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window_in_row(3, 1, Some(200)).unwrap();
+        assert!(super::insert_admitted_tile(
+            &mut ws, 4, None, None, None, false, true, None, 1000, &mut false
+        ));
+        assert_eq!(ws.column_for_row(1, 0).unwrap().windows(), &[3]);
+        assert_eq!(ws.column_for_row(1, 1).unwrap().windows(), &[4]);
+
+        let mut ws = right_aligned_workspace();
+        ws.insert_window_at_column_no_focus(3, None, 0).unwrap();
+        assert!(ws.mark_minimized(3));
+        assert!(super::insert_admitted_tile(
+            &mut ws, 2, None, None, None, false, true, None, 1000, &mut false
+        ));
+        assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[3]);
+        assert_eq!(ws.column_for_row(0, 1).unwrap().windows(), &[2]);
+        assert_eq!(ws.column_for_row(0, 2).unwrap().windows(), &[1]);
+    }
+
     #[test]
     fn insert_admitted_tile_with_rule_row_respects_in_column() {
         let mut ws = super::Workspace::new();
@@ -4747,6 +4932,8 @@ mod edit_config_match_tests {
             false,
             true,
             None,
+            1000,
+            &mut false,
         ));
         assert!(super::insert_admitted_tile(
             &mut ws,
@@ -4757,6 +4944,8 @@ mod edit_config_match_tests {
             true,
             true,
             None,
+            1000,
+            &mut false,
         ));
         assert_eq!(ws.column_count_for_row(1), 1);
         assert_eq!(ws.column_for_row(1, 0).unwrap().windows(), &[100, 101]);

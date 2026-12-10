@@ -126,6 +126,63 @@ mod tests {
     }
 
     #[test]
+    fn right_aligned_insertion_preserves_position_and_alignment_intent() {
+        for mode in [CenterColumns::Off, CenterColumns::Fit] {
+            for focus in [false, true] {
+                let mut ws = Workspace::with_gaps(10, 0);
+                ws.set_center_columns(mode);
+                ws.set_center_past_edges(mode == CenterColumns::Off);
+                ws.insert_window(1, Some(300)).unwrap();
+                ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+                assert_eq!(ws.lone_right_aligned_column(0, 1000), Some(0));
+                assert!(ws
+                    .insert_window_left_of_right_aligned(2, Some(200), 0, 0, 1000, focus)
+                    .unwrap());
+                assert_eq!(ws.scroll_offset(), -490.0);
+                assert_eq!(ws.focused_window(), Some(if focus { 2 } else { 1 }));
+                assert!(!ws.is_animating());
+                ws.reconcile_scroll_bounds(1000);
+                assert_eq!(ws.scroll_offset(), -490.0);
+                assert_eq!(ws.column_x(1) - ws.scroll_offset() as i32, 700);
+                assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+            }
+        }
+    }
+
+    #[test]
+    fn right_alignment_query_excludes_ineligible_columns() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        ws.add_floating(9, Rect::new(0, 0, 200, 200)).unwrap();
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        ws.insert_window(1, Some(300)).unwrap();
+        ws.set_reduce_motion(true);
+        ws.set_center_columns(CenterColumns::Off);
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        ws.set_center_columns(CenterColumns::Single);
+        ws.set_reduce_motion(true);
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        ws.set_center_columns(CenterColumns::Off);
+        ws.set_center_past_edges(true);
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), Some(0));
+        assert!(ws.toggle_fullscreen_window(1));
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        assert!(!ws.toggle_fullscreen_window(1));
+        ws.insert_window(2, Some(200)).unwrap();
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        assert!(ws.mark_minimized(1));
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+        ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), Some(1));
+        assert!(ws.mark_minimized(2));
+        assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
+    }
+
+    #[test]
     fn single_column_aligns_right_past_strip_edge() {
         for reduce_motion in [false, true] {
             let mut ws = Workspace::with_gaps(10, 20);
