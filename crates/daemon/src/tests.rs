@@ -50,28 +50,52 @@ pub(super) fn run_in_placement_test_process(test_name: &str) -> bool {
     if std::env::var(CHILD_ENV).as_deref() == Ok(test_name) {
         return false;
     }
+    fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+        receiver
+    }
     // Other tests' native batches clear process-global parked and off-screen records.
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
         .env(CHILD_ENV, test_name)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
     let started = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
-            break status;
+            break Some(status);
         }
         if started.elapsed() >= Duration::from_secs(30) {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("placement test child exceeded its deadline: {test_name}");
+            break None;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert!(
-        status.success(),
-        "placement test child failed: {test_name}: {status}"
-    );
+    let stdout = stdout
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = stderr
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    match status {
+        None => {
+            panic!("placement test child exceeded its deadline: {test_name}:\n{stderr}\n{stdout}")
+        }
+        Some(status) => assert!(
+            status.success(),
+            "placement test child failed: {test_name}: {status}\n{stderr}\n{stdout}"
+        ),
+    }
     true
 }
 
