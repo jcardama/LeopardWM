@@ -720,7 +720,9 @@ fn test_offscreen_defocus_restore_lands_offscreen_without_layout_change() {
     assert!(leopardwm_platform_win32::wait_for_window_style_requests(
         Duration::from_secs(5)
     ));
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Hang guards: on a busy machine the restore can fall back to an asynchronous show, and the
+    // owner applies it and the following move only when it next pumps.
+    let deadline = Instant::now() + Duration::from_secs(10);
     while state.pending_maximized_admission_restores.contains(&hwnd) && Instant::now() < deadline {
         if let Ok(event @ WindowEvent::MaximizedAdmissionRestored { window_id, .. }) =
             events.recv_timeout(Duration::from_millis(20))
@@ -730,14 +732,25 @@ fn test_offscreen_defocus_restore_lands_offscreen_without_layout_change() {
             }
         }
     }
+    assert!(
+        !state.pending_maximized_admission_restores.contains(&hwnd),
+        "the maximized admission restore never reported"
+    );
+    let reached_edge = |actual: Rect| {
+        (actual.x + actual.width - (placement.rect.x + placement.rect.width)).abs() <= 2
+    };
+    let mut actual = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    while !reached_edge(actual) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        actual = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+    }
     assert!(!unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() });
-    let actual = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
     assert!(
         actual.x + actual.width <= viewport.x,
         "restored offscreen tile landed on screen: {actual:?}"
     );
     assert!(
-        (actual.x + actual.width - (placement.rect.x + placement.rect.width)).abs() <= 2,
+        reached_edge(actual),
         "restored offscreen tile did not reach its requested edge: {actual:?}, target {:?}",
         placement.rect
     );
