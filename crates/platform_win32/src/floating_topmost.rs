@@ -1,7 +1,7 @@
 use crate::enumeration::TopLevelWindowIdCollection;
 use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
 use leopardwm_core_layout::WindowId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, TryLockError};
@@ -129,12 +129,12 @@ fn set_band(_registry: &mut Registry, window: HWND, band: Band) -> bool {
     position(window, band, false)
 }
 
-/// Probe once per GUI thread across the reconcile phase. A band change reaches
-/// owned windows synchronously, so one stuck thread can block the write.
+/// Reuse only failed GUI-thread probes within a reconcile phase. A band change
+/// reaches owned windows synchronously, so one stuck thread can block the write.
 fn tree_answers(
     window: HWND,
     all: &TopLevelWindowIdCollection,
-    probed_threads: &mut HashMap<u32, bool>,
+    probed_threads: &mut HashSet<u32>,
 ) -> bool {
     all.error.is_none()
         && std::iter::once(window)
@@ -147,10 +147,15 @@ fn tree_answers(
             )
             .all(|member| {
                 let thread = unsafe { GetWindowThreadProcessId(member, None) };
-                thread != 0
-                    && *probed_threads
-                        .entry(thread)
-                        .or_insert_with(|| crate::placement::placement_owner_answers(member, 50))
+                if thread == 0 || probed_threads.contains(&thread) {
+                    return false;
+                }
+                if crate::placement::placement_owner_answers(member, 50) {
+                    true
+                } else {
+                    probed_threads.insert(thread);
+                    false
+                }
             })
 }
 
@@ -271,7 +276,7 @@ fn clear_one(
     report: &mut Report,
     reason: &str,
     snapshot: &mut Option<TopLevelWindowIdCollection>,
-    probed_threads: &mut HashMap<u32, bool>,
+    probed_threads: &mut HashSet<u32>,
 ) {
     let Some(index) = registry.owned.iter().position(|entry| entry.id == id) else {
         return;
@@ -368,7 +373,7 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
         .retain(|entry| hwnd(entry.id).is_some_and(marked));
     if !clear.is_empty() {
         let mut snapshot = None;
-        let mut clear_probed_threads = HashMap::new();
+        let mut clear_probed_threads = HashSet::new();
         for id in order_clears(clear, &z_order()) {
             clear_one(
                 &mut registry,
@@ -402,7 +407,7 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
                 report.retry = true;
             } else {
                 let ids = order_clears(desired.iter().map(|target| target.id), &z_order());
-                let mut promote_probed_threads = HashMap::new();
+                let mut promote_probed_threads = HashSet::new();
                 for id in ids {
                     let Some(target) = desired.iter().find(|target| target.id == id).copied()
                     else {
@@ -464,7 +469,7 @@ pub fn reconcile(desired: &[FloatTarget], verify: bool, reason: &str) -> Report 
     }
     if RECOVERING.load(Ordering::SeqCst) {
         let mut snapshot = None;
-        let mut recover_probed_threads = HashMap::new();
+        let mut recover_probed_threads = HashSet::new();
         let ids = order_clears(registry.owned.iter().map(|entry| entry.id), &z_order());
         for id in ids {
             clear_one(
@@ -1396,28 +1401,25 @@ mod tests {
     }
 
     #[test]
-    fn promotion_probes_a_float_and_its_same_thread_popup_once() {
-        run_isolated(
-            "promotion_probes_a_float_and_its_same_thread_popup_once",
-            || {
-                let mut fixture = Fixture::enter();
-                let root = fixture.window(None);
-                let popup = fixture.window(Some(window(root)));
-                let _ops = crate::window_ops::isolate_current_thread();
+    fn promotion_probes_a_float_and_its_same_thread_popup() {
+        run_isolated("promotion_probes_a_float_and_its_same_thread_popup", || {
+            let mut fixture = Fixture::enter();
+            let root = fixture.window(None);
+            let popup = fixture.window(Some(window(root)));
+            let _ops = crate::window_ops::isolate_current_thread();
 
-                reconcile(&[root], false, "test");
+            reconcile(&[root], false, "test");
 
-                assert!(is_topmost(window(root)) && is_topmost(window(popup)));
-                assert!(is_owned_by(window(popup), window(root)));
-                let probes = crate::window_ops::snapshot()
-                    .sites
-                    .iter()
-                    .filter(|site| site.site == "placement::owner_answers_probe")
-                    .map(|site| site.counters.cross_process_msgs)
-                    .sum::<u64>();
-                assert_eq!(probes, 1);
-            },
-        );
+            assert!(is_topmost(window(root)) && is_topmost(window(popup)));
+            assert!(is_owned_by(window(popup), window(root)));
+            let probes = crate::window_ops::snapshot()
+                .sites
+                .iter()
+                .filter(|site| site.site == "placement::owner_answers_probe")
+                .map(|site| site.counters.cross_process_msgs)
+                .sum::<u64>();
+            assert!(probes >= 2, "the root and popup must each be probed");
+        });
     }
 
     // A replaced managed lifetime cannot promote the same HWND using an old target.
@@ -2001,9 +2003,9 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_shares_thread_probes_across_same_thread_floats() {
+    fn reconcile_reprobes_answering_threads_for_each_float() {
         run_isolated(
-            "reconcile_shares_thread_probes_across_same_thread_floats",
+            "reconcile_reprobes_answering_threads_for_each_float",
             || {
                 let mut fixture = Fixture::enter();
                 let a = fixture.window(None);
@@ -2017,26 +2019,32 @@ mod tests {
                         .sum()
                 };
 
+                let before_single = probe_count();
+                assert_eq!(reconcile(&[a], false, "test").set, [a.id]);
+                let single_promote = probe_count() - before_single;
+                let before_single_clear = probe_count();
+                assert_eq!(reconcile(&[], false, "test").cleared, [a.id]);
+                let single_clear = probe_count() - before_single_clear;
+                assert!(single_promote > 0 && single_clear > 0);
+
                 let before_promote = probe_count();
                 let promoted = reconcile(&[a, b], false, "test");
                 let after_promote = probe_count();
                 assert_eq!(promoted.set.len(), 2);
                 assert!(is_topmost(window(a)) && is_topmost(window(b)));
-                assert_eq!(
-                after_promote - before_promote,
-                1,
-                "promoting two same-thread floats in one reconcile must probe their thread once"
-            );
+                assert!(
+                    after_promote - before_promote >= 2 * single_promote,
+                    "promoting two same-thread floats must re-probe the answering thread"
+                );
 
                 let before_clear = probe_count();
                 let cleared = reconcile(&[], false, "test");
                 let after_clear = probe_count();
                 assert_eq!(cleared.cleared.len(), 2);
                 assert!(!is_topmost(window(a)) && !is_topmost(window(b)));
-                assert_eq!(
-                    after_clear - before_clear,
-                    1,
-                    "clearing two same-thread floats in one reconcile must probe their thread once"
+                assert!(
+                    after_clear - before_clear >= 2 * single_clear,
+                    "clearing two same-thread floats must re-probe the answering thread"
                 );
             },
         );
