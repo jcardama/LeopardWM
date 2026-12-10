@@ -515,3 +515,33 @@ fn pruned_sibling_cannot_redirect_restore_to_recycled_hwnd() {
     assert_eq!(ws.rows()[0].find_window_location(11), Some((0, 0)));
     assert_eq!(ws.rows()[0].find_window_location(20), Some((3, 0)));
 }
+
+#[test]
+fn remembered_slot_rejoin_does_not_switch_to_rule_workspace() {
+    let mut state = state();
+    state.config.behavior.switch_to_rule_workspace = true;
+    state.config.window_rules = vec![WindowRule {
+        match_class: Some("AppClass".into()),
+        action: WindowAction::Tile,
+        ..Default::default()
+    }];
+    state.compiled_rules = state.config.compile_window_rules();
+
+    // Window 10 lives on workspace 0; switch to workspace 1 before sleep.
+    create(&mut state, 10, 100, "AppClass");
+    assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+    state.active_workspace.insert(1, 1);
+
+    // After suspend/resume, window 11 rejoins window 10's remembered slot on workspace 0.
+    cycle(&mut state);
+    hide(&mut state, 10);
+    inject(&mut state, 11, 100, "AppClass");
+    state.handle_window_event(WindowEvent::Created(11, 1000));
+
+    assert_eq!(state.find_window_workspace(11), Some((1, 0)));
+    assert_eq!(
+        state.active_workspace_idx(1),
+        1,
+        "remembered-slot rejoin must not switch the user's active workspace"
+    );
+}

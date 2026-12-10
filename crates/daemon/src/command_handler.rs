@@ -2370,21 +2370,38 @@ impl AppState {
             self.sync_foreground_window();
             return response;
         }
-        if target.is_some_and(|ws| ws.is_floating(hwnd)) {
-            self.floating_focus.insert((monitor, idx), hwnd);
+        self.prepare_window_focus_for_workspace_switch(monitor, idx, hwnd);
+        self.switch_workspace_on_monitor(monitor, index, direction, false, Some(hwnd))
+    }
+
+    /// Update floating/tiled focus and scroll on `target_idx` so switching to
+    /// it lands with `hwnd` focused and visible.
+    pub(crate) fn prepare_window_focus_for_workspace_switch(
+        &mut self,
+        monitor: MonitorId,
+        target_idx: usize,
+        hwnd: u64,
+    ) {
+        let is_floating = self
+            .workspaces
+            .get(&monitor)
+            .and_then(|v| v.get(target_idx))
+            .is_some_and(|ws| ws.is_floating(hwnd));
+        if is_floating {
+            self.floating_focus.insert((monitor, target_idx), hwnd);
         } else {
-            self.floating_focus.remove(&(monitor, idx));
+            self.floating_focus.remove(&(monitor, target_idx));
             let viewport_width = self.viewport_width_for(monitor);
             if let Some(workspace) = self
                 .workspaces
                 .get_mut(&monitor)
-                .and_then(|v| v.get_mut(idx))
+                .and_then(|v| v.get_mut(target_idx))
             {
+                let _ = workspace.focus_window(hwnd);
                 workspace.stop_animation();
                 workspace.ensure_focused_visible(viewport_width);
             }
         }
-        self.switch_workspace_on_monitor(monitor, index, direction, false, Some(hwnd))
     }
 
     pub(crate) fn move_window_to_workspace(

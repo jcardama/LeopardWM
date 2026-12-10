@@ -687,7 +687,10 @@ Set `open_on_monitor` in a window rule to open matching windows on one monitor i
 match_executable = "Discord.exe"
 open_on_monitor = "DISPLAY1"
 open_on_workspace = 2
+switch_to_workspace = true
 ```
+
+By default, a window sent to an inactive workspace by `open_on_workspace` opens in the background. Set `switch_to_rule_workspace = true` under `[behavior]` to switch to that workspace and focus the window instead, or set `switch_to_workspace = true` / `false` on an individual rule to override the global default. Windows restored to a remembered slot after sleep do not trigger a workspace switch.
 
 ## Floating Window Rule Position
 
