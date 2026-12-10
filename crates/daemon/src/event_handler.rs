@@ -4695,6 +4695,7 @@ impl AppState {
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
             let layout_viewport = self.layout_viewport(monitor_id);
             if self.config.behavior.focus_follows_mouse_skip_shrunk
+                && !self.is_application_fullscreen(hwnd)
                 && self
                     .workspaces
                     .get(&monitor_id)
