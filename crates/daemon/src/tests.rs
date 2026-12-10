@@ -896,6 +896,7 @@ fn test_animation_maximized_skip_result_invalidates_daemon_bookkeeping() {
         height_violations: Vec::new(),
         maximized_skipped_window_ids: vec![100],
         landings: Vec::new(),
+        submitted_outer_rects: Default::default(),
     };
     let frame_result =
         animation_worker::FrameResult::from_platform(platform_result, std::time::Duration::ZERO);
@@ -1282,6 +1283,7 @@ fn test_width_feedback_retargets_an_existing_scroll_animation() {
             height_violations: Vec::new(),
             maximized_skipped_window_ids: Vec::new(),
             landings: Vec::new(),
+            submitted_outer_rects: Default::default(),
         },
         Duration::ZERO,
     );
@@ -1352,6 +1354,7 @@ fn test_width_feedback_widens_inactive_workspace_without_changing_scroll() {
             height_violations: Vec::new(),
             maximized_skipped_window_ids: Vec::new(),
             landings: Vec::new(),
+            submitted_outer_rects: Default::default(),
         },
         Duration::ZERO,
     );
@@ -2875,6 +2878,7 @@ fn test_animation_size_violations_use_usable_width_and_retarget_transition() {
             }],
             maximized_skipped_window_ids: Vec::new(),
             landings: Vec::new(),
+            submitted_outer_rects: Default::default(),
         },
         Duration::ZERO,
     );
@@ -2894,6 +2898,7 @@ fn test_animation_size_violations_use_usable_width_and_retarget_transition() {
             height_violations: Vec::new(),
             maximized_skipped_window_ids: Vec::new(),
             landings: Vec::new(),
+            submitted_outer_rects: Default::default(),
         },
         Duration::ZERO,
     );

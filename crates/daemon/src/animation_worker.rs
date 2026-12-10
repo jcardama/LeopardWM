@@ -106,6 +106,7 @@ enum WorkerCommand {
     SyncLanded {
         landings: Vec<leopardwm_platform_win32::PlacementLanding>,
         skipped_window_ids: Vec<u64>,
+        submitted_outer_rects: std::collections::HashMap<u64, Rect>,
         physical_invalidation: Arc<AtomicU64>,
         physical_invalidation_id: u64,
     },
@@ -184,12 +185,14 @@ impl AnimationWorkerControl {
         &self,
         landings: Vec<leopardwm_platform_win32::PlacementLanding>,
         skipped_window_ids: Vec<u64>,
+        submitted_outer_rects: std::collections::HashMap<u64, Rect>,
         physical_invalidation: Arc<AtomicU64>,
         physical_invalidation_id: u64,
     ) {
         let _ = self.command_tx.send(WorkerCommand::SyncLanded {
             landings,
             skipped_window_ids,
+            submitted_outer_rects,
             physical_invalidation,
             physical_invalidation_id,
         });
@@ -371,11 +374,16 @@ fn worker_loop(
             WorkerCommand::SyncLanded {
                 landings,
                 skipped_window_ids,
+                submitted_outer_rects,
                 physical_invalidation,
                 physical_invalidation_id,
             } => {
                 if physical_invalidation.load(Ordering::SeqCst) == physical_invalidation_id {
-                    placement_cache.sync_landed(&landings, &skipped_window_ids);
+                    placement_cache.sync_landed(
+                        &landings,
+                        &skipped_window_ids,
+                        &submitted_outer_rects,
+                    );
                 }
                 continue;
             }
@@ -590,11 +598,16 @@ fn run_crossfade(
             Ok(WorkerCommand::SyncLanded {
                 landings,
                 skipped_window_ids,
+                submitted_outer_rects,
                 physical_invalidation: sync_invalidation,
                 physical_invalidation_id,
             }) => {
                 if sync_invalidation.load(Ordering::SeqCst) == physical_invalidation_id {
-                    placement_cache.sync_landed(&landings, &skipped_window_ids);
+                    placement_cache.sync_landed(
+                        &landings,
+                        &skipped_window_ids,
+                        &submitted_outer_rects,
+                    );
                 }
             }
             Ok(WorkerCommand::AbortCrossfade {
@@ -1009,6 +1022,7 @@ mod tests {
         control.send_sync_landed(
             landed.landings,
             landed.maximized_skipped_window_ids,
+            landed.submitted_outer_rects,
             Arc::clone(&invalidation),
             7,
         );

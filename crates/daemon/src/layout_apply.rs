@@ -93,6 +93,7 @@ type ApplyWorkerMsg = (
     Vec<leopardwm_platform_win32::HeightViolation>,
     Vec<u64>,
     Vec<leopardwm_platform_win32::PlacementLanding>,
+    HashMap<u64, leopardwm_core_layout::Rect>,
 );
 
 pub(crate) enum AnimationPlacementResult {
@@ -855,6 +856,7 @@ impl AppState {
                 height_violations,
                 maximized_skipped_window_ids,
                 landings,
+                submitted_outer_rects,
             )) => {
                 let _ = worker_handle.join();
                 let width_violations: Vec<_> = width_violations
@@ -932,6 +934,7 @@ impl AppState {
                             control.send_sync_landed(
                                 landings,
                                 maximized_skipped_window_ids,
+                                submitted_outer_rects,
                                 self.physical_invalidation_id.clone(),
                                 physical_invalidation_id,
                             );
@@ -1188,7 +1191,14 @@ impl AppState {
                         || apply_epoch_ref.load(Ordering::SeqCst) != apply_epoch
                 };
                 if should_cancel() {
-                    let _ = tx.send((Ok(()), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+                    let _ = tx.send((
+                        Ok(()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        HashMap::new(),
+                    ));
                     return;
                 }
 
@@ -1284,7 +1294,14 @@ impl AppState {
                             #[cfg(test)]
                             late_worker_recovery_count.fetch_add(1, Ordering::SeqCst);
                         }
-                        let _ = tx.send((Ok(()), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+                        let _ = tx.send((
+                        Ok(()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        HashMap::new(),
+                    ));
                         return;
                     }
                     let _ = tx.send((
@@ -1293,12 +1310,20 @@ impl AppState {
                         height_violations,
                         maximized_skipped_window_ids,
                         landings,
+                        HashMap::new(),
                     ));
                     return;
                 }
 
                 if should_cancel() {
-                    let _ = tx.send((Ok(()), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+                    let _ = tx.send((
+                        Ok(()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        HashMap::new(),
+                    ));
                     return;
                 }
                 let (
@@ -1307,6 +1332,7 @@ impl AppState {
                     height_violations,
                     maximized_skipped_window_ids,
                     landings,
+                    submitted_outer_rects,
                 ) = match if display_change_apply {
                     leopardwm_platform_win32::apply_display_change_placements(
                         &all_placements,
@@ -1349,6 +1375,7 @@ impl AppState {
                             r.height_violations,
                             r.maximized_skipped_window_ids,
                             r.landings,
+                            r.submitted_outer_rects,
                         )
                     },
                     Err(e) => (
@@ -1357,6 +1384,7 @@ impl AppState {
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
+                        HashMap::new(),
                     ),
                 };
                 if should_cancel() {
@@ -1368,7 +1396,14 @@ impl AppState {
                         #[cfg(test)]
                         late_worker_recovery_count.fetch_add(1, Ordering::SeqCst);
                     }
-                    let _ = tx.send((Ok(()), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+                    let _ = tx.send((
+                        Ok(()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        HashMap::new(),
+                    ));
                     return;
                 }
                 let _ = tx.send((
@@ -1377,6 +1412,7 @@ impl AppState {
                     height_violations,
                     maximized_skipped_window_ids,
                     landings,
+                    submitted_outer_rects,
                 ));
             });
 

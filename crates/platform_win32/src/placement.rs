@@ -520,7 +520,12 @@ impl PlacementCache {
     /// Replaces prior worker positions so a reverse animation cannot hit a
     /// stale penultimate frame, while keeping insets and `OFFSCREEN_PLACEMENTS`
     /// intact. Seeded entries require live native outer-rect validation on hit.
-    pub fn sync_landed(&mut self, landings: &[PlacementLanding], skipped_window_ids: &[WindowId]) {
+    pub fn sync_landed(
+        &mut self,
+        landings: &[PlacementLanding],
+        skipped_window_ids: &[WindowId],
+        submitted_outer_rects: &HashMap<WindowId, Rect>,
+    ) {
         self.positions.clear();
         self.mover_generations = mover::generations();
         for landing in landings {
@@ -539,7 +544,8 @@ impl PlacementCache {
                 continue;
             };
             let req = landing.requested_rect;
-            if (actual_vis.x - req.x).abs() <= VISIBLE_SIZE_TOLERANCE
+            if submitted_outer_rects.get(&landing.window_id) == Some(&actual_outer)
+                && (actual_vis.x - req.x).abs() <= VISIBLE_SIZE_TOLERANCE
                 && (actual_vis.y - req.y).abs() <= VISIBLE_SIZE_TOLERANCE
                 && (actual_vis.width - req.width).abs() <= VISIBLE_SIZE_TOLERANCE
                 && (actual_vis.height - req.height).abs() <= VISIBLE_SIZE_TOLERANCE
@@ -624,6 +630,8 @@ pub struct ApplyPlacementsResult {
     /// Per-window native readback after landing actions, including compositor nudges.
     /// Animation (async) passes leave this empty; containment is a sync-landing concern.
     pub landings: Vec<PlacementLanding>,
+    /// Native rectangles submitted by the synchronous landing pass.
+    pub submitted_outer_rects: HashMap<WindowId, Rect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1145,11 +1153,26 @@ fn apply_placements_inner(
         offscreen_count,
     );
 
+    let submitted_outer_rects = if async_flag == SET_WINDOW_POS_FLAGS(0) {
+        entries
+            .iter()
+            .filter(|entry| entry.visibility == Visibility::Visible)
+            .map(|entry| {
+                (
+                    entry.window_id,
+                    Rect::new(entry.x, entry.y, entry.w, entry.h),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     Ok(ApplyPlacementsResult {
         width_violations: detection.width_violations,
         height_violations: detection.height_violations,
         maximized_skipped_window_ids,
         landings,
+        submitted_outer_rects,
     })
 }
 
@@ -8091,7 +8114,11 @@ pub(crate) mod tests {
         assert_eq!(window.rect(), target);
 
         let mut cache = PlacementCache::new();
-        cache.sync_landed(&landed.landings, &landed.maximized_skipped_window_ids);
+        cache.sync_landed(
+            &landed.landings,
+            &landed.maximized_skipped_window_ids,
+            &landed.submitted_outer_rects,
+        );
 
         // Live-validated hit skips Frame 0 completely when the window stayed put.
         let before_hit = crate::window_ops::snapshot();
@@ -8132,6 +8159,7 @@ pub(crate) mod tests {
         cache.sync_landed(
             &landed_again.landings,
             &landed_again.maximized_skipped_window_ids,
+            &landed_again.submitted_outer_rects,
         );
         unsafe {
             SetWindowPos(
@@ -8148,6 +8176,36 @@ pub(crate) mod tests {
         assert_eq!(window.rect().width, target.width + 40);
         apply_placements(&request, &config, Some(&mut cache), false).unwrap();
         assert_eq!(window.rect(), target);
+    }
+
+    #[test]
+    fn sync_landed_rejects_outer_rect_changed_during_measurement() {
+        let requested = Rect::new(100, 100, 400, 300);
+        let submitted = Rect::new(92, 100, 416, 308);
+        let mut landing = PlacementLanding {
+            window_id: 0,
+            requested_rect: requested,
+            requested_visibility: Visibility::Visible,
+            actual_visible_rect: Some(requested),
+            actual_outer_rect: Some(Rect::new(192, 100, 416, 308)),
+            failed: false,
+            unreadable: false,
+            measurement_deferred: false,
+        };
+        let submitted_outer_rects = HashMap::from([(0, submitted)]);
+        let mut cache = PlacementCache::new();
+        cache.sync_landed(&[landing.clone()], &[], &submitted_outer_rects);
+        assert!(
+            !cache.positions.contains_key(&0),
+            "inconsistent landing must not seed the cache"
+        );
+
+        landing.actual_outer_rect = Some(submitted);
+        cache.sync_landed(&[landing], &[], &submitted_outer_rects);
+        assert!(
+            cache.positions.contains_key(&0),
+            "matching landing should seed the cache"
+        );
     }
 
     fn park_maximized_fixture(window: &HiddenPopup) {
