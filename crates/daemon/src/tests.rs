@@ -881,6 +881,82 @@ fn test_animation_maximized_skip_result_invalidates_daemon_bookkeeping() {
 }
 
 #[test]
+fn test_height_feedback_ignores_single_window_overshoot_beyond_row() {
+    let mut monitors = test_monitors();
+    monitors[0].work_area.height = 1408;
+    let mut state = AppState::new_with_config(test_config(), monitors);
+    let mut workspace = Workspace::with_gaps(10, 6);
+    workspace.insert_window(100, Some(800)).unwrap();
+    state.workspaces.get_mut(&1).unwrap()[0] = workspace;
+    let viewport = state.layout_viewport(1);
+    assert_eq!(
+        state.workspaces[&1][0].compute_placements(viewport)[0]
+            .rect
+            .height,
+        1396
+    );
+
+    let feedback = [leopardwm_platform_win32::HeightViolation {
+        window_id: 100,
+        min_height: 1405,
+    }];
+    for _ in 0..3 {
+        assert!(!state.propagate_size_violations(&[], &feedback));
+        let workspace = &state.workspaces[&1][0];
+        assert_eq!(workspace.window_min_height(100), None);
+        assert_eq!(workspace.compute_placements(viewport)[0].rect.height, 1396);
+    }
+}
+
+#[test]
+fn test_height_feedback_respects_row_tab_and_visible_stack_limits() {
+    let mut results = Vec::new();
+    for tabbed in [false, true] {
+        for offset in [-1, 0] {
+            let mut state = AppState::new_with_config(test_config(), test_monitors());
+            let mut workspace = Workspace::with_gaps(10, 10);
+            workspace.set_row_layout(&[1.0, 2.0]);
+            workspace.set_row_gap(0);
+            workspace.focus_row(1);
+            workspace.insert_window(100, Some(800)).unwrap();
+            workspace.insert_window_in_column(101, 0).unwrap();
+            if tabbed {
+                workspace.toggle_focused_column_tabbed_mode();
+                workspace.focus_window(100).unwrap();
+                workspace.set_tab_strip_reserve_px(30);
+            } else {
+                workspace.insert_window_in_column(102, 0).unwrap();
+                workspace.mark_minimized(102);
+            }
+            state.workspaces.get_mut(&1).unwrap()[0] = workspace;
+            let limit = if tabbed { 650 } else { 670 };
+            let changed = state.propagate_size_violations(
+                &[],
+                &[leopardwm_platform_win32::HeightViolation {
+                    window_id: 100,
+                    min_height: limit + offset,
+                }],
+            );
+            results.push((
+                tabbed,
+                offset,
+                changed,
+                state.workspaces[&1][0].window_min_height(100),
+            ));
+        }
+    }
+    assert_eq!(
+        results,
+        vec![
+            (false, -1, true, Some(669)),
+            (false, 0, false, None),
+            (true, -1, true, Some(649)),
+            (true, 0, false, None),
+        ]
+    );
+}
+
+#[test]
 fn test_width_feedback_preserves_requested_resolution_round_trip() {
     for invalidate in [false, true] {
         let mut state = AppState::new_with_config(test_config(), test_monitors());

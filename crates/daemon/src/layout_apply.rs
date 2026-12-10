@@ -1462,26 +1462,28 @@ impl AppState {
             else {
                 continue;
             };
-            let viewport_height = self
-                .monitors
-                .get(&monitor_id)
-                .map(|monitor| monitor.work_area.height)
-                .unwrap_or(i32::MAX);
-            if violation.min_height >= viewport_height {
-                debug!(
-                    "Ignoring viewport-sized height violation for window {} ({}px >= {}px viewport)",
-                    violation.window_id, violation.min_height, viewport_height
-                );
-                continue;
-            }
-            if let Some(workspace) = self
+            let viewport = self.layout_viewport(monitor_id);
+            let Some(workspace) = self
                 .workspaces
                 .get_mut(&monitor_id)
                 .and_then(|workspaces| workspaces.get_mut(workspace_idx))
-            {
-                workspace.set_window_min_height(violation.window_id, violation.min_height);
-                constraints_changed = true;
+            else {
+                continue;
+            };
+            let Some(available_height) =
+                workspace.window_column_available_height(violation.window_id, viewport)
+            else {
+                continue;
+            };
+            if violation.min_height >= available_height {
+                debug!(
+                    "Ignoring usable-tiled-height violation for window {} ({}px >= {}px available height)",
+                    violation.window_id, violation.min_height, available_height
+                );
+                continue;
             }
+            workspace.set_window_min_height(violation.window_id, violation.min_height);
+            constraints_changed = true;
         }
 
         constraints_changed

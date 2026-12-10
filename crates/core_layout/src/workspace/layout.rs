@@ -51,6 +51,50 @@ impl Workspace {
         rects
     }
 
+    fn column_visible_windows(&self, column: &Column) -> Vec<(usize, WindowId)> {
+        match column.mode() {
+            crate::ColumnMode::Vertical => column
+                .windows()
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| !self.minimized_windows.contains(w))
+                .map(|(i, &w)| (i, w))
+                .collect(),
+            crate::ColumnMode::Tabbed { .. } => column
+                .effective_visible_tab(|w| self.minimized_windows.contains(&w))
+                .and_then(|i| column.windows().get(i).map(|&w| (i, w)))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
+        let reserve = if column.is_tabbed() {
+            self.tab_strip_reserve_px.max(0)
+        } else {
+            0
+        };
+        let usable_height = row_height.saturating_sub(reserve).max(0);
+        let gaps = self
+            .gap
+            .max(0)
+            .saturating_mul(count.saturating_sub(1) as i32);
+        (reserve, (usable_height - gaps).max(0))
+    }
+
+    /// Height available to the tiled windows in this window's column.
+    pub fn window_column_available_height(
+        &self,
+        window_id: WindowId,
+        viewport: Rect,
+    ) -> Option<i32> {
+        let (row_idx, col_idx, _) = self.find_window_location_rc(window_id)?;
+        let row_height = self.row_rects(viewport).get(row_idx)?.height;
+        let column = self.column_for_row(row_idx, col_idx)?;
+        let count = self.column_visible_windows(column).len();
+        Some(self.column_tiled_height(column, row_height, count).1)
+    }
+
     /// Compute placements for all windows given a viewport.
     ///
     /// Returns a list of WindowPlacement structs indicating where each window
@@ -160,20 +204,7 @@ impl Workspace {
                 Visibility::Visible => natural_screen_x,
             };
 
-            let visible_windows: Vec<(usize, WindowId)> = match column.mode() {
-                crate::ColumnMode::Vertical => column
-                    .windows()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| !self.minimized_windows.contains(w))
-                    .map(|(i, &w)| (i, w))
-                    .collect(),
-                crate::ColumnMode::Tabbed { .. } => column
-                    .effective_visible_tab(|w| self.minimized_windows.contains(&w))
-                    .and_then(|i| column.windows().get(i).map(|&w| (i, w)))
-                    .into_iter()
-                    .collect(),
-            };
+            let visible_windows = self.column_visible_windows(column);
 
             if !self.is_column_active(column) {
                 continue;
@@ -200,20 +231,8 @@ impl Workspace {
                 }
             }
 
-            let column_top_reserve = if column.is_tabbed() {
-                self.tab_strip_reserve_px.max(0)
-            } else {
-                0
-            };
-
-            let usable_height = row_rect.height.saturating_sub(column_top_reserve).max(0);
-            let window_count = visible_windows.len() as i32;
-            let window_gaps = if window_count > 1 {
-                gap.saturating_mul(window_count - 1)
-            } else {
-                0
-            };
-            let available_height = (usable_height - window_gaps).max(0);
+            let (column_top_reserve, available_height) =
+                self.column_tiled_height(column, row_rect.height, visible_windows.len());
 
             let visible_weights: Vec<f64> = if column.height_weights.len() == column.windows().len()
             {

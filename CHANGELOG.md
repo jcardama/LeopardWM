@@ -15,6 +15,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **A window that lands a few pixels taller than requested, such as Task Manager or Control Panel, no longer grows taller on every layout pass when it is alone in its column.** Thanks to @bberka for the report. (#212)
 - **LeopardWM now releases the taskbar COM object before COM shuts down when taskbar setup fails.**
 
 ## 0.4.3
