@@ -257,6 +257,12 @@ unsafe extern "system" fn mouse_ll_hook_proc(
     }
 
     if wparam.0 as u32 == WM_MOUSEMOVE {
+        // Never emit focus-follows-mouse hover transitions while a modifier
+        // drag is moving a window; otherwise the cursor briefly touching the
+        // window underneath steals foreground and buries the dragged window.
+        if crate::user_press::is_any_modifier_drag_active() {
+            return CallNextHookEx(None, ncode, wparam, lparam);
+        }
         let mouse_struct = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let point = mouse_struct.pt;
 
