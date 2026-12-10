@@ -783,11 +783,7 @@ impl AppState {
             // Cross-workspace switches already aligned and synced `wid` inside
             // `switch_workspace_on_monitor`.
             self.previous_focused_hwnd = floating.then_some(wid);
-            if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
-                && !leopardwm_platform_win32::is_placement_cloaked(wid)
-            {
-                let _ = leopardwm_platform_win32::set_foreground_window(wid);
-            }
+            crate::ui_sync::restore_minimized_for_focus(wid);
             self.sync_foreground_window();
         }
     }

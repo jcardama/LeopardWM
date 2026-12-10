@@ -19012,11 +19012,12 @@ async fn first_scroll_frame_tracks_high_refresh_intervals() {
         let DaemonEvent::AnimationPaceReady { generation } = first_event else {
             panic!("expected paced animation kickoff event");
         };
-        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
-        let kickoff = ctx.last_frame_instant.unwrap();
-        let elapsed = kickoff.elapsed().as_millis().clamp(1, 100) as i32;
+        *ctx.last_frame_instant = Some(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_millis(interval_ms))
+                .unwrap(),
+        );
         handle_animation_pace_ready(&mut ctx, generation).await;
-        let elapsed_after = kickoff.elapsed().as_millis().clamp(1, 100) as i32;
         let Some(DaemonEvent::AnimationFrameApplied(frame)) =
             tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
@@ -19030,8 +19031,8 @@ async fn first_scroll_frame_tracks_high_refresh_intervals() {
             .x;
         let advance = -first_x;
         assert!(
-            (elapsed.saturating_sub(2)..=(elapsed_after + 2).min(100)).contains(&advance),
-            "first frame must reflect {elapsed}..{elapsed_after}ms elapsed, got x={first_x}"
+            (interval_ms as i32..(interval_ms * 2) as i32).contains(&advance),
+            "first frame for {interval_ms}ms must reflect compositor elapsed time, got x={first_x}"
         );
     }
 }

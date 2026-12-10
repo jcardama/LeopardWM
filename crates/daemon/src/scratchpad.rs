@@ -551,11 +551,7 @@ impl AppState {
             let _ = ws.focus_window(wid);
         }
         self.previous_focused_hwnd = Some(wid);
-        if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
-            && !leopardwm_platform_win32::is_placement_cloaked(wid)
-        {
-            let _ = leopardwm_platform_win32::set_foreground_window(wid);
-        }
+        crate::ui_sync::restore_minimized_for_focus(wid);
         Some(wid)
     }
 }

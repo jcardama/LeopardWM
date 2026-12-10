@@ -2,6 +2,27 @@ use crate::state::*;
 use leopardwm_platform_win32::get_process_executable;
 use tracing::{debug, info};
 
+pub(crate) fn restore_minimized_for_focus(wid: u64) {
+    #[cfg(test)]
+    {
+        // Model-only tests use placeholder IDs that can resolve to real HWNDs.
+        // Fixture windows are owned by this test process; user windows are not.
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
+        if thread == 0 || pid != std::process::id() {
+            return;
+        }
+    }
+    if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+        && !leopardwm_platform_win32::is_placement_cloaked(wid)
+    {
+        let _ = leopardwm_platform_win32::set_foreground_window(wid);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum BorderDecision {
     Hidden,
