@@ -3,6 +3,19 @@ use crate::state::*;
 use std::collections::HashMap;
 use tracing::info;
 
+fn interpolate_rect(
+    start: leopardwm_core_layout::Rect,
+    target: leopardwm_core_layout::Rect,
+    progress: f64,
+) -> leopardwm_core_layout::Rect {
+    leopardwm_core_layout::Rect::new(
+        start.x + ((target.x - start.x) as f64 * progress).round() as i32,
+        start.y + ((target.y - start.y) as f64 * progress).round() as i32,
+        start.width + ((target.width - start.width) as f64 * progress).round() as i32,
+        start.height + ((target.height - start.height) as f64 * progress).round() as i32,
+    )
+}
+
 pub(crate) fn reduce_motion_enabled(
     animations_enabled: bool,
     on_battery_or_saver: bool,
@@ -174,13 +187,42 @@ impl AppState {
 
     pub(crate) fn start_layout_transition_with_duration(
         &mut self,
-        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+        mut start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
     ) {
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
         // sources, and tells the worker to abort the fade.
         self.abort_active_ghost_transition();
+
+        // A layout change during a workspace slide must finish its outgoing
+        // windows rather than strand them before the completion-time park.
+        let mut exit_rects = HashMap::new();
+        let mut exit_provenance = HashMap::new();
+        if self
+            .layout_transition
+            .as_ref()
+            .is_some_and(|transition| !transition.exit_rects.is_empty())
+        {
+            let live_rects = self.snapshot_layout();
+            let previous = self.layout_transition.as_mut().unwrap();
+            let progress = previous.eased_progress();
+            for (wid, target) in previous.exit_rects.drain() {
+                if live_rects.contains_key(&wid) {
+                    continue;
+                }
+                let current = previous
+                    .start_rects
+                    .get(&wid)
+                    .map(|start| interpolate_rect(*start, target, progress))
+                    .unwrap_or(target);
+                start_rects.insert(wid, current);
+                exit_rects.insert(wid, target);
+                if let Some(provenance) = previous.exit_provenance.remove(&wid) {
+                    exit_provenance.insert(wid, provenance);
+                }
+            }
+        }
 
         let mut ghosted_wids = std::collections::HashSet::new();
         // No frame animates or lands a ghost while tiling is paused, so a
@@ -195,8 +237,8 @@ impl AppState {
         let defer_focus_border = self.clear_layout_transition();
         self.layout_transition = Some(LayoutTransition {
             start_rects,
-            exit_rects: HashMap::new(),
-            exit_provenance: HashMap::new(),
+            exit_rects,
+            exit_provenance,
             elapsed_ms: 16,
             duration_ms,
             easing: self.config.animation.easing,
@@ -577,24 +619,14 @@ impl AppState {
         let t = transition.eased_progress();
         for p in placements.iter_mut() {
             if let Some(start) = transition.start_rects.get(&p.window_id) {
-                p.rect = leopardwm_core_layout::Rect::new(
-                    start.x + ((p.rect.x - start.x) as f64 * t).round() as i32,
-                    start.y + ((p.rect.y - start.y) as f64 * t).round() as i32,
-                    start.width + ((p.rect.width - start.width) as f64 * t).round() as i32,
-                    start.height + ((p.rect.height - start.height) as f64 * t).round() as i32,
-                );
+                p.rect = interpolate_rect(*start, p.rect, t);
             }
         }
         for (wid, target) in &transition.exit_rects {
             if let Some(start) = transition.start_rects.get(wid) {
                 placements.push(leopardwm_core_layout::WindowPlacement {
                     window_id: *wid,
-                    rect: leopardwm_core_layout::Rect::new(
-                        start.x + ((target.x - start.x) as f64 * t).round() as i32,
-                        start.y + ((target.y - start.y) as f64 * t).round() as i32,
-                        start.width + ((target.width - start.width) as f64 * t).round() as i32,
-                        start.height + ((target.height - start.height) as f64 * t).round() as i32,
-                    ),
+                    rect: interpolate_rect(*start, *target, t),
                     visibility: leopardwm_core_layout::Visibility::Visible,
                     column_index: 0,
                     row_index: 0,

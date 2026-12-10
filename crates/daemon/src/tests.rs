@@ -22625,6 +22625,100 @@ fn workspace_last_returns_after_focus_following_window() {
     assert_eq!(state.active_workspace_idx(monitor), 0);
 }
 
+#[test]
+fn tiled_restore_during_workspace_slide_preserves_outgoing_parking() {
+    if run_in_placement_test_process(
+        "tests::tiled_restore_during_workspace_slide_preserves_outgoing_parking",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let owner = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let returning_owner =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
+    owner.resume();
+    returning_owner.resume();
+    let outgoing = owner.window_id;
+    let returning = returning_owner.window_id;
+    let restored = 0;
+    let mut config = test_config();
+    config.animation.easing = leopardwm_core_layout::Easing::Linear;
+    config.animation.workspace_switch_duration_ms = 200;
+    config.animation.layout_duration_ms = 200;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.reduce_motion = false;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(outgoing, Some(600))
+        .unwrap();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(returning, Some(600))
+        .unwrap();
+    let monitor = state.focused_monitor;
+    state.ensure_workspace_exists(monitor, 1);
+    let destination = &mut state.workspaces.get_mut(&monitor).unwrap()[1];
+    destination.insert_window(restored, Some(600)).unwrap();
+    assert!(destination.mark_minimized(restored));
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    ));
+    assert!(state.tick_animations(64));
+    let slide = state.layout_transition.as_ref().expect("workspace slide");
+    let start = slide.start_rects[&outgoing];
+    let target = slide.exit_rects[&outgoing];
+    let progress = slide.eased_progress();
+    let current_y = start.y + ((target.y - start.y) as f64 * progress).round() as i32;
+    let provenance = &slide.exit_provenance[&outgoing];
+    let (owner_monitor, eligible) = (provenance.owner, provenance.eligible);
+    assert!(slide.exit_rects.contains_key(&returning));
+    let workspaces = state.workspaces.get_mut(&monitor).unwrap();
+    workspaces[0].remove_window(returning).unwrap();
+    workspaces[1].insert_window(returning, Some(600)).unwrap();
+
+    state.handle_window_event(WindowEvent::Restored(restored));
+
+    let replacement = state
+        .layout_transition
+        .as_ref()
+        .expect("restore transition");
+    assert_eq!(
+        replacement.exit_rects.get(&outgoing),
+        Some(&target),
+        "the outgoing window must remain scheduled to exit"
+    );
+    assert_eq!(
+        replacement.start_rects[&outgoing].y, current_y,
+        "the replacement must continue from the current slide position"
+    );
+    let provenance = &replacement.exit_provenance[&outgoing];
+    assert_eq!(
+        (provenance.owner, provenance.eligible),
+        (owner_monitor, eligible)
+    );
+    assert!(
+        !replacement.exit_rects.contains_key(&returning),
+        "a live window must no longer exit"
+    );
+    assert!(!replacement.exit_provenance.contains_key(&returning));
+    assert_eq!(
+        state.layout_transition_exit_windows_to_park(),
+        vec![outgoing]
+    );
+    assert!(state.tick_animations(200));
+    assert!(state.layout_transition.is_none());
+    assert!(
+        leopardwm_platform_win32::is_placement_cloaked(outgoing),
+        "the outgoing window must be parked when the replacement completes"
+    );
+}
+
 fn assert_workspace_switch_transition_direction(
     current_idx: usize,
     target_idx: usize,
