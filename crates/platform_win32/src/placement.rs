@@ -1582,7 +1582,7 @@ fn can_skip_inert_entrant(
         || monitor_rects.is_empty()
         || mover::is_marked(placement.window_id)
         || owner_deferrals.pending.contains(&placement.window_id)
-        || (is_zoomed && !is_placement_parked(placement.window_id))
+        || is_zoomed
     {
         return false;
     }
@@ -8125,6 +8125,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn parked_maximized_inert_entrant_recovers_before_tile_reaches_monitor() {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
+
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let window = HiddenPopup::new(-10000, -10000, 240, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        unsafe {
+            let _ = ShowWindow(window.hwnd, SW_MAXIMIZE);
+            assert!(IsZoomed(window.hwnd).as_bool());
+        }
+        park_window_for_placement(window.id).unwrap();
+        assert!(is_placement_parked(window.id));
+
+        let config = PlatformConfig {
+            monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+        };
+        let placement = WindowPlacement {
+            window_id: window.id,
+            rect: Rect::new(-240, 40, 240, 180),
+            visibility: Visibility::Visible,
+            column_index: 0,
+            row_index: 0,
+        };
+        let mut cache = PlacementCache::new();
+        let result = apply_animation_placements(
+            &[placement],
+            &config,
+            &mut cache,
+            &HashSet::from([window.id]),
+        )
+        .unwrap();
+
+        assert_eq!(result.maximized_skipped_window_ids, [window.id]);
+        assert!(!is_placement_parked(window.id));
+        assert!(!crate::is_move_offscreen_sentinel_rect(&window.rect()));
+    }
+
+    #[test]
     fn inert_zero_owner_pixel_entrants_skip_moves_and_preserve_cloak_membership() {
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
 
@@ -8199,16 +8247,16 @@ pub(crate) mod tests {
 
         assert_eq!(
             after.self_ops.move_resize - before.self_ops.move_resize,
-            0,
-            "zero-owner-pixel entrants parked off-monitor must skip inert SetWindowPos calls"
+            1,
+            "only the maximized entrant needs a SetWindowPos call"
         );
         assert!(
             is_placement_parked(entrant_visible.id),
             "visible inert entrant must keep parked/cloak membership until entering the monitor"
         );
         assert!(
-            is_placement_parked(entrant_maximized.id),
-            "maximized inert entrant must defer sentinel recovery until entering the monitor"
+            !is_placement_parked(entrant_maximized.id),
+            "maximized inert entrant must recover before its tile reaches the monitor"
         );
         assert!(
             is_placement_parked(entrant_offscreen.id),
@@ -8250,7 +8298,7 @@ pub(crate) mod tests {
         assert_eq!(entrant_visible.rect(), visible_target);
         assert!(
             !is_placement_parked(entrant_maximized.id),
-            "maximized entrant must recover from sentinel as soon as it enters the monitor"
+            "maximized entrant must remain recovered when its tile enters the monitor"
         );
         assert!(!crate::is_move_offscreen_sentinel_rect(
             &entrant_maximized.rect()
