@@ -19276,6 +19276,9 @@ fn noop_workspace_commands_skip_transitions_and_apply_layout() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.paused = false;
     app.reduce_motion = false;
+    app.focused_workspace_mut()
+        .unwrap()
+        .set_reduce_motion(false);
     app.config.appearance.active_border = true;
     app.injected_apply_placements_behavior =
         Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
@@ -19416,6 +19419,7 @@ fn noop_workspace_commands_skip_transitions_and_apply_layout() {
     // Under reduce_motion, a real mutation applies synchronously.
     app.layout_transition = None;
     app.reduce_motion = true;
+    app.focused_workspace_mut().unwrap().set_reduce_motion(true);
     assert!(matches!(
         app.handle_command(IpcCommand::MoveColumnLeft),
         IpcResponse::Ok
