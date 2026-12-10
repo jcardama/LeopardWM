@@ -52,10 +52,19 @@ pub fn focus_lock_blocks_focus() -> bool {
 struct MouseTracker {
     window: Option<WindowId>,
     monitor: Option<MonitorId>,
+    last_raw_monitor: Option<MonitorId>,
     over_focusable: bool,
 }
 
 impl MouseTracker {
+    fn is_unchanged(
+        &self,
+        candidate_window: Option<WindowId>,
+        candidate_monitor: Option<MonitorId>,
+    ) -> bool {
+        self.window == candidate_window && self.last_raw_monitor == candidate_monitor
+    }
+
     fn transition(
         &mut self,
         candidate_window: Option<WindowId>,
@@ -64,6 +73,8 @@ impl MouseTracker {
         candidate_monitor: Option<MonitorId>,
         focus_locked: bool,
     ) -> Option<WindowEvent> {
+        self.last_raw_monitor = candidate_monitor;
+
         if candidate_managed {
             self.monitor = candidate_monitor;
             if self.window != candidate_window {
@@ -87,9 +98,11 @@ impl MouseTracker {
                 return candidate_monitor
                     .map(|mon| WindowEvent::MouseEnterEmptyMonitor(mon, focus_locked));
             }
-            self.over_focusable = false;
-            if window_changed && was_focusable {
-                return Some(WindowEvent::MouseLeftManaged);
+            if window_changed {
+                self.over_focusable = false;
+                if was_focusable {
+                    return Some(WindowEvent::MouseLeftManaged);
+                }
             }
             return None;
         }
@@ -106,6 +119,7 @@ impl MouseTracker {
 static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(MouseTracker {
     window: None,
     monitor: None,
+    last_raw_monitor: None,
     over_focusable: false,
 });
 
@@ -255,11 +269,22 @@ unsafe extern "system" fn mouse_ll_hook_proc(
             }
         };
         let candidate_window_id = candidate_hwnd.map(|hwnd| hwnd.0 as WindowId);
+        let hmon = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        let candidate_monitor = (!hmon.is_invalid()).then_some(hmon.0 as MonitorId);
+
+        // Short-circuit before expensive Win32 queries (WM_GETTEXT, DWM, class
+        // name) when neither the root window nor the monitor under the cursor
+        // has changed. Keeps WH_MOUSE_LL fast under 125-1000Hz mouse movement.
+        {
+            let tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+            if tracker.is_unchanged(candidate_window_id, candidate_monitor) {
+                return CallNextHookEx(None, ncode, wparam, lparam);
+            }
+        }
+
         let candidate_managed = candidate_hwnd.is_some_and(should_emit_window_event);
         let candidate_desktop =
             !candidate_managed && candidate_window_id.is_none_or(is_shell_desktop_window);
-        let hmon = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
-        let candidate_monitor = (!hmon.is_invalid()).then_some(hmon.0 as MonitorId);
 
         let focus_lock_vk = configured_focus_lock_vk();
         let focus_locked = crate::keyboard_hook::focus_lock_held(focus_lock_vk);
@@ -330,11 +355,20 @@ mod tests {
             t.transition(Some(999), false, true, Some(3), true),
             Some(WindowEvent::MouseEnterEmptyMonitor(3, true))
         ));
+        // Additional moves on monitor 3's desktop must preserve over_focusable
+        // so moving to the taskbar still cancels the pending timer.
+        assert!(t.is_unchanged(Some(999), Some(3)));
+        assert!(t
+            .transition(Some(999), false, true, Some(3), true)
+            .is_none());
         // Moving onto taskbar cancels pending focus and resets monitor tracking.
         assert!(matches!(
             t.transition(Some(888), false, false, Some(3), false),
             Some(WindowEvent::MouseLeftManaged)
         ));
+        // Staying on taskbar is unchanged; returning to monitor 3's desktop is not.
+        assert!(t.is_unchanged(Some(888), Some(3)));
+        assert!(!t.is_unchanged(Some(999), Some(3)));
         // Returning from taskbar to monitor 3's desktop emits again.
         assert!(matches!(
             t.transition(Some(999), false, true, Some(3), false),
