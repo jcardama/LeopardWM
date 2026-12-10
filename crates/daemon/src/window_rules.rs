@@ -590,7 +590,8 @@ fn monitor_matches_rule_name(rule: &str, device_name: &str, is_primary: bool) ->
             .trim_start_matches(['\\', '.'])
             .to_ascii_lowercase()
     };
-    !rule.is_empty() && short(rule) == short(device_name)
+    let rule_short = short(rule);
+    !rule_short.is_empty() && rule_short == short(device_name)
 }
 
 #[cfg(test)]
