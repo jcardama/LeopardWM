@@ -2052,24 +2052,35 @@ fn test_slow_marked_owner_never_blocks_initial_apply_frames_or_landing() {
     slow.control.hold_timeout_ms.store(20_000, Ordering::SeqCst);
     slow.control.block_next.store(true, Ordering::SeqCst);
     placements[0].rect.x += 100;
-    let mut cache = leopardwm_platform_win32::PlacementCache::new();
-    leopardwm_platform_win32::apply_placements(
-        &placements,
-        &state.platform_config,
-        Some(&mut cache),
-        false,
-    )
-    .unwrap();
     let slow_is_held = || slow.control.move_held.load(Ordering::SeqCst);
-    let fixture_wait = Duration::from_secs(5);
     assert!(
-        wait_for_fixture(slow_is_held, fixture_wait),
+        wait_for_fixture(
+            || {
+                if slow_is_held() {
+                    return true;
+                }
+                // Corrections retry missed probes; do not replace one that is still pending.
+                if !leopardwm_platform_win32::pending_async_position(slow.window_id) {
+                    leopardwm_platform_win32::apply_placements(
+                        &placements,
+                        &state.platform_config,
+                        None,
+                        false,
+                    )
+                    .unwrap();
+                }
+                false
+            },
+            Duration::from_secs(8),
+        ),
         "mover did not enter the slow owner's hold"
     );
 
     let mut normal_placement = placements[0].clone();
     normal_placement.window_id = normal.window_id;
     placements.push(normal_placement);
+    let mut cache = leopardwm_platform_win32::PlacementCache::new();
+    let fixture_wait = Duration::from_secs(5);
     for phase in 0..3 {
         for placement in &mut placements {
             placement.rect.x += 100;
