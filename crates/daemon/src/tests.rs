@@ -19072,6 +19072,37 @@ async fn reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cach
 }
 
 #[test]
+fn noop_move_restores_managed_focus_without_layout_apply() {
+    let mut app = AppState::new_with_config(test_config(), test_monitors());
+    app.paused = false;
+    app.reduce_motion = false;
+    app.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    app.focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(600))
+        .unwrap();
+    app.apply_layout().unwrap();
+    app.previous_focused_hwnd = None;
+    let count_before = app
+        .injected_apply_placements_call_count
+        .load(Ordering::SeqCst);
+
+    assert!(matches!(
+        app.handle_command(IpcCommand::MoveWindowLeft),
+        IpcResponse::Ok
+    ));
+    assert_eq!(app.previous_focused_hwnd, Some(100));
+    assert!(app.layout_transition.is_none());
+    assert!(!app.is_animating());
+    assert_eq!(
+        app.injected_apply_placements_call_count
+            .load(Ordering::SeqCst),
+        count_before
+    );
+}
+
+#[test]
 fn noop_workspace_commands_skip_transitions_and_apply_layout() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.paused = false;
@@ -19094,8 +19125,6 @@ fn noop_workspace_commands_skip_transitions_and_apply_layout() {
     let count_before = app
         .injected_apply_placements_call_count
         .load(Ordering::SeqCst);
-    let borders_before = app.border_show_count.load(Ordering::SeqCst);
-    let tabs_before = app.tab_strip_update_count.load(Ordering::SeqCst);
 
     // At column 0 (1-window column, 1 row, already at minimum width preset).
     for cmd in [
@@ -19173,11 +19202,6 @@ fn noop_workspace_commands_skip_transitions_and_apply_layout() {
             .load(Ordering::SeqCst),
         count_before,
         "known no-op commands must not invoke apply_layout"
-    );
-    assert_eq!(app.border_show_count.load(Ordering::SeqCst), borders_before);
-    assert_eq!(
-        app.tab_strip_update_count.load(Ordering::SeqCst),
-        tabs_before
     );
 
     // Scrolled-away edge case: MoveColumnLeft at col 0 still scrolls focused

@@ -416,7 +416,12 @@ impl AppState {
             None => WorkspaceCommandChange::None,
         };
         match change {
-            WorkspaceCommandChange::None => return IpcResponse::Ok,
+            WorkspaceCommandChange::None => {
+                if sync_focus {
+                    self.sync_foreground_window();
+                }
+                return IpcResponse::Ok;
+            }
             WorkspaceCommandChange::ScrollOnly => {}
             WorkspaceCommandChange::Structural => {
                 self.start_layout_transition(snapshot);
