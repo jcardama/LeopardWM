@@ -23994,6 +23994,46 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
 }
 
 #[test]
+fn overview_activation_restores_newly_minimized_selection() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+
+    if run_in_placement_test_process(
+        "tests::overview_activation_restores_newly_minimized_selection",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let owner = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    owner.resume();
+    let wid = owner.window_id;
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(600))
+        .unwrap();
+    unsafe {
+        let _ = ShowWindow(HWND(wid as *mut _), SW_MINIMIZE);
+    }
+    assert_eq!(
+        leopardwm_platform_win32::window_minimized_state(wid),
+        Some(true)
+    );
+    state.activate_overview_window(wid);
+
+    assert_eq!(
+        leopardwm_platform_win32::window_minimized_state(wid),
+        Some(false),
+        "selected overview window must be restored"
+    );
+}
+
+#[test]
 fn follow_move_apply_failure_does_not_sync_foreground() {
     let mut config = test_config();
     config.behavior.follow_window_to_workspace = true;
