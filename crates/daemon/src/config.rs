@@ -3523,6 +3523,8 @@ secondary_default_width_preset = 4
         );
         assert_eq!(primary.default_column_width, 945);
         assert_eq!(secondary.default_column_width, 1900);
+        assert_eq!(config.layout.default_column_width_px_for(1920, true), 945);
+        assert_eq!(config.layout.default_column_width_px_for(1920, false), 1900);
     }
 
     #[test]
