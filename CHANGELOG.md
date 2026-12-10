@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## 0.4.4
 
+### Features
+
+- **Set the overview backdrop tint with `[overview] background_opacity`, from 0 (least tint) to 255 (most tint).** Leaving it out keeps the current look. Reopen the overview after a config reload to apply a change. Thanks to @vkravets for the contribution. (#207)
+
 ### Improvements
 
 - **LeopardWM now sends fewer unnecessary window operations to other apps.** It also avoids redundant updates to its own interface.

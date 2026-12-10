@@ -376,7 +376,8 @@ fn backdrop_alpha(mode: BackdropMode, opacity: Option<u8>) -> u8 {
     match mode {
         BackdropMode::Acrylic => 0,
         BackdropMode::Blur => opacity.unwrap_or(BLUR_TINT_ALPHA),
-        BackdropMode::AlphaDim => opacity.unwrap_or(BACKDROP_ALPHA),
+        // Per-pixel alpha 0 on a layered window is click-through.
+        BackdropMode::AlphaDim => opacity.unwrap_or(BACKDROP_ALPHA).max(1),
     }
 }
 
@@ -4780,6 +4781,7 @@ mod tests {
         assert_eq!(backdrop_alpha(BackdropMode::Blur, None), BLUR_TINT_ALPHA);
         assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, None), BACKDROP_ALPHA);
         assert_eq!(backdrop_alpha(BackdropMode::Blur, Some(0)), 0);
+        assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, Some(0)), 1);
         assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, Some(255)), 255);
     }
 

@@ -402,7 +402,7 @@ To edit or add a catalog, see [Translating LeopardWM](CONTRIBUTING.md#translatin
 
 ### Layout options
 
-**Overview background tint** — set `[overview] background_opacity = 120` to adjust the backdrop tint from 0 (least tint) to 255 (most tint). Omit the setting to keep the original defaults. Reload the config and reopen the overview to apply a change. Acrylic transparency requires Windows transparency effects to be enabled; the appearance also depends on Windows' backdrop rendering.
+**Overview background tint** — set `[overview] background_opacity = 120` to adjust the backdrop tint from 0 (least tint) to 255 (most tint). Without blur, 0 still keeps a minimal dim so the backdrop stays clickable. Omit the setting to keep the original defaults. Reload the config and reopen the overview to apply a change. Acrylic transparency requires Windows transparency effects to be enabled; the appearance also depends on Windows' backdrop rendering.
 
 **Settings → Layout → Center columns**, or `[layout] center_columns`, chooses `"off"` (default), `"single"` (center the only active column when it fits), or `"fit"` (center each row's active columns together while they fit). This applies with every `centering_mode` and `center_past_edges` setting; minimized-only columns and floating windows do not count. With `center_past_edges` enabled, edge alignment can also scroll past the strip ends. In fit mode, aligning left or right temporarily releases centering until the row layout changes. The legacy `center_single_column` key is still read, but `center_columns` takes precedence when both are present.
 
@@ -752,6 +752,9 @@ Thanks to everyone who has helped shape LeopardWM.
 
 <a href="https://github.com/azumafuji" title="Dean Sellis"><img src="https://avatars.githubusercontent.com/u/393782?v=4&s=96" width="72" alt="Dean Sellis" /></a><br />
 <a href="https://github.com/azumafuji"><b>Dean Sellis</b></a> (<a href="https://github.com/azumafuji">@azumafuji</a>)
+
+<a href="https://github.com/vkravets" title="Vladimir Kravets"><img src="https://avatars.githubusercontent.com/u/985336?v=4&s=96" width="72" alt="Vladimir Kravets" /></a><br />
+<a href="https://github.com/vkravets"><b>Vladimir Kravets</b></a> (<a href="https://github.com/vkravets">@vkravets</a>)
 
 ## License
 
