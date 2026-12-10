@@ -22544,6 +22544,42 @@ fn test_ffm_skip_shrunk_leaves_focus_and_focused_monitor_unchanged() {
         Some(101),
         "skipped hover must not change workspace focus"
     );
+
+    let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    ws1.set_column_width(0, 800).unwrap();
+    ws1.set_scroll_offset(0.0);
+    assert!(state.apply_focus_follows_mouse(100));
+    assert_eq!(state.focused_monitor, 1);
+    assert_eq!(state.workspaces[&1][0].focused_window(), Some(100));
+}
+
+#[test]
+fn test_ffm_skip_shrunk_allows_application_fullscreen() {
+    use crate::state::ApplicationFullscreenState;
+
+    let mut config = test_config();
+    config.layout.fit_unfocused = true;
+    config.behavior.focus_follows_mouse = true;
+    config.behavior.focus_follows_mouse_skip_shrunk = true;
+    let mut state = AppState::new_with_config(config, two_monitors());
+    let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    ws.insert_window(100, Some(1920)).unwrap();
+    ws.insert_window(101, Some(960)).unwrap();
+    ws.focus_window(101).unwrap();
+    ws.set_scroll_offset(1000.0);
+    state.focused_monitor = 2;
+    state.application_fullscreen.insert(
+        100,
+        ApplicationFullscreenState {
+            monitor_id: 1,
+            rect: Rect::new(0, 0, 1920, 1080),
+        },
+    );
+
+    assert!(state.workspaces[&1][0].is_fit_clipped(100, state.layout_viewport(1)));
+    assert!(state.apply_focus_follows_mouse(100));
+    assert_eq!(state.focused_monitor, 1);
+    assert_eq!(state.workspaces[&1][0].focused_window(), Some(100));
 }
 
 #[test]
