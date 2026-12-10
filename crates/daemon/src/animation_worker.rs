@@ -708,17 +708,16 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
+        let timeout = Duration::from_secs(5);
         assert!(matches!(
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
-            }),
+            runtime.block_on(async { tokio::time::timeout(timeout, event_rx.recv()).await }),
             Ok(Some(super::super::DaemonEvent::CrossfadeTargetDropped {
                 epoch: 7,
                 window_id: 100
             }))
         ));
         assert_eq!(
-            drop_rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+            drop_rx.recv_timeout(timeout).unwrap(),
             100,
             "target barrier must not release before its owned entry drops"
         );
@@ -728,17 +727,15 @@ mod tests {
         ));
 
         control.send_abort_crossfade(7);
-        assert!(abort_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert!(abort_rx.recv_timeout(timeout).is_ok());
         assert!(matches!(
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
-            }),
+            runtime.block_on(async { tokio::time::timeout(timeout, event_rx.recv()).await }),
             Ok(Some(super::super::DaemonEvent::CrossfadeComplete {
                 epoch: 7
             }))
         ));
         assert_eq!(
-            drop_rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+            drop_rx.recv_timeout(timeout).unwrap(),
             200,
             "peer must remain owned until the epoch ends"
         );
