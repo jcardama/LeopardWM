@@ -42,6 +42,8 @@ mod focus;
 pub mod inspect;
 mod placement;
 mod system;
+#[cfg(test)]
+mod test_desktop;
 mod types;
 mod user_press;
 mod virtual_desktop;

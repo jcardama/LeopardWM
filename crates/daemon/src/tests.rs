@@ -1,3 +1,6 @@
+#[path = "../../platform_win32/src/test_desktop.rs"]
+mod test_desktop;
+
 use super::*;
 use leopardwm_core_layout::{Rect, Workspace};
 use std::sync::atomic::Ordering;
