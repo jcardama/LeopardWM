@@ -531,7 +531,7 @@ impl AppState {
     /// re-focus. No-op if there's no shown scratchpad on the active
     /// workspace.
     /// Align workspace and tracked focus to a shown scratchpad on the active
-    /// workspace without issuing a separate OS activation.
+    /// workspace, restoring it first if it was minimized.
     pub(crate) fn prepare_scratchpad_refocus(&mut self) -> Option<u64> {
         let sp = self.scratchpad?;
         if !sp.shown {
@@ -551,6 +551,11 @@ impl AppState {
             let _ = ws.focus_window(wid);
         }
         self.previous_focused_hwnd = Some(wid);
+        if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+            && !leopardwm_platform_win32::is_placement_cloaked(wid)
+        {
+            let _ = leopardwm_platform_win32::set_foreground_window(wid);
+        }
         Some(wid)
     }
 }

@@ -24034,6 +24034,62 @@ fn overview_activation_restores_newly_minimized_selection() {
 }
 
 #[test]
+fn tiled_minimized_scratchpad_restores_after_workspace_return() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+
+    if run_in_placement_test_process(
+        "tests::tiled_minimized_scratchpad_restores_after_workspace_return",
+    ) {
+        return;
+    }
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let owner = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    owner.resume();
+    let wid = owner.window_id;
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(600))
+        .unwrap();
+    state.scratchpad = Some(crate::state::ScratchpadState {
+        window_id: wid,
+        shown: true,
+        saved_rect: None,
+        frame_insets: None,
+        origin_row: 0,
+        origin_column: 0,
+        origin_sibling: None,
+    });
+    unsafe {
+        let _ = ShowWindow(HWND(wid as *mut _), SW_MINIMIZE);
+    }
+    assert_eq!(
+        leopardwm_platform_win32::window_minimized_state(wid),
+        Some(true)
+    );
+    state.focused_workspace_mut().unwrap().mark_minimized(wid);
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    ));
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    ));
+    assert_eq!(
+        leopardwm_platform_win32::window_minimized_state(wid),
+        Some(false),
+        "shown tiled scratchpad must be restored on return"
+    );
+}
+
+#[test]
 fn follow_move_apply_failure_does_not_sync_foreground() {
     let mut config = test_config();
     config.behavior.follow_window_to_workspace = true;
