@@ -1136,7 +1136,59 @@ impl AppState {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn reconcile_admission_foreground(
+        &mut self,
+        hwnd: u64,
+        monitor_id: leopardwm_platform_win32::MonitorId,
+        active_idx: usize,
+        action: config::WindowAction,
+        kind: AdmissionKind,
+        opens_in_background: bool,
+    ) {
+        // In fullscreen the other tiled windows are hidden only by
+        // the fullscreen window sitting on top of them (cloaking an
+        // external window is a no-op), so a tiled window Windows just
+        // raised on creation renders over the fullscreen one. Keep
+        // monocle behavior: the new window joins the layout behind,
+        // and the fullscreen window stays focused and on top until
+        // the user leaves fullscreen. (A floating window is meant to
+        // overlay, and a background one is parked off-screen, so this
+        // is tiled-and-active only.)
+        let keep_fullscreen_on_top =
+            if matches!(action, config::WindowAction::Tile) && !opens_in_background {
+                self.workspaces
+                    .get(&monitor_id)
+                    .and_then(|workspaces| workspaces.get(active_idx))
+                    .filter(|ws| ws.is_fullscreen())
+                    .and_then(|ws| ws.fullscreen_window_id())
+                    .filter(|&fs| fs != hwnd)
+            } else {
+                None
+            };
+        // Skip the newcomer's foreground sync when we're about to
+        // re-raise the fullscreen window, to avoid a double focus
+        // transition.
+        if kind == AdmissionKind::Automatic
+            && self.config.behavior.focus_new_windows
+            && !opens_in_background
+            && keep_fullscreen_on_top.is_none()
+        {
+            self.sync_foreground_window();
+        }
+        if kind == AdmissionKind::Automatic {
+            if let Some(fs_wid) = keep_fullscreen_on_top {
+                if self.config.behavior.focus_new_windows || monitor_id == self.focused_monitor {
+                    self.reassert_fullscreen_focus(fs_wid);
+                } else if let Err(e) = leopardwm_platform_win32::raise_window_no_activate(fs_wid) {
+                    debug!(
+                        "Could not raise fullscreen window {} without activation: {:?}",
+                        fs_wid, e
+                    );
+                }
+            }
+        }
+    }
+
     fn admit_window_after_replaced_departure(
         &mut self,
         hwnd: u64,
@@ -1462,52 +1514,14 @@ impl AppState {
                             warn!("Failed to apply layout after window create: {}", e);
                         })
                         .is_err();
-                    // In fullscreen the other tiled windows are hidden only by
-                    // the fullscreen window sitting on top of them (cloaking an
-                    // external window is a no-op), so a tiled window Windows just
-                    // raised on creation renders over the fullscreen one. Keep
-                    // monocle behavior: the new window joins the layout behind,
-                    // and the fullscreen window stays focused and on top until
-                    // the user leaves fullscreen. (A floating window is meant to
-                    // overlay, and a background one is parked off-screen, so this
-                    // is tiled-and-active only.)
-                    let keep_fullscreen_on_top =
-                        if matches!(action, config::WindowAction::Tile) && !opens_in_background {
-                            self.workspaces
-                                .get(&monitor_id)
-                                .and_then(|workspaces| workspaces.get(active_idx))
-                                .filter(|ws| ws.is_fullscreen())
-                                .and_then(|ws| ws.fullscreen_window_id())
-                                .filter(|&fs| fs != hwnd)
-                        } else {
-                            None
-                        };
-                    // Skip the newcomer's foreground sync when we're about to
-                    // re-raise the fullscreen window, to avoid a double focus
-                    // transition.
-                    if kind == AdmissionKind::Automatic
-                        && self.config.behavior.focus_new_windows
-                        && !opens_in_background
-                        && keep_fullscreen_on_top.is_none()
-                    {
-                        self.sync_foreground_window();
-                    }
-                    if kind == AdmissionKind::Automatic {
-                        if let Some(fs_wid) = keep_fullscreen_on_top {
-                            if self.config.behavior.focus_new_windows
-                                || monitor_id == self.focused_monitor
-                            {
-                                self.reassert_fullscreen_focus(fs_wid);
-                            } else if let Err(e) =
-                                leopardwm_platform_win32::raise_window_no_activate(fs_wid)
-                            {
-                                debug!(
-                                    "Could not raise fullscreen window {} without activation: {:?}",
-                                    fs_wid, e
-                                );
-                            }
-                        }
-                    }
+                    self.reconcile_admission_foreground(
+                        hwnd,
+                        monitor_id,
+                        active_idx,
+                        action,
+                        kind,
+                        opens_in_background,
+                    );
                     return if layout_failed {
                         AdmitOutcome::AdmittedPlacementFailed
                     } else {
