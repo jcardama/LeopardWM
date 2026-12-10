@@ -1407,6 +1407,16 @@ mod tests {
             let root = fixture.window(None);
             let popup = fixture.window(Some(window(root)));
             let _ops = crate::window_ops::isolate_current_thread();
+            let all = crate::collect_all_top_level_window_ids();
+            assert!(all.error.is_none());
+            assert!(all.window_ids.contains(&popup.id));
+            let expected_probes = 1 + all
+                .window_ids
+                .iter()
+                .copied()
+                .filter_map(hwnd)
+                .filter(|candidate| is_owned_by(*candidate, window(root)))
+                .count() as u64;
 
             reconcile(&[root], false, "test");
 
@@ -1418,7 +1428,10 @@ mod tests {
                 .filter(|site| site.site == "placement::owner_answers_probe")
                 .map(|site| site.counters.cross_process_msgs)
                 .sum::<u64>();
-            assert!(probes >= 2, "the root and popup must each be probed");
+            assert_eq!(
+                probes, expected_probes,
+                "each tree member must be probed once"
+            );
         });
     }
 
