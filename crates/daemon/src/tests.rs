@@ -25643,6 +25643,91 @@ fn test_follow_window_to_workspace_wrap_slide_direction() {
 }
 
 #[test]
+fn test_follow_window_to_workspace_carries_pre_move_source_placements() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    state
+        .injected_window_info
+        .insert(100, make_test_window_info(100));
+    state
+        .injected_window_info
+        .insert(101, make_test_window_info(101));
+    state.handle_window_event(WindowEvent::Created(100, 0));
+    state.handle_window_event(WindowEvent::Created(101, 0));
+    // Focus window 100 (leftmost) so removing it shifts window 101 left.
+    state.handle_command(IpcCommand::FocusLeft);
+    assert_eq!(state.workspaces[&mon][0].focused_window(), Some(100));
+
+    let pre_move_101 = state
+        .workspace_placements(mon, 0)
+        .into_iter()
+        .find(|p| p.window_id == 101)
+        .unwrap()
+        .rect;
+
+    state.reduce_motion = false;
+    state.config.behavior.follow_window_to_workspace = true;
+    state.handle_command(IpcCommand::MoveToWorkspace { index: 2 });
+
+    let post_move_101 = state
+        .workspace_placements(mon, 0)
+        .into_iter()
+        .find(|p| p.window_id == 101)
+        .unwrap()
+        .rect;
+    assert_ne!(
+        pre_move_101.x, post_move_101.x,
+        "window 101 should shift horizontally in the post-move source layout"
+    );
+
+    let transition = state.layout_transition.as_ref().unwrap();
+    assert_eq!(transition.start_rects[&101], pre_move_101);
+    let exit_101 = transition.exit_rects[&101];
+    assert_eq!(exit_101.x, pre_move_101.x);
+    assert_eq!(exit_101.width, pre_move_101.width);
+    assert!(
+        !transition.exit_rects.contains_key(&100),
+        "moved window must not have an exit rect"
+    );
+}
+
+#[test]
+fn test_follow_window_to_workspace_updates_source_scroll_for_remaining_focus() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let viewport_width = state.viewport_width_for(mon);
+    for (wid, width) in [(100, 1200), (101, 1000), (102, 1600), (103, 1200)] {
+        state.workspaces.get_mut(&mon).unwrap()[0]
+            .insert_window(wid, Some(width))
+            .unwrap();
+    }
+    // Focus column 1 (1000px, wid 101) and ensure it is visible.
+    {
+        let ws = &mut state.workspaces.get_mut(&mon).unwrap()[0];
+        ws.focus_window(101).unwrap();
+        ws.ensure_focused_visible(viewport_width);
+    }
+
+    state.config.behavior.follow_window_to_workspace = true;
+    state.handle_command(IpcCommand::MoveToWorkspace { index: 2 });
+
+    // Source workspace should have scrolled so its newly focused column (102) is visible.
+    let ws0 = &state.workspaces[&mon][0];
+    assert_eq!(ws0.focused_window(), Some(102));
+    let rect_102 = state
+        .workspace_placements(mon, 0)
+        .into_iter()
+        .find(|p| p.window_id == 102)
+        .unwrap()
+        .rect;
+    let wa = state.monitors[&mon].work_area;
+    assert!(
+        rect_102.x >= wa.x && rect_102.x + rect_102.width <= wa.x + wa.width,
+        "newly focused column 102 ({rect_102:?}) should be fully within work area ({wa:?})"
+    );
+}
+
+#[test]
 fn test_follow_window_to_workspace_noops() {
     use crate::config::WorkspaceEdgeWrap;
     for (source, command, edge) in [

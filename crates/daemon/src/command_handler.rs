@@ -2380,6 +2380,13 @@ impl AppState {
         } else {
             MoveFocusAction::SyncNow
         };
+        // Cancel any active drag and harvest deferred floating moves before
+        // capturing source placements so a restored or dragged window slides
+        // out from its current position.
+        if will_follow {
+            self.cancel_drag_for_workspace_switch();
+            self.preserve_deferred_floating_moves();
+        }
         // When following, skip the intermediate "window gone from source"
         // layout pass; the workspace slide below presents the move in one go.
         let old_placements = will_follow.then(|| {
@@ -2659,6 +2666,15 @@ impl AppState {
         }
 
         if matches!(focus_action, MoveFocusAction::DeferToFollow) {
+            let viewport_width = self.viewport_width_for(monitor);
+            if let Some(workspace) = self
+                .workspaces
+                .get_mut(&monitor)
+                .and_then(|v| v.get_mut(current_idx))
+            {
+                workspace.stop_animation();
+                workspace.ensure_focused_visible(viewport_width);
+            }
             info!(
                 "Moved window {} to workspace {} (deferred)",
                 focused_hwnd, index
