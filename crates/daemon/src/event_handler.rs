@@ -1189,7 +1189,6 @@ impl AppState {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn admit_window_after_replaced_departure(
         &mut self,
         hwnd: u64,
@@ -1201,24 +1200,8 @@ impl AppState {
         )
             -> Result<bool, leopardwm_platform_win32::Win32Error>,
     ) -> AdmitOutcome {
-        // Recycle departs before suppression and the ignore gate. A cloak Hidden
-        // can mark this HWND transient, and that entry must not reject the replacement.
-        if self.duplicate_managed_admission(hwnd) {
-            return AdmitOutcome::AlreadyManaged;
-        }
-
-        // Suppress transient windows that rapidly show/hide the same HWND
-        // (e.g., Electron notification popups from Beeper, Slack).
-        if kind == AdmissionKind::Automatic && self.suppressed_transient_popup(hwnd) {
-            return AdmitOutcome::TransientSuppressed;
-        }
-        self.recently_hidden_hwnds
-            .retain(|_, entry| entry.hidden_at.elapsed() < RECENTLY_HIDDEN_TTL);
-
-        if kind == AdmissionKind::Automatic
-            && self.temporary_ignore_gate(hwnd) == crate::temporary_ignore::IgnoreGate::Block
-        {
-            return AdmitOutcome::GatedIgnored;
+        if let Some(outcome) = self.early_admission_gate(hwnd, kind) {
+            return outcome;
         }
 
         let Some(win_info) = self.lookup_window_info(hwnd) else {
@@ -1548,6 +1531,29 @@ impl AppState {
             }
             AdmitOutcome::InsertFailed
         }
+    }
+
+    fn early_admission_gate(&mut self, hwnd: u64, kind: AdmissionKind) -> Option<AdmitOutcome> {
+        // Recycle departs before suppression and the ignore gate. A cloak Hidden
+        // can mark this HWND transient, and that entry must not reject the replacement.
+        if self.duplicate_managed_admission(hwnd) {
+            return Some(AdmitOutcome::AlreadyManaged);
+        }
+
+        // Suppress transient windows that rapidly show/hide the same HWND
+        // (e.g., Electron notification popups from Beeper, Slack).
+        if kind == AdmissionKind::Automatic && self.suppressed_transient_popup(hwnd) {
+            return Some(AdmitOutcome::TransientSuppressed);
+        }
+        self.recently_hidden_hwnds
+            .retain(|_, entry| entry.hidden_at.elapsed() < RECENTLY_HIDDEN_TTL);
+
+        if kind == AdmissionKind::Automatic
+            && self.temporary_ignore_gate(hwnd) == crate::temporary_ignore::IgnoreGate::Block
+        {
+            return Some(AdmitOutcome::GatedIgnored);
+        }
+        None
     }
 
     fn switch_to_rule_workspace(
