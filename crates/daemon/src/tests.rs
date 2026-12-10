@@ -18129,26 +18129,138 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
     let mut timer = None;
     let held = Arc::new(AtomicBool::new(false));
     let at_expiry = held.clone();
-    schedule_mouse_focus(&mut timer, &tx, 100, 200, false, 1, move || {
-        at_expiry.load(Ordering::SeqCst)
-    });
+    schedule_mouse_focus(
+        &mut timer,
+        &tx,
+        events::FocusFollowsMouseTarget::Window(100),
+        200,
+        false,
+        1,
+        move || at_expiry.load(Ordering::SeqCst),
+    );
     tokio::task::yield_now().await;
     held.store(true, Ordering::SeqCst);
     timer.take().unwrap().await.unwrap();
     held.store(false, Ordering::SeqCst);
     assert!(rx.try_recv().is_err());
-    schedule_mouse_focus(&mut timer, &tx, 200, 20, false, 2, || false);
+    schedule_mouse_focus(
+        &mut timer,
+        &tx,
+        events::FocusFollowsMouseTarget::Window(200),
+        20,
+        false,
+        2,
+        || false,
+    );
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .unwrap(),
         Some(DaemonEvent::FocusFollowsMouse(
             events::FocusFollowsMouseRequest {
-                window_id: 200,
+                target: events::FocusFollowsMouseTarget::Window(200),
                 generation: 2
             }
         ))
     ));
+}
+
+#[test]
+fn test_focus_follows_mouse_empty_monitor_updates_focus_and_workspace_target() {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.focused_monitor = 1;
+    state
+        .workspaces
+        .get_mut(&1)
+        .unwrap()
+        .get_mut(0)
+        .unwrap()
+        .insert_window(100, Some(800))
+        .unwrap();
+    state.previous_focused_hwnd = Some(100);
+
+    // Put monitor 2 on empty workspace 3 (index 2).
+    state.ensure_workspace_exists(2, 2).unwrap();
+    state.active_workspace.insert(2, 2);
+
+    assert!(state.apply_focus_follows_mouse_monitor(2));
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.previous_focused_hwnd, None);
+
+    // Switching to workspace 1 now targets monitor 2, leaving monitor 1 untouched.
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    ));
+    assert_eq!(state.active_workspace_idx(2), 0);
+    assert_eq!(state.active_workspace_idx(1), 0);
+
+    // Non-empty active workspace on monitor 2 is not focused by the empty-monitor path.
+    state.focused_monitor = 1;
+    state
+        .workspaces
+        .get_mut(&2)
+        .unwrap()
+        .get_mut(0)
+        .unwrap()
+        .insert_window(200, Some(800))
+        .unwrap();
+    assert!(!state.apply_focus_follows_mouse_monitor(2));
+    assert_eq!(state.focused_monitor, 1);
+}
+
+#[tokio::test]
+async fn focus_follows_mouse_empty_monitor_event_respects_debounce_and_lock() {
+    let mut config = test_config();
+    config.behavior.focus_follows_mouse = true;
+    config.behavior.focus_follows_mouse_delay_ms = 20;
+    let mut app_state = AppState::new_with_config(config, two_monitors());
+    app_state.focused_monitor = 1;
+    app_state
+        .workspaces
+        .get_mut(&1)
+        .unwrap()
+        .get_mut(0)
+        .unwrap()
+        .insert_window(100, Some(800))
+        .unwrap();
+    app_state.previous_focused_hwnd = Some(100);
+    let cancelled = app_state.apply_worker_cancelled.clone();
+    let epoch = app_state.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app_state));
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+    // Locked entry does not schedule a timer.
+    process_window_event(&mut ctx, WindowEvent::MouseEnterEmptyMonitor(2, true)).await;
+    assert!(ctx.focus_follows_mouse_timer.is_none());
+
+    // Unlocked entry schedules and switches focused_monitor to 2.
+    process_window_event(&mut ctx, WindowEvent::MouseEnterEmptyMonitor(2, false)).await;
+    assert!(ctx.focus_follows_mouse_timer.is_some());
+    let Some(DaemonEvent::FocusFollowsMouse(request)) =
+        tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected empty-monitor focus request");
+    };
+    handle_focus_follows_mouse(&mut ctx, request).await;
+    assert_eq!(state.lock().await.focused_monitor, 2);
 }
 
 #[test]

@@ -156,6 +156,7 @@ fn test_maximized_admission_does_not_wait_for_non_pumping_owner() {
                     | WindowEvent::DisplayChange
                     | WindowEvent::WorkAreaChanged
                     | WindowEvent::MouseEnterWindow(..)
+                    | WindowEvent::MouseEnterEmptyMonitor(..)
                     | WindowEvent::MouseLeftManaged
                     | WindowEvent::TitleChanged(..)
             ) {

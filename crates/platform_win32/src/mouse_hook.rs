@@ -1,14 +1,15 @@
 //! Low-level mouse hook for focus-follows-mouse.
 
 use crate::{
-    normalize_to_root_window, recover_poisoned_mutex, should_emit_window_event, Win32Error,
-    WindowEvent, WM_QUIT_LLHOOK_THREAD,
+    is_shell_desktop_window, normalize_to_root_window, recover_poisoned_mutex,
+    should_emit_window_event, MonitorId, Win32Error, WindowEvent, WM_QUIT_LLHOOK_THREAD,
 };
 use leopardwm_core_layout::WindowId;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     mpsc,
 };
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
@@ -47,12 +48,66 @@ pub fn focus_lock_blocks_focus() -> bool {
     held
 }
 
-static CURRENT_MOUSE_WINDOW: std::sync::Mutex<Option<WindowId>> = std::sync::Mutex::new(None);
+#[derive(Default)]
+struct MouseTracker {
+    window: Option<WindowId>,
+    monitor: Option<MonitorId>,
+    over_focusable: bool,
+}
 
-/// Whether the currently-tracked window is one we'd manage (i.e. we emitted a
-/// `MouseEnterWindow` for it). Lets us fire `MouseLeftManaged` exactly on the
-/// managed -> non-manageable transition, not on every move over the taskbar.
-static CURRENT_OVER_MANAGED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+impl MouseTracker {
+    fn transition(
+        &mut self,
+        candidate_window: Option<WindowId>,
+        candidate_managed: bool,
+        candidate_desktop: bool,
+        candidate_monitor: Option<MonitorId>,
+        focus_locked: bool,
+    ) -> Option<WindowEvent> {
+        if candidate_managed {
+            self.monitor = candidate_monitor;
+            if self.window != candidate_window {
+                self.window = candidate_window;
+                self.over_focusable = true;
+                return candidate_window
+                    .map(|hwnd| WindowEvent::MouseEnterWindow(hwnd, focus_locked));
+            }
+            return None;
+        }
+
+        let window_changed = self.window != candidate_window;
+        let was_focusable = self.over_focusable;
+        self.window = candidate_window;
+
+        if candidate_desktop {
+            let monitor_changed = candidate_monitor.is_some() && self.monitor != candidate_monitor;
+            if monitor_changed {
+                self.monitor = candidate_monitor;
+                self.over_focusable = true;
+                return candidate_monitor
+                    .map(|mon| WindowEvent::MouseEnterEmptyMonitor(mon, focus_locked));
+            }
+            self.over_focusable = false;
+            if window_changed && was_focusable {
+                return Some(WindowEvent::MouseLeftManaged);
+            }
+            return None;
+        }
+
+        self.over_focusable = false;
+        self.monitor = None;
+        if window_changed && was_focusable {
+            return Some(WindowEvent::MouseLeftManaged);
+        }
+        None
+    }
+}
+
+static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(MouseTracker {
+    window: None,
+    monitor: None,
+    over_focusable: false,
+});
 
 /// Handle for the low-level mouse hook.
 ///
@@ -200,57 +255,104 @@ unsafe extern "system" fn mouse_ll_hook_proc(
             }
         };
         let candidate_window_id = candidate_hwnd.map(|hwnd| hwnd.0 as WindowId);
+        let candidate_managed = candidate_hwnd.is_some_and(should_emit_window_event);
+        let candidate_desktop =
+            !candidate_managed && candidate_window_id.is_none_or(is_shell_desktop_window);
+        let hmon = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        let candidate_monitor = (!hmon.is_invalid()).then_some(hmon.0 as MonitorId);
 
-        let mut current = CURRENT_MOUSE_WINDOW
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex);
-        if *current != candidate_window_id {
-            *current = candidate_window_id;
-            let focus_lock_vk = configured_focus_lock_vk();
-            let focus_locked = crate::keyboard_hook::focus_lock_held(focus_lock_vk);
-            // Gate on window transitions so moves within one window do not repeat events.
-            let candidate_managed = candidate_hwnd.is_some_and(should_emit_window_event);
-            let mut over_managed = CURRENT_OVER_MANAGED
+        let focus_lock_vk = configured_focus_lock_vk();
+        let focus_locked = crate::keyboard_hook::focus_lock_held(focus_lock_vk);
+
+        let event = {
+            let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+            tracker.transition(
+                candidate_window_id,
+                candidate_managed,
+                candidate_desktop,
+                candidate_monitor,
+                focus_locked,
+            )
+        };
+
+        if let Some(event) = event {
+            let sender_guard = MOUSE_EVENT_SENDER
                 .lock()
                 .unwrap_or_else(recover_poisoned_mutex);
-            let was_managed = *over_managed;
-            *over_managed = candidate_managed;
-            drop(over_managed);
-
-            if candidate_managed {
-                if let Some(hwnd) = candidate_hwnd {
-                    let sender_guard = MOUSE_EVENT_SENDER
-                        .lock()
-                        .unwrap_or_else(recover_poisoned_mutex);
-                    if let Some(sender) = sender_guard.as_ref() {
-                        if focus_locked && matches!(focus_lock_vk, 0x12 | 0x5b) {
-                            if let Err(error) = PostThreadMessageW(
-                                GetCurrentThreadId(),
-                                WM_FOCUS_LOCK_MASK,
-                                windows::Win32::Foundation::WPARAM(focus_lock_vk as usize),
-                                windows::Win32::Foundation::LPARAM(0),
-                            ) {
-                                tracing::warn!("Failed to queue focus-lock mask: {}", error);
-                            }
-                        }
-                        let _ = sender.send(WindowEvent::MouseEnterWindow(
-                            hwnd.0 as WindowId,
-                            focus_locked,
-                        ));
+            if let Some(sender) = sender_guard.as_ref() {
+                if focus_locked
+                    && matches!(focus_lock_vk, 0x12 | 0x5b)
+                    && matches!(
+                        event,
+                        WindowEvent::MouseEnterWindow(..) | WindowEvent::MouseEnterEmptyMonitor(..)
+                    )
+                {
+                    if let Err(error) = PostThreadMessageW(
+                        GetCurrentThreadId(),
+                        WM_FOCUS_LOCK_MASK,
+                        windows::Win32::Foundation::WPARAM(focus_lock_vk as usize),
+                        windows::Win32::Foundation::LPARAM(0),
+                    ) {
+                        tracing::warn!("Failed to queue focus-lock mask: {}", error);
                     }
                 }
-            } else if was_managed {
-                // Left a managed window for the taskbar/a popup: cancel any
-                // pending focus so it doesn't fire on the window we just left.
-                let sender_guard = MOUSE_EVENT_SENDER
-                    .lock()
-                    .unwrap_or_else(recover_poisoned_mutex);
-                if let Some(sender) = sender_guard.as_ref() {
-                    let _ = sender.send(WindowEvent::MouseLeftManaged);
-                }
+                let _ = sender.send(event);
             }
         }
     }
 
     CallNextHookEx(None, ncode, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_emits_empty_monitor_on_cross_monitor_desktop_move() {
+        let mut t = MouseTracker::default();
+        // Enter managed window 100 on monitor 1.
+        assert!(matches!(
+            t.transition(Some(100), true, false, Some(1), false),
+            Some(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        // Move to empty desktop (window 999) on monitor 2.
+        assert!(matches!(
+            t.transition(Some(999), false, true, Some(2), false),
+            Some(WindowEvent::MouseEnterEmptyMonitor(2, false))
+        ));
+        // Moving within monitor 2's desktop does not repeat.
+        assert!(t
+            .transition(Some(999), false, true, Some(2), false)
+            .is_none());
+        // Moving across to monitor 3's desktop (same Progman HWND 999) emits monitor 3.
+        assert!(matches!(
+            t.transition(Some(999), false, true, Some(3), true),
+            Some(WindowEvent::MouseEnterEmptyMonitor(3, true))
+        ));
+        // Moving onto taskbar cancels pending focus and resets monitor tracking.
+        assert!(matches!(
+            t.transition(Some(888), false, false, Some(3), false),
+            Some(WindowEvent::MouseLeftManaged)
+        ));
+        // Returning from taskbar to monitor 3's desktop emits again.
+        assert!(matches!(
+            t.transition(Some(999), false, true, Some(3), false),
+            Some(WindowEvent::MouseEnterEmptyMonitor(3, false))
+        ));
+    }
+
+    #[test]
+    fn tracker_same_monitor_desktop_cancels_without_empty_monitor_event() {
+        let mut t = MouseTracker::default();
+        assert!(matches!(
+            t.transition(Some(100), true, false, Some(1), false),
+            Some(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        // Moving from managed window onto the SAME monitor's desktop emits MouseLeftManaged.
+        assert!(matches!(
+            t.transition(Some(999), false, true, Some(1), false),
+            Some(WindowEvent::MouseLeftManaged)
+        ));
+    }
 }

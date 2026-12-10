@@ -429,6 +429,34 @@ pub fn is_popup_of(fg: WindowId, target: WindowId) -> bool {
     }
 }
 
+/// Whether the cursor is currently over the desktop background of `monitor_id`
+/// (not over a managed window, taskbar, or popup). Used as the final gate
+/// before debounced focus-follows-mouse switches `focused_monitor` to an empty
+/// monitor.
+pub fn cursor_is_over_monitor_desktop(monitor_id: crate::MonitorId) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+
+    let Some((cx, cy)) = get_cursor_pos() else {
+        return false;
+    };
+    let point = windows::Win32::Foundation::POINT { x: cx, y: cy };
+    unsafe {
+        let hmon = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        if hmon.is_invalid() || hmon.0 as crate::MonitorId != monitor_id {
+            return false;
+        }
+        let raw = WindowFromPoint(point);
+        if raw.is_invalid() {
+            return true;
+        }
+        let root = crate::normalize_to_root_window(raw);
+        root.is_invalid()
+            || (!crate::should_emit_window_event(root)
+                && crate::is_shell_desktop_window(root.0 as WindowId))
+    }
+}
+
 /// Get the visible (DWM extended frame) rect of a window in screen coordinates.
 ///
 /// Returns the rect corresponding to layout coordinates — the visible area
