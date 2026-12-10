@@ -1456,11 +1456,17 @@ fn can_pin_existing_offscreen_position(
     {
         return false;
     }
-    if !high_contrast
-        && cached_insets_without_query(placement.window_id, cache)
-            .is_some_and(|insets| insets != recorded.insets)
-    {
-        return false;
+    if !high_contrast {
+        let cached_insets = cached_insets_without_query(placement.window_id, cache);
+        if cached_insets.is_some_and(|insets| insets != recorded.insets) {
+            return false;
+        }
+        // A missing cache entry may mean the recorded insets came from a failed query.
+        if cached_insets.is_none()
+            && get_window_frame_insets(placement.window_id) != Some(recorded.insets)
+        {
+            return false;
+        }
     }
     let target_frame_rect =
         visible_rect_to_frame_rect(placement.rect, recorded.insets, high_contrast);
@@ -7924,6 +7930,71 @@ pub(crate) mod tests {
                 && (actual.width - requested.width).abs() <= VISIBLE_SIZE_TOLERANCE
                 && (actual.height - requested.height).abs() <= VISIBLE_SIZE_TOLERANCE,
             "DWM visible rect {actual:?} did not land at requested rect {requested:?}"
+        );
+    }
+
+    #[test]
+    fn offscreen_park_rechecks_uncached_recorded_insets() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if crate::is_high_contrast_enabled() {
+            return;
+        }
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let virtual_left = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_XVIRTUALSCREEN,
+            )
+        };
+        let requested = Rect::new(virtual_left - 1253, 10, 253, 540);
+        assert!(
+            requested.x > -30000,
+            "fixture must fit within Win32 coordinates"
+        );
+        let window = HiddenPopup::new_framed(-30000, -1000, 320, 240);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _forget_insets = ForgetGlobalInsetsOnDrop(window.id);
+        let insets = query_window_frame_insets(window.hwnd).expect("framed fixture has DWM bounds");
+        assert!(
+            insets.2 > 1,
+            "fixture requires a nonzero right inset: {insets:?}"
+        );
+        forget_global_insets(window.id);
+        let config = PlatformConfig {
+            monitor_rects: vec![Rect::new(virtual_left, 0, 800, 600)],
+        };
+        let placement = offscreen_placement(window.id, requested, Visibility::OffScreenLeft);
+        let mut cache = PlacementCache::new();
+        cache.insets.insert(window.id, (0, 0, 0, 0));
+        apply_placements(
+            std::slice::from_ref(&placement),
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        let first = window.rect();
+        assert_eq!(first.x + first.width, requested.x + requested.width);
+        assert!(is_placement_parked(window.id));
+        assert_eq!(offscreen_placement_matches(window.id), Some(true));
+        forget_global_insets(window.id);
+        assert_eq!(cached_insets_without_query(window.id, None), None);
+        // The completed first move must no longer have an outstanding async submission.
+        clear_async_position(window.id);
+
+        apply_placements(std::slice::from_ref(&placement), &config, None, false).unwrap();
+        let actual = window.rect();
+        let visible_right = actual.x + actual.width - insets.2;
+        let requested_right = requested.x + requested.width;
+        forget_offscreen_placement(window.id);
+        assert!(
+            (visible_right - requested_right).abs() <= 1,
+            "visible right edge {visible_right} did not reach requested edge {requested_right}; frame {actual:?}, insets {insets:?}"
         );
     }
 
