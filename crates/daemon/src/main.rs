@@ -3967,7 +3967,11 @@ async fn handle_focus_follows_mouse(
                 if !leopardwm_platform_win32::cursor_is_over_monitor_desktop(monitor_id) {
                     return;
                 }
-                if state.apply_focus_follows_mouse_monitor(monitor_id) {
+                #[cfg(not(test))]
+                let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
+                #[cfg(test)]
+                let foreground_hwnd = None;
+                if state.apply_focus_follows_mouse_monitor(monitor_id, foreground_hwnd) {
                     if let Some(ref mgr) = ctx.tray_manager {
                         let wc = state.all_managed_window_ids().len();
                         let mc = state.monitors.len();
