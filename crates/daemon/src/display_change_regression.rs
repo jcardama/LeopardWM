@@ -236,6 +236,7 @@ unsafe extern "system" fn placement_owner_proc(
             if control.block_next.swap(false, Ordering::SeqCst) {
                 let released = control.released.lock().unwrap();
                 control.entered.store(true, Ordering::SeqCst);
+                control.move_held.store(true, Ordering::SeqCst);
                 let (_released, _timeout) = control
                     .wake
                     .wait_timeout_while(
@@ -246,6 +247,7 @@ unsafe extern "system" fn placement_owner_proc(
                         |released| !*released,
                     )
                     .unwrap();
+                control.move_held.store(false, Ordering::SeqCst);
             }
         }
         let position = &mut *(lparam.0 as *mut WINDOWPOS);
@@ -301,6 +303,7 @@ struct MoveControl {
     block_next: AtomicBool,
     move_delay_ms: AtomicU64,
     hold_timeout_ms: AtomicU64,
+    move_held: AtomicBool,
     entered: AtomicBool,
     pause_pump: AtomicBool,
     pause_after_move: AtomicBool,
@@ -2007,39 +2010,57 @@ fn test_newer_landing_supersedes_cancelled_in_flight_move() {
 #[test]
 fn test_slow_marked_owner_never_blocks_initial_apply_frames_or_landing() {
     if run_in_placement_test_process("tests::display_change_regression::test_slow_marked_owner_never_blocks_initial_apply_frames_or_landing") { return; }
+    let _desktop = FixtureDesktop::enter();
     let slow = PlacementOwner::spawn_with_message_mode(Rect::new(48, 48, 160, 120), 0, false, true);
     let (state, mut placements) = classify_non_draining_owner(&slow);
     let normal = PlacementOwner::spawn();
     normal.resume();
+
+    // Pin the mover inside this owner's window proc before testing any phase.
+    // Later frames and corrections can be queued, but cannot run until release.
+    slow.control.hold_timeout_ms.store(20_000, Ordering::SeqCst);
+    slow.control.block_next.store(true, Ordering::SeqCst);
+    placements[0].rect.x += 100;
+    let mut cache = leopardwm_platform_win32::PlacementCache::new();
+    leopardwm_platform_win32::apply_placements(
+        &placements,
+        &state.platform_config,
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    let slow_is_held = || slow.control.move_held.load(Ordering::SeqCst);
+    let fixture_wait = Duration::from_secs(5);
+    assert!(
+        wait_for_fixture(slow_is_held, fixture_wait),
+        "mover did not enter the slow owner's hold"
+    );
+
     let mut normal_placement = placements[0].clone();
     normal_placement.window_id = normal.window_id;
     placements.push(normal_placement);
-    slow.control.move_delay_ms.store(150, Ordering::SeqCst);
-    let mut cache = leopardwm_platform_win32::PlacementCache::new();
     for phase in 0..3 {
         for placement in &mut placements {
             placement.rect.x += 100;
         }
-        let started = Instant::now();
         let result = leopardwm_platform_win32::apply_placements(
             &placements,
             &state.platform_config,
             (phase == 1).then_some(&mut cache),
             phase == 2,
-        )
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(75),
-            "phase {phase} apply blocked on the marked owner: {:?}",
-            started.elapsed()
         );
+        assert!(
+            slow_is_held(),
+            "phase {phase} apply did not return before the marked owner's hold ended"
+        );
+        let result = result.unwrap();
         assert!(
             wait_for_fixture(
                 || leopardwm_platform_win32::get_window_chrome_rect(normal.window_id)
                     == Some(placements[1].rect),
-                Duration::from_millis(50)
-            ),
-            "phase {phase} normal window was delayed by the marked owner"
+                fixture_wait
+            ) && slow_is_held(),
+            "phase {phase} normal window did not land while the marked owner was held"
         );
         if phase != 1 {
             assert!(
@@ -2052,9 +2073,10 @@ fn test_slow_marked_owner_never_blocks_initial_apply_frames_or_landing() {
             );
         }
     }
+    slow.control.release();
     assert!(wait_for_fixture(
         || !leopardwm_platform_win32::pending_async_position(slow.window_id),
-        Duration::from_secs(3)
+        fixture_wait
     ));
     assert_eq!(
         leopardwm_platform_win32::get_window_chrome_rect(slow.window_id),
