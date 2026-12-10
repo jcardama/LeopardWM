@@ -902,6 +902,9 @@ impl AppState {
     }
 
     fn handle_command_inner(&mut self, cmd: IpcCommand) -> IpcResponse {
+        if is_focus_navigation(&cmd) {
+            self.pending_sticky_refocus = None;
+        }
         // Capture focus before dispatch refreshes previous_focused_hwnd: mouse
         // follows focus (#43) must not warp when navigation leaves focus unchanged.
         let focus_before = (self.config.behavior.mouse_follows_focus && is_focus_navigation(&cmd))
@@ -2832,6 +2835,7 @@ impl AppState {
                 && workspace.focused_window() == Some(target)
         };
 
+        self.pending_sticky_refocus = None;
         if let Err(e) = self.apply_layout() {
             return IpcResponse::error(format!("apply_layout failed: {}", e));
         }

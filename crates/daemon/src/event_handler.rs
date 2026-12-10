@@ -2080,6 +2080,7 @@ impl AppState {
             monitor_id
         );
 
+        self.pending_sticky_refocus = None;
         self.cancel_drag_for_workspace_switch();
         self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
         if let Some(ref transition) = self.layout_transition {
@@ -2111,6 +2112,7 @@ impl AppState {
         old_placements.retain(|p| !self.is_application_fullscreen(p.window_id));
 
         self.set_active_workspace_with_history(monitor_id, ws_idx);
+        self.rehome_sticky_windows();
         let viewport_width = self.viewport_width_for(monitor_id);
         if let Some(workspace) = self
             .workspaces
@@ -2122,7 +2124,11 @@ impl AppState {
         }
 
         let mut new_placements = self.workspace_placements(monitor_id, ws_idx);
-        new_placements.retain(|p| !self.is_application_fullscreen(p.window_id));
+        let sticky_followers = self.sticky_followers();
+        old_placements.retain(|p| !sticky_followers.contains(&p.window_id));
+        new_placements.retain(|p| {
+            !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
+        });
 
         let mut start_rects = std::collections::HashMap::new();
         let mut exit_rects = std::collections::HashMap::new();

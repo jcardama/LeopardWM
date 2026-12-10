@@ -3883,30 +3883,7 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                     state.ghost_handles.clear();
                 }
 
-                // Re-sync OS foreground to match the workspace's focus.
-                // During animation, SetWindowPos can trigger spurious
-                // EVENT_SYSTEM_FOREGROUND events that override
-                // focused_column. Align any pending sticky refocus BEFORE the
-                // single landing sync so we do not activate the destination's
-                // tiled window and then immediately switch to the sticky one.
-                let pending_sticky = state.pending_sticky_refocus.take();
-                let landing_will_sync = !state
-                    .drag_state
-                    .as_ref()
-                    .is_some_and(|drag| drag.removed_from_source)
-                    && !state.paused
-                    && !landing_suppress_focus_resync;
-                let sticky_aligned = if landing_will_sync {
-                    pending_sticky.is_some_and(|wid| state.prepare_sticky_refocus(wid))
-                } else {
-                    false
-                };
-                state.finish_animation_landing_focus_resync(landing_suppress_focus_resync);
-                if !state.paused && !sticky_aligned {
-                    if let Some(wid) = pending_sticky {
-                        state.refocus_sticky_window(wid);
-                    }
-                }
+                state.finish_sticky_animation_landing(landing_suppress_focus_resync);
             });
         }
         debug!("All animations complete");

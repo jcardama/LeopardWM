@@ -117,11 +117,9 @@ impl AppState {
             // Branch on the window's mode in ITS OWN (source) workspace, never
             // the now-active one — else a floating sticky could be misread as
             // tiled and wrongly converted.
-            let is_floating = self
-                .workspaces
-                .get(&mon)
-                .and_then(|v| v.get(ws_idx))
-                .is_some_and(|ws| ws.is_floating(wid));
+            let source = &self.workspaces[&mon][ws_idx];
+            let is_floating = source.is_floating(wid);
+            let is_minimized = source.is_minimized(wid);
 
             if !is_floating {
                 let group = self.workspaces.get(&mon).and_then(|workspaces| {
@@ -188,7 +186,13 @@ impl AppState {
                     .workspaces
                     .get_mut(&monitor)
                     .and_then(|v| v.get_mut(active))
-                    .map(|ws| ws.append_window_no_focus(wid, width).is_ok())
+                    .map(|ws| {
+                        let appended = ws.append_window_no_focus(wid, width).is_ok();
+                        if appended && is_minimized {
+                            ws.carry_minimized(wid);
+                        }
+                        appended
+                    })
                     .unwrap_or(false);
                 if !appended {
                     // Effectively unreachable (no duplicate possible post-remove);
@@ -203,6 +207,9 @@ impl AppState {
                         .and_then(|v| v.get_mut(ws_idx))
                     {
                         let _ = ws.insert_window(wid, None);
+                        if is_minimized {
+                            ws.carry_minimized(wid);
+                        }
                     }
                 }
                 continue;
@@ -229,6 +236,9 @@ impl AppState {
                     let ok = ws.add_floating(wid, rect).is_ok();
                     if ok {
                         ws.set_floating_pinned(wid, true);
+                        if is_minimized {
+                            ws.carry_minimized(wid);
+                        }
                     }
                     ok
                 })
@@ -316,6 +326,29 @@ impl AppState {
             let _ = leopardwm_platform_win32::set_foreground_window(wid);
         }
         true
+    }
+
+    pub(crate) fn finish_sticky_animation_landing(&mut self, landing_suppress_focus_resync: bool) {
+        // Align pending sticky focus before the single landing sync so the
+        // destination window is not activated first.
+        let pending_sticky = self.pending_sticky_refocus.take();
+        let landing_will_sync = !self
+            .drag_state
+            .as_ref()
+            .is_some_and(|drag| drag.removed_from_source)
+            && !self.paused
+            && !landing_suppress_focus_resync;
+        let sticky_aligned = if landing_will_sync {
+            pending_sticky.is_some_and(|wid| self.prepare_sticky_refocus(wid))
+        } else {
+            false
+        };
+        self.finish_animation_landing_focus_resync(landing_suppress_focus_resync);
+        if !self.paused && !sticky_aligned {
+            if let Some(wid) = pending_sticky {
+                self.refocus_sticky_window(wid);
+            }
+        }
     }
 
     pub(crate) fn sticky_on_window_destroyed(&mut self, wid: u64) {

@@ -28856,6 +28856,71 @@ fn test_sticky_tabbed_group_follows_without_sliding_or_stealing_focus() {
 }
 
 #[test]
+fn test_foreground_switch_rehomes_all_sticky_followers() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window(101, Some(500)).unwrap();
+    ws.insert_window(102, Some(500)).unwrap();
+    ws.insert_window_in_column_at(103, 2, 1).unwrap();
+    ws.column_mut(2).unwrap().set_tabbed(0);
+    float_focused_window(&mut state, 101);
+    for id in [100, 101, 102] {
+        state.toggle_sticky_window(id);
+    }
+    state.ensure_workspace_exists(mon, 1);
+    state.workspaces.get_mut(&mon).unwrap()[1]
+        .insert_window(200, Some(500))
+        .unwrap();
+    state.reduce_motion = false;
+    state.pending_sticky_refocus = Some(100);
+
+    state.handle_window_event(WindowEvent::Focused(200, 0));
+
+    assert_eq!(state.active_workspace_idx(mon), 1);
+    let dest = &state.workspaces[&mon][1];
+    for id in [100, 101, 102, 103] {
+        assert!(dest.contains_window(id), "{id} should follow");
+        assert!(!state.workspaces[&mon][0].contains_window(id));
+    }
+    assert!(dest.is_floating(101));
+    let (_, col, _) = dest.find_window_location_rc(102).unwrap();
+    assert_eq!(dest.column(col).unwrap().windows(), &[102, 103]);
+    assert_eq!(dest.focused_window(), Some(200));
+    assert_eq!(state.pending_sticky_refocus, None);
+    let transition = state.layout_transition.as_ref().unwrap();
+    for id in [100, 101, 102, 103] {
+        assert!(!transition.start_rects.contains_key(&id));
+        assert!(!transition.exit_rects.contains_key(&id));
+    }
+}
+
+#[test]
+fn test_minimized_single_stickies_remain_minimized_after_switch() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window(101, Some(500)).unwrap();
+    float_focused_window(&mut state, 101);
+    state.toggle_sticky_window(100);
+    state.toggle_sticky_window(101);
+    let ws = state.focused_workspace_mut().unwrap();
+    assert!(ws.mark_minimized(100));
+    assert!(ws.mark_minimized(101));
+
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    let dest = state.focused_workspace().unwrap();
+    for id in [100, 101] {
+        assert!(dest.contains_window(id));
+        assert!(dest.is_minimized(id), "{id} should remain minimized");
+    }
+}
+
+#[test]
 fn test_sticky_tabbed_group_focuses_visible_tab_on_empty_workspace() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let ws = state.focused_workspace_mut().unwrap();
@@ -29160,19 +29225,67 @@ fn test_sticky_refocus_reasserts_after_landing_clobber() {
     state.handle_window_event(WindowEvent::Focused(200, 0));
     assert_eq!(state.previous_focused_hwnd, Some(200));
 
-    // Animation landing pass (mirrors handle_animation_frame_applied):
-    // re-sync, then consume the pending sticky refocus.
-    let pending = state.pending_sticky_refocus.take();
-    state.sync_foreground_window();
-    if let Some(wid) = pending {
-        state.refocus_sticky_window(wid);
-    }
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
     assert_eq!(
         state.previous_focused_hwnd,
         Some(100),
         "landing pass re-asserts focus on the pinned window"
     );
     assert_eq!(state.pending_sticky_refocus, None, "one-shot consumed");
+}
+
+fn switch_with_focused_sticky_tab() -> AppState {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window_in_column_at(101, 0, 1).unwrap();
+    ws.column_mut(0).unwrap().set_tabbed(0);
+    ws.focus_window(100).unwrap();
+    state.toggle_sticky_window(100);
+    state.ensure_workspace_exists(mon, 1);
+    state.workspaces.get_mut(&mon).unwrap()[1]
+        .insert_window(200, Some(500))
+        .unwrap();
+    state.previous_focused_hwnd = Some(100);
+    state.reduce_motion = false;
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    state
+}
+
+#[test]
+fn test_tab_pick_during_sticky_switch_survives_landing() {
+    let mut state = switch_with_focused_sticky_tab();
+    let mon = state.focused_monitor;
+    assert_eq!(
+        state.handle_tab_action_activation_with_restore(mon, 1, 0, 1, 1, |_| Ok(())),
+        Some(IpcResponse::Ok)
+    );
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.previous_focused_hwnd, Some(101));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(101)
+    );
+}
+
+#[test]
+fn test_focus_navigation_during_sticky_switch_survives_landing() {
+    let mut state = switch_with_focused_sticky_tab();
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.previous_focused_hwnd, Some(200));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(200)
+    );
 }
 
 #[test]
