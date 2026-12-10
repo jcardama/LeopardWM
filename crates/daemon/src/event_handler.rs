@@ -1479,17 +1479,12 @@ impl AppState {
                     }
                     if rule_switch
                         && opens_in_background
+                        && recreated_slot.is_none()
                         && kind == AdmissionKind::Automatic
                         && !layout_failed
                         && !rule_sticky
                     {
-                        let _ = self.switch_workspace_on_monitor(
-                            monitor_id,
-                            (target_idx + 1) as u8,
-                            None,
-                            true,
-                            Some(hwnd),
-                        );
+                        self.switch_to_rule_workspace(monitor_id, target_idx, hwnd);
                     }
                     return if layout_failed {
                         AdmitOutcome::AdmittedPlacementFailed
@@ -1503,6 +1498,22 @@ impl AppState {
             }
             AdmitOutcome::InsertFailed
         }
+    }
+
+    fn switch_to_rule_workspace(
+        &mut self,
+        monitor_id: leopardwm_platform_win32::MonitorId,
+        target_idx: usize,
+        hwnd: u64,
+    ) {
+        self.prepare_window_focus_for_workspace_switch(monitor_id, target_idx, hwnd);
+        let _ = self.switch_workspace_on_monitor(
+            monitor_id,
+            (target_idx + 1) as u8,
+            None,
+            true,
+            Some(hwnd),
+        );
     }
 
     /// Hidden carries a WinEvent timestamp; Destroyed does not.

@@ -91,6 +91,10 @@ log_level = "info"
 # Focus follows mouse (hover to focus)
 focus_follows_mouse = false
 
+# Switch to the target workspace when a window rule's open_on_workspace sends a
+# new window to an inactive workspace (per-rule switch_to_workspace overrides).
+# switch_to_rule_workspace = false
+
 # Keep the PC and display awake while LeopardWM runs
 # keep_awake = false
 
@@ -266,6 +270,7 @@ corner_style = "square"
 # match_executable = "spotify.exe"
 # open_on_monitor = "primary"
 # open_on_workspace = 5
+# switch_to_workspace = true
 # column_width = 0.5
 # open_maximized = false
 #

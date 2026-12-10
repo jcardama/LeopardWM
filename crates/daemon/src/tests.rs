@@ -21391,6 +21391,99 @@ fn test_open_on_monitor_rule_admission_precedence_fallback_and_sticky() {
 }
 
 #[test]
+fn test_rule_switch_to_workspace_tiled_floating_and_override() {
+    // 1. Tiled rule with switch_to_workspace = true switches, clears remembered
+    // floating focus on the target, focuses the new window, and scrolls it into view.
+    let mut config = test_config();
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Tile,
+        open_on_workspace: Some(2),
+        switch_to_workspace: Some(true),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    state.ensure_workspace_exists(1, 1).unwrap();
+    // Populate workspace 2 (idx 1) with wide columns and a remembered floating focus
+    // so the new tiled column starts past the visible viewport.
+    {
+        let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+        ws2.insert_window(200, Some(1200)).unwrap();
+        ws2.insert_window(201, Some(1200)).unwrap();
+        ws2.add_floating(202, Rect::new(100, 100, 400, 300))
+            .unwrap();
+        ws2.set_scroll_offset(0.0);
+    }
+    state.floating_focus.insert((1, 1), 202);
+
+    let mut info = make_test_window_info(100);
+    info.rect = Rect::new(100, 100, 800, 600);
+    state.injected_window_info.insert(100, info);
+    state.handle_window_event(WindowEvent::Created(100, 0));
+
+    assert_eq!(state.find_window_workspace(100), Some((1, 1)));
+    assert_eq!(state.active_workspace_idx(1), 1);
+    assert_eq!(state.workspaces[&1][1].focused_window(), Some(100));
+    assert!(!state.floating_focus.contains_key(&(1, 1)));
+    let rect_100 = state
+        .workspace_placements(1, 1)
+        .into_iter()
+        .find(|p| p.window_id == 100)
+        .unwrap()
+        .rect;
+    let wa = state.monitors[&1].work_area;
+    assert!(
+        rect_100.x >= wa.x && rect_100.x + rect_100.width <= wa.x + wa.width,
+        "new tiled column 100 ({rect_100:?}) should be scrolled into view ({wa:?})"
+    );
+
+    // 2. Floating rule with switch_to_workspace = true switches and focuses the floating window.
+    let mut config = test_config();
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Float,
+        open_on_workspace: Some(3),
+        switch_to_workspace: Some(true),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    let mut info = make_test_window_info(101);
+    info.rect = Rect::new(100, 100, 600, 400);
+    state.injected_window_info.insert(101, info);
+    state.handle_window_event(WindowEvent::Created(101, 0));
+
+    assert_eq!(state.find_window_workspace(101), Some((1, 2)));
+    assert_eq!(state.active_workspace_idx(1), 2);
+    assert_eq!(state.floating_focus.get(&(1, 2)), Some(&101));
+
+    // 3. Per-rule switch_to_workspace = false overrides global switch_to_rule_workspace = true.
+    let mut config = test_config();
+    config.behavior.switch_to_rule_workspace = true;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Tile,
+        open_on_workspace: Some(3),
+        switch_to_workspace: Some(false),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    let mut info = make_test_window_info(102);
+    info.rect = Rect::new(100, 100, 800, 600);
+    state.injected_window_info.insert(102, info);
+    state.handle_window_event(WindowEvent::Created(102, 0));
+
+    assert_eq!(state.find_window_workspace(102), Some((1, 2)));
+    assert_eq!(
+        state.active_workspace_idx(1),
+        0,
+        "per-rule switch_to_workspace = false must override global true"
+    );
+}
+
+#[test]
 fn test_new_window_monitor_sticky_keeps_opening_monitor() {
     for action in [
         crate::config::WindowAction::Tile,
