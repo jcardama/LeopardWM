@@ -622,7 +622,7 @@ impl Workspace {
         col.height_weights
             .iter()
             .zip(before.iter())
-            .any(|(a, b)| (a - b).abs() > 1e-9)
+            .any(|(a, b)| a != b)
     }
 
     pub fn equalize_focused_column_heights(&mut self) -> bool {
@@ -634,10 +634,7 @@ impl Workspace {
             }
             col.ensure_height_weights();
             let target = 1.0 / col.len() as f64;
-            let already_equal = col
-                .height_weights
-                .iter()
-                .all(|w| (*w - target).abs() <= 1e-9);
+            let already_equal = col.height_weights.iter().all(|w| *w == target);
             col.equalize_height_weights();
             !already_equal
         } else {

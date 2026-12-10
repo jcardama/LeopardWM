@@ -5538,6 +5538,31 @@ mod tests {
     }
 
     #[test]
+    fn height_commands_report_small_weight_changes() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(800)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.set_focus(0, 0).unwrap();
+        let near = 0.5 + 5e-10;
+        ws.columns_mut()[0].set_height_weight(0, near);
+
+        assert!(ws.cycle_height(&[0.5]), "preset changed the weights");
+        assert_eq!(ws.columns()[0].height_weights(), &[0.5, 0.5]);
+        assert!(!ws.cycle_height(&[0.5]), "equal preset is a no-op");
+
+        ws.columns_mut()[0].set_height_weight(0, near);
+        assert!(
+            ws.equalize_focused_column_heights(),
+            "equalizing changed the weights"
+        );
+        assert_eq!(ws.columns()[0].height_weights(), &[0.5, 0.5]);
+        assert!(
+            !ws.equalize_focused_column_heights(),
+            "equal weights are a no-op"
+        );
+    }
+
+    #[test]
     fn test_cycle_height_wrap_progresses_after_sibling_cap() {
         let cases: &[(u64, &[f64], &[f64])] = &[
             (
