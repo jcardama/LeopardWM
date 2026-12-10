@@ -10,6 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Open matching windows on a specific monitor with the `open_on_monitor` window rule option.** Use `"primary"` or a device name such as `"DISPLAY1"`. If no monitor matches, the window opens as it normally would. Thanks to @bberka for the contribution. (#216)
 - **Switch to a window rule's workspace when a new window opens there.** Set `[behavior] switch_to_rule_workspace = true` or use `switch_to_workspace` on an individual rule to override the global default. Thanks to @bberka for the contribution. (#230)
 - **Open new windows on the monitor under the mouse pointer with `[behavior] new_window_monitor = "cursor"`.** If the cursor position is unavailable or outside all monitors, the focused monitor is used instead. Thanks to @bberka for the contribution. (#225)
+- **Keep partially visible unfocused columns from spilling onto a neighboring monitor with `[layout] fit_unfocused`.** They shrink to the visible part of the screen and return to full width when focused. Thanks to @bberka for the contribution. (#211)
 
 ### Improvements
 
