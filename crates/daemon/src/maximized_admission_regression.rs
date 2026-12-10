@@ -723,11 +723,18 @@ fn test_offscreen_defocus_restore_lands_offscreen_without_layout_change() {
     // Hang guards: on a busy machine the restore can fall back to an asynchronous show, and the
     // owner applies it and the following move only when it next pumps.
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reported_still_maximized = None;
     while state.pending_maximized_admission_restores.contains(&hwnd) && Instant::now() < deadline {
-        if let Ok(event @ WindowEvent::MaximizedAdmissionRestored { window_id, .. }) =
-            events.recv_timeout(Duration::from_millis(20))
+        if let Ok(
+            event @ WindowEvent::MaximizedAdmissionRestored {
+                window_id,
+                still_maximized,
+                ..
+            },
+        ) = events.recv_timeout(Duration::from_millis(20))
         {
             if window_id == hwnd {
+                reported_still_maximized = Some(still_maximized);
                 state.handle_window_event(event);
             }
         }
@@ -751,7 +758,8 @@ fn test_offscreen_defocus_restore_lands_offscreen_without_layout_change() {
     );
     assert!(
         reached_edge(actual),
-        "restored offscreen tile did not reach its requested edge: {actual:?}, target {:?}",
+        "restored offscreen tile did not reach its requested edge: {actual:?}, target {:?}, \
+         restore reported still maximized: {reported_still_maximized:?}",
         placement.rect
     );
 }
