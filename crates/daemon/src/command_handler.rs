@@ -2287,12 +2287,12 @@ impl AppState {
 
     fn restore_workspace_floating_focus(&mut self, monitor: MonitorId, idx: usize) {
         if let Some(&hwnd) = self.floating_focus.get(&(monitor, idx)) {
-            let still_floating = self
+            let can_focus = self
                 .workspaces
                 .get(&monitor)
                 .and_then(|v| v.get(idx))
-                .is_some_and(|ws| ws.is_floating(hwnd));
-            if still_floating {
+                .is_some_and(|ws| ws.is_floating(hwnd) && !ws.is_minimized(hwnd));
+            if can_focus {
                 self.previous_focused_hwnd = Some(hwnd);
             }
         }

@@ -290,7 +290,7 @@ impl AppState {
             .map(|ws| {
                 let floating = ws.is_floating(wid);
                 (
-                    floating,
+                    floating && !ws.is_minimized(wid),
                     !floating && ws.contains_window(wid) && !ws.is_minimized(wid),
                 )
             })

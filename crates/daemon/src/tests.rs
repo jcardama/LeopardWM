@@ -28921,6 +28921,34 @@ fn test_minimized_single_stickies_remain_minimized_after_switch() {
 }
 
 #[test]
+fn test_minimized_floating_sticky_is_not_refocused_on_workspace_return() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(200, Some(500)).unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    float_focused_window(&mut state, 100);
+    state.toggle_sticky_window(100);
+    state.ensure_workspace_exists(mon, 1);
+    state.workspaces.get_mut(&mon).unwrap()[1]
+        .insert_window(300, Some(500))
+        .unwrap();
+
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    state.handle_window_event(WindowEvent::Minimized(100, 1_000));
+    assert!(state.focused_workspace().unwrap().is_minimized(100));
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    );
+    assert!(state.focused_workspace().unwrap().is_minimized(100));
+    assert_ne!(state.previous_focused_hwnd, Some(100));
+}
+
+#[test]
 fn test_sticky_tabbed_group_focuses_visible_tab_on_empty_workspace() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let ws = state.focused_workspace_mut().unwrap();
