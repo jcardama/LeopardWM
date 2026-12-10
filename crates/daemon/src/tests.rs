@@ -19001,39 +19001,37 @@ async fn first_scroll_frame_tracks_high_refresh_intervals() {
                 ctx.last_frame_instant,
             );
         }
+        assert!(
+            ctx.last_frame_instant.is_some(),
+            "scroll kickoff must record the first-frame start time"
+        );
         let first_event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        let frame = match first_event {
-            DaemonEvent::AnimationPaceReady { generation } => {
-                *ctx.last_frame_instant = Some(
-                    std::time::Instant::now()
-                        .checked_sub(Duration::from_millis(interval_ms))
-                        .unwrap(),
-                );
-                handle_animation_pace_ready(&mut ctx, generation).await;
-                let Some(DaemonEvent::AnimationFrameApplied(frame)) =
-                    tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-                        .await
-                        .unwrap()
-                else {
-                    panic!("expected first moving frame");
-                };
-                frame
-            }
-            DaemonEvent::AnimationFrameApplied(frame) => frame,
-            _ => panic!("expected animation kickoff event"),
+        let DaemonEvent::AnimationPaceReady { generation } = first_event else {
+            panic!("expected paced animation kickoff event");
+        };
+        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        let kickoff = ctx.last_frame_instant.unwrap();
+        let elapsed = kickoff.elapsed().as_millis().clamp(1, 100) as i32;
+        handle_animation_pace_ready(&mut ctx, generation).await;
+        let elapsed_after = kickoff.elapsed().as_millis().clamp(1, 100) as i32;
+        let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected first moving frame");
         };
         assert!(frame.apply_result.is_ok());
         let first_x = leopardwm_platform_win32::get_window_visible_rect(owner.window_id)
             .unwrap()
             .x;
-        // Allow scheduling delay while excluding fixed 8ms and 16ms advances.
         let advance = -first_x;
         assert!(
-            (interval_ms as i32..(interval_ms * 2) as i32).contains(&advance),
-            "first frame for {interval_ms}ms must reflect compositor elapsed time, got x={first_x}"
+            (elapsed.saturating_sub(2)..=(elapsed_after + 2).min(100)).contains(&advance),
+            "first frame must reflect {elapsed}..{elapsed_after}ms elapsed, got x={first_x}"
         );
     }
 }
@@ -23708,8 +23706,8 @@ fn newly_visible_overview_tab_ignores_older_tab_strip_icon() {
     assert_eq!(card.icon, Some(new_icon));
 }
 
-#[test]
-fn same_refresh_icon_scope_deduplicates_tab_and_overview_probes_and_skips_hidden_tabs() {
+#[tokio::test]
+async fn same_refresh_icon_scope_deduplicates_tab_and_overview_probes_and_skips_hidden_tabs() {
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -23852,22 +23850,36 @@ fn same_refresh_icon_scope_deduplicates_tab_and_overview_probes_and_skips_hidden
         Some(icon_b)
     );
 
-    // 4. Within one refresh scope, overview reuses the observation captured by
-    //    update_tab_strip() in the same turn with zero extra WM_GETICON probes.
+    // A title event updates the tab strip and then the open overview in one turn.
     state.overview_icon_cache.clear();
-    let msgs_in_scope_before = icon_msg_count();
-    state.with_icon_refresh_scope(|state| {
-        state.update_tab_strip();
-        let after_tabs = icon_msg_count();
-        let _ = state.build_overview_model().expect("overview model");
-        let after_overview = icon_msg_count();
-        assert_eq!(
-            after_overview - after_tabs,
-            0,
-            "overview build in the same refresh scope must reuse the fresh tab observation"
-        );
-    });
-    assert!(icon_msg_count() > msgs_in_scope_before);
+    state.overview_open = true;
+    let cancelled = state.apply_worker_cancelled.clone();
+    let epoch = state.apply_epoch.clone();
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(state));
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    let msgs_before_event = icon_msg_count();
+    process_window_event(&mut ctx, WindowEvent::TitleChanged(active_id)).await;
+    let event_msgs = icon_msg_count() - msgs_before_event;
+    assert_eq!(
+        event_msgs, single_pass_msgs,
+        "title event must reuse the tab observations for overview"
+    );
+    let state = state.lock().await;
     assert_eq!(
         state.overview_icon_cache.get(&active_id),
         Some(&Some(icon_b))
