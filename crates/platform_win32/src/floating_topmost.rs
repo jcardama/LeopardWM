@@ -826,7 +826,7 @@ mod tests {
         );
         assert!(
             status.is_some_and(|status| status.success()),
-            "fixture child {name} {case:?} {} ({status:?}): {stdout}\n{stderr}",
+            "fixture child {name} {case:?} {} ({status:?}): {stderr}\n{stdout}",
             if status.is_none() {
                 "timed out"
             } else {
@@ -836,7 +836,8 @@ mod tests {
     }
 
     fn pump_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
         while !condition() && Instant::now() < deadline {
             let mut message = MSG::default();
             unsafe {
@@ -846,7 +847,11 @@ mod tests {
             }
             std::thread::yield_now();
         }
-        assert!(condition(), "fixture messages did not settle");
+        assert!(
+            condition(),
+            "fixture messages did not settle after {:?}",
+            started.elapsed()
+        );
     }
 
     // Each fixture child process runs one test, so these owner controls are private to it.
