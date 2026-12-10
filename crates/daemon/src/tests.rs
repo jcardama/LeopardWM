@@ -22303,6 +22303,63 @@ fn test_new_window_monitor_workspace_rule_precedence() {
 }
 
 #[test]
+fn test_open_on_monitor_rule_admission_precedence_fallback_and_sticky() {
+    // 1. Matching open_on_monitor wins over new_window_monitor = Focused.
+    let mut config = test_config();
+    config.behavior.new_window_monitor = crate::config::NewWindowMonitor::Focused;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Tile,
+        open_on_monitor: Some("DISPLAY2".to_string()),
+        open_on_workspace: Some(3),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    let mut info = make_test_window_info(100);
+    info.rect = Rect::new(100, 100, 800, 600); // opens on monitor 1
+    state.injected_window_info.insert(100, info);
+    state.handle_window_event(WindowEvent::Created(100, 0));
+    assert_eq!(state.find_window_workspace(100), Some((2, 2)));
+
+    // 2. Unknown monitor name falls back to new_window_monitor = Focused.
+    let mut config = test_config();
+    config.behavior.new_window_monitor = crate::config::NewWindowMonitor::Focused;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Tile,
+        open_on_monitor: Some("DISPLAY99".to_string()),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    let mut info = make_test_window_info(101);
+    info.rect = Rect::new(2200, 100, 800, 600); // opens on monitor 2
+    state.injected_window_info.insert(101, info);
+    state.handle_window_event(WindowEvent::Created(101, 0));
+    assert_eq!(state.find_window_workspace(101), Some((1, 0)));
+
+    // 3. Sticky windows ignore open_on_monitor and stay on their opening monitor.
+    let mut config = test_config();
+    config.behavior.new_window_monitor = crate::config::NewWindowMonitor::Focused;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Tile,
+        sticky: true,
+        open_on_monitor: Some("primary".to_string()),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    let mut info = make_test_window_info(102);
+    info.rect = Rect::new(2200, 100, 800, 600); // opens on monitor 2
+    state.injected_window_info.insert(102, info);
+    state.handle_window_event(WindowEvent::Created(102, 0));
+    assert_eq!(state.find_window_workspace(102), Some((2, 0)));
+    assert!(state.sticky_windows.contains(&102));
+}
+
+#[test]
 fn test_new_window_monitor_sticky_keeps_opening_monitor() {
     for action in [
         crate::config::WindowAction::Tile,
