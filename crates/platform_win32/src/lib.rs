@@ -111,12 +111,12 @@ pub use window_identity::{
     stamp_managed_lifetime_token, stamp_window_lifetime_token,
 };
 pub use window_query::{
-    cursor_is_over_window, foreground_is_popup_of, get_cursor_pos, get_window_chrome_rect, get_window_corner_radius,
-    get_window_icon, get_window_visible_rect, is_cursor_on_resize_border, is_dialog_like_window,
-    is_fixed_caption_window, is_frameless_fixed_size_window, is_frameless_popup,
-    is_shift_key_pressed, is_valid_window, is_window_effectively_visible, is_window_maximized,
-    is_window_shell_cloaked, is_window_valid, is_window_visible, window_minimized_state,
-    window_presence, WindowPresence,
+    cursor_is_over_window, foreground_is_popup_of, get_cursor_pos, get_window_chrome_rect,
+    get_window_corner_radius, get_window_icon, get_window_visible_rect, is_cursor_on_resize_border,
+    is_dialog_like_window, is_fixed_caption_window, is_frameless_fixed_size_window,
+    is_frameless_popup, is_popup_of, is_shift_key_pressed, is_valid_window,
+    is_window_effectively_visible, is_window_maximized, is_window_shell_cloaked, is_window_valid,
+    is_window_visible, window_minimized_state, window_presence, WindowPresence,
 };
 pub use window_style::{
     forget_maximizebox, forget_stale_frame_refresh, maximized_restore_completion_available,

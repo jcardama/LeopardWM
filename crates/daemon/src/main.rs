@@ -3917,12 +3917,19 @@ async fn handle_focus_follows_mouse(
         if !leopardwm_platform_win32::cursor_is_over_window(window_id) {
             return;
         }
-        // A dialog/popup that belongs to this window (e.g. a modal save or
-        // confirm dialog) currently has focus. Foregrounding its parent would
-        // bury the dialog and re-scroll the layout, so leave focus alone.
+        // An unmanaged dialog/popup that belongs to this window (e.g. a modal
+        // save or confirm dialog) currently has focus. Foregrounding its parent
+        // would bury the dialog and re-scroll the layout, so leave focus alone.
+        // Skip when the foreground window is managed by LeopardWM so a managed
+        // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
+        // never blocks hovering sibling windows of the same app.
         #[cfg(not(test))]
-        if leopardwm_platform_win32::foreground_is_popup_of(window_id) {
-            return;
+        if let Some(fg) = leopardwm_platform_win32::get_foreground_window() {
+            if state.find_window_workspace(fg).is_none()
+                && leopardwm_platform_win32::is_popup_of(fg, window_id)
+            {
+                return;
+            }
         }
         let applied = state.apply_focus_follows_mouse(window_id);
         if applied && state.is_animating() && !*ctx.animation_active {

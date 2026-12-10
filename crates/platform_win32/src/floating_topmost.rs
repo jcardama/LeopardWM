@@ -78,14 +78,7 @@ fn has_topmost_owner(window: HWND) -> bool {
 }
 
 fn is_owned_by(window: HWND, ancestor: HWND) -> bool {
-    let mut owner = unsafe { GetWindow(window, GW_OWNER).ok() };
-    while let Some(current) = owner.filter(|w| !w.is_invalid()) {
-        if current == ancestor {
-            return true;
-        }
-        owner = unsafe { GetWindow(current, GW_OWNER).ok() };
-    }
-    false
+    crate::window_query::is_owned_by(window, ancestor)
 }
 
 fn visible(window: HWND) -> bool {
