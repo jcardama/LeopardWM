@@ -429,14 +429,6 @@ pub fn is_popup_of(fg: WindowId, target: WindowId) -> bool {
     }
 }
 
-/// Whether the current foreground window is a popup/dialog that belongs to
-/// `hwnd`. Focus-follows-mouse uses this to avoid stealing focus from a modal
-/// dialog when the pointer rests over its parent: foregrounding the parent
-/// buries the dialog behind it.
-pub fn foreground_is_popup_of(hwnd: WindowId) -> bool {
-    crate::get_foreground_window().is_some_and(|fg| is_popup_of(fg, hwnd))
-}
-
 /// Get the visible (DWM extended frame) rect of a window in screen coordinates.
 ///
 /// Returns the rect corresponding to layout coordinates — the visible area
