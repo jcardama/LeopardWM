@@ -2361,14 +2361,12 @@ impl AppState {
             index,
             focus_action,
         );
-        if !will_follow {
+        if !will_follow || !matches!(response, IpcResponse::Ok) {
             return response;
         }
         let idx = usize::from(index - 1);
         let target = self.workspaces.get(&monitor).and_then(|v| v.get(idx));
-        if !matches!(response, IpcResponse::Ok)
-            || !target.is_some_and(|ws| ws.contains_window(hwnd))
-        {
+        if !target.is_some_and(|ws| ws.contains_window(hwnd)) {
             self.sync_foreground_window();
             return response;
         }

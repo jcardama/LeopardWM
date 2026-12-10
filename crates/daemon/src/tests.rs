@@ -23994,6 +23994,34 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
 }
 
 #[test]
+fn follow_move_apply_failure_does_not_sync_foreground() {
+    let mut config = test_config();
+    config.behavior.follow_window_to_workspace = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO));
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(600)).unwrap();
+    ws.insert_window(101, Some(600)).unwrap();
+    ws.focus_window(100).unwrap();
+    state.previous_focused_hwnd = Some(100);
+    let mut events = state.event_broadcaster.subscribe();
+
+    assert!(matches!(
+        state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }),
+        IpcResponse::Error { .. }
+    ));
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, leopardwm_ipc::IpcEvent::FocusedWindowChanged { .. }),
+            "failed follow move must not sync foreground"
+        );
+    }
+}
+
+#[test]
 fn proven_duplicate_focus_activations_are_dropped_across_overview_follow_and_sticky_switch() {
     if run_in_placement_test_process(
         "tests::proven_duplicate_focus_activations_are_dropped_across_overview_follow_and_sticky_switch",
