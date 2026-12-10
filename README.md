@@ -756,23 +756,17 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Thanks to everyone who has helped shape LeopardWM.
 
-<a href="https://github.com/Mihir-Null" title="Mihir Talati"><img src="https://avatars.githubusercontent.com/u/86654551?v=4&s=96" width="72" alt="Mihir Talati" /></a><br />
-<a href="https://github.com/Mihir-Null"><b>Mihir Talati</b></a> (<a href="https://github.com/Mihir-Null">@Mihir-Null</a>)
-
-<a href="https://github.com/c3us-dev" title="Conner C"><img src="https://avatars.githubusercontent.com/u/209130198?v=4&s=96" width="72" alt="Conner C" /></a><br />
-<a href="https://github.com/c3us-dev"><b>Conner C</b></a> (<a href="https://github.com/c3us-dev">@c3us-dev</a>)
-
-<a href="https://github.com/bd-dxg" title="冰冻大西瓜"><img src="https://avatars.githubusercontent.com/u/34816426?v=4&s=96" width="72" alt="冰冻大西瓜" /></a><br />
-<a href="https://github.com/bd-dxg"><b>冰冻大西瓜</b></a> (<a href="https://github.com/bd-dxg">@bd-dxg</a>)
-
-<a href="https://github.com/ShawnChiu" title="Shawn"><img src="https://avatars.githubusercontent.com/u/147299642?v=4&s=96" width="72" alt="Shawn" /></a><br />
-<a href="https://github.com/ShawnChiu"><b>Shawn</b></a> (<a href="https://github.com/ShawnChiu">@ShawnChiu</a>)
-
-<a href="https://github.com/azumafuji" title="Dean Sellis"><img src="https://avatars.githubusercontent.com/u/393782?v=4&s=96" width="72" alt="Dean Sellis" /></a><br />
-<a href="https://github.com/azumafuji"><b>Dean Sellis</b></a> (<a href="https://github.com/azumafuji">@azumafuji</a>)
-
-<a href="https://github.com/vkravets" title="Vladimir Kravets"><img src="https://avatars.githubusercontent.com/u/985336?v=4&s=96" width="72" alt="Vladimir Kravets" /></a><br />
-<a href="https://github.com/vkravets"><b>Vladimir Kravets</b></a> (<a href="https://github.com/vkravets">@vkravets</a>)
+<table>
+  <tr>
+    <td align="center" valign="top" width="120"><a href="https://github.com/Mihir-Null"><img src="https://avatars.githubusercontent.com/u/86654551?v=4&s=144" width="72" alt="Mihir Talati" /><br /><sub><b>Mihir Talati</b></sub></a><br /><sub>@Mihir-Null</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/c3us-dev"><img src="https://avatars.githubusercontent.com/u/209130198?v=4&s=144" width="72" alt="Conner C" /><br /><sub><b>Conner C</b></sub></a><br /><sub>@c3us-dev</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/bd-dxg"><img src="https://avatars.githubusercontent.com/u/34816426?v=4&s=144" width="72" alt="冰冻大西瓜" /><br /><sub><b>冰冻大西瓜</b></sub></a><br /><sub>@bd-dxg</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/ShawnChiu"><img src="https://avatars.githubusercontent.com/u/147299642?v=4&s=144" width="72" alt="Shawn" /><br /><sub><b>Shawn</b></sub></a><br /><sub>@ShawnChiu</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/azumafuji"><img src="https://avatars.githubusercontent.com/u/393782?v=4&s=144" width="72" alt="Dean Sellis" /><br /><sub><b>Dean Sellis</b></sub></a><br /><sub>@azumafuji</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/vkravets"><img src="https://avatars.githubusercontent.com/u/985336?v=4&s=144" width="72" alt="Vladimir Kravets" /><br /><sub><b>Vladimir Kravets</b></sub></a><br /><sub>@vkravets</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/bberka"><img src="https://avatars.githubusercontent.com/u/77205615?v=4&s=144" width="72" alt="Berkay Bayar" /><br /><sub><b>Berkay Bayar</b></sub></a><br /><sub>@bberka</sub></td>
+  </tr>
+</table>
 
 ## License
 
