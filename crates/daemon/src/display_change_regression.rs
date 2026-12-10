@@ -475,6 +475,37 @@ impl PlacementOwner {
         self.release.send(()).unwrap();
         self.pumping.recv_timeout(Duration::from_secs(5)).unwrap();
     }
+
+    fn enable_queue_barrier(&self) {
+        let hwnd = HWND(self.window_id as usize as *mut _);
+        assert_ne!(
+            unsafe {
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_WNDPROC,
+                    placement_owner_proc as *const () as isize,
+                )
+            },
+            0
+        );
+    }
+
+    fn drain_posted_moves(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RemovePropW, WM_APP};
+        let hwnd = HWND(self.window_id as usize as *mut _);
+        let drained = w!("LeopardWMFixtureQueueDrained");
+        unsafe {
+            let _ = RemovePropW(hwnd, drained);
+            PostMessageW(Some(hwnd), WM_APP + 42, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        assert!(
+            wait_for_fixture(
+                || !unsafe { GetPropW(hwnd, drained) }.is_invalid(),
+                Duration::from_secs(10),
+            ),
+            "owner did not drain its posted queue"
+        );
+    }
 }
 
 impl Drop for PlacementOwner {
@@ -3229,9 +3260,8 @@ fn test_owner_wait_recovery_leaves_an_on_screen_target_untouched() {
 
 #[test]
 fn test_owner_wait_recovery_updates_size_before_a_size_preserving_park() {
-    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    if run_in_placement_test_process("tests::display_change_regression::test_owner_wait_recovery_updates_size_before_a_size_preserving_park") { return; }
+    let _desktop = FixtureDesktop::enter();
     let primary = leopardwm_platform_win32::get_primary_monitor().unwrap();
     let monitors = leopardwm_platform_win32::enumerate_monitors().unwrap();
     let leftmost = monitors
@@ -3240,6 +3270,7 @@ fn test_owner_wait_recovery_updates_size_before_a_size_preserving_park() {
         .unwrap();
     let current = Rect::new(primary.work_area.x + 48, primary.work_area.y + 48, 160, 120);
     let blocked = PlacementOwner::spawn_at(current);
+    blocked.enable_queue_barrier();
     let window_id = blocked.window_id;
     let park_rect = Rect::new(
         leftmost.work_area.x - 240,
@@ -3248,7 +3279,9 @@ fn test_owner_wait_recovery_updates_size_before_a_size_preserving_park() {
         240,
     );
     let (done_tx, done_rx) = mpsc::channel();
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
     let worker = thread::spawn(move || {
+        assert_ne!(unsafe { SetThreadDesktop(desktop as *mut _) }, 0);
         let state = placement_state(&[]);
         let mut resize = fixture_placement(window_id, Visibility::Visible);
         resize.rect = Rect::new(current.x, current.y, 320, 240);
@@ -3271,16 +3304,11 @@ fn test_owner_wait_recovery_updates_size_before_a_size_preserving_park() {
             .send((deferred.contains(&window_id), first, second))
             .unwrap();
     });
-    let fast = done_rx.recv_timeout(Duration::from_millis(600));
-    let returned_while_blocked = fast.is_ok();
-    blocked.resume();
-    let (deferred, first, second) =
-        fast.unwrap_or_else(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    let (deferred, first, second) = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("park/recovery sequence did not return while the owner was blocked");
     worker.join().unwrap();
-    assert!(
-        returned_while_blocked,
-        "park/recovery sequence blocked on the owner"
-    );
+    blocked.resume();
     assert!(deferred);
     assert_eq!(first, 1);
     assert_eq!(
@@ -3288,15 +3316,10 @@ fn test_owner_wait_recovery_updates_size_before_a_size_preserving_park() {
         "recovery misclassified a size-preserving park using the pre-restore size"
     );
     let expected = Rect::new(primary.work_area.x, primary.work_area.y, 160, 120);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while leopardwm_platform_win32::get_window_chrome_rect(window_id).unwrap() != expected
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(10));
-    }
+    blocked.drain_posted_moves();
     assert_eq!(
-        leopardwm_platform_win32::get_window_chrome_rect(window_id).unwrap(),
-        expected,
+        leopardwm_platform_win32::get_window_chrome_rect(window_id),
+        Some(expected),
         "the size-preserving park overtook the final visible restore"
     );
 }
@@ -3495,13 +3518,15 @@ fn test_owner_probe_budget_keeps_unprobed_windows_deferred_without_reporting_the
 
 #[test]
 fn test_owner_wait_inactive_workspace_parking_does_not_block_display_change() {
-    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    if run_in_placement_test_process("tests::display_change_regression::test_owner_wait_inactive_workspace_parking_does_not_block_display_change") { return; }
+    let _desktop = FixtureDesktop::enter();
     let blocked = PlacementOwner::spawn();
+    blocked.enable_queue_barrier();
     let window_id = blocked.window_id;
     let (done_tx, done_rx) = mpsc::channel();
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
     let worker = thread::spawn(move || {
+        assert_ne!(unsafe { SetThreadDesktop(desktop as *mut _) }, 0);
         let mut state = placement_state(&[]);
         state.injected_native_offscreen_enabled = true;
         let inactive = state.workspaces[&1][0].clone();
@@ -3515,23 +3540,13 @@ fn test_owner_wait_inactive_workspace_parking_does_not_block_display_change() {
         state.handle_window_event(WindowEvent::DisplayChange);
         done_tx.send(!state.paused).unwrap();
     });
-    let fast = done_rx.recv_timeout(Duration::from_millis(400));
-    let returned_while_blocked = fast.is_ok();
-    blocked.resume();
-    let active = fast.unwrap_or_else(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    let active = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("display reconciliation did not return while the inactive owner was blocked");
     worker.join().unwrap();
-    assert!(
-        returned_while_blocked,
-        "display reconciliation synchronously parked an inactive-workspace window"
-    );
+    blocked.resume();
     assert!(active);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(
-        &leopardwm_platform_win32::get_window_chrome_rect(window_id).unwrap(),
-    ) && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(10));
-    }
+    blocked.drain_posted_moves();
     assert!(leopardwm_platform_win32::is_move_offscreen_sentinel_rect(
         &leopardwm_platform_win32::get_window_chrome_rect(window_id).unwrap()
     ));
@@ -3546,6 +3561,28 @@ fn test_owner_wait_inactive_workspace_parking_does_not_block_display_change() {
         )
         .unwrap();
     }
+    blocked.drain_posted_moves();
+    // The barrier covers posts, not the marked-owner mover. If a probe timed out,
+    // an empty apply can refresh the owner-wait record without moving the fixture.
+    assert!(
+        wait_for_fixture(
+            || {
+                if !leopardwm_platform_win32::pending_async_position(window_id) {
+                    return true;
+                }
+                leopardwm_platform_win32::apply_placements(
+                    &[],
+                    &state.platform_config,
+                    None,
+                    false,
+                )
+                .unwrap();
+                false
+            },
+            Duration::from_secs(10),
+        ),
+        "return-to-visible placement did not settle"
+    );
     assert_eq!(
         leopardwm_platform_win32::get_window_visible_rect(window_id),
         Some(placement.rect),
