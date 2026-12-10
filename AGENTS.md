@@ -58,7 +58,7 @@ Hold `placement::tests::OWNER_SWEEP.read()` for the whole test. Other tests swee
 </important>
 
 <important if="writing a test that calls desktop-wide recovery, such as cascade_windows or restore_all_windows_moved_offscreen">
-Daemon and platform Win32 unit-test binaries run on a private desktop per process. Enter `FixtureDesktop::enter()` (`crates/daemon/src/display_change_regression.rs`) before spawning fixture windows and keep them there, so desktop-wide recovery does not move other tests' windows in the same process.
+Daemon and platform Win32 unit-test binaries use a private desktop per process when available; otherwise they fall back to the current desktop and print one line to stderr. Enter `FixtureDesktop::enter()` (`crates/daemon/src/display_change_regression.rs`) before spawning fixture windows and keep them there, so desktop-wide recovery does not move other tests' windows in the same process.
 </important>
 
 <important if="creating a release, tagging, or updating CHANGELOG.md">
