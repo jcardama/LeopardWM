@@ -96,6 +96,8 @@ log_level = "info"
 
 # Focus follows mouse (hover to focus)
 focus_follows_mouse = false
+# With [layout] fit_unfocused, skip hover focus on columns currently shrunk to fit (click to focus)
+# focus_follows_mouse_skip_shrunk = false
 
 # Switch to the target workspace when a window rule's open_on_workspace sends a
 # new window to an inactive workspace (per-rule switch_to_workspace overrides).

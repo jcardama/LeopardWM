@@ -4693,10 +4693,26 @@ impl AppState {
             return false;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
+            let layout_viewport = self.layout_viewport(monitor_id);
+            if self.config.behavior.focus_follows_mouse_skip_shrunk
+                && self
+                    .workspaces
+                    .get(&monitor_id)
+                    .and_then(|v| v.get(ws_idx))
+                    .is_some_and(|ws| {
+                        !ws.is_floating(hwnd) && ws.is_fit_clipped(hwnd, layout_viewport)
+                    })
+            {
+                debug!(
+                    "Focus-follows-mouse: skipped shrunk window {} (click to focus)",
+                    hwnd
+                );
+                return false;
+            }
+
             self.focused_monitor = monitor_id;
 
             let viewport_width = self.viewport_width_for(monitor_id);
-            let layout_viewport = self.layout_viewport(monitor_id);
 
             if let Some(workspace) = self
                 .workspaces
@@ -4722,15 +4738,6 @@ impl AppState {
                     );
                     self.broadcast_focused_window_if_changed(monitor_id as i64, Some(hwnd));
                     return true;
-                }
-                if self.config.behavior.focus_follows_mouse_skip_shrunk
-                    && workspace.is_fit_clipped(hwnd, layout_viewport)
-                {
-                    debug!(
-                        "Focus-follows-mouse: skipped shrunk window {} (click to focus)",
-                        hwnd
-                    );
-                    return false;
                 }
                 if let Err(e) = workspace.focus_window(hwnd) {
                     debug!(
