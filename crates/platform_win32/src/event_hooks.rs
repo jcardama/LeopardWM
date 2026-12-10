@@ -39,6 +39,7 @@ const WM_QUIT_WINEVENT_THREAD: u32 = WM_USER + 3;
 pub struct MoveStartCapture {
     pub rect: Rect,
     pub generation: u64,
+    pub modifier_drag: bool,
 }
 
 /// Window event types that the daemon needs to handle.
