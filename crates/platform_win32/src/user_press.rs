@@ -6,11 +6,11 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, PostThreadMessageW,
-    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
-    GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PeekMessageW,
+    PostThreadMessageW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
+    WindowFromPoint, GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_SWAPBUTTON, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
 };
 
 pub(crate) const SELF_INJECTED_INPUT_TAG: usize = 0x4C57_4D49;
@@ -34,9 +34,19 @@ static DRAG_MODIFIER_FLAGS: AtomicU8 = AtomicU8::new(0);
 static MODIFIER_DRAG_HWND: AtomicU64 = AtomicU64::new(0);
 static MODIFIER_DRAG_OFFSET_X: AtomicI32 = AtomicI32::new(0);
 static MODIFIER_DRAG_OFFSET_Y: AtomicI32 = AtomicI32::new(0);
-static MODIFIER_DRAG_TARGET_X: AtomicI32 = AtomicI32::new(0);
-static MODIFIER_DRAG_TARGET_Y: AtomicI32 = AtomicI32::new(0);
+/// Packed `(x as u32) | ((y as u32) << 32)` so coalesced moves never tear.
+static MODIFIER_DRAG_TARGET_POS: AtomicU64 = AtomicU64::new(0);
 static MODIFIER_DRAG_MOVE_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn pack_pos(x: i32, y: i32) -> u64 {
+    (x as u32 as u64) | ((y as u32 as u64) << 32)
+}
+
+#[inline]
+fn unpack_pos(packed: u64) -> (i32, i32) {
+    (packed as u32 as i32, (packed >> 32) as u32 as i32)
+}
 
 enum ModifierDragCmd {
     Start {
@@ -91,27 +101,51 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
                             MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
                             let hwnd = MODIFIER_DRAG_HWND.load(Ordering::Acquire);
                             if hwnd != 0 {
-                                let x = MODIFIER_DRAG_TARGET_X.load(Ordering::Relaxed);
-                                let y = MODIFIER_DRAG_TARGET_Y.load(Ordering::Relaxed);
+                                let (x, y) =
+                                    unpack_pos(MODIFIER_DRAG_TARGET_POS.load(Ordering::Relaxed));
                                 if last_pos == Some((hwnd, x, y)) {
                                     continue;
                                 }
                                 last_pos = Some((hwnd, x, y));
                                 last_move_at = std::time::Instant::now();
                                 let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
-                                // Synchronous SetWindowPos on this dedicated worker thread
-                                // backpressures to the target window's actual frame rate
-                                // instead of flooding its message queue with SWP_ASYNCWINDOWPOS.
-                                unsafe {
-                                    let _ = SetWindowPos(
-                                        raw,
-                                        None,
-                                        x,
-                                        y,
-                                        0,
-                                        0,
-                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                    );
+                                // Abort cleanly if the target window was destroyed,
+                                // hung, or rejected (e.g. UIPI elevated window) so
+                                // the worker thread never blocks indefinitely and
+                                // MODIFIER_DRAG_HWND never gets stuck.
+                                let move_ok = unsafe {
+                                    IsWindow(Some(raw)).as_bool()
+                                        && !IsHungAppWindow(raw).as_bool()
+                                        && SetWindowPos(
+                                            raw,
+                                            None,
+                                            x,
+                                            y,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                        )
+                                        .is_ok()
+                                };
+                                if !move_ok {
+                                    last_pos = None;
+                                    if MODIFIER_DRAG_HWND
+                                        .compare_exchange(
+                                            hwnd,
+                                            0,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        if let Some(sender) =
+                                            crate::event_hooks::clone_event_sender()
+                                        {
+                                            let _ = sender.send(
+                                                crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -133,6 +167,11 @@ fn modifier_drag_sender() -> &'static std::sync::mpsc::Sender<ModifierDragCmd> {
 /// True while a modifier-initiated drag (e.g. Win+LMB) is active for `hwnd`.
 pub fn is_modifier_drag_active(hwnd: u64) -> bool {
     hwnd != 0 && MODIFIER_DRAG_HWND.load(Ordering::Acquire) == hwnd
+}
+
+/// True while any modifier-initiated drag is in progress.
+pub(crate) fn is_any_modifier_drag_active() -> bool {
+    MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0
 }
 
 /// Set the modifier combination (for example "Win" or "Alt+Shift") that drags
@@ -224,12 +263,14 @@ fn try_start_modifier_drag(pt: POINT) -> bool {
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return false;
     }
+    if MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0 {
+        finish_modifier_drag();
+    }
     let hwnd_id = hwnd.0 as usize as u64;
     let capture = capture_move_size_start(hwnd_id);
     MODIFIER_DRAG_OFFSET_X.store(rect.left - pt.x, Ordering::Relaxed);
     MODIFIER_DRAG_OFFSET_Y.store(rect.top - pt.y, Ordering::Relaxed);
-    MODIFIER_DRAG_TARGET_X.store(rect.left, Ordering::Relaxed);
-    MODIFIER_DRAG_TARGET_Y.store(rect.top, Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_POS.store(pack_pos(rect.left, rect.top), Ordering::Relaxed);
     MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
     MODIFIER_DRAG_HWND.store(hwnd_id, Ordering::Release);
     let _ = modifier_drag_sender().send(ModifierDragCmd::Start {
@@ -243,8 +284,7 @@ fn try_start_modifier_drag(pt: POINT) -> bool {
 fn update_modifier_drag(pt: POINT) {
     let x = pt.x + MODIFIER_DRAG_OFFSET_X.load(Ordering::Relaxed);
     let y = pt.y + MODIFIER_DRAG_OFFSET_Y.load(Ordering::Relaxed);
-    MODIFIER_DRAG_TARGET_X.store(x, Ordering::Relaxed);
-    MODIFIER_DRAG_TARGET_Y.store(y, Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_POS.store(pack_pos(x, y), Ordering::Relaxed);
     if !MODIFIER_DRAG_MOVE_PENDING.swap(true, Ordering::SeqCst) {
         let _ = modifier_drag_sender().send(ModifierDragCmd::Move);
     }
