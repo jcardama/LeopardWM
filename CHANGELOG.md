@@ -8,6 +8,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 - **Set the overview backdrop tint with `[overview] background_opacity`, from 0 (least tint) to 255 (most tint).** Leaving it out keeps the current look. Reopen the overview after a config reload to apply a change. Thanks to @vkravets for the contribution. (#207)
 - **Open matching windows on a specific monitor with the `open_on_monitor` window rule option.** Use `"primary"` or a device name such as `"DISPLAY1"`. If no monitor matches, the window opens as it normally would. Thanks to @bberka for the contribution. (#216)
+- **Switch to a window rule's workspace when a new window opens there.** Set `[behavior] switch_to_rule_workspace = true` or use `switch_to_workspace` on an individual rule to override the global default. Thanks to @bberka for the contribution. (#230)
 
 ### Improvements
 
