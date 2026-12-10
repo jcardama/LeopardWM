@@ -257,12 +257,14 @@ corner_style = "square"
 # match_max_height = 300
 # action = "ignore"
 
-# Per-app open behavior: open on a workspace (1-9), pin to a column slot
+# Per-app open behavior: open on a specific monitor ("primary" or a display
+# name like "DISPLAY1"), open on a workspace (1-9), pin to a column slot
 # (open_in_column, 1-based), set the initial column width (viewport fraction),
 # maximize the column, or make the window sticky so it follows you across
 # workspaces (add action = "float" for a floating overlay instead of a column).
 # [[window_rules]]
 # match_executable = "spotify.exe"
+# open_on_monitor = "primary"
 # open_on_workspace = 5
 # column_width = 0.5
 # open_maximized = false
