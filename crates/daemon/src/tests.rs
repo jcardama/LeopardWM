@@ -21322,6 +21322,35 @@ fn test_new_window_monitor_workspace_rule_precedence() {
 }
 
 #[test]
+fn test_new_window_monitor_cursor_prefers_cursor_monitor_and_falls_back_to_focused() {
+    let mut config = test_config();
+    config.behavior.new_window_monitor = crate::config::NewWindowMonitor::Cursor;
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+
+    // Cursor on monitor 2 (x = 1920..3840) wins over focused monitor 1.
+    assert_eq!(
+        state.preferred_new_window_monitor_with_cursor(false, Some((2200, 300))),
+        Some(2)
+    );
+    // Cursor outside all monitors falls back to focused monitor 1.
+    assert_eq!(
+        state.preferred_new_window_monitor_with_cursor(false, Some((9999, 9999))),
+        Some(1)
+    );
+    // Unavailable cursor falls back to focused monitor 1.
+    assert_eq!(
+        state.preferred_new_window_monitor_with_cursor(false, None),
+        Some(1)
+    );
+    // Sticky windows keep their own placement.
+    assert_eq!(
+        state.preferred_new_window_monitor_with_cursor(true, Some((2200, 300))),
+        None
+    );
+}
+
+#[test]
 fn test_new_window_monitor_sticky_keeps_opening_monitor() {
     for action in [
         crate::config::WindowAction::Tile,

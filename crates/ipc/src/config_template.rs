@@ -72,7 +72,8 @@ language = "en"
 # Automatically focus new windows when they appear
 focus_new_windows = true
 
-# Windows opening while LeopardWM runs use "opening" (default) or "focused".
+# Windows opening while LeopardWM runs use "opening" (default), "focused", or
+# "cursor" (monitor under the pointer, falling back to the focused monitor).
 # Already-open windows discovered at startup or reload/rescan keep their placement.
 # Workspace rules select the workspace index on that monitor for live openings.
 # Sticky windows keep their existing placement.
