@@ -216,7 +216,11 @@ impl Workspace {
             {
                 let view_left = row_rect.x + outer_left;
                 let view_right = view_left.saturating_add(vis_w);
-                let target_viewport_left = row.scroll_offset.round() as i32;
+                let target_viewport_left = row
+                    .active_animation
+                    .as_ref()
+                    .map_or(row.scroll_offset, |animation| animation.target())
+                    .round() as i32;
                 let target_screen_x = col_strip_x - target_viewport_left + view_left;
                 let clipped_left = target_screen_x.max(view_left);
                 let clipped_right = target_screen_x.saturating_add(eff_width).min(view_right);

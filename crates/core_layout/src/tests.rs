@@ -566,6 +566,22 @@ mod tests {
     }
 
     #[test]
+    fn fit_unfocused_uses_scroll_target_during_animation() {
+        let mut ws = Workspace::with_gaps(10, 0);
+        ws.set_fit_unfocused(true);
+        ws.set_centering_mode(CenteringMode::JustInView);
+        ws.insert_column_at_row(Column::new(1, 1000), 0, 0);
+        ws.insert_column_at_row(Column::new(2, 500), 0, 1);
+        ws.focus_right();
+        ws.ensure_focused_visible_animated(1000);
+        assert!(ws.is_animating());
+
+        let placements = ws.compute_placements_animated(Rect::new(0, 0, 1000, 600));
+        let first = placements.iter().find(|p| p.window_id == 1).unwrap();
+        assert_eq!(first.rect.width, 490);
+    }
+
+    #[test]
     fn fit_centers_rows_independently_with_inactive_columns() {
         let mut ws = Workspace::with_gaps(10, 20);
         ws.set_row_layout(&[1.0, 1.0]);
