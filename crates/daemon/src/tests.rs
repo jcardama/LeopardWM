@@ -21627,64 +21627,93 @@ fn test_failed_maximized_admission_restore_keeps_settling_grace() {
     assert!(!state.last_placed_layout_rects.contains_key(&100));
 }
 
-#[test]
-fn right_aligned_admission_keeps_existing_column_still_in_center_mode() {
-    for (focus_new, expired) in [(false, false), (true, false), (true, true)] {
-        let mut config = test_config();
-        config.behavior.focus_new_windows = focus_new;
-        let mut state = AppState::new_with_config(config, test_monitors());
-        let monitor = state.focused_monitor;
-        let viewport = state.viewport_width_for(monitor);
-        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[0];
-        workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Off);
-        workspace.set_centering_mode(leopardwm_core_layout::CenteringMode::Center);
-        workspace.set_center_past_edges(true);
-        workspace.set_reduce_motion(true);
-        workspace.set_default_column_width(300);
-        workspace.insert_window(1, Some(300)).unwrap();
-        workspace
-            .align_focused_column_animated(leopardwm_core_layout::ColumnAlignment::Right, viewport);
-        let old_x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
-        state
-            .injected_window_info
-            .insert(100, make_test_window_info(100));
-        let outcome = state.try_admit_window_at_with_native_ops(
+fn right_aligned_focus_fixture(focus_new: bool) -> (AppState, i32) {
+    let mut config = test_config();
+    config.behavior.focus_new_windows = focus_new;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    let monitor = state.focused_monitor;
+    let viewport = state.viewport_width_for(monitor);
+    let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[0];
+    workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Off);
+    workspace.set_centering_mode(leopardwm_core_layout::CenteringMode::Center);
+    workspace.set_center_past_edges(true);
+    workspace.set_reduce_motion(true);
+    workspace.set_default_column_width(300);
+    workspace.insert_window(1, Some(300)).unwrap();
+    workspace
+        .align_focused_column_animated(leopardwm_core_layout::ColumnAlignment::Right, viewport);
+    let old_x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
+    state
+        .injected_window_info
+        .insert(100, make_test_window_info(100));
+    assert_eq!(
+        state.try_admit_window_at_with_native_ops(
             100,
             crate::event_handler::AdmissionKind::Automatic,
-            None,
+            Some(1000),
             |_| false,
             |_| Ok(true),
-        );
-        assert_eq!(outcome, crate::event_handler::AdmitOutcome::Admitted);
-        let workspace = &state.workspaces[&monitor][0];
-        assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
-        assert_eq!(
-            workspace.column_x(1) - workspace.scroll_offset().round() as i32,
-            old_x
-        );
-        state.previous_focused_hwnd = Some(1);
-        state.last_prune_at = Some(std::time::Instant::now());
-        state.injected_focus_user_initiated = Some(true);
-        if expired {
-            *state.left_insert_focus_reveal_guards.get_mut(&100).unwrap() -=
-                std::time::Duration::from_secs(1);
-        }
-        state.handle_window_event(WindowEvent::Focused(100, 0));
-        let workspace = &state.workspaces[&monitor][0];
-        assert_eq!(workspace.focused_window(), Some(100));
-        let new_x = workspace.column_x(1) - workspace.scroll_offset().round() as i32;
-        assert_eq!(new_x == old_x, !expired);
-        assert_eq!(state.previous_focused_hwnd, Some(100));
-        if !expired {
-            state.handle_window_event(WindowEvent::Focused(1, 0));
-            state.handle_window_event(WindowEvent::Focused(100, 0));
-            let workspace = &state.workspaces[&monitor][0];
-            assert_ne!(
-                workspace.column_x(1) - workspace.scroll_offset().round() as i32,
-                old_x
+        ),
+        crate::event_handler::AdmitOutcome::Admitted
+    );
+    let workspace = &state.workspaces[&monitor][0];
+    assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
+    assert_eq!(
+        workspace.column_x(1) - workspace.scroll_offset().round() as i32,
+        old_x
+    );
+    state.previous_focused_hwnd = Some(1);
+    state.last_prune_at = Some(std::time::Instant::now());
+    state.injected_focus_user_initiated = Some(true);
+    (state, old_x)
+}
+
+#[test]
+fn right_aligned_focus_uses_activation_time_not_delivery_time() {
+    for focus_new in [false, true] {
+        for (event_time, timely) in [(2000, true), (2500, true), (2501, false)] {
+            let (mut state, old_x) = right_aligned_focus_fixture(focus_new);
+            state
+                .left_insert_focus_reveal_guards
+                .get_mut(&100)
+                .unwrap()
+                .admitted_at -= std::time::Duration::from_millis(700);
+            state.handle_window_event(WindowEvent::Focused(100, event_time));
+            let workspace = &state.workspaces[&state.focused_monitor][0];
+            assert_eq!(workspace.focused_window(), Some(100));
+            let x = workspace.column_x(1) - workspace.scroll_offset().round() as i32;
+            assert_eq!(
+                x == old_x,
+                timely,
+                "focus_new={focus_new} event_time={event_time}"
             );
+            assert_eq!(state.previous_focused_hwnd, Some(100));
         }
     }
+}
+
+#[test]
+fn right_aligned_focus_reveals_if_newcomer_was_clipped() {
+    let (mut state, _) = right_aligned_focus_fixture(true);
+    let monitor = state.focused_monitor;
+    state.workspaces.get_mut(&monitor).unwrap()[0].set_scroll_offset(100.0);
+    state.handle_window_event(WindowEvent::Focused(100, 1001));
+    let workspace = &state.workspaces[&monitor][0];
+    let x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
+    assert!(x >= 0);
+}
+
+#[test]
+fn right_aligned_focus_guard_is_single_use() {
+    let (mut state, _) = right_aligned_focus_fixture(true);
+    let monitor = state.focused_monitor;
+    state.handle_window_event(WindowEvent::Focused(100, 1001));
+    state.handle_window_event(WindowEvent::Focused(1, 1002));
+    let before = state.workspaces[&monitor][0].scroll_offset();
+    state.handle_window_event(WindowEvent::Focused(100, 1003));
+    let workspace = &state.workspaces[&monitor][0];
+    assert_eq!(workspace.focused_window(), Some(100));
+    assert_ne!(workspace.scroll_offset(), before);
 }
 
 #[test]

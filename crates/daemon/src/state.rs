@@ -12,6 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeftInsertFocusRevealGuard {
+    pub(crate) admitted_at: std::time::Instant,
+    pub(crate) admitted_at_event_ms: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DragPreviewMode {
     None,
@@ -702,7 +708,7 @@ pub(crate) struct AppState {
     /// distinguish transient popups (managed briefly) from real windows
     /// (managed for a long time, e.g., close-to-tray apps).
     pub(crate) window_managed_at: HashMap<u64, std::time::Instant>,
-    pub(crate) left_insert_focus_reveal_guards: HashMap<u64, std::time::Instant>,
+    pub(crate) left_insert_focus_reveal_guards: HashMap<u64, LeftInsertFocusRevealGuard>,
     pub(crate) pending_maximized_admission_restores: HashSet<u64>,
     pub(crate) defocused_maximized_restore_attempts: HashSet<u64>,
     pub(crate) defocused_maximized_restore_intents:

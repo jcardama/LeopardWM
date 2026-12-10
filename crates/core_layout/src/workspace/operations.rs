@@ -97,6 +97,26 @@ impl Workspace {
         .then_some(index)
     }
 
+    /// Whether a column fits fully inside the visible strip at its current scroll position.
+    pub fn column_is_fully_visible_for_row(
+        &self,
+        row_idx: usize,
+        column_idx: usize,
+        viewport_width: i32,
+    ) -> bool {
+        let Some(column) = self
+            .rows
+            .get(row_idx)
+            .and_then(|row| row.columns.get(column_idx))
+        else {
+            return false;
+        };
+        let x = i64::from(self.column_x_for_row(row_idx, column_idx))
+            - i64::from(self.effective_scroll_offset_for_row(row_idx).round() as i32);
+        let width = self.effective_column_width(column);
+        x >= 0 && x + i64::from(width) <= i64::from(self.visible_width(viewport_width))
+    }
+
     /// Insert before a right-aligned column while preserving its target screen position.
     /// Returns whether the inserted column is fully visible.
     pub fn insert_window_left_of_right_aligned(
@@ -130,10 +150,7 @@ impl Workspace {
             let signature = self.fit_signature(row_idx, viewport_width, crate::row::FitEdge::Right);
             *self.rows[row_idx].fit_release.borrow_mut() = Some(signature);
         }
-        let x = i64::from(self.column_x_for_row(row_idx, column_idx))
-            - i64::from(offset.round() as i32);
-        let width = self.effective_column_width(&self.rows[row_idx].columns[column_idx]);
-        Ok(x >= 0 && x + i64::from(width) <= i64::from(self.visible_width(viewport_width)))
+        Ok(self.column_is_fully_visible_for_row(row_idx, column_idx, viewport_width))
     }
 
     pub(super) fn scroll_bounds_for_row(

@@ -16,6 +16,7 @@ use leopardwm_platform_win32::{
 };
 use tracing::{debug, info, warn};
 
+const FOCUS_INPUT_RECENT_MS: u32 = 1500;
 pub(crate) const MINIMIZE_HANDOFF_WINDOW_MS: u32 = 500; // Windows timestamps post-minimize focus handoff events after the minimize.
 
 /// How long after a window is first managed to treat it as still settling its
@@ -1413,11 +1414,19 @@ impl AppState {
                     }
                     self.record_managed_lifetime(hwnd, admitted_at_event_ms);
                     if skip_reveal {
-                        let ttl =
-                            std::time::Duration::from_millis(u64::from(MINIMIZE_HANDOFF_WINDOW_MS));
-                        self.left_insert_focus_reveal_guards
-                            .retain(|_, at| now.duration_since(*at) < ttl);
-                        self.left_insert_focus_reveal_guards.insert(hwnd, now);
+                        let event_time =
+                            admitted_at_event_ms.unwrap_or_else(|| self.event_time_now_ms());
+                        self.left_insert_focus_reveal_guards.retain(|_, guard| {
+                            now.duration_since(guard.admitted_at)
+                                < std::time::Duration::from_secs(10)
+                        });
+                        self.left_insert_focus_reveal_guards.insert(
+                            hwnd,
+                            crate::state::LeftInsertFocusRevealGuard {
+                                admitted_at: now,
+                                admitted_at_event_ms: event_time,
+                            },
+                        );
                     }
                     self.prepare_admission_maximize_restore(
                         hwnd,
@@ -2514,9 +2523,13 @@ impl AppState {
         let skip_reveal = self
             .left_insert_focus_reveal_guards
             .remove(&hwnd)
-            .is_some_and(|at| {
-                at.elapsed()
-                    < std::time::Duration::from_millis(u64::from(MINIMIZE_HANDOFF_WINDOW_MS))
+            .is_some_and(|guard| {
+                event_time_is_no_later_than(
+                    event_time_ms,
+                    guard
+                        .admitted_at_event_ms
+                        .wrapping_add(FOCUS_INPUT_RECENT_MS),
+                )
             });
         // Skip if this window is already our tracked focus — avoids
         // feedback loops where sync_foreground_window triggers another
@@ -2705,7 +2718,6 @@ impl AppState {
             // scroll. The user can still hotkey the focus shift,
             // which goes through `command_handler` and bypasses
             // this gate entirely.
-            const FOCUS_INPUT_RECENT_MS: u32 = 1500;
             let user_initiated = leopardwm_platform_win32::ms_since_last_user_input()
                 .map(|ms| ms <= FOCUS_INPUT_RECENT_MS)
                 .unwrap_or(false);
@@ -2743,7 +2755,14 @@ impl AppState {
                         "Focus changed to window {} on monitor {} (user_initiated={})",
                         hwnd, monitor_id, user_initiated
                     );
-                    if user_initiated && !skip_reveal {
+                    if user_initiated
+                        && !(skip_reveal
+                            && workspace.column_is_fully_visible_for_row(
+                                workspace.focused_row(),
+                                workspace.focused_column_index(),
+                                viewport_width,
+                            ))
+                    {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     }
                 }
