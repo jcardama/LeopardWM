@@ -10,6 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Improvements
 
+- **A tabbed column now follows a sticky window as one group, so the tabs stay together when you switch workspaces.** Thanks to @vincentjgoh for the report. (#208)
 - **LeopardWM now sends fewer unnecessary window operations to other apps.** It also avoids redundant updates to its own interface.
 - **`lwm doctor` now reports window operations sent to other apps since LeopardWM started and the busiest call sites.** Diagnostic snapshots show foreign primary operations and total foreign calls. Both reports show the per-minute rate for foreign primary operations.
 

@@ -1,6 +1,8 @@
 //! Sticky windows follow workspace switches on their own monitor, preserving
 //! tiled or floating mode. The HWND set is session-only.
 
+use std::collections::HashSet;
+
 use tracing::{info, warn};
 
 use crate::state::AppState;
@@ -70,6 +72,24 @@ impl AppState {
         }
     }
 
+    pub(crate) fn sticky_followers(&self) -> HashSet<u64> {
+        let mut followers = self.sticky_windows.clone();
+        for &wid in &self.sticky_windows {
+            let Some((mon, ws_idx)) = self.find_window_workspace(wid) else {
+                continue;
+            };
+            let ws = &self.workspaces[&mon][ws_idx];
+            if let Some(column) = ws
+                .find_window_location_rc(wid)
+                .and_then(|(row, col, _)| ws.column_for_row(row, col))
+                .filter(|column| column.is_tabbed())
+            {
+                followers.extend(column.windows().iter().copied());
+            }
+        }
+        followers
+    }
+
     /// Rehome sticky windows on the focused monitor after switching its active
     /// workspace and before applying layout. Other monitors stay untouched.
     pub(crate) fn rehome_sticky_windows(&mut self) {
@@ -104,6 +124,42 @@ impl AppState {
                 .is_some_and(|ws| ws.is_floating(wid));
 
             if !is_floating {
+                let group = self.workspaces.get(&mon).and_then(|workspaces| {
+                    let source = workspaces.get(ws_idx)?;
+                    let (row, col, _) = source.find_window_location_rc(wid)?;
+                    let column = source.column_for_row(row, col)?;
+                    if !column.is_tabbed() || column.len() <= 1 {
+                        return None;
+                    }
+                    let minimized = column
+                        .windows()
+                        .iter()
+                        .copied()
+                        .filter(|&id| source.is_minimized(id))
+                        .collect::<Vec<_>>();
+                    Some((row, col, minimized))
+                });
+                if let Some((row, col, minimized)) = group {
+                    let viewport_width = self.viewport_width_for(mon);
+                    let workspaces = self.workspaces.get_mut(&mon).unwrap();
+                    let source = &mut workspaces[ws_idx];
+                    let column = source.remove_column_for_transfer(row, col).unwrap();
+                    source.reconcile_scroll_bounds(viewport_width);
+                    let target = &mut workspaces[active];
+                    let target_row = target.focused_row();
+                    let end = target.columns_for_row(target_row).len();
+                    let active_tab = column.active_tab_idx().map(|idx| column.windows()[idx]);
+                    target.insert_column_at_row(column, target_row, end);
+                    for id in minimized {
+                        target.mark_minimized(id);
+                    }
+                    if end == 0 {
+                        if let Some(id) = active_tab.filter(|&id| !target.is_minimized(id)) {
+                            let _ = target.focus_window(id);
+                        }
+                    }
+                    continue;
+                }
                 // Tiled sticky: capture its column width, remove from source,
                 // then append as a column at the END of the active workspace
                 // without stealing focus. Carrying the width keeps the window

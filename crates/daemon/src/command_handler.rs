@@ -1976,15 +1976,13 @@ impl AppState {
 
         let mut new_placements = self.workspace_placements(monitor, idx);
 
-        // Keep sticky windows out of the slide animation so they sit
-        // still while the rest of the layout scrolls past.
+        // Keep sticky windows and their tabbed companions out of the slide.
+        let sticky_followers = self.sticky_followers();
         old_placements.retain(|p| {
-            !self.sticky_windows.contains(&p.window_id)
-                && !self.is_application_fullscreen(p.window_id)
+            !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
         });
         new_placements.retain(|p| {
-            !self.sticky_windows.contains(&p.window_id)
-                && !self.is_application_fullscreen(p.window_id)
+            !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
         });
 
         let mut start_rects = std::collections::HashMap::new();

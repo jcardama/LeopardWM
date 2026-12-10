@@ -27797,6 +27797,136 @@ fn test_tiled_sticky_follows_switch_as_end_column() {
 }
 
 #[test]
+fn test_sticky_tabbed_group_follows_without_sliding_or_stealing_focus() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window_in_column_at(101, 0, 1).unwrap();
+    ws.column_mut(0).unwrap().set_tabbed(1);
+    ws.focus_window(101).unwrap();
+    state.toggle_sticky_window(100);
+    state.previous_focused_hwnd = Some(101);
+    state.ensure_workspace_exists(mon, 1);
+    state.workspaces.get_mut(&mon).unwrap()[1]
+        .insert_window(200, Some(800))
+        .unwrap();
+    state.reduce_motion = false;
+
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    let workspaces = &state.workspaces[&mon];
+    assert!(!workspaces[0].contains_window(100));
+    assert!(!workspaces[0].contains_window(101));
+    let dest = &workspaces[1];
+    assert_eq!(dest.focused_window(), Some(200));
+    assert_eq!(dest.column_count(), 2);
+    let group = dest.column(1).unwrap();
+    assert_eq!(group.windows(), &[100, 101]);
+    assert!(group.is_tabbed());
+    assert_eq!(group.active_tab_idx(), Some(1));
+    assert_eq!(group.width(), 500);
+    let transition = state.layout_transition.as_ref().unwrap();
+    assert!(!transition.start_rects.contains_key(&101));
+    assert!(!transition.exit_rects.contains_key(&101));
+    assert!(!transition.start_rects.contains_key(&100));
+    assert!(!transition.exit_rects.contains_key(&100));
+    assert!(transition.start_rects.contains_key(&200));
+
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    );
+    let source = &state.workspaces[&mon][0];
+    assert_eq!(source.column_count(), 1);
+    let group = source.column(0).unwrap();
+    assert_eq!(group.windows(), &[100, 101]);
+    assert!(group.is_tabbed());
+    assert_eq!(group.active_tab_idx(), Some(1));
+    assert_eq!(group.width(), 500);
+}
+
+#[test]
+fn test_sticky_tabbed_group_preserves_minimized_tabs_and_moves_once() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window_in_column_at(101, 0, 1).unwrap();
+    ws.insert_window_in_column_at(102, 0, 2).unwrap();
+    ws.column_mut(0).unwrap().set_tabbed(0);
+    ws.mark_minimized(102);
+    state.toggle_sticky_window(100);
+    state.toggle_sticky_window(101);
+    state.ensure_workspace_exists(mon, 1);
+    state.active_workspace.insert(mon, 1);
+    state.rehome_sticky_windows();
+
+    let source = &state.workspaces[&mon][0];
+    assert!(!source.contains_window(102));
+    assert!(!source.is_minimized(102));
+    let dest = &state.workspaces[&mon][1];
+    assert_eq!(dest.column_count(), 1);
+    assert_eq!(dest.column(0).unwrap().windows(), &[100, 101, 102]);
+    assert!(dest.column(0).unwrap().is_tabbed());
+    assert!(dest.is_minimized(102));
+}
+
+#[test]
+fn test_sticky_tabbed_group_consume_and_expel_change_what_follows() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window_in_column_at(101, 0, 1).unwrap();
+    ws.column_mut(0).unwrap().set_tabbed(0);
+    state.toggle_sticky_window(100);
+    state.ensure_workspace_exists(mon, 1);
+    state.workspaces.get_mut(&mon).unwrap()[1]
+        .insert_window(200, Some(500))
+        .unwrap();
+    state.previous_focused_hwnd = Some(101);
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace_mut().unwrap();
+    assert_eq!(ws.column(1).unwrap().windows(), &[100, 101]);
+    ws.focus_window(100).unwrap();
+    assert_eq!(
+        state.handle_command(IpcCommand::ConsumeFromLeft),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace_mut().unwrap();
+    let (_, col, _) = ws.find_window_location_rc(100).unwrap();
+    assert!(ws.column(col).unwrap().contains(200));
+    assert!(ws.column(col).unwrap().is_tabbed());
+    ws.focus_window(101).unwrap();
+    assert_eq!(
+        state.handle_command(IpcCommand::ExpelToRight),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace().unwrap();
+    assert_ne!(
+        ws.find_window_location_rc(100).unwrap().1,
+        ws.find_window_location_rc(101).unwrap().1
+    );
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    );
+    let source = &state.workspaces[&mon][1];
+    assert!(source.contains_window(101));
+    assert!(!source.contains_window(200));
+    let dest = &state.workspaces[&mon][0];
+    let (_, col, _) = dest.find_window_location_rc(100).unwrap();
+    assert!(dest.column(col).unwrap().contains(200));
+    assert!(!dest.contains_window(101));
+}
+
+#[test]
 fn test_tiled_sticky_preserves_column_width_across_switch() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let mon = state.focused_monitor;
