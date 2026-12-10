@@ -19,6 +19,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Sticky windows now follow workspace switches caused by Alt+Tab or other focus changes, and stay minimized if they were minimized.** Choosing a tab or moving focus during the workspace slide no longer restores focus to the previous sticky window.
 - **A window that lands a few pixels taller than requested, such as Task Manager or Control Panel, no longer grows taller on every layout pass when it is alone in its column.** Thanks to @bberka for the report. (#212)
 - **LeopardWM now releases the taskbar COM object before COM shuts down when taskbar setup fails.**
+- **The overview now always opens with the focused window selected, instead of the window selected when it last closed.** Thanks to @1214469 for the report. (#197)
 
 ## 0.4.3
 

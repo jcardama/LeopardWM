@@ -1425,7 +1425,7 @@ impl OverviewOverlay {
     }
 
     pub fn selected_window_id(&self) -> Option<u64> {
-        state().selection_window_id()
+        selected_window_id(&state())
     }
 
     /// Replace the displayed model in place (overlay stays visible).
@@ -1560,6 +1560,14 @@ fn is_closing_state(s: &OverviewState) -> bool {
 
 fn is_visible_or_closing_state(s: &OverviewState) -> bool {
     s.visible || matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing)
+}
+
+fn selected_window_id(s: &OverviewState) -> Option<u64> {
+    if is_closing_state(s) {
+        None
+    } else {
+        s.selection_window_id()
+    }
 }
 
 /// Apply a model refresh for [`OverviewOverlay::update_model`]. Returns
@@ -4783,6 +4791,28 @@ mod tests {
         assert_eq!(backdrop_alpha(BackdropMode::Blur, Some(0)), 0);
         assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, Some(0)), 1);
         assert_eq!(backdrop_alpha(BackdropMode::AlphaDim, Some(255)), 255);
+    }
+
+    #[test]
+    fn selection_is_only_exposed_during_an_open_session() {
+        let mut closing = overlay_state(glide_model(150));
+        closing.selected = Some((0, 0));
+        closing.thumbnails.insert(7, ThumbnailHandle::fake());
+        assert_eq!(selected_window_id(&closing), Some(7));
+        assert!(matches!(
+            start_close(&mut closing, None, false),
+            CloseStart::Started
+        ));
+
+        let mut hidden = overlay_state(glide_model(0));
+        hidden.selected = Some((0, 0));
+        assert_eq!(selected_window_id(&hidden), Some(7));
+        hidden.visible = false;
+
+        assert_eq!(
+            [selected_window_id(&closing), selected_window_id(&hidden)],
+            [None, None]
+        );
     }
 
     #[test]
