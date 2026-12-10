@@ -148,6 +148,23 @@ impl AppState {
     }
 
     pub(crate) fn preferred_new_window_monitor(&self, sticky: bool) -> Option<MonitorId> {
+        #[cfg(not(test))]
+        let cursor = if self.config.behavior.new_window_monitor == config::NewWindowMonitor::Cursor
+        {
+            leopardwm_platform_win32::get_cursor_pos()
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let cursor: Option<(i32, i32)> = None;
+        self.preferred_new_window_monitor_with_cursor(sticky, cursor)
+    }
+
+    pub(crate) fn preferred_new_window_monitor_with_cursor(
+        &self,
+        sticky: bool,
+        cursor: Option<(i32, i32)>,
+    ) -> Option<MonitorId> {
         if sticky {
             return None;
         }
@@ -157,29 +174,18 @@ impl AppState {
                 .monitors
                 .contains_key(&self.focused_monitor)
                 .then_some(self.focused_monitor),
-            config::NewWindowMonitor::Cursor => {
-                #[cfg(not(test))]
-                let cursor = leopardwm_platform_win32::get_cursor_pos();
-                #[cfg(test)]
-                let cursor: Option<(i32, i32)> = None;
-                cursor
-                    .and_then(|(x, y)| {
-                        self.monitors
-                            .values()
-                            .find(|m| {
-                                x >= m.rect.x
-                                    && x < m.rect.x + m.rect.width
-                                    && y >= m.rect.y
-                                    && y < m.rect.y + m.rect.height
-                            })
-                            .map(|m| m.id)
-                    })
-                    .or_else(|| {
-                        self.monitors
-                            .contains_key(&self.focused_monitor)
-                            .then_some(self.focused_monitor)
-                    })
-            }
+            config::NewWindowMonitor::Cursor => cursor
+                .and_then(|(x, y)| {
+                    self.monitors
+                        .values()
+                        .find(|m| m.contains_point(x, y))
+                        .map(|m| m.id)
+                })
+                .or_else(|| {
+                    self.monitors
+                        .contains_key(&self.focused_monitor)
+                        .then_some(self.focused_monitor)
+                }),
         }
     }
 
