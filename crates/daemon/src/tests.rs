@@ -27846,6 +27846,65 @@ fn test_sticky_tabbed_group_follows_without_sliding_or_stealing_focus() {
     assert!(group.is_tabbed());
     assert_eq!(group.active_tab_idx(), Some(1));
     assert_eq!(group.width(), 500);
+    assert_eq!(source.focused_window(), Some(101));
+    assert_eq!(state.previous_focused_hwnd, Some(101));
+}
+
+#[test]
+fn test_sticky_tabbed_group_focuses_visible_tab_on_empty_workspace() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(500)).unwrap();
+    ws.insert_window_in_column_at(101, 0, 1).unwrap();
+    ws.insert_window_in_column_at(102, 0, 2).unwrap();
+    ws.insert_window(200, Some(500)).unwrap();
+    state.toggle_sticky_window(102);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.mark_minimized(100);
+    ws.mark_minimized(102);
+    ws.column_mut(0).unwrap().set_tabbed(2);
+    ws.focus_window(200).unwrap();
+    state.previous_focused_hwnd = Some(200);
+
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.focused_window(), Some(101));
+    assert_eq!(ws.column(0).unwrap().active_tab_idx(), Some(1));
+    assert_eq!(
+        state.handle_command(IpcCommand::ExpelToRight),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.column(1).unwrap().windows(), &[101]);
+    assert!(ws.is_minimized(100));
+    assert!(ws.is_minimized(102));
+}
+
+#[test]
+fn test_skip_empty_workspace_ignores_sticky_tabbed_followers() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mon = state.focused_monitor;
+    state.config.behavior.skip_empty_workspaces = true;
+    state.ensure_workspace_exists(mon, 2);
+    let workspaces = state.workspaces.get_mut(&mon).unwrap();
+    workspaces[1].insert_window(100, Some(500)).unwrap();
+    workspaces[1].insert_window_in_column_at(101, 0, 1).unwrap();
+    workspaces[1].column_mut(0).unwrap().set_tabbed(0);
+    workspaces[2].insert_window(200, Some(500)).unwrap();
+    state.toggle_sticky_window(100);
+
+    assert_eq!(
+        state.handle_command(IpcCommand::WorkspaceNext),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(mon), 2);
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.contains_window(200));
+    assert!(ws.contains_window(100));
+    assert!(ws.contains_window(101));
 }
 
 #[test]

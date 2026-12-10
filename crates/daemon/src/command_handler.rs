@@ -1386,6 +1386,7 @@ impl AppState {
             IpcCommand::WorkspaceNext => true,
             _ => unreachable!(),
         };
+        let sticky_followers = self.sticky_followers();
         let target = (1..COUNT).find_map(|distance| {
             let idx = if wrap {
                 if forward {
@@ -1405,7 +1406,7 @@ impl AppState {
                     .is_some_and(|ws| {
                         ws.all_window_ids()
                             .iter()
-                            .any(|hwnd| !self.sticky_windows.contains(hwnd))
+                            .any(|hwnd| !sticky_followers.contains(hwnd))
                     })
             };
             (!self.config.behavior.skip_empty_workspaces || occupied()).then_some(idx)

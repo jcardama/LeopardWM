@@ -148,13 +148,15 @@ impl AppState {
                     let target = &mut workspaces[active];
                     let target_row = target.focused_row();
                     let end = target.columns_for_row(target_row).len();
-                    let active_tab = column.active_tab_idx().map(|idx| column.windows()[idx]);
+                    let visible_tab = column
+                        .effective_visible_tab(|id| minimized.contains(&id))
+                        .map(|idx| column.windows()[idx]);
                     target.insert_column_at_row(column, target_row, end);
                     for id in minimized {
                         target.mark_minimized(id);
                     }
                     if end == 0 {
-                        if let Some(id) = active_tab.filter(|&id| !target.is_minimized(id)) {
+                        if let Some(id) = visible_tab {
                             let _ = target.focus_window(id);
                         }
                     }
