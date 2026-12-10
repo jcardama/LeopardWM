@@ -346,43 +346,95 @@ pub fn cursor_is_over_window(hwnd: WindowId) -> bool {
     }
 }
 
-/// Whether the current foreground window is a popup/dialog that belongs to
-/// `hwnd`: an owned window (its owner chain reaches `hwnd`), or a dialog-like or
-/// owned window from the same process. Focus-follows-mouse uses this to avoid
-/// stealing focus from a modal dialog when the pointer rests over its parent:
-/// foregrounding the parent buries the dialog behind it.
-pub fn foreground_is_popup_of(hwnd: WindowId) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindow, GetWindowThreadProcessId, GW_OWNER,
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerChain {
+    /// No `GW_OWNER` exists on the window.
+    None,
+    /// Walking `GW_OWNER` reaches `target`.
+    ReachesTarget,
+    /// Walking `GW_OWNER` encounters at least one visible owner that is not `target`.
+    VisibleOther,
+    /// Walking `GW_OWNER` encounters only hidden owners and never reaches `target`.
+    HiddenOnly,
+}
+
+fn classify_owner_chain(window: HWND, target: HWND) -> OwnerChain {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg.0 as WindowId == hwnd || !IsWindowVisible(fg).as_bool() {
-            return false;
+        let mut cur = GetWindow(window, GW_OWNER).ok().filter(|o| !o.is_invalid());
+        if cur.is_none() {
+            return OwnerChain::None;
         }
-        let target = HWND(hwnd as *mut c_void);
-        let mut has_owner = false;
-        let mut cur = GetWindow(fg, GW_OWNER).ok().filter(|o| !o.is_invalid());
+        let mut saw_visible_other = false;
         let mut depth = 0;
         while let Some(owner) = cur {
-            has_owner = true;
             if owner == target {
-                return true;
+                return OwnerChain::ReachesTarget;
+            }
+            if IsWindowVisible(owner).as_bool() {
+                saw_visible_other = true;
             }
             depth += 1;
-            if depth > 8 {
+            if depth >= 16 {
                 break;
             }
             cur = GetWindow(owner, GW_OWNER).ok().filter(|o| !o.is_invalid());
         }
-        if !has_owner && !is_dialog_like_window(fg.0 as WindowId) {
+        if saw_visible_other {
+            OwnerChain::VisibleOther
+        } else {
+            OwnerChain::HiddenOnly
+        }
+    }
+}
+
+/// Whether `ancestor` appears anywhere in `window`'s `GW_OWNER` chain.
+pub(crate) fn is_owned_by(window: HWND, ancestor: HWND) -> bool {
+    classify_owner_chain(window, ancestor) == OwnerChain::ReachesTarget
+}
+
+/// Whether `fg` is a visible popup/dialog that belongs to `target`:
+/// - its `GW_OWNER` chain reaches `target`, or
+/// - it is ownerless and dialog-like (or its owner chain ends only at hidden
+///   owners, as some frameworks use) and belongs to the same process as `target`.
+///
+/// When `fg`'s owner chain reaches a visible owner other than `target`, this
+/// returns `false` so a dialog owned by one window of an app does not block
+/// focus-follows-mouse on sibling windows of the same app.
+pub fn is_popup_of(fg: WindowId, target: WindowId) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if fg == 0 || target == 0 || fg == target {
+        return false;
+    }
+    let fg_hwnd = HWND(fg as *mut c_void);
+    let target_hwnd = HWND(target as *mut c_void);
+    unsafe {
+        if !IsWindowVisible(fg_hwnd).as_bool() {
             return false;
         }
+        match classify_owner_chain(fg_hwnd, target_hwnd) {
+            OwnerChain::ReachesTarget => return true,
+            OwnerChain::VisibleOther => return false,
+            OwnerChain::HiddenOnly => {}
+            OwnerChain::None => {
+                if !is_dialog_like_window(fg) {
+                    return false;
+                }
+            }
+        }
         let (mut fg_pid, mut target_pid) = (0u32, 0u32);
-        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        GetWindowThreadProcessId(target, Some(&mut target_pid));
+        GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+        GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
         fg_pid != 0 && fg_pid == target_pid
     }
+}
+
+/// Whether the current foreground window is a popup/dialog that belongs to
+/// `hwnd`. Focus-follows-mouse uses this to avoid stealing focus from a modal
+/// dialog when the pointer rests over its parent: foregrounding the parent
+/// buries the dialog behind it.
+pub fn foreground_is_popup_of(hwnd: WindowId) -> bool {
+    crate::get_foreground_window().is_some_and(|fg| is_popup_of(fg, hwnd))
 }
 
 /// Get the visible (DWM extended frame) rect of a window in screen coordinates.
@@ -742,5 +794,93 @@ mod tests {
     #[test]
     fn test_window_id_to_hwnd_nonzero_succeeds() {
         assert_eq!(window_id_to_hwnd(12345).unwrap().0 as usize, 12345);
+    }
+
+    #[test]
+    fn test_is_popup_of_owner_chains_and_fallback() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_STYLE, WS_CAPTION, WS_EX_NOACTIVATE,
+            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+        };
+
+        let make_window = |style: WINDOW_STYLE, owner: Option<HWND>| -> HWND {
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    None,
+                    style,
+                    -10000,
+                    -10000,
+                    120,
+                    120,
+                    owner,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+
+        let parent_a = make_window(WS_OVERLAPPEDWINDOW | WS_VISIBLE, None);
+        let parent_b = make_window(WS_OVERLAPPEDWINDOW | WS_VISIBLE, None);
+        let owned_popup = make_window(WS_POPUP | WS_VISIBLE, Some(parent_a));
+        let nested_popup = make_window(WS_POPUP | WS_VISIBLE, Some(owned_popup));
+        let hidden_owner = make_window(WS_POPUP, None);
+        let hidden_owned_popup = make_window(WS_POPUP | WS_VISIBLE, Some(hidden_owner));
+        let ownerless_dialog = make_window(WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, None);
+        let unrelated_main = make_window(WS_OVERLAPPEDWINDOW | WS_VISIBLE, None);
+
+        let id = |h: HWND| h.0 as WindowId;
+
+        assert!(
+            is_popup_of(id(owned_popup), id(parent_a)),
+            "direct owned popup should match its owner"
+        );
+        assert!(
+            is_popup_of(id(nested_popup), id(parent_a)),
+            "nested owned popup should match its ancestor owner"
+        );
+        assert!(
+            !is_popup_of(id(owned_popup), id(parent_b)),
+            "popup owned by visible sibling A must not match B"
+        );
+        assert!(
+            !is_popup_of(id(nested_popup), id(parent_b)),
+            "nested popup owned by visible sibling A must not match B"
+        );
+        assert!(
+            is_popup_of(id(hidden_owned_popup), id(parent_a)),
+            "popup owned only by hidden owner should fall back to same-process check"
+        );
+        assert!(
+            is_popup_of(id(ownerless_dialog), id(parent_a)),
+            "ownerless dialog-like window in same process should match"
+        );
+        assert!(
+            !is_popup_of(id(unrelated_main), id(parent_a)),
+            "unrelated main window in same process must not match"
+        );
+        assert!(
+            !is_popup_of(id(parent_a), id(parent_a)),
+            "window must not match itself"
+        );
+
+        unsafe {
+            for h in [
+                nested_popup,
+                owned_popup,
+                hidden_owned_popup,
+                hidden_owner,
+                ownerless_dialog,
+                unrelated_main,
+                parent_b,
+                parent_a,
+            ] {
+                let _ = DestroyWindow(h);
+            }
+        }
     }
 }
