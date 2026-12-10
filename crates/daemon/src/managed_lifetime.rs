@@ -156,6 +156,7 @@ impl AppState {
         self.deferred_maximized_placements.remove(&hwnd);
         self.post_admission_maximize_restore_eligible.remove(&hwnd);
         self.forget_recreated_window_lifetime(hwnd);
+        self.left_insert_focus_reveal_guards.remove(&hwnd);
         self.managed_lifetime_admitted_at_event_ms.remove(&hwnd);
         leopardwm_platform_win32::forget_stale_frame_refresh(hwnd);
         self.managed_lifetime_tokens.remove(&hwnd)

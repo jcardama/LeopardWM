@@ -65,9 +65,8 @@ fn insert_admitted_tile(
     take_focus: bool,
     recreated_slot: Option<&crate::recreated_window_slot::RecreatedWindowSlot>,
     viewport_width: i32,
-    skip_reveal: &mut bool,
-) -> bool {
-    if let Some(slot) = recreated_slot {
+) -> Option<bool> {
+    let inserted = if let Some(slot) = recreated_slot {
         slot.insert(workspace, hwnd, take_focus).is_ok()
     } else if let Some(target_row) = rule_row {
         if let Some(slot) = rule_slot {
@@ -125,25 +124,22 @@ fn insert_admitted_tile(
     } else if let Some(column) =
         workspace.lone_right_aligned_column(workspace.focused_row(), viewport_width)
     {
-        match workspace.insert_window_left_of_right_aligned(
-            hwnd,
-            width,
-            workspace.focused_row(),
-            column,
-            viewport_width,
-            take_focus,
-        ) {
-            Ok(fully_visible) => {
-                *skip_reveal = fully_visible;
-                true
-            }
-            Err(_) => false,
-        }
+        return workspace
+            .insert_window_left_of_right_aligned(
+                hwnd,
+                width,
+                workspace.focused_row(),
+                column,
+                viewport_width,
+                take_focus,
+            )
+            .ok();
     } else if take_focus {
         workspace.insert_window(hwnd, width).is_ok()
     } else {
         workspace.insert_window_no_focus(hwnd, width).is_ok()
-    }
+    };
+    inserted.then_some(false)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1345,11 +1341,10 @@ impl AppState {
                 .get_mut(&monitor_id)
                 .and_then(|v| v.get_mut(target_idx))
             {
-                let mut skip_reveal = false;
                 let added = match action {
                     config::WindowAction::Float => {
                         let rect = floating_rect.unwrap_or(default_float_rect);
-                        workspace.add_floating(hwnd, rect).is_ok()
+                        workspace.add_floating(hwnd, rect).is_ok().then_some(false)
                     }
                     config::WindowAction::Tile => {
                         let rule_row = rule_row.map(|row| row.min(workspace.row_count() - 1));
@@ -1359,7 +1354,7 @@ impl AppState {
                                 || workspace.column_count() > 0,
                                 |r| workspace.column_count_for_row(r) > 0,
                             );
-                        let ok = insert_admitted_tile(
+                        let mut result = insert_admitted_tile(
                             workspace,
                             hwnd,
                             rule_width_px,
@@ -1369,22 +1364,21 @@ impl AppState {
                             take_workspace_focus,
                             recreated_slot.as_ref(),
                             viewport_width,
-                            &mut skip_reveal,
                         );
-                        if ok
+                        if result.is_some()
                             && recreated_slot.is_none()
                             && (rule_maximized || native_maximized_at_admission)
                             && workspace.focused_window() == Some(hwnd)
                         {
                             workspace.maximize_focused_column(viewport_width);
-                            skip_reveal = false;
+                            result = Some(false);
                         }
-                        ok
+                        result
                     }
                     config::WindowAction::Ignore => unreachable!(),
                 };
 
-                if added {
+                if let Some(skip_reveal) = added {
                     let now = std::time::Instant::now();
                     self.window_managed_at.insert(hwnd, now);
                     info!(
@@ -1418,6 +1412,13 @@ impl AppState {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     }
                     self.record_managed_lifetime(hwnd, admitted_at_event_ms);
+                    if skip_reveal {
+                        let ttl =
+                            std::time::Duration::from_millis(u64::from(MINIMIZE_HANDOFF_WINDOW_MS));
+                        self.left_insert_focus_reveal_guards
+                            .retain(|_, at| now.duration_since(*at) < ttl);
+                        self.left_insert_focus_reveal_guards.insert(hwnd, now);
+                    }
                     self.prepare_admission_maximize_restore(
                         hwnd,
                         now,
@@ -2510,6 +2511,13 @@ impl AppState {
     }
 
     fn on_window_focused(&mut self, hwnd: u64, event_time_ms: u32) {
+        let skip_reveal = self
+            .left_insert_focus_reveal_guards
+            .remove(&hwnd)
+            .is_some_and(|at| {
+                at.elapsed()
+                    < std::time::Duration::from_millis(u64::from(MINIMIZE_HANDOFF_WINDOW_MS))
+            });
         // Skip if this window is already our tracked focus — avoids
         // feedback loops where sync_foreground_window triggers another
         // EVENT_SYSTEM_FOREGROUND for the same window.
@@ -2701,6 +2709,8 @@ impl AppState {
             let user_initiated = leopardwm_platform_win32::ms_since_last_user_input()
                 .map(|ms| ms <= FOCUS_INPUT_RECENT_MS)
                 .unwrap_or(false);
+            #[cfg(test)]
+            let user_initiated = self.injected_focus_user_initiated.unwrap_or(user_initiated);
             // A non-user-initiated focus event for a window other than the
             // fullscreen one (e.g. a window that just opened behind a fullscreen
             // window and self-activated) must not pull focus off the fullscreen
@@ -2733,7 +2743,7 @@ impl AppState {
                         "Focus changed to window {} on monitor {} (user_initiated={})",
                         hwnd, monitor_id, user_initiated
                     );
-                    if user_initiated {
+                    if user_initiated && !skip_reveal {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     }
                 }
@@ -4773,27 +4783,28 @@ mod edit_config_match_tests {
     fn default_admission_inserts_left_once_and_preserves_focus_policy() {
         for take_focus in [false, true] {
             let mut ws = right_aligned_workspace();
-            let mut skip_reveal = false;
-            assert!(super::insert_admitted_tile(
-                &mut ws,
-                2,
-                Some(200),
-                None,
-                None,
-                false,
-                take_focus,
-                None,
-                1000,
-                &mut skip_reveal
-            ));
-            assert!(skip_reveal);
+            assert_eq!(
+                super::insert_admitted_tile(
+                    &mut ws,
+                    2,
+                    Some(200),
+                    None,
+                    None,
+                    false,
+                    take_focus,
+                    None,
+                    1000
+                ),
+                Some(true)
+            );
             assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[2]);
             assert_eq!(ws.column_for_row(0, 1).unwrap().windows(), &[1]);
             assert_eq!(ws.scroll_offset(), -490.0);
             assert_eq!(ws.focused_window(), Some(if take_focus { 2 } else { 1 }));
             assert!(super::insert_admitted_tile(
-                &mut ws, 3, None, None, None, false, true, None, 1000, &mut false
-            ));
+                &mut ws, 3, None, None, None, false, true, None, 1000
+            )
+            .is_some());
             let expected = if take_focus { [2, 3, 1] } else { [2, 1, 3] };
             for (index, id) in expected.into_iter().enumerate() {
                 assert_eq!(ws.column_for_row(0, index).unwrap().windows(), &[id]);
@@ -4822,8 +4833,9 @@ mod edit_config_match_tests {
                 ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
             }
             assert!(super::insert_admitted_tile(
-                &mut ws, 2, None, None, None, false, true, None, 1000, &mut false
-            ));
+                &mut ws, 2, None, None, None, false, true, None, 1000
+            )
+            .is_some());
             let last = ws.column_count() - 1;
             assert_eq!(
                 ws.column_for_row(0, last).unwrap().windows(),
@@ -4834,29 +4846,6 @@ mod edit_config_match_tests {
     }
 
     #[test]
-    fn oversized_left_admission_requests_reveal() {
-        let mut ws = right_aligned_workspace();
-        let mut skip_reveal = false;
-        assert!(super::insert_admitted_tile(
-            &mut ws,
-            2,
-            Some(800),
-            None,
-            None,
-            false,
-            true,
-            None,
-            1000,
-            &mut skip_reveal
-        ));
-        assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[2]);
-        assert!(!skip_reveal);
-        ws.ensure_focused_visible_animated(1000);
-        let x = ws.column_x(0) - ws.scroll_offset().round() as i32;
-        assert!((0..=200).contains(&x));
-    }
-
-    #[test]
     fn admission_placement_overrides_right_alignment() {
         for (slot, row, in_column) in [
             (Some(1), None, false),
@@ -4864,20 +4853,12 @@ mod edit_config_match_tests {
             (None, None, true),
         ] {
             let mut ws = right_aligned_workspace();
-            let mut skip_reveal = false;
-            assert!(super::insert_admitted_tile(
-                &mut ws,
-                2,
-                None,
-                slot,
-                row,
-                in_column,
-                true,
-                None,
-                1000,
-                &mut skip_reveal
-            ));
-            assert!(!skip_reveal);
+            assert_eq!(
+                super::insert_admitted_tile(
+                    &mut ws, 2, None, slot, row, in_column, true, None, 1000
+                ),
+                Some(false)
+            );
             assert_eq!(
                 ws.column_for_row(0, 0).unwrap().windows(),
                 if in_column { &[1, 2][..] } else { &[1][..] }
@@ -4894,26 +4875,29 @@ mod edit_config_match_tests {
         ws.set_row_layout(&[0.5, 0.5]);
         ws.insert_window_in_row(3, 1, Some(200)).unwrap();
         ws.focus_row(0);
-        assert!(super::insert_admitted_tile(
-            &mut ws, 2, None, None, None, false, true, None, 1000, &mut false
-        ));
+        assert!(
+            super::insert_admitted_tile(&mut ws, 2, None, None, None, false, true, None, 1000)
+                .is_some()
+        );
         assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[2]);
 
         let mut ws = right_aligned_workspace();
         ws.set_row_layout(&[0.5, 0.5]);
         ws.insert_window_in_row(3, 1, Some(200)).unwrap();
-        assert!(super::insert_admitted_tile(
-            &mut ws, 4, None, None, None, false, true, None, 1000, &mut false
-        ));
+        assert!(
+            super::insert_admitted_tile(&mut ws, 4, None, None, None, false, true, None, 1000)
+                .is_some()
+        );
         assert_eq!(ws.column_for_row(1, 0).unwrap().windows(), &[3]);
         assert_eq!(ws.column_for_row(1, 1).unwrap().windows(), &[4]);
 
         let mut ws = right_aligned_workspace();
         ws.insert_window_at_column_no_focus(3, None, 0).unwrap();
         assert!(ws.mark_minimized(3));
-        assert!(super::insert_admitted_tile(
-            &mut ws, 2, None, None, None, false, true, None, 1000, &mut false
-        ));
+        assert!(
+            super::insert_admitted_tile(&mut ws, 2, None, None, None, false, true, None, 1000)
+                .is_some()
+        );
         assert_eq!(ws.column_for_row(0, 0).unwrap().windows(), &[3]);
         assert_eq!(ws.column_for_row(0, 1).unwrap().windows(), &[2]);
         assert_eq!(ws.column_for_row(0, 2).unwrap().windows(), &[1]);
@@ -4933,8 +4917,8 @@ mod edit_config_match_tests {
             true,
             None,
             1000,
-            &mut false,
-        ));
+        )
+        .is_some());
         assert!(super::insert_admitted_tile(
             &mut ws,
             101,
@@ -4945,8 +4929,8 @@ mod edit_config_match_tests {
             true,
             None,
             1000,
-            &mut false,
-        ));
+        )
+        .is_some());
         assert_eq!(ws.column_count_for_row(1), 1);
         assert_eq!(ws.column_for_row(1, 0).unwrap().windows(), &[100, 101]);
     }

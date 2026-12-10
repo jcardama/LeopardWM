@@ -702,6 +702,7 @@ pub(crate) struct AppState {
     /// distinguish transient popups (managed briefly) from real windows
     /// (managed for a long time, e.g., close-to-tray apps).
     pub(crate) window_managed_at: HashMap<u64, std::time::Instant>,
+    pub(crate) left_insert_focus_reveal_guards: HashMap<u64, std::time::Instant>,
     pub(crate) pending_maximized_admission_restores: HashSet<u64>,
     pub(crate) defocused_maximized_restore_attempts: HashSet<u64>,
     pub(crate) defocused_maximized_restore_intents:
@@ -832,6 +833,8 @@ pub(crate) struct AppState {
     pub(crate) departing_foreground_evidence_reads: usize,
     #[cfg(test)]
     pub(crate) injected_event_time_ms: Option<u32>,
+    #[cfg(test)]
+    pub(crate) injected_focus_user_initiated: Option<bool>,
     /// Lets a test park real probe windows. Default tests leave this off so a
     /// synthetic HWND never reaches `SetWindowPos`.
     #[cfg(test)]
@@ -1230,6 +1233,7 @@ impl AppState {
             move_origins: HashMap::new(),
             stashed_monitor_layouts: HashMap::new(),
             window_managed_at: HashMap::new(),
+            left_insert_focus_reveal_guards: HashMap::new(),
             pending_maximized_admission_restores: HashSet::new(),
             defocused_maximized_restore_attempts: HashSet::new(),
             defocused_maximized_restore_intents: HashMap::new(),
@@ -1304,6 +1308,8 @@ impl AppState {
             departing_foreground_evidence_reads: 0,
             #[cfg(test)]
             injected_event_time_ms: None,
+            #[cfg(test)]
+            injected_focus_user_initiated: None,
             #[cfg(test)]
             injected_native_offscreen_enabled: false,
             #[cfg(test)]
