@@ -2042,7 +2042,7 @@ async fn handle_ipc_command(
 fn schedule_mouse_focus(
     timer: &mut Option<tokio::task::JoinHandle<()>>,
     event_tx: &tokio::sync::mpsc::Sender<DaemonEvent>,
-    hwnd: u64,
+    target: events::FocusFollowsMouseTarget,
     delay_ms: u32,
     locked: bool,
     generation: u64,
@@ -2062,10 +2062,7 @@ fn schedule_mouse_focus(
         }
         let _ = focus_tx
             .send(DaemonEvent::FocusFollowsMouse(
-                events::FocusFollowsMouseRequest {
-                    window_id: hwnd,
-                    generation,
-                },
+                events::FocusFollowsMouseRequest { target, generation },
             ))
             .await;
     }));
@@ -2140,7 +2137,30 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             schedule_mouse_focus(
                 ctx.focus_follows_mouse_timer,
                 ctx.event_tx,
-                hwnd,
+                events::FocusFollowsMouseTarget::Window(hwnd),
+                delay_ms,
+                locked,
+                generation,
+                leopardwm_platform_win32::focus_lock_blocks_focus,
+            );
+        }
+    } else if let WindowEvent::MouseEnterEmptyMonitor(monitor_id, locked) = win_event {
+        let (enabled, delay_ms, generation) = {
+            let mut state = ctx.state.lock().await;
+            state.focus_follows_mouse_generation =
+                state.focus_follows_mouse_generation.wrapping_add(1);
+            (
+                state.config.behavior.focus_follows_mouse,
+                state.config.behavior.focus_follows_mouse_delay_ms,
+                state.focus_follows_mouse_generation,
+            )
+        };
+
+        if enabled {
+            schedule_mouse_focus(
+                ctx.focus_follows_mouse_timer,
+                ctx.event_tx,
+                events::FocusFollowsMouseTarget::EmptyMonitor(monitor_id),
                 delay_ms,
                 locked,
                 generation,
@@ -3904,41 +3924,67 @@ async fn handle_focus_follows_mouse(
     if request.generation != state.focus_follows_mouse_generation {
         return;
     }
-    let window_id = request.window_id;
     if state.config.behavior.focus_follows_mouse
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
-        // Last gate before forcing foreground: the debounce may have elapsed
-        // after the cursor moved off this window without a cancel reaching us
-        // (window closed mid-delay, or an event we never got). Skip unless the
-        // cursor is still over it, so we never flash a stale window's taskbar
-        // button.
-        #[cfg(not(test))]
-        if !leopardwm_platform_win32::cursor_is_over_window(window_id) {
-            return;
-        }
-        // An unmanaged dialog/popup that belongs to this window (e.g. a modal
-        // save or confirm dialog) currently has focus. Foregrounding its parent
-        // would bury the dialog and re-scroll the layout, so leave focus alone.
-        // Skip when the foreground window is managed by LeopardWM so a managed
-        // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
-        // never blocks hovering sibling windows of the same app.
-        #[cfg(not(test))]
-        if let Some(fg) = leopardwm_platform_win32::get_foreground_window() {
-            if state.find_window_workspace(fg).is_none()
-                && leopardwm_platform_win32::is_popup_of(fg, window_id)
-            {
-                return;
+        match request.target {
+            events::FocusFollowsMouseTarget::Window(window_id) => {
+                // Last gate before forcing foreground: the debounce may have elapsed
+                // after the cursor moved off this window without a cancel reaching us
+                // (window closed mid-delay, or an event we never got). Skip unless the
+                // cursor is still over it, so we never flash a stale window's taskbar
+                // button.
+                #[cfg(not(test))]
+                if !leopardwm_platform_win32::cursor_is_over_window(window_id) {
+                    return;
+                }
+                // An unmanaged dialog/popup that belongs to this window (e.g. a modal
+                // save or confirm dialog) currently has focus. Foregrounding its parent
+                // would bury the dialog and re-scroll the layout, so leave focus alone.
+                // Skip when the foreground window is managed by LeopardWM so a managed
+                // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
+                // never blocks hovering sibling windows of the same app.
+                #[cfg(not(test))]
+                if let Some(fg) = leopardwm_platform_win32::get_foreground_window() {
+                    if state.find_window_workspace(fg).is_none()
+                        && leopardwm_platform_win32::is_popup_of(fg, window_id)
+                    {
+                        return;
+                    }
+                }
+                let applied = state.apply_focus_follows_mouse(window_id);
+                if applied && state.is_animating() && !*ctx.animation_active {
+                    kick_animation_locked(
+                        &mut state,
+                        ctx.animation_worker,
+                        ctx.animation_active,
+                        ctx.last_frame_instant,
+                    );
+                }
             }
-        }
-        let applied = state.apply_focus_follows_mouse(window_id);
-        if applied && state.is_animating() && !*ctx.animation_active {
-            kick_animation_locked(
-                &mut state,
-                ctx.animation_worker,
-                ctx.animation_active,
-                ctx.last_frame_instant,
-            );
+            events::FocusFollowsMouseTarget::EmptyMonitor(monitor_id) => {
+                #[cfg(not(test))]
+                if !leopardwm_platform_win32::cursor_is_over_monitor_desktop(monitor_id) {
+                    return;
+                }
+                if state.apply_focus_follows_mouse_monitor(monitor_id) {
+                    if let Some(ref mgr) = ctx.tray_manager {
+                        let wc = state.all_managed_window_ids().len();
+                        let mc = state.monitors.len();
+                        let aws = (state.active_workspace_idx(state.focused_monitor) + 1) as u8;
+                        mgr.update_tooltip(
+                            wc,
+                            mc,
+                            state.paused,
+                            Some((
+                                ctx.hotkey_state.registered_count,
+                                ctx.hotkey_state.requested_count,
+                            )),
+                            aws,
+                        );
+                    }
+                }
+            }
         }
     }
 }

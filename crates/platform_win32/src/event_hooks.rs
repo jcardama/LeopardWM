@@ -81,6 +81,11 @@ pub enum WindowEvent {
     WorkAreaChanged,
     /// Mouse cursor entered a window, with focus-lock state captured on entry.
     MouseEnterWindow(WindowId, bool),
+    /// Mouse cursor entered the desktop background of a different monitor,
+    /// with focus-lock state captured on entry. Lets focus-follows-mouse
+    /// switch `focused_monitor` to an empty monitor so workspace commands
+    /// target the monitor under the cursor.
+    MouseEnterEmptyMonitor(crate::MonitorId, bool),
     /// Mouse cursor left a manageable window for a non-manageable one (the
     /// taskbar, a popup, etc.). Cancels any pending focus-follows-mouse focus
     /// so a debounced focus doesn't fire on a window the cursor has left.

@@ -499,6 +499,7 @@ impl AppState {
             WindowEvent::DisplayChange
             | WindowEvent::WorkAreaChanged
             | WindowEvent::MouseEnterWindow(..)
+            | WindowEvent::MouseEnterEmptyMonitor(..)
             | WindowEvent::MouseLeftManaged => None,
         };
 
@@ -579,7 +580,9 @@ impl AppState {
             // Work-area changes normally reconcile through the debounced
             // DisplayChangeSettled path; handle direct dispatch defensively.
             WindowEvent::WorkAreaChanged => self.on_display_change(),
-            WindowEvent::MouseEnterWindow(..) | WindowEvent::MouseLeftManaged => {
+            WindowEvent::MouseEnterWindow(..)
+            | WindowEvent::MouseEnterEmptyMonitor(..)
+            | WindowEvent::MouseLeftManaged => {
                 // Both are handled by the main event loop's focus-follows-mouse
                 // debouncing (schedule on enter, cancel on leave).
             }
@@ -4765,6 +4768,32 @@ impl AppState {
             }
         }
         false
+    }
+
+    /// Focus an empty monitor on mouse hover so monitor-scoped commands
+    /// (such as workspace switching and overview) target the monitor under
+    /// the cursor even when its active workspace has no visible windows.
+    pub(crate) fn apply_focus_follows_mouse_monitor(
+        &mut self,
+        monitor_id: leopardwm_platform_win32::MonitorId,
+    ) -> bool {
+        if self.focused_monitor == monitor_id || !self.monitors.contains_key(&monitor_id) {
+            return false;
+        }
+        let active_ws_empty = self
+            .workspaces
+            .get(&monitor_id)
+            .and_then(|v| v.get(self.active_workspace_idx(monitor_id)))
+            .is_none_or(|ws| {
+                ws.focused_visible_window().is_none() && ws.floating_windows().is_empty()
+            });
+        if !active_ws_empty {
+            return false;
+        }
+        self.focused_monitor = monitor_id;
+        self.sync_foreground_window();
+        debug!("Focus-follows-mouse: focused empty monitor {}", monitor_id);
+        true
     }
 }
 
