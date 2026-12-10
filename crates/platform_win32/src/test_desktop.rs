@@ -75,8 +75,13 @@ fn user_object_name(object: *mut c_void) -> Vec<u16> {
 #[link_section = ".CRT$XCU"]
 static TEST_PROCESS_DESKTOP: extern "C" fn() = {
     extern "C" fn isolate_test_process() {
-        if std::env::var_os(DESKTOP_ENV).is_some() {
-            return;
+        if let Some(marker) = std::env::var_os(DESKTOP_ENV) {
+            let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+            if !marker.to_string_lossy().eq_ignore_ascii_case("Default")
+                && marker.encode_wide().eq(user_object_name(desktop))
+            {
+                return;
+            }
         }
         let name = format!(
             "LeopardWM-test-{}-{}",
@@ -105,9 +110,9 @@ static TEST_PROCESS_DESKTOP: extern "C" fn() = {
             let mut startup = STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOW>() as u32,
                 dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: GetStdHandle(STD_INPUT_HANDLE).expect("GetStdHandle stdin failed"),
-                hStdOutput: GetStdHandle(STD_OUTPUT_HANDLE).expect("GetStdHandle stdout failed"),
-                hStdError: GetStdHandle(STD_ERROR_HANDLE).expect("GetStdHandle stderr failed"),
+                hStdInput: GetStdHandle(STD_INPUT_HANDLE).unwrap_or_default(),
+                hStdOutput: GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default(),
+                hStdError: GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default(),
                 ..Default::default()
             };
             let mut desktop_path = user_object_name(GetProcessWindowStation());
