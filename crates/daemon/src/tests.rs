@@ -21322,6 +21322,44 @@ fn test_new_window_monitor_workspace_rule_precedence() {
 }
 
 #[test]
+fn test_ffm_skip_shrunk_leaves_focus_and_focused_monitor_unchanged() {
+    let mut config = test_config();
+    config.layout.fit_unfocused = true;
+    config.behavior.focus_follows_mouse = true;
+    config.behavior.focus_follows_mouse_skip_shrunk = true;
+    let mut state = AppState::new_with_config(config, two_monitors());
+
+    // Monitor 1 (width 1920): full-width column 100 + half-width column 101;
+    // scroll so column 100 is unfocused and clipped on the left edge.
+    {
+        let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        ws1.insert_window(100, Some(1920)).unwrap();
+        ws1.insert_window(101, Some(960)).unwrap();
+        ws1.focus_window(101).unwrap();
+        ws1.set_scroll_offset(1000.0);
+    }
+    // Monitor 2 is currently the focused monitor.
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(200, Some(960))
+        .unwrap();
+    state.focused_monitor = 2;
+
+    assert!(
+        !state.apply_focus_follows_mouse(100),
+        "hover on fit-shrunk column 100 should be skipped"
+    );
+    assert_eq!(
+        state.focused_monitor, 2,
+        "skipped hover must not change focused_monitor"
+    );
+    assert_eq!(
+        state.workspaces[&1][0].focused_window(),
+        Some(101),
+        "skipped hover must not change workspace focus"
+    );
+}
+
+#[test]
 fn test_new_window_monitor_sticky_keeps_opening_monitor() {
     for action in [
         crate::config::WindowAction::Tile,

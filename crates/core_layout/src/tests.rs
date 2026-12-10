@@ -520,6 +520,10 @@ mod tests {
         assert!(ws.is_fit_clipped(1, viewport));
         assert!(!ws.is_fit_clipped(2, viewport));
 
+        // Still unfocused (focus stays on 2), but scrolled fully into view: not clipped.
+        ws.set_scroll_offset(0.0);
+        assert!(!ws.is_fit_clipped(1, viewport));
+
         ws.focus_left();
         ws.set_scroll_offset(0.0);
         assert!(!ws.is_fit_clipped(1, viewport));
