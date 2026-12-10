@@ -8150,10 +8150,19 @@ pub(crate) mod tests {
         assert_eq!(window.rect(), target);
     }
 
-    #[test]
-    fn parked_maximized_inert_entrant_recovers_before_tile_reaches_monitor() {
+    fn park_maximized_fixture(window: &HiddenPopup) {
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
 
+        unsafe {
+            let _ = ShowWindow(window.hwnd, SW_MAXIMIZE);
+            assert!(IsZoomed(window.hwnd).as_bool());
+        }
+        park_window_for_placement(window.id).unwrap();
+        assert!(is_placement_parked(window.id));
+    }
+
+    #[test]
+    fn parked_maximized_inert_entrant_recovers_before_tile_reaches_monitor() {
         let _owner_sweep = OWNER_SWEEP
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8167,12 +8176,7 @@ pub(crate) mod tests {
         let _cleanup = ClearPlacementOnDrop(window.id);
         let _membership = CloakMembershipGuard::claim(window.id);
         let _insets = ForgetGlobalInsetsOnDrop(window.id);
-        unsafe {
-            let _ = ShowWindow(window.hwnd, SW_MAXIMIZE);
-            assert!(IsZoomed(window.hwnd).as_bool());
-        }
-        park_window_for_placement(window.id).unwrap();
-        assert!(is_placement_parked(window.id));
+        park_maximized_fixture(&window);
 
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
@@ -8200,8 +8204,6 @@ pub(crate) mod tests {
 
     #[test]
     fn inert_zero_owner_pixel_entrants_skip_moves_and_preserve_cloak_membership() {
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
-
         let _owner_sweep = OWNER_SWEEP
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8224,11 +8226,8 @@ pub(crate) mod tests {
         let _i2 = ForgetGlobalInsetsOnDrop(entrant_maximized.id);
         let _i3 = ForgetGlobalInsetsOnDrop(entrant_offscreen.id);
 
-        unsafe {
-            let _ = ShowWindow(entrant_maximized.hwnd, SW_MAXIMIZE);
-        }
         park_window_for_placement(entrant_visible.id).unwrap();
-        park_window_for_placement(entrant_maximized.id).unwrap();
+        park_maximized_fixture(&entrant_maximized);
         park_window_for_placement(entrant_offscreen.id).unwrap();
         assert!(is_placement_parked(entrant_visible.id));
         assert!(is_placement_parked(entrant_maximized.id));
