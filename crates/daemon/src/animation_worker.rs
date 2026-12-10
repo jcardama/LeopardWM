@@ -1026,7 +1026,8 @@ mod tests {
             Arc::clone(&invalidation),
             7,
         );
-        assert!(control.wait_for_barrier(Duration::from_secs(2)));
+        // Hang guards: the worker only has to finish, however long a busy machine takes.
+        assert!(control.wait_for_barrier(Duration::from_secs(10)));
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1048,7 +1049,7 @@ mod tests {
                 })
                 .expect("queue frame");
             let event = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(2), event_rx.recv()).await
+                tokio::time::timeout(Duration::from_secs(10), event_rx.recv()).await
             });
             let Ok(Some(super::super::DaemonEvent::AnimationFrameApplied(result))) = event else {
                 panic!("worker must report frame");

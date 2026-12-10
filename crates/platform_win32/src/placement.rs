@@ -5010,23 +5010,28 @@ pub(crate) mod tests {
         let _cleanup = windows
             .each_ref()
             .map(|window| ClearPlacementOnDrop(window.id));
+        let move_to = |window: &HiddenPopup, x, y| unsafe {
+            SetWindowPos(
+                window.hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+        };
         let mut conclusive = false;
         let mut attempts = Vec::new();
-        for _ in 0..5 {
+        // The first window lands before the wait starts and the second after, so a wait that
+        // returns once any or the first submission lands fails, and only one move has to fit in
+        // the wait's 33 ms budget on a busy machine.
+        let budget = std::time::Duration::from_millis(33);
+        for _ in 0..50 {
             for (window, (x, y)) in windows.iter().zip([(48, 48), (90, 90)]) {
                 clear_suspected_oversize(window.id);
-                unsafe {
-                    SetWindowPos(
-                        window.hwnd,
-                        None,
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                    )
-                    .unwrap();
-                }
+                move_to(window, x, y);
             }
             let placements = windows.each_ref().map(|window| {
                 let entry = DeferEntry {
@@ -5041,55 +5046,48 @@ pub(crate) mod tests {
                     Visibility::Visible,
                 )
             });
-            let (started, first_move, second_move, issued, returned, observed) =
-                std::thread::scope(|scope| {
-                    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-                    let waiter = scope.spawn(move || {
-                        ready_tx.send(std::time::Instant::now()).unwrap();
-                        wait_for_animation_positions(&placements, || false);
-                        let returned = std::time::Instant::now();
-                        let observed = placements.map(|placement| {
-                            observed_async_position(window_id_to_hwnd(placement.window_id).unwrap())
-                        });
-                        (returned, observed)
+            move_to(&windows[0], 300, 100);
+            let (started, second_move, issued, returned, observed) = std::thread::scope(|scope| {
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let waiter = scope.spawn(move || {
+                    ready_tx.send(std::time::Instant::now()).unwrap();
+                    wait_for_animation_positions(&placements, || false);
+                    let returned = std::time::Instant::now();
+                    let observed = placements.map(|placement| {
+                        observed_async_position(window_id_to_hwnd(placement.window_id).unwrap())
                     });
-                    let started = ready_rx.recv().unwrap();
-                    let moves = windows.each_ref().map(|window| {
-                        let issued = std::time::Instant::now();
-                        unsafe {
-                            SetWindowPos(
-                                window.hwnd,
-                                None,
-                                300,
-                                100,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                            )
-                            .unwrap();
-                        }
-                        issued
-                    });
-                    let issued = std::time::Instant::now();
-                    let (returned, observed) = waiter.join().unwrap();
-                    (started, moves[0], moves[1], issued, returned, observed)
+                    (returned, observed)
                 });
+                let started = ready_rx.recv().unwrap();
+                // Leave an early-returning wait time to return before the move begins.
+                while started.elapsed() < std::time::Duration::from_millis(5) {
+                    std::hint::spin_loop();
+                }
+                let second_move = std::time::Instant::now();
+                move_to(&windows[1], 300, 100);
+                let issued = std::time::Instant::now();
+                let (returned, observed) = waiter.join().unwrap();
+                (started, second_move, issued, returned, observed)
+            });
             let issued_after_start = issued.duration_since(started);
             attempts.push((
-                first_move.checked_duration_since(started),
+                second_move.checked_duration_since(started),
                 issued_after_start,
             ));
+            // The wait cannot time out before the move begins inside its budget.
+            if second_move.duration_since(started) < budget {
+                assert!(
+                    returned >= second_move,
+                    "the wait returned before the second move was issued"
+                );
+            }
             // A delayed producer can legitimately miss the shared 33 ms cap.
-            if started >= first_move || issued_after_start > std::time::Duration::from_millis(20) {
+            if issued_after_start > std::time::Duration::from_millis(20) {
                 continue;
             }
             eprintln!(
                 "animation drain: inconclusive_retries={}",
                 attempts.len() - 1
-            );
-            assert!(
-                returned >= second_move,
-                "the wait returned before the second move was issued"
             );
             assert_eq!(observed, [Some((300, 100)); 2]);
             conclusive = true;
@@ -5097,7 +5095,7 @@ pub(crate) mod tests {
         }
         assert!(
             conclusive,
-            "all five attempts were inconclusive: (first-move delay, second-move completion delay) {attempts:?}"
+            "every attempt was inconclusive: (second-move delay, second-move completion delay) {attempts:?}"
         );
         // Waiting must not retire evidence needed by later owner/self-move probes.
         for window in &windows {

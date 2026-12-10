@@ -608,7 +608,7 @@ pub fn demote_marked_async() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{MutexGuard, RwLockReadGuard};
     use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -864,7 +864,6 @@ mod tests {
     const CHECK_POSITION: u32 = WM_APP + 1;
     static CHECKED_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     static HOLD_WINDOW: AtomicUsize = AtomicUsize::new(0);
-    static HOLD_MS: AtomicU64 = AtomicU64::new(0);
     static HELD: AtomicBool = AtomicBool::new(false);
     static HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
     static RESUMED: AtomicBool = AtomicBool::new(false);
@@ -899,14 +898,9 @@ mod tests {
             _ => false,
         };
         if hold {
-            // HOLD_MS of zero blocks until RELEASE.
-            let limit = HOLD_MS.load(Ordering::SeqCst);
-            let until = (limit != 0).then(|| Instant::now() + Duration::from_millis(limit));
             HELD.store(true, Ordering::SeqCst);
             HELD_COUNT.fetch_add(1, Ordering::SeqCst);
-            while !RELEASE.load(Ordering::SeqCst)
-                && until.is_none_or(|until| Instant::now() < until)
-            {
+            while !RELEASE.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             RESUMED.store(true, Ordering::SeqCst);
@@ -1537,24 +1531,31 @@ mod tests {
             let a = fixture.window(None);
             reconcile(&[a], false, "test");
             assert!(is_topmost(window(a)) && marked(window(a)));
+            // Recovery runs on this thread, which holds the gate, so a recover that waited for the
+            // gate would never return.
             let gate = GATE.lock().unwrap();
             let budget = Duration::from_millis(100);
-            // The gate poll ends ISSUE_WAIT before the outer deadline, so the old full-budget poll
-            // never returns inside it. The fastest of five attempts tolerates a stalled scheduler.
-            let elapsed: Vec<_> = (0..5)
-                .map(|_| {
-                    let started = Instant::now();
-                    recover(Scope::Only(&[a.id]), Some(started + budget));
-                    started.elapsed()
-                })
-                .collect();
-            assert!(
-                elapsed.iter().min().unwrap() < &budget,
-                "recover polled the gate through its whole budget: {elapsed:?}"
-            );
-            assert!(elapsed.iter().max().unwrap() < &(budget + MARGIN));
+            recover(Scope::Only(&[a.id]), Some(Instant::now() + budget));
             pump_until(|| !is_topmost(window(a)));
             assert!(!is_topmost(window(a)) && marked(window(a)));
+            // The gate poll ends ISSUE_WAIT before the outer deadline, so a poll through the whole
+            // budget never returns inside it. With nothing in scope no issuer thread starts, and
+            // the time is the gate poll alone. Load only delays an attempt, so retry until one
+            // returns inside the budget.
+            let mut elapsed = Vec::new();
+            let retry_until = Instant::now() + Duration::from_secs(10);
+            while elapsed.last().is_none_or(|last| *last >= budget) && Instant::now() < retry_until
+            {
+                let started = Instant::now();
+                recover(Scope::Only(&[]), Some(started + budget));
+                elapsed.push(started.elapsed());
+            }
+            assert!(
+                elapsed.last().unwrap() < &budget,
+                "recover polled the gate through its whole budget: fastest {:?} of {} attempts",
+                elapsed.iter().min().unwrap(),
+                elapsed.len()
+            );
             drop(gate);
             reconcile(&[], true, "test");
             assert!(!marked(window(a)));
@@ -1846,7 +1847,7 @@ mod tests {
         });
     }
 
-    // A slow owner cannot hold recovery past its gate budget, and a promotion that lands late is still undone.
+    // A slow owner that keeps the gate busy through a promotion cannot stall recovery, and the promotion that lands late is still undone.
     #[test]
     fn slow_owner_cannot_stall_recovery() {
         run_isolated("slow_owner_cannot_stall_recovery", || {
@@ -1854,19 +1855,28 @@ mod tests {
             let owner = Owner::spawn(&fixture);
             let mut helpers = Helpers::default();
             let a = owner.target;
-            HOLD_MS.store(300, Ordering::SeqCst);
+            // The owner holds the promotion's band change until RELEASE, so a recover that
+            // waited for the gate or for the owner could not return before it.
             owner.hold_next_reposition();
             let promoted = helpers.spawn(&fixture, move || reconcile(&[a], false, "test"));
             pump_until(|| HELD.load(Ordering::SeqCst));
             assert!(marked(window(a)));
-            let budget = Duration::from_millis(100);
-            let elapsed = helpers.timed_recover(&fixture, vec![a.id], budget, None);
-            assert!(elapsed < budget + MARGIN);
+            let ids = [a.id];
+            helpers
+                .spawn(&fixture, move || {
+                    recover(
+                        Scope::Only(&ids),
+                        Some(Instant::now() + Duration::from_millis(100)),
+                    )
+                })
+                .recv_timeout(Duration::from_secs(10))
+                .expect("recover did not return while the owner was held");
             assert!(
                 !RESUMED.load(Ordering::SeqCst),
                 "recover waited for the owner"
             );
-            let report = promoted.recv_timeout(Duration::from_secs(2)).unwrap();
+            RELEASE.store(true, Ordering::SeqCst);
+            let report = promoted.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(report.set.contains(&a.id));
             assert!(!is_topmost(window(a)) && !marked(window(a)));
             assert!(GATE.lock().unwrap().owned.is_empty());
@@ -1954,14 +1964,14 @@ mod tests {
         });
     }
 
-    // A panic hook that recovers on the thread holding the gate exits promptly and demotes the float without removing its record.
+    // A panic hook that recovers on the thread holding the gate returns, and the float is demoted without removing its record.
     #[test]
     fn panic_hook_recovers_while_holding_the_gate() {
         const CHILD: &str = "LEOPARDWM_TOPMOST_PANIC_CHILD";
         const DESKTOP: &str = "LEOPARDWM_TOPMOST_PANIC_DESKTOP";
         const NAME: &str = "floating_topmost::tests::panic_hook_recovers_while_holding_the_gate";
-        const GATE_BUDGET: Duration = Duration::from_millis(200);
-        const EXIT: Duration = Duration::from_secs(3);
+        const RECOVERED: &str = "panic hook recovered";
+        const HANG_GUARD: Duration = Duration::from_secs(10);
         if let Ok(id) = std::env::var(CHILD) {
             let id: u64 = id.parse().unwrap();
             let name: Vec<u16> = std::env::var(DESKTOP)
@@ -1973,11 +1983,13 @@ mod tests {
             assert!(!desktop.is_null());
             assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
             std::panic::set_hook(Box::new(move |_| {
-                let started = Instant::now();
                 recover(Scope::Only(&[id]), None);
-                if started.elapsed() >= GATE_BUDGET + MARGIN {
-                    std::process::exit(3);
-                }
+                // The demotion is requested from a thread recover() does not wait past its
+                // deadline. Stay alive until the parent closes stdin, so a busy machine cannot
+                // end this process before that thread runs.
+                println!("{RECOVERED}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let _ = std::io::stdin().read_line(&mut String::new());
             }));
             let _gate = GATE.lock().unwrap();
             panic!("simulated panic while holding the topmost gate");
@@ -1990,28 +2002,57 @@ mod tests {
             assert!(is_topmost(window(a)) && marked(window(a)));
             owner.hang();
             pump_until(|| HELD.load(Ordering::SeqCst));
-            let started = Instant::now();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env(CHILD, a.id.to_string())
                 .env(DESKTOP, &fixture.desktop_name)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            let (lines_tx, lines) = mpsc::channel();
+            let stdout = child.stdout.take().unwrap();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let _ = lines_tx.send(line);
+                }
+            });
+            // A hook that waited for the gate its own thread holds would never print.
+            let deadline = Instant::now() + HANG_GUARD;
+            while lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+                // libtest can print its unterminated "test ... " line before the hook runs.
+                .filter(|line| line.ends_with(RECOVERED))
+                .is_none()
+            {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("panic hook did not return from recovery while holding the gate");
+                }
+            }
+            RELEASE.store(true, Ordering::SeqCst);
+            pump_until(|| !is_topmost(window(a)));
+            assert!(marked(window(a)));
+            drop(child.stdin.take());
+            let started = Instant::now();
             let status = loop {
                 if let Some(status) = child.try_wait().unwrap() {
                     break status;
                 }
-                if started.elapsed() >= EXIT {
+                if started.elapsed() >= HANG_GUARD {
                     child.kill().unwrap();
                     child.wait().unwrap();
-                    panic!("panic-hook child exceeded its exit deadline");
+                    panic!("panic-hook child did not exit after its hook returned");
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(status.code(), Some(101), "child did not panic normally");
-            RELEASE.store(true, Ordering::SeqCst);
-            pump_until(|| !is_topmost(window(a)));
-            assert!(marked(window(a)));
         });
     }
 

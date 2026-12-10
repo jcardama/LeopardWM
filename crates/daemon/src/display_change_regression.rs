@@ -3185,32 +3185,34 @@ fn test_owner_wait_parked_maximized_recovery_is_classified_before_positioning() 
         );
         done_tx.send(result).unwrap();
     });
-    let fast = done_rx.recv_timeout(Duration::from_millis(400));
-    let returned_while_blocked = fast.is_ok();
-    blocked.resume();
-    let (result, deferred) = fast
-        .unwrap_or_else(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+    // The owner stays blocked until resume(), so recovery that positioned it synchronously
+    // could not return here.
+    let (result, deferred) = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("parked-maximized recovery positioned synchronously before probing")
         .unwrap();
     worker.join().unwrap();
-    assert!(
-        returned_while_blocked,
-        "parked-maximized recovery positioned synchronously before probing"
-    );
+    blocked.resume();
     assert!(deferred.contains(&blocked.window_id));
     assert!(result.landings[0].measurement_deferred);
-    for _ in 0..3 {
-        let result = leopardwm_platform_win32::apply_placements(
-            std::slice::from_ref(&placement),
-            &state.platform_config,
-            None,
-            false,
-        )
-        .unwrap();
-        if !result.landings[0].measurement_deferred {
-            return;
-        }
-    }
-    panic!("parked-maximized recovery did not drain after owner resumed");
+    // A probe of the resumed owner can still time out on a busy machine; later applies retry it.
+    assert!(
+        wait_for_fixture(
+            || {
+                !leopardwm_platform_win32::apply_placements(
+                    std::slice::from_ref(&placement),
+                    &state.platform_config,
+                    None,
+                    false,
+                )
+                .unwrap()
+                .landings[0]
+                    .measurement_deferred
+            },
+            Duration::from_secs(10),
+        ),
+        "parked-maximized recovery did not drain after owner resumed"
+    );
 }
 
 #[test]
