@@ -98,10 +98,6 @@ static TEST_PROCESS_DESKTOP: extern "C" fn() = {
                 return;
             }
         }
-        if std::env::var(FORCE_FAILURE_ENV).as_deref() == Ok("1") {
-            fallback("CreateDesktopW", "forced");
-            return;
-        }
         let name = format!(
             "LeopardWM-test-{}-{}",
             std::process::id(),
@@ -112,14 +108,18 @@ static TEST_PROCESS_DESKTOP: extern "C" fn() = {
         );
         let desktop_name = wide(name.as_ref());
         unsafe {
-            let desktop = CreateDesktopW(
-                desktop_name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                0x10000000,
-                std::ptr::null(),
-            );
+            let desktop = if std::env::var(FORCE_FAILURE_ENV).as_deref() == Ok("1") {
+                std::ptr::null_mut()
+            } else {
+                CreateDesktopW(
+                    desktop_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0x10000000,
+                    std::ptr::null(),
+                )
+            };
             if desktop.is_null() {
                 fallback("CreateDesktopW", std::io::Error::last_os_error());
                 return;
@@ -220,6 +220,12 @@ fn test_unavailable_desktop_falls_back() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "child failed: {stderr}\n{stdout}");
-    assert!(stderr.contains("[leopardwm-test] private test desktop unavailable (CreateDesktopW: forced); running on the current desktop"), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with("[leopardwm-test] private test desktop unavailable (CreateDesktopW:")
+                && line.ends_with("); running on the current desktop")
+        }),
+        "{stderr}"
+    );
     assert!(stdout.contains("1 passed"), "{stdout}");
 }
