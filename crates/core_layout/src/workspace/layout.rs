@@ -311,7 +311,7 @@ impl Workspace {
     /// Whether `fit_unfocused` is currently drawing this window's column
     /// narrower than its real width (it is clipped by the viewport edge).
     pub fn is_fit_clipped(&self, window_id: WindowId, viewport: Rect) -> bool {
-        if !self.fit_unfocused {
+        if !self.fit_unfocused || self.fullscreen_window.is_some() {
             return false;
         }
         let Some((row_idx, col_idx, _)) = self.find_window_location_rc(window_id) else {
