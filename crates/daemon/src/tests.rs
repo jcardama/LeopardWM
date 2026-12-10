@@ -22459,6 +22459,27 @@ fn test_rule_switch_to_workspace_tiled_floating_and_override() {
 }
 
 #[test]
+fn test_rule_switch_to_workspace_inherits_global_default() {
+    let mut config = test_config();
+    config.behavior.switch_to_rule_workspace = true;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        action: crate::config::WindowAction::Tile,
+        open_on_workspace: Some(3),
+        ..Default::default()
+    }];
+    let mut state = new_window_monitor_state(config);
+    state.focused_monitor = 1;
+    let mut info = make_test_window_info(103);
+    info.rect = Rect::new(100, 100, 800, 600);
+    state.injected_window_info.insert(103, info);
+    state.handle_window_event(WindowEvent::Created(103, 0));
+
+    assert_eq!(state.find_window_workspace(103), Some((1, 2)));
+    assert_eq!(state.active_workspace_idx(1), 2);
+}
+
+#[test]
 fn test_new_window_monitor_sticky_keeps_opening_monitor() {
     for action in [
         crate::config::WindowAction::Tile,
