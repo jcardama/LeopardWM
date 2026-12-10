@@ -18183,7 +18183,7 @@ fn test_focus_follows_mouse_empty_monitor_updates_focus_and_workspace_target() {
     state.ensure_workspace_exists(2, 2).unwrap();
     state.active_workspace.insert(2, 2);
 
-    assert!(state.apply_focus_follows_mouse_monitor(2));
+    assert!(state.apply_focus_follows_mouse_monitor(2, None));
     assert_eq!(state.focused_monitor, 2);
     assert_eq!(state.previous_focused_hwnd, None);
 
@@ -18195,8 +18195,13 @@ fn test_focus_follows_mouse_empty_monitor_updates_focus_and_workspace_target() {
     assert_eq!(state.active_workspace_idx(2), 0);
     assert_eq!(state.active_workspace_idx(1), 0);
 
-    // Non-empty active workspace on monitor 2 is not focused by the empty-monitor path.
-    state.focused_monitor = 1;
+    // Returning to a desktop gap on monitor 1 while its managed window 100 still
+    // holds OS foreground focus switches focused_monitor back to monitor 1.
+    assert!(state.apply_focus_follows_mouse_monitor(1, Some(100)));
+    assert_eq!(state.focused_monitor, 1);
+
+    // Non-empty active workspace on monitor 2 is not focused by the desktop hover path
+    // when OS foreground is not a managed window on monitor 2.
     state
         .workspaces
         .get_mut(&2)
@@ -18205,7 +18210,26 @@ fn test_focus_follows_mouse_empty_monitor_updates_focus_and_workspace_target() {
         .unwrap()
         .insert_window(200, Some(800))
         .unwrap();
-    assert!(!state.apply_focus_follows_mouse_monitor(2));
+    assert!(!state.apply_focus_follows_mouse_monitor(2, Some(100)));
+    assert_eq!(state.focused_monitor, 1);
+
+    // A workspace with a minimized focused column and another visible column is NOT empty.
+    state
+        .workspaces
+        .get_mut(&2)
+        .unwrap()
+        .get_mut(0)
+        .unwrap()
+        .insert_window(201, Some(800))
+        .unwrap();
+    state
+        .workspaces
+        .get_mut(&2)
+        .unwrap()
+        .get_mut(0)
+        .unwrap()
+        .mark_minimized(201);
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
     assert_eq!(state.focused_monitor, 1);
 }
 

@@ -51,7 +51,7 @@ pub fn focus_lock_blocks_focus() -> bool {
 #[derive(Default)]
 struct MouseTracker {
     window: Option<WindowId>,
-    monitor: Option<MonitorId>,
+    desktop_monitor: Option<MonitorId>,
     last_raw_monitor: Option<MonitorId>,
     over_focusable: bool,
 }
@@ -76,7 +76,7 @@ impl MouseTracker {
         self.last_raw_monitor = candidate_monitor;
 
         if candidate_managed {
-            self.monitor = candidate_monitor;
+            self.desktop_monitor = None;
             if self.window != candidate_window {
                 self.window = candidate_window;
                 self.over_focusable = true;
@@ -91,13 +91,15 @@ impl MouseTracker {
         self.window = candidate_window;
 
         if candidate_desktop {
-            let monitor_changed = candidate_monitor.is_some() && self.monitor != candidate_monitor;
-            if monitor_changed {
-                self.monitor = candidate_monitor;
-                self.over_focusable = true;
-                return candidate_monitor
-                    .map(|mon| WindowEvent::MouseEnterEmptyMonitor(mon, focus_locked));
+            if let Some(mon) = candidate_monitor {
+                if self.desktop_monitor != Some(mon) {
+                    self.desktop_monitor = Some(mon);
+                    self.over_focusable = true;
+                    return Some(WindowEvent::MouseEnterEmptyMonitor(mon, focus_locked));
+                }
+                return None;
             }
+            self.desktop_monitor = None;
             if window_changed {
                 self.over_focusable = false;
                 if was_focusable {
@@ -108,7 +110,7 @@ impl MouseTracker {
         }
 
         self.over_focusable = false;
-        self.monitor = None;
+        self.desktop_monitor = None;
         if window_changed && was_focusable {
             return Some(WindowEvent::MouseLeftManaged);
         }
@@ -118,7 +120,7 @@ impl MouseTracker {
 
 static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(MouseTracker {
     window: None,
-    monitor: None,
+    desktop_monitor: None,
     last_raw_monitor: None,
     over_focusable: false,
 });
@@ -377,16 +379,22 @@ mod tests {
     }
 
     #[test]
-    fn tracker_same_monitor_desktop_cancels_without_empty_monitor_event() {
+    fn tracker_emits_desktop_event_on_every_desktop_entry() {
         let mut t = MouseTracker::default();
+        // Enter a window (e.g. ignored app or window extending from monitor 1) on monitor 2.
         assert!(matches!(
-            t.transition(Some(100), true, false, Some(1), false),
+            t.transition(Some(100), true, false, Some(2), false),
             Some(WindowEvent::MouseEnterWindow(100, false))
         ));
-        // Moving from managed window onto the SAME monitor's desktop emits MouseLeftManaged.
+        // Moving from that window onto monitor 2's desktop still emits the desktop event
+        // so the daemon can decide whether to switch focused_monitor.
         assert!(matches!(
-            t.transition(Some(999), false, true, Some(1), false),
-            Some(WindowEvent::MouseLeftManaged)
+            t.transition(Some(999), false, true, Some(2), false),
+            Some(WindowEvent::MouseEnterEmptyMonitor(2, false))
         ));
+        // Staying on monitor 2's desktop does not repeat.
+        assert!(t
+            .transition(Some(999), false, true, Some(2), false)
+            .is_none());
     }
 }
