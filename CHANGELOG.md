@@ -12,6 +12,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Open new windows on the monitor under the mouse pointer with `[behavior] new_window_monitor = "cursor"`.** If the cursor position is unavailable or outside all monitors, the focused monitor is used instead. Thanks to @bberka for the contribution. (#225)
 - **Keep partially visible unfocused columns from spilling onto a neighboring monitor with `[layout] fit_unfocused`.** They shrink to the visible part of the screen and return to full width when focused. Thanks to @bberka for the contribution. (#211)
 - **Choose a different width preset for new columns on non-primary monitors with `[layout] secondary_default_width_preset`.** Existing columns keep their width. Thanks to @bberka for the contribution. (#214)
+- **Keep hover from focusing a shrunk column with `[behavior] focus_follows_mouse_skip_shrunk`.** With `fit_unfocused` enabled, click the column to focus it instead. Thanks to @bberka for the contribution. (#228)
 
 ### Improvements
 
