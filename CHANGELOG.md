@@ -10,7 +10,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Open matching windows on a specific monitor with the `open_on_monitor` window rule option.** Use `"primary"` or a device name such as `"DISPLAY1"`. If no monitor matches, the window opens as it normally would. Thanks to @bberka for the contribution. (#216)
 - **Switch to a window rule's workspace when a new window opens there.** Set `[behavior] switch_to_rule_workspace = true` or use `switch_to_workspace` on an individual rule to override the global default. Thanks to @bberka for the contribution. (#230)
 - **Open new windows on the monitor under the mouse pointer with `[behavior] new_window_monitor = "cursor"`.** If the cursor position is unavailable or outside all monitors, the focused monitor is used instead. Thanks to @bberka for the contribution. (#225)
-- **Keep partially visible unfocused columns from spilling onto a neighboring monitor with `[layout] fit_unfocused`.** They shrink to the visible part of the screen and return to full width when focused. Thanks to @bberka for the contribution. (#211)
+- **Keep partially visible unfocused columns from spilling onto a neighboring monitor with `[layout] fit_unfocused`.** They shrink to the visible part of the screen and return to full width when focused. A column keeps its full width when less than 100 px of it is visible, or less than the app's minimum width. Thanks to @bberka for the contribution. (#211)
 - **Choose a different width preset for new columns on non-primary monitors with `[layout] secondary_default_width_preset`.** Existing columns keep their width. Thanks to @bberka for the contribution. (#214)
 - **Keep hover from focusing a shrunk column with `[behavior] focus_follows_mouse_skip_shrunk`.** With `fit_unfocused` enabled, click the column to focus it instead. Thanks to @bberka for the contribution. (#228)
 
@@ -23,8 +23,9 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **Sticky windows now follow workspace switches caused by Alt+Tab or other focus changes, and stay minimized if they were minimized.** Choosing a tab or moving focus during the workspace slide no longer restores focus to the previous sticky window.
+- **Sticky windows now follow workspace switches caused by Alt+Tab or other focus changes, and stay minimized if they were minimized.** Choosing a tab or using a focus command during the workspace slide no longer restores focus to the previous sticky window.
 - **A window that lands a few pixels taller than requested, such as Task Manager or Control Panel, no longer grows taller on every layout pass when it is alone in its column.** Thanks to @bberka for the report. (#212)
+- **Changing the layout during a workspace slide no longer leaves windows from the previous workspace visible.** They finish sliding out and are hidden as usual.
 - **LeopardWM now releases the taskbar COM object before COM shuts down when taskbar setup fails.**
 - **The overview now always opens with the focused window selected, instead of the window selected when it last closed.** Thanks to @1214469 for the report. (#197)
 - **With focus follows mouse on, hovering a window no longer pulls focus away from its open dialog.** Thanks to @bberka for the contribution. (#232)
