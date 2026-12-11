@@ -297,6 +297,62 @@ fn floating_policy(cmd: &IpcCommand) -> FloatingPolicy {
     }
 }
 
+/// Commands that mutate or close the focused managed window/column.
+/// Suppressed when an unmanaged window (e.g. an ignored app, unmanaged
+/// fullscreen app, dialog, or taskbar) currently holds OS foreground focus so
+/// they cannot accidentally close or modify the stale last-focused window.
+fn targets_focused_window(cmd: &IpcCommand) -> bool {
+    use IpcCommand::*;
+    matches!(
+        cmd,
+        CloseWindow
+            | ToggleFloating
+            | Float
+            | Tile
+            | ToggleSticky
+            | ToggleFullscreen
+            | MaximizeColumn
+            | Resize { .. }
+            | SetColumnWidth { .. }
+            | CycleWidth
+            | CycleWidthUp
+            | CycleWidthDown
+            | CycleHeight
+            | CycleHeightUp
+            | CycleHeightDown
+            | CenterColumn
+            | AlignColumnLeft
+            | AlignColumnRight
+            | EqualizeColumnWidths
+            | EqualizeColumnHeights
+            | ToggleTabbed
+            | MoveColumnLeft
+            | MoveColumnRight
+            | MoveColumnToStart
+            | MoveColumnToEnd
+            | MoveWindowLeft
+            | MoveWindowRight
+            | MoveWindowUp
+            | MoveWindowDown
+            | MoveWindowToRowUp
+            | MoveWindowToRowDown
+            | ConsumeFromLeft
+            | ConsumeFromRight
+            | ExpelToLeft
+            | ExpelToRight
+            | NudgeLeft
+            | NudgeRight
+            | MoveToWorkspace { .. }
+            | MoveToWorkspacePrev
+            | MoveToWorkspaceNext
+            | MoveWindowToMonitorLeft
+            | MoveWindowToMonitorRight
+            | MoveWindowToMonitorUp
+            | MoveWindowToMonitorDown
+            | ScratchpadStash
+    )
+}
+
 fn ipc_elevation_block_reason(block: ManageBlock) -> ElevationBlockReason {
     match block {
         ManageBlock::HigherIntegrity => ElevationBlockReason::HigherIntegrity,
@@ -594,6 +650,34 @@ impl AppState {
             }
             FullscreenPolicy::Allow => None,
         }
+    }
+
+    fn foreground_is_unmanaged(&self) -> bool {
+        #[cfg(test)]
+        let fg = match self.injected_foreground_hwnd {
+            Some(opt) => opt,
+            None => return false,
+        };
+        #[cfg(not(test))]
+        let fg = leopardwm_platform_win32::get_foreground_window();
+        match fg {
+            Some(hwnd) => self.find_window_workspace(hwnd).is_none(),
+            None => self.previous_focused_hwnd.is_none(),
+        }
+    }
+
+    // Ignore window-targeted commands when OS foreground belongs to an
+    // unmanaged window (ignored app, unmanaged fullscreen app, popup, taskbar)
+    // so they never act on the stale last-focused managed window behind it.
+    fn apply_unmanaged_foreground_policy(&self, cmd: &IpcCommand) -> Option<IpcResponse> {
+        if targets_focused_window(cmd) && self.foreground_is_unmanaged() {
+            debug!(
+                "Ignoring {:?} while an unmanaged window has foreground focus",
+                cmd
+            );
+            return Some(IpcResponse::Ok);
+        }
+        None
     }
 
     // A focused floating window has no column. Runs before the fullscreen
@@ -909,6 +993,9 @@ impl AppState {
         // follows focus (#43) must not warp when navigation leaves focus unchanged.
         let focus_before = (self.config.behavior.mouse_follows_focus && is_focus_navigation(&cmd))
             .then_some(self.previous_focused_hwnd);
+        if let Some(resp) = self.apply_unmanaged_foreground_policy(&cmd) {
+            return resp;
+        }
         if let Some(resp) = self.apply_floating_policy(&cmd) {
             self.warp_cursor_if_focus_moved(focus_before);
             return resp;
@@ -4347,5 +4434,78 @@ mod wrap_cycle_tests {
         assert_eq!(ws.columns()[0].width(), 300);
         assert!((ws.columns()[0].height_weights()[0] - 0.3).abs() < 1e-9);
         assert!(ws.is_fullscreen());
+    }
+
+    #[test]
+    fn unmanaged_foreground_suppresses_window_targeted_commands_but_allows_navigation() {
+        let mut config = Config::default();
+        config.layout.width_presets = vec![0.5, 1.0];
+        let mut state = AppState::new_with_config(
+            config,
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1000, 1000),
+                work_area: Rect::new(0, 0, 1000, 1000),
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            }],
+        );
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(500)).unwrap();
+        ws.insert_window(200, Some(500)).unwrap();
+        ws.set_focus(1, 0).unwrap();
+        state.previous_focused_hwnd = None;
+        // Simulate an ignored or unmanaged fullscreen window holding OS foreground.
+        const UNMANAGED_APP: u64 = 9999;
+        state.injected_foreground_hwnd = Some(Some(UNMANAGED_APP));
+
+        assert_eq!(
+            state.handle_command(IpcCommand::CycleWidth),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.handle_command(IpcCommand::MaximizeColumn),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.handle_command(IpcCommand::Resize { delta: 100 }),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.handle_command(IpcCommand::ToggleFullscreen),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.handle_command(IpcCommand::CloseWindow),
+            IpcResponse::Ok
+        );
+
+        // None of the targeted commands should have mutated the stale last-focused window.
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(ws.focused_window(), Some(200));
+        assert_eq!(ws.columns()[1].width(), 500);
+        assert!(!ws.is_fullscreen());
+        assert_eq!(state.active_workspace_idx(1), 0);
+
+        // Navigation and workspace switching still work while unmanaged window is focused.
+        assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+        assert_eq!(
+            state.focused_workspace().unwrap().focused_window(),
+            Some(100)
+        );
+
+        // Once a managed window holds OS foreground again, targeted commands run normally.
+        state.injected_foreground_hwnd = Some(Some(100));
+        assert_eq!(
+            state.handle_command(IpcCommand::CycleWidth),
+            IpcResponse::Ok
+        );
+        assert_ne!(state.focused_workspace().unwrap().columns()[0].width(), 500);
     }
 }
