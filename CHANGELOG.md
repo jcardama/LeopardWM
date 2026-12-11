@@ -28,6 +28,8 @@ All notable changes to LeopardWM will be documented in this file.
 - **LeopardWM now releases the taskbar COM object before COM shuts down when taskbar setup fails.**
 - **The overview now always opens with the focused window selected, instead of the window selected when it last closed.** Thanks to @1214469 for the report. (#197)
 - **With focus follows mouse on, hovering a window no longer pulls focus away from its open dialog.** Thanks to @bberka for the contribution. (#232)
+- **Moving a window to another workspace with `[behavior] follow_window_to_workspace = true` no longer flashes the desktop before the workspace slides.** Thanks to @bberka for the contribution. (#226)
+- **With focus follows mouse on, moving the pointer onto the desktop of a monitor with no windows now focuses that monitor, so workspace commands and the overview act on the monitor under the pointer.** Thanks to @bberka for the contribution. (#235)
 
 ## 0.4.3
 
