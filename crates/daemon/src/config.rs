@@ -85,6 +85,9 @@ pub struct OverviewConfig {
     pub render: OverviewRender,
     /// Background tint opacity (0–255); omitted preserves the mode's default.
     pub background_opacity: Option<u8>,
+    /// Show the overview on every connected monitor simultaneously instead of
+    /// only the focused monitor.
+    pub all_monitors: bool,
 }
 
 /// How overview cards render their body: live DWM thumbnails of the

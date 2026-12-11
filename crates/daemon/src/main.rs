@@ -3360,13 +3360,20 @@ async fn handle_overview_event(
             let mut s = ctx.state.lock().await;
             s.activate_overview_window(wid);
         }
-        OverviewEvent::SwitchWorkspace(idx) => {
+        OverviewEvent::SwitchWorkspace {
+            monitor_id,
+            workspace_index: idx,
+        } => {
             let mut s = ctx.state.lock().await;
             let resp = s.with_icon_refresh_scope(|s| {
-                s.hide_overview_animated(Some(idx));
-                s.handle_command(IpcCommand::SwitchWorkspace {
-                    index: (idx + 1) as u8,
-                })
+                s.hide_overview_animated_for(monitor_id, Some(idx));
+                if let Some(monitor) = monitor_id {
+                    s.switch_workspace_on_monitor(monitor, (idx + 1) as u8, None, true, None)
+                } else {
+                    s.handle_command(IpcCommand::SwitchWorkspace {
+                        index: (idx + 1) as u8,
+                    })
+                }
             });
             if let IpcResponse::Error { message } = resp {
                 warn!(

@@ -2045,8 +2045,12 @@ impl AppState {
         // explicit switch to another monitor closes toward the overview's
         // current workspace, not a workspace slot on the destination monitor.
         if self.overview_open {
-            let overview_target = (monitor == self.focused_monitor).then_some(idx);
-            self.hide_overview_animated(overview_target);
+            if self.config.overview.all_monitors {
+                self.hide_overview_animated_for(Some(monitor), Some(idx));
+            } else {
+                let overview_target = (monitor == self.focused_monitor).then_some(idx);
+                self.hide_overview_animated(overview_target);
+            }
         }
         if focus_target_monitor {
             self.focused_monitor = monitor;
