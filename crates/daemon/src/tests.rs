@@ -33513,3 +33513,101 @@ fn test_persisted_signature_detects_unfocused_row_changes() {
         "persisted_signature must hash all rows, not only focused_row"
     );
 }
+
+#[test]
+fn test_deferred_post_animation_landing_preserves_compositor_nudge_until_finalized() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let wid = u64::MAX - 99;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(960))
+        .unwrap();
+    let rect = state.workspaces[&1][0]
+        .compute_placements(state.layout_viewport(1))
+        .into_iter()
+        .find(|p| p.window_id == wid)
+        .unwrap()
+        .rect;
+    let deferred_landing = leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect,
+        actual_visible_rect: None,
+        actual_outer_rect: None,
+        failed: false,
+        unreadable: false,
+        measurement_deferred: true,
+    };
+    let confirmed_landing = leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect,
+        actual_visible_rect: Some(rect),
+        actual_outer_rect: Some(rect),
+        failed: false,
+        unreadable: false,
+        measurement_deferred: false,
+    };
+
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
+        // 1. Post-animation landing is deferred while async moves drain.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![deferred_landing.clone()],
+            },
+        },
+        // 2. First finalize_landing fails: window must retain its pending nudge.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Fail,
+        },
+        // 3. Second finalize_landing is still deferred: re-insertion proves
+        //    finalize_landing re-armed post_animation_nudge_pending.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![deferred_landing],
+            },
+        },
+        // 4. Third finalize_landing confirms synchronously: pending nudge clears.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![confirmed_landing],
+            },
+        },
+    ]));
+
+    // Step 1: initial post-animation landing deferred.
+    state.post_animation_nudge_pending = true;
+    state.apply_layout().unwrap();
+    assert!(!state.post_animation_nudge_pending);
+    assert!(state.deferred_physical_landings.contains(&wid));
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+
+    // Expire move suppression so recheck_deferred_window_moves can finalize.
+    let expired = std::time::Instant::now() - Duration::from_millis(1);
+    state.moved_or_resized_suppression.insert(wid, expired);
+
+    // Step 2: finalize_landing fails -> nudge stays queued for retry.
+    assert!(state.recheck_deferred_window_moves());
+    assert!(state.deferred_physical_landings.contains(&wid));
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+
+    // Step 3: finalize_landing re-arms post_animation_nudge_pending; still deferred
+    // so the window stays in deferred_compositor_nudge_windows.
+    state.moved_or_resized_suppression.insert(wid, expired);
+    assert!(state.recheck_deferred_window_moves());
+    assert!(!state.post_animation_nudge_pending);
+    assert!(state.deferred_physical_landings.contains(&wid));
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+
+    // Step 4: finalize_landing confirms synchronously -> both sets clear.
+    state.moved_or_resized_suppression.insert(wid, expired);
+    assert!(state.recheck_deferred_window_moves());
+    assert!(!state.deferred_physical_landings.contains(&wid));
+    assert!(!state.deferred_compositor_nudge_windows.contains(&wid));
+}
