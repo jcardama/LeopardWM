@@ -1699,6 +1699,7 @@ async fn setup_gestures(
     };
     leopardwm_platform_win32::set_scroll_modifier(&config.hotkeys.scroll_modifier);
     leopardwm_platform_win32::set_wheel_swipes(config.gestures.wheel_swipes);
+    leopardwm_platform_win32::set_drag_modifier(&config.behavior.drag_modifier);
     if !config.gestures.enabled {
         info!("Gesture detection disabled by config (gestures.enabled = false)");
         leopardwm_platform_win32::emit_gesture_registration("disabled");

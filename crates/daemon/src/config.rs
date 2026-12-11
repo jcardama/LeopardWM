@@ -874,6 +874,12 @@ pub struct BehaviorConfig {
     #[serde(default)]
     pub plain_drag_action: DragAction,
 
+    /// Hold these keys (for example "Win" or "Alt+Shift") and drag with the
+    /// primary mouse button anywhere inside a window to move it, instead of
+    /// grabbing the title bar. "none" disables it.
+    #[serde(default = "default_drag_modifier")]
+    pub drag_modifier: String,
+
     /// Taskbar button visibility policy. Inactive workspaces hide all buttons
     /// unless ShowAll is selected. On the active workspace, HideOffscreen
     /// keeps buttons for visible, floating, and minimized windows.
@@ -991,6 +997,7 @@ impl Default for BehaviorConfig {
             floating_above_tiled: false,
             new_window_placement: NewWindowPlacement::default(),
             plain_drag_action: DragAction::default(),
+            drag_modifier: default_drag_modifier(),
             taskbar_buttons: TaskbarButtons::default(),
             workspace_edge_wrap: WorkspaceEdgeWrap::Off,
             invalid_workspace_edge_wrap: None,
@@ -1090,6 +1097,56 @@ fn normalize_focus_lock_modifier(modifier: &str) -> Option<String> {
         _ => leopardwm_platform_win32::parse_vk(modifier)
             .filter(|vk| leopardwm_platform_win32::fn_mod_bit(*vk).is_some())
             .map(|vk| format!("F{}", vk - 0x6f)),
+    }
+}
+
+fn validate_drag_modifier(behavior: &mut BehaviorConfig, warnings: &mut Vec<ConfigWarning>) {
+    let drag_modifier = behavior.drag_modifier.trim();
+    let canonical = normalize_drag_modifier(drag_modifier);
+    behavior.drag_modifier = canonical.unwrap_or_else(|| {
+        warnings.push(ConfigWarning {
+            field: "behavior.drag_modifier".to_string(),
+            message: format!("Invalid drag_modifier '{drag_modifier}', reset to none"),
+        });
+        default_drag_modifier()
+    });
+}
+
+fn normalize_drag_modifier(modifier: &str) -> Option<String> {
+    let trimmed = modifier.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some("none".to_string());
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    for part in trimmed.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "menu" => alt = true,
+            "shift" => shift = true,
+            "win" | "super" => win = true,
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
     }
 }
 
@@ -1372,6 +1429,10 @@ fn default_scroll_up() -> String {
 
 fn default_scroll_down() -> String {
     "focus_prev".to_string()
+}
+
+fn default_drag_modifier() -> String {
+    "none".to_string()
 }
 
 fn default_scroll_modifier() -> String {
@@ -1847,6 +1908,7 @@ impl Config {
             default_focus_lock_modifier()
         });
         warnings.extend(focus_lock_hotkey_warning(&self.behavior, &self.hotkeys));
+        validate_drag_modifier(&mut self.behavior, &mut warnings);
 
         if self.behavior.focus_follows_mouse && self.behavior.focus_follows_mouse_delay_ms < 50 {
             warnings.push(ConfigWarning {
@@ -2845,6 +2907,44 @@ mod tests {
             let serialized = toml::to_string(&config).unwrap();
             let reloaded: Config = toml::from_str(&serialized).unwrap();
             assert_eq!(reloaded.behavior.plain_drag_action, action);
+        }
+    }
+
+    #[test]
+    fn drag_modifier_defaults_and_validates() {
+        let omitted: Config = toml::from_str("[behavior]").unwrap();
+        assert_eq!(omitted.behavior.drag_modifier, "none");
+
+        for (input, expected) in [
+            ("", "none"),
+            ("none", "none"),
+            ("NONE", "none"),
+            ("win", "Win"),
+            ("super", "Win"),
+            ("alt", "Alt"),
+            ("shift + alt", "Alt+Shift"),
+            ("Ctrl+Alt", "Ctrl+Alt"),
+            ("win+ctrl", "Ctrl+Win"),
+        ] {
+            let mut config: Config =
+                toml::from_str(&format!("[behavior]\ndrag_modifier = \"{input}\"")).unwrap();
+            let warnings = config.validate();
+            assert!(
+                !warnings.iter().any(|w| w.field == "behavior.drag_modifier"),
+                "unexpected warning for {input:?}: {warnings:?}"
+            );
+            assert_eq!(config.behavior.drag_modifier, expected, "{input:?}");
+        }
+
+        for invalid in ["banana", "Win+Banana", "Win+none", "Ctrl+"] {
+            let mut config: Config =
+                toml::from_str(&format!("[behavior]\ndrag_modifier = \"{invalid}\"")).unwrap();
+            let warnings = config.validate();
+            assert!(
+                warnings.iter().any(|w| w.field == "behavior.drag_modifier"),
+                "expected warning for {invalid:?}"
+            );
+            assert_eq!(config.behavior.drag_modifier, "none", "{invalid:?}");
         }
     }
 
