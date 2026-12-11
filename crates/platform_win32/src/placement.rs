@@ -834,6 +834,7 @@ pub fn apply_display_change_placements(
 struct LandingRetryState {
     queued_endpoints: HashMap<WindowId, (i32, i32, i32, i32)>,
     pre_move_windows: HashMap<WindowId, PreMoveWindow>,
+    returning_from_offscreen: HashSet<WindowId>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,8 +854,11 @@ fn apply_placements_inner(
         .map_or_else(mover::generations, |cache| cache.mover_generations.clone());
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
         for p in placements {
-            if p.visibility == Visibility::Visible && !inert_entrants.contains(&p.window_id) {
-                records.remove(&p.window_id);
+            if p.visibility == Visibility::Visible
+                && !inert_entrants.contains(&p.window_id)
+                && records.remove(&p.window_id).is_some()
+            {
+                retry_state.returning_from_offscreen.insert(p.window_id);
             }
         }
     }
@@ -912,13 +916,17 @@ fn apply_placements_inner(
     );
     // Uncloak before positioning so DWM composites returning windows at their
     // new rect before the landing measurement. The retry can repeat this safely.
-    uncloak_becoming_visible(&entries);
+    retry_state
+        .returning_from_offscreen
+        .extend(uncloak_becoming_visible(&entries));
     let mut async_deferrals =
         pending_async_entries(&entries, async_flag == SET_WINDOW_POS_FLAGS(0));
     async_deferrals
         .pending
         .extend(owner_deferrals.pending.iter().copied());
-    if async_flag == SET_WINDOW_POS_FLAGS(0) && post_animation_landing {
+    if async_flag == SET_WINDOW_POS_FLAGS(0)
+        && (post_animation_landing || !retry_state.returning_from_offscreen.is_empty())
+    {
         capture_pre_move_windows(&entries, &mut retry_state.pre_move_windows);
     }
     let (applied, mut failed_window_ids) = position_entries_for_pending(
@@ -1081,12 +1089,16 @@ fn apply_placements_inner(
     // sees "no size change" and never rebuilds. A brief (w-1 -> w) resize pair
     // forces a real delta through. Scoped to known-affected classes to avoid a
     // universal flicker tax.
-    if async_flag == SET_WINDOW_POS_FLAGS(0) && post_animation_landing {
+    if async_flag == SET_WINDOW_POS_FLAGS(0)
+        && (post_animation_landing || !retry_state.returning_from_offscreen.is_empty())
+    {
         let landed: Vec<&DeferEntry> = entries
             .iter()
             .filter(|e| {
                 !failed_window_ids.contains(&e.window_id)
                     && lands_synchronously(e, &async_deferrals.pending)
+                    && (post_animation_landing
+                        || retry_state.returning_from_offscreen.contains(&e.window_id))
             })
             .collect();
         let nudge_targets: Vec<NudgeTarget> = landed
@@ -1824,7 +1836,7 @@ fn build_defer_entries(
     }
 }
 
-fn uncloak_becoming_visible(entries: &[DeferEntry]) {
+fn uncloak_becoming_visible(entries: &[DeferEntry]) -> Vec<WindowId> {
     let to_consider: Vec<WindowId> = {
         let mut cloaked = lock_cloaked();
         if let Some(ref mut set) = *cloaked {
@@ -1837,9 +1849,10 @@ fn uncloak_becoming_visible(entries: &[DeferEntry]) {
             Vec::new()
         }
     };
-    for wid in to_consider {
+    for &wid in &to_consider {
         apply_cloak_state(wid);
     }
+    to_consider
 }
 
 #[derive(Default)]

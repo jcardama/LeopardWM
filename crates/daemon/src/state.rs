@@ -612,6 +612,10 @@ pub(crate) struct AppState {
     pub(crate) moved_or_resized_suppression: HashMap<u64, std::time::Instant>,
     pub(crate) deferred_moved_or_resized: HashSet<u64>,
     pub(crate) deferred_physical_landings: HashSet<u64>,
+    /// Windows whose post-animation landing was deferred while queued async
+    /// moves drained, so their sticky-compositor nudge and surface-child
+    /// reseat must run when `finalize_landing` completes synchronously.
+    pub(crate) deferred_compositor_nudge_windows: HashSet<u64>,
     pub(crate) size_ignored_windows: HashSet<u64>,
     pub(crate) shell_cloaked_at_admission: HashMap<u64, std::time::Instant>,
     pub(crate) window_move_recheck_attempts: HashMap<u64, WindowMoveRecheckAttempt>,
@@ -1196,6 +1200,7 @@ impl AppState {
             moved_or_resized_suppression: HashMap::new(),
             deferred_moved_or_resized: HashSet::new(),
             deferred_physical_landings: HashSet::new(),
+            deferred_compositor_nudge_windows: HashSet::new(),
             size_ignored_windows: HashSet::new(),
             shell_cloaked_at_admission: HashMap::new(),
             window_move_recheck_attempts: HashMap::new(),

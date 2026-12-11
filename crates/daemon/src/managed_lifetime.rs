@@ -147,6 +147,7 @@ impl AppState {
         self.window_move_recheck_attempts.remove(&hwnd);
         self.deferred_moved_or_resized.remove(&hwnd);
         self.deferred_physical_landings.remove(&hwnd);
+        self.deferred_compositor_nudge_windows.remove(&hwnd);
         self.size_ignored_windows.remove(&hwnd);
         self.pending_maximized_admission_restores.remove(&hwnd);
         self.defocused_maximized_restore_attempts.remove(&hwnd);

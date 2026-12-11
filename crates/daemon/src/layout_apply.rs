@@ -835,6 +835,7 @@ impl AppState {
         );
 
         let timeout = self.layout_apply_timeout;
+        let ran_post_animation_nudge = self.post_animation_nudge_pending;
         let (rx, worker_handle, suppress_late_recovery) =
             match self.spawn_apply_worker(dispatched_placements) {
                 Ok(worker) => worker,
@@ -884,6 +885,17 @@ impl AppState {
                         &landings,
                         &maximized_skipped_window_ids,
                     );
+                    if ran_post_animation_nudge {
+                        for landing in &landings {
+                            if landing.measurement_deferred && !landing.failed {
+                                self.deferred_compositor_nudge_windows
+                                    .insert(landing.window_id);
+                            } else {
+                                self.deferred_compositor_nudge_windows
+                                    .remove(&landing.window_id);
+                            }
+                        }
+                    }
                     self.reconcile_floating_landing_sizes(
                         physical_request_id,
                         physical_invalidation_id,
