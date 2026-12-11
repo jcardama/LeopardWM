@@ -4780,7 +4780,10 @@ impl AppState {
         monitor_id: leopardwm_platform_win32::MonitorId,
         foreground_hwnd: Option<u64>,
     ) -> bool {
-        if self.focused_monitor == monitor_id || !self.monitors.contains_key(&monitor_id) {
+        if self.overview_open
+            || self.focused_monitor == monitor_id
+            || !self.monitors.contains_key(&monitor_id)
+        {
             return false;
         }
         let active_ws_empty = self
@@ -4796,6 +4799,14 @@ impl AppState {
             return false;
         }
         self.focused_monitor = monitor_id;
+        if let Some(fg) = foreground_hwnd.filter(|&fg| {
+            foreground_is_managed_here
+                && self
+                    .focused_workspace()
+                    .is_some_and(|ws| ws.is_floating(fg))
+        }) {
+            self.previous_focused_hwnd = Some(fg);
+        }
         self.sync_foreground_window();
         debug!(
             "Focus-follows-mouse: focused monitor {} (empty={}, fg_here={})",

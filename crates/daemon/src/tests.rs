@@ -18231,6 +18231,38 @@ fn test_focus_follows_mouse_empty_monitor_updates_focus_and_workspace_target() {
         .mark_minimized(201);
     assert!(!state.apply_focus_follows_mouse_monitor(2, None));
     assert_eq!(state.focused_monitor, 1);
+
+    state.workspaces.get_mut(&2).unwrap()[0].mark_minimized(200);
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
+    assert_eq!(state.focused_monitor, 1);
+}
+
+#[test]
+fn focus_follows_mouse_return_preserves_foreground_floating_window() {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.focused_monitor = 1;
+    let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    workspace.insert_window(100, Some(800)).unwrap();
+    workspace
+        .add_floating(200, Rect::new(100, 100, 400, 300))
+        .unwrap();
+    state.previous_focused_hwnd = Some(200);
+
+    assert!(state.apply_focus_follows_mouse_monitor(2, Some(200)));
+    assert_eq!(state.previous_focused_hwnd, None);
+    assert!(state.apply_focus_follows_mouse_monitor(1, Some(200)));
+    assert_eq!(state.focused_monitor, 1);
+    assert_eq!(state.previous_focused_hwnd, Some(200));
+}
+
+#[test]
+fn focus_follows_mouse_does_not_retarget_open_overview() {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.focused_monitor = 1;
+    state.overview_open = true;
+
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
+    assert_eq!(state.focused_monitor, 1);
 }
 
 #[tokio::test]

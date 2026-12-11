@@ -184,6 +184,7 @@ pub fn install_mouse_hook(
         }
         *sender = Some(event_sender);
     }
+    *MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex) = MouseTracker::default();
 
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<u32, Win32Error>>();
 
@@ -353,6 +354,7 @@ mod tests {
             .transition(Some(999), false, true, Some(2), false)
             .is_none());
         // Moving across to monitor 3's desktop (same Progman HWND 999) emits monitor 3.
+        assert!(!t.is_unchanged(Some(999), Some(3)));
         assert!(matches!(
             t.transition(Some(999), false, true, Some(3), true),
             Some(WindowEvent::MouseEnterEmptyMonitor(3, true))
