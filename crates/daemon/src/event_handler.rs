@@ -1362,13 +1362,10 @@ impl AppState {
 
             // Automatic re-admission preserves the hidden window's width; explicit
             // readmission instead reapplies the rule's viewport fraction.
-            let rule_width_px = if kind == AdmissionKind::ExplicitReadmit {
-                rule_column_width.map(|f| ((f * f64::from(viewport_width)).round() as i32).max(100))
+            let remembered_width = if kind == AdmissionKind::ExplicitReadmit {
+                None
             } else {
-                self.take_remembered_column_width(hwnd).or_else(|| {
-                    rule_column_width
-                        .map(|f| ((f * f64::from(viewport_width)).round() as i32).max(100))
-                })
+                self.take_remembered_column_width(hwnd)
             };
             let take_workspace_focus = if recreated_slot.is_some() {
                 self.config.behavior.focus_new_windows && !opens_in_background
@@ -1391,6 +1388,11 @@ impl AppState {
                         workspace.add_floating(hwnd, rect).is_ok().then_some(false)
                     }
                     config::WindowAction::Tile => {
+                        let rule_width_px = remembered_width.or_else(|| {
+                            rule_column_width.map(|fraction| {
+                                workspace.column_width_for_fraction(fraction, viewport_width)
+                            })
+                        });
                         let rule_row = rule_row.map(|row| row.min(workspace.row_count() - 1));
                         let in_column = self.config.behavior.new_window_placement
                             == config::NewWindowPlacement::InColumn

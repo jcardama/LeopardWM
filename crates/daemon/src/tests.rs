@@ -23078,28 +23078,130 @@ fn test_new_window_monitor_removal_uses_surviving_focus() {
 
 #[test]
 fn test_created_event_applies_rule_column_width_fraction() {
+    for (viewport_width, left, right, gap, fraction, expected) in [
+        (1000, 10, 10, 10, 0.5, 485),
+        (1000, 17, 31, 7, 0.333, 312),
+        (1000, 17, 31, 7, 1.0, 952),
+        (5000, 10, 10, 10, 0.05, 239),
+    ] {
+        let mut config = test_config();
+        config.layout.outer_gap_left = left;
+        config.layout.outer_gap_right = right;
+        config.layout.gap = gap;
+        config.window_rules = vec![crate::config::WindowRule {
+            match_class: Some("TestWindowClass".to_string()),
+            column_width: Some(fraction),
+            ..Default::default()
+        }];
+        let mut monitors = test_monitors();
+        monitors[0].rect.width = viewport_width;
+        monitors[0].work_area.width = viewport_width;
+        let mut state = AppState::new_with_config(config, monitors);
+        state
+            .injected_window_info
+            .insert(100, make_test_window_info(100));
+
+        state.handle_window_event(WindowEvent::Created(100, 0));
+
+        let ws = state.focused_workspace_mut().unwrap();
+        assert_eq!(ws.window_count(), 1);
+        let admitted_width = ws.columns()[0].width();
+        ws.cycle_width(&[fraction], viewport_width);
+        let cycled_width = ws.columns()[0].width();
+        assert_eq!(cycled_width, expected, "preset cycling for {fraction}");
+        assert_eq!(
+            admitted_width, expected,
+            "Created rule width must match preset cycling for {fraction}"
+        );
+    }
+}
+
+#[test]
+fn test_explicit_readmission_reapplies_rule_width_instead_of_remembered_width() {
+    let mut config = test_config();
+    config.layout.gap = 10;
+    config.layout.outer_gap_left = 10;
+    config.layout.outer_gap_right = 10;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        column_width: Some(0.5),
+        ..Default::default()
+    }];
+    let mut monitors = test_monitors();
+    monitors[0].rect.width = 1000;
+    monitors[0].work_area.width = 1000;
+    let mut state = AppState::new_with_config(config, monitors);
+    state
+        .injected_window_info
+        .insert(100, make_test_window_info(100));
+    state.handle_window_event(WindowEvent::Created(100, 0));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .resize_focused_column(200);
+    let remembered_width = state.focused_workspace().unwrap().columns()[0].width();
+    state.window_managed_at.insert(
+        100,
+        std::time::Instant::now() - std::time::Duration::from_secs(31),
+    );
+    state.handle_window_event(WindowEvent::Hidden(100, 0));
+    assert_eq!(
+        state
+            .hidden_column_widths
+            .get(&100)
+            .map(|entry| entry.width),
+        Some(remembered_width)
+    );
+    assert_ne!(remembered_width, 485);
+
+    assert_eq!(
+        state.try_admit_window(100, crate::event_handler::AdmissionKind::ExplicitReadmit),
+        crate::event_handler::AdmitOutcome::Admitted
+    );
+    assert_eq!(state.focused_workspace().unwrap().columns()[0].width(), 485);
+}
+
+#[test]
+fn test_automatic_reshow_preserves_remembered_width_over_rule() {
     let mut config = test_config();
     config.window_rules = vec![crate::config::WindowRule {
         match_class: Some("TestWindowClass".to_string()),
         column_width: Some(0.5),
-        ..crate::config::WindowRule::default()
+        ..Default::default()
     }];
     let mut state = AppState::new_with_config(config, test_monitors());
-    let monitor = state.focused_monitor;
-    let viewport_width = state.viewport_width_for(monitor);
     state
         .injected_window_info
         .insert(100, make_test_window_info(100));
+    state.handle_window_event(WindowEvent::Created(100, 0));
+    let rule_width = state.focused_workspace().unwrap().columns()[0].width();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .resize_focused_column(200);
+    let remembered_width = state.focused_workspace().unwrap().columns()[0].width();
+    assert_ne!(remembered_width, rule_width);
+    state.window_managed_at.insert(
+        100,
+        std::time::Instant::now() - std::time::Duration::from_secs(31),
+    );
+    state.handle_window_event(WindowEvent::Hidden(100, 0));
+    assert_eq!(
+        state
+            .hidden_column_widths
+            .get(&100)
+            .map(|entry| entry.width),
+        Some(remembered_width)
+    );
 
     state.handle_window_event(WindowEvent::Created(100, 0));
 
-    let ws = state.focused_workspace().unwrap();
-    assert_eq!(ws.window_count(), 1);
+    assert_eq!(state.focused_workspace().unwrap().window_count(), 1);
     assert_eq!(
-        ws.columns()[0].width(),
-        ((0.5 * f64::from(viewport_width)).round() as i32).max(100),
-        "Created-event rule width uses the viewport fraction"
+        state.focused_workspace().unwrap().columns()[0].width(),
+        remembered_width
     );
+    assert!(!state.hidden_column_widths.contains_key(&100));
 }
 
 #[test]

@@ -262,9 +262,7 @@ impl Workspace {
         let foc = self.rows[fr].focused_column;
         let restored = self.restore_maximized_column_in_row(fr, Some(foc));
         let fraction = fraction.clamp(0.1, 1.0);
-        let base = self.width_base(viewport_width);
-        let gap = self.gap.max(0);
-        let new_width = (base as f64 * fraction - gap as f64).floor() as i32;
+        let new_width = self.column_width_for_fraction(fraction, viewport_width);
 
         let row = &mut self.rows[fr];
         if let Some(column) = row.columns.get_mut(row.focused_column) {
@@ -435,6 +433,12 @@ impl Workspace {
             .max(0)
     }
 
+    /// Convert a width fraction using this workspace's gaps, before column minimums.
+    pub fn column_width_for_fraction(&self, fraction: f64, viewport_width: i32) -> i32 {
+        let base = self.width_base(viewport_width);
+        (base as f64 * fraction - self.gap.max(0) as f64).floor() as i32
+    }
+
     /// Cycle the focused column width through presets, wrapping to the smallest.
     pub fn cycle_width(&mut self, presets: &[f64], viewport_width: i32) -> bool {
         self.cycle_width_impl(presets, viewport_width, PresetCycle::Wrap)
@@ -474,7 +478,7 @@ impl Workspace {
             self.effective_column_width(column).saturating_add(gap) as f64 / base as f64;
 
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
-            let new_width = (base as f64 * frac - gap as f64).floor() as i32;
+            let new_width = self.column_width_for_fraction(frac, viewport_width);
             self.rows[fr].columns[foc].set_width(new_width);
             restored || self.rows[fr].columns[foc].width() != prev_width
         } else {

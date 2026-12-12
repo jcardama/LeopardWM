@@ -536,7 +536,7 @@ fn test_unfocused_maximized_admission_keeps_per_app_column_width() {
     state
         .injected_window_info
         .insert(100, make_test_window_info(100));
-    let width = (0.35 * f64::from(state.viewport_width_for(1))).round() as i32;
+    let width = 658;
     assert_eq!(
         state.try_admit_window_at_with_native_ops(
             100,

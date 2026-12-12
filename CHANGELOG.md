@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.5
+
+### Fixes
+
+- **Window rule column widths now account for gaps the same way as width presets.** (#253)
+
 ## 0.4.4
 
 ### Features
