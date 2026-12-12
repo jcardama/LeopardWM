@@ -780,7 +780,9 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
         _ => KeyMsg::Other,
     };
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-    let overview_target = crate::overview::input_target();
+    // Only decides whether stale overview press ownership is dropped. Routing
+    // looks the overview up again once matching is done.
+    let overview_open_at_match = crate::overview::input_target().is_some();
     let (held, alt_gr) = if msg == KeyMsg::Down {
         (
             Modifiers {
@@ -795,14 +797,21 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
     } else {
         (Modifiers::default(), false)
     };
-    match decide_key_if_owner(
-        msg,
-        kb,
-        wparam.0 as u32 == WM_KEYDOWN,
-        held,
-        alt_gr,
-        overview_target.is_some(),
-    ) {
+    let mut overview_target = None;
+    let routed =
+        decide_key_if_owner(msg, kb, held, alt_gr, overview_open_at_match).and_then(|matched| {
+            route_key_if_owner(
+                msg,
+                kb.vkCode,
+                wparam.0 as u32 == WM_KEYDOWN,
+                matched,
+                || {
+                    overview_target = crate::overview::input_target();
+                    overview_target.is_some()
+                },
+            )
+        });
+    match routed {
         Some(action) => {
             // Logging can block on I/O, so never under the owner lock `retire` waits for.
             if matches!(action, Action::SwallowHotkey { emit: false, .. }) {
@@ -822,24 +831,23 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
     }
 }
 
-/// Decide one key event and commit its held-key and overview state, but only
-/// while this hook thread still owns that state. `None` means the hook was
-/// replaced and the key must pass untouched.
+/// Match one key event and commit its held-key state, but only while this hook
+/// thread still owns that state. `overview_open` is the overview as it was when
+/// matching began. `None` means the hook was replaced and the key must pass
+/// untouched.
 fn decide_key_if_owner(
     msg: KeyMsg,
     kb: &KBDLLHOOKSTRUCT,
-    native_key_down: bool,
     held: Modifiers,
     alt_gr: bool,
     overview_open: bool,
 ) -> Option<Action> {
-    KEYBOARD_OWNER.commit(|| decide_key(msg, kb, native_key_down, held, alt_gr, overview_open))
+    KEYBOARD_OWNER.commit(|| decide_key(msg, kb, held, alt_gr, overview_open))
 }
 
 fn decide_key(
     msg: KeyMsg,
     kb: &KBDLLHOOKSTRUCT,
-    native_key_down: bool,
     held: Modifiers,
     alt_gr: bool,
     overview_open: bool,
@@ -848,14 +856,40 @@ fn decide_key(
     if !overview_open {
         clear_overview_press_ownership();
     }
-    let action = match msg {
+    match msg {
         KeyMsg::Up => decide_key_up(kb, recording),
         KeyMsg::Down => decide_key_down(kb, recording, held, alt_gr),
-        KeyMsg::Other => return Action::Pass,
-    };
+        KeyMsg::Other => Action::Pass,
+    }
+}
 
-    let vk = kb.vkCode;
-    let overview_active = overview_open && !recording;
+/// Route a matched `action` through the overview as it is now, not as it was
+/// when matching began: a hotkey whose overview closed meanwhile must still
+/// emit, and one whose overview opened meanwhile must route to it. The lookup
+/// is an OS call, so it runs before the owner lock, and the owner is checked
+/// again under that lock before overview press ownership changes.
+fn route_key_if_owner(
+    msg: KeyMsg,
+    vk: u32,
+    native_key_down: bool,
+    action: Action,
+    overview_open: impl FnOnce() -> bool,
+) -> Option<Action> {
+    if msg == KeyMsg::Other {
+        return Some(action);
+    }
+    let overview_open = overview_open();
+    KEYBOARD_OWNER.commit(|| route_key(msg, vk, native_key_down, action, overview_open))
+}
+
+fn route_key(
+    msg: KeyMsg,
+    vk: u32,
+    native_key_down: bool,
+    action: Action,
+    overview_open: bool,
+) -> Action {
+    let overview_active = overview_open && !HOOK_RECORDING.load(Ordering::SeqCst);
     let overview_action = if let Action::SwallowHotkey { event, .. } = action {
         HOOK_BINDS
             .lock()
@@ -1325,7 +1359,6 @@ mod tests {
             decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(0x48),
-                true,
                 modifiers,
                 false,
                 false,
@@ -1337,7 +1370,6 @@ mod tests {
         let first_press = decide_key_if_owner(
             KeyMsg::Down,
             &self_injected_key(0x48),
-            true,
             modifiers,
             false,
             false,
@@ -1485,6 +1517,113 @@ mod tests {
         assert_eq!(masks.load(Ordering::SeqCst), 0);
     }
 
+    fn overview_mapped_bind(modifiers: Modifiers) -> (HotkeyBind, crate::overview::OverviewAction) {
+        let navigate =
+            crate::overview::OverviewAction::Navigate(crate::overview::OverviewDirection::Right);
+        let mapped = HotkeyBind {
+            overview_action: Some(navigate),
+            ..bind(modifiers, 0x48)
+        };
+        (mapped, navigate)
+    }
+
+    #[test]
+    fn overview_routing_follows_the_overview_at_routing_time_not_at_match_time() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let _owner = OwnedHook::claim();
+        let modifiers = ctrl_alt();
+        let (mapped, navigate) = overview_mapped_bind(modifiers);
+        for (open_at_match, open_at_routing, expected) in [
+            // The overview closed after matching began: the hotkey still runs.
+            (
+                true,
+                false,
+                Action::SwallowHotkey {
+                    event: HotkeyEvent { id: mapped.id },
+                    emit: true,
+                    mask: None,
+                },
+            ),
+            // The overview opened after matching began: the key goes to it.
+            (
+                false,
+                true,
+                Action::SwallowOverview {
+                    input: crate::overview::OverviewInput::Action(navigate),
+                    mask: None,
+                },
+            ),
+        ] {
+            reset_held_keys();
+            *HOOK_BINDS.lock().unwrap() = vec![mapped];
+            HOOK_OVERVIEW_HELD.lock().unwrap().push(0x50);
+
+            let matched = decide_key_if_owner(
+                KeyMsg::Down,
+                &self_injected_key(0x48),
+                modifiers,
+                false,
+                open_at_match,
+            )
+            .unwrap();
+            let ownership_kept = HOOK_OVERVIEW_HELD.lock().unwrap().contains(&0x50);
+            let routed = route_key_if_owner(KeyMsg::Down, 0x48, true, matched, || open_at_routing);
+
+            assert_eq!(
+                ownership_kept, open_at_match,
+                "stale overview press ownership is dropped only when no overview was open at match time"
+            );
+            assert_eq!(
+                routed,
+                Some(expected),
+                "open_at_match={open_at_match}, open_at_routing={open_at_routing}"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_lookup_runs_outside_the_owner_lock_and_routing_revalidates_ownership() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let owner = OwnedHook::claim();
+        let modifiers = ctrl_alt();
+        let (mapped, _) = overview_mapped_bind(modifiers);
+        *HOOK_BINDS.lock().unwrap() = vec![mapped];
+        let matched = decide_key_if_owner(
+            KeyMsg::Down,
+            &self_injected_key(0x48),
+            modifiers,
+            false,
+            true,
+        )
+        .unwrap();
+
+        let lookup_was_unlocked = std::cell::Cell::new(false);
+        let routed = route_key_if_owner(KeyMsg::Down, 0x48, true, matched, || {
+            let unlocked = KEYBOARD_OWNER.current.try_lock().is_ok();
+            lookup_was_unlocked.set(unlocked);
+            if unlocked {
+                // The hook is replaced while the lookup is in flight.
+                retire_keyboard_owner(owner.generation);
+            }
+            true
+        });
+
+        assert!(
+            lookup_was_unlocked.get(),
+            "the overview lookup is an OS call and must not run under the owner lock"
+        );
+        assert_eq!(
+            routed, None,
+            "a hook replaced during the lookup must not route"
+        );
+        assert!(
+            HOOK_OVERVIEW_HELD.lock().unwrap().is_empty(),
+            "a replaced hook must not claim overview press ownership"
+        );
+    }
+
     #[test]
     fn early_pump_exit_never_leaves_a_phantom_keyboard_observer() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
@@ -1608,7 +1747,6 @@ mod tests {
             decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(0x48),
-                true,
                 modifiers,
                 false,
                 false,
@@ -1660,7 +1798,6 @@ mod tests {
             decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(vk),
-                true,
                 modifiers,
                 false,
                 false,
@@ -1832,7 +1969,7 @@ mod tests {
     }
 
     fn release_key(kb: &KBDLLHOOKSTRUCT) {
-        let action = decide_key_if_owner(KeyMsg::Up, kb, false, Modifiers::default(), false, false);
+        let action = decide_key_if_owner(KeyMsg::Up, kb, Modifiers::default(), false, false);
         assert!(action.is_some(), "the test thread must own the hook");
     }
 
