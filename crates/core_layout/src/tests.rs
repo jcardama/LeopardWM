@@ -5639,6 +5639,96 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_cycle_presets_skip_invalid_values_and_keep_gap_math() {
+        let presets = [f64::NAN, 0.25, f64::INFINITY, 0.75, f64::NEG_INFINITY];
+        let mut ws = Workspace::with_gaps(10, 20);
+        ws.insert_window(1, Some(475)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.set_focus(0, 0).unwrap();
+
+        assert!(ws.cycle_width_up(&presets, 1000));
+        assert_eq!(ws.columns()[0].width(), 717);
+        assert!(ws.cycle_width(&presets, 1000));
+        assert_eq!(ws.columns()[0].width(), 232);
+        assert!(ws.cycle_width_up(&presets, 1000));
+        assert!(ws.cycle_width_down(&presets, 1000));
+        assert_eq!(ws.columns()[0].width(), 232);
+
+        assert!(ws.cycle_height_up(&presets));
+        assert_eq!(ws.columns()[0].height_weights(), &[0.75, 0.25]);
+        assert!(ws.cycle_height(&presets));
+        assert_eq!(ws.columns()[0].height_weights(), &[0.25, 0.75]);
+        assert!(ws.cycle_height_up(&presets));
+        assert!(ws.cycle_height_down(&presets));
+        assert_eq!(ws.columns()[0].height_weights(), &[0.25, 0.75]);
+
+        for presets in [
+            &[f64::NAN][..],
+            &[f64::INFINITY][..],
+            &[f64::NEG_INFINITY][..],
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY][..],
+        ] {
+            assert!(!ws.cycle_width_up(presets, 1000));
+            assert!(!ws.cycle_width_down(presets, 1000));
+            assert!(!ws.cycle_width(presets, 1000));
+            assert!(!ws.cycle_height_up(presets));
+            assert!(!ws.cycle_height_down(presets));
+            assert!(!ws.cycle_height(presets));
+            assert_eq!(ws.columns()[0].width(), 232);
+            assert_eq!(ws.columns()[0].height_weights(), &[0.25, 0.75]);
+        }
+    }
+
+    #[test]
+    fn nonfinite_snap_presets_keep_finite_choices_and_ignore_invalid_lists() {
+        let mut ws = Workspace::with_gaps(10, 20);
+        ws.insert_window(1, Some(475)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        let presets = [f64::NAN, 0.25, f64::INFINITY, 0.75, f64::NEG_INFINITY];
+        ws.snap_column_width_to_preset(0, 700, &presets, 1000);
+        ws.snap_window_height_to_preset(0, 0, 700, &presets, 1010);
+        assert_eq!(ws.columns()[0].width(), 717);
+        assert_eq!(ws.columns()[0].height_weights(), &[0.75, 0.25]);
+
+        for presets in [
+            &[f64::NAN][..],
+            &[f64::INFINITY][..],
+            &[f64::NEG_INFINITY][..],
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY][..],
+        ] {
+            ws.snap_column_width_to_preset(0, 300, presets, 1000);
+            ws.snap_window_height_to_preset(0, 0, 300, presets, 1010);
+            assert_eq!(ws.columns()[0].width(), 717);
+            assert_eq!(ws.columns()[0].height_weights(), &[0.75, 0.25]);
+        }
+    }
+
+    #[test]
+    fn nonfinite_wrapped_height_does_not_collapse_stacked_placement() {
+        let mut ws = Workspace::with_gaps(10, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.set_focus(0, 0).unwrap();
+        ws.cycle_height(&[f64::NAN, 0.5]);
+
+        let placements = ws.compute_placements(Rect::new(0, 0, 500, 600));
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].rect.height, 295);
+        assert_eq!(placements[1].rect.height, 295);
+    }
+
+    #[test]
+    fn nonfinite_single_height_weight_is_a_noop() {
+        let mut column = Column::new(1, 400);
+        column.add_window(2);
+        column.set_height_weight(0, 0.75);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            column.set_height_weight(0, invalid);
+            assert_eq!(column.height_weights(), &[0.75, 0.25]);
+        }
+    }
+
+    #[test]
     fn test_cycle_width_wrap_presets() {
         for (current, expected) in [
             (750, 250),

@@ -1818,24 +1818,7 @@ impl Config {
             }
         }
 
-        // width_presets must not be empty
-        if self.layout.width_presets.is_empty() {
-            warnings.push(ConfigWarning {
-                field: "layout.width_presets".to_string(),
-                message: "Empty width_presets, using defaults".to_string(),
-            });
-            self.layout.width_presets = default_width_presets();
-        }
-
-        self.validate_width_presets(&mut warnings);
-
-        if self.layout.height_presets.is_empty() {
-            warnings.push(ConfigWarning {
-                field: "layout.height_presets".to_string(),
-                message: "Empty height_presets, using defaults".to_string(),
-            });
-            self.layout.height_presets = default_height_presets();
-        }
+        self.validate_layout_presets(&mut warnings);
 
         let modifier = self.behavior.focus_lock_modifier.trim();
         let canonical = normalize_focus_lock_modifier(modifier);
@@ -2000,6 +1983,69 @@ impl Config {
         }
 
         warnings
+    }
+
+    fn validate_layout_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
+        let layout = &mut self.layout;
+        if layout
+            .width_presets
+            .iter()
+            .any(|preset| !preset.is_finite())
+        {
+            warnings.push(ConfigWarning {
+                field: "layout.width_presets".to_string(),
+                message: "Ignoring non-finite width presets".to_string(),
+            });
+            if layout.width_presets.iter().any(|preset| preset.is_finite()) {
+                let remap = |index: usize| match index
+                    .checked_sub(1)
+                    .and_then(|i| layout.width_presets.get(i))
+                {
+                    Some(preset) if preset.is_finite() => Some(
+                        layout.width_presets[..index]
+                            .iter()
+                            .filter(|preset| preset.is_finite())
+                            .count(),
+                    ),
+                    Some(_) => None,
+                    None => Some(index),
+                };
+                let primary = remap(layout.default_width_preset).unwrap_or(1);
+                let secondary = layout.secondary_default_width_preset.and_then(remap);
+                layout.default_width_preset = primary;
+                layout.secondary_default_width_preset = secondary;
+            }
+            layout.width_presets.retain(|preset| preset.is_finite());
+        }
+        if layout
+            .height_presets
+            .iter()
+            .any(|preset| !preset.is_finite())
+        {
+            warnings.push(ConfigWarning {
+                field: "layout.height_presets".to_string(),
+                message: "Ignoring non-finite height presets".to_string(),
+            });
+            layout.height_presets.retain(|preset| preset.is_finite());
+        }
+
+        if self.layout.width_presets.is_empty() {
+            warnings.push(ConfigWarning {
+                field: "layout.width_presets".to_string(),
+                message: "Empty width_presets, using defaults".to_string(),
+            });
+            self.layout.width_presets = default_width_presets();
+        }
+
+        self.validate_width_presets(warnings);
+
+        if self.layout.height_presets.is_empty() {
+            warnings.push(ConfigWarning {
+                field: "layout.height_presets".to_string(),
+                message: "Empty height_presets, using defaults".to_string(),
+            });
+            self.layout.height_presets = default_height_presets();
+        }
     }
 
     fn validate_width_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
@@ -3478,6 +3524,67 @@ mod tests {
         let config = LayoutConfig::default();
         assert_eq!(config.default_column_width_px(1920), 626);
         assert_eq!(config.default_column_width_px(1922), 626);
+    }
+
+    #[test]
+    fn nonfinite_toml_presets_preserve_finite_entries_and_select_safe_widths() {
+        let source = r#"
+[layout]
+width_presets = [nan, 0.25, +inf, 0.75, -inf, 1.5]
+height_presets = [nan, -0.25, +inf, 0.5, -inf, 1.5]
+default_width_preset = 4
+secondary_default_width_preset = 2
+"#;
+        let mut config: Config = toml::from_str(source).unwrap();
+        let mut invalid_selection = config.clone();
+        invalid_selection.layout.default_width_preset = 1;
+        invalid_selection.layout.secondary_default_width_preset = Some(3);
+
+        let warnings = config.validate();
+        assert_eq!(config.layout.width_presets, [0.25, 0.75, 1.5]);
+        assert_eq!(config.layout.height_presets, [-0.25, 0.5, 1.5]);
+        for field in ["layout.width_presets", "layout.height_presets"] {
+            assert!(warnings.iter().any(|warning| warning.field == field));
+        }
+        assert_eq!(config.layout.default_width_preset, 2);
+        assert_eq!(config.layout.secondary_default_width_preset, Some(1));
+        assert_eq!(config.layout.default_width_fraction_for(true), 0.75);
+        assert_eq!(config.layout.default_width_fraction_for(false), 0.25);
+        assert_eq!(config.layout.default_column_width_px_for(1920, true), 1422);
+        assert_eq!(config.layout.default_column_width_px_for(1920, false), 467);
+
+        invalid_selection.validate();
+        assert_eq!(invalid_selection.layout.default_width_preset, 1);
+        assert_eq!(
+            invalid_selection.layout.secondary_default_width_preset,
+            None
+        );
+        assert_eq!(
+            invalid_selection.layout.default_width_fraction_for(true),
+            0.25
+        );
+        assert_eq!(
+            invalid_selection.layout.default_width_fraction_for(false),
+            0.25
+        );
+    }
+
+    #[test]
+    fn nonfinite_or_empty_toml_presets_use_existing_defaults() {
+        for list in ["[]", "[nan, +inf, -inf]"] {
+            let source = format!(
+                "[layout]\nwidth_presets = {list}\nheight_presets = {list}\ndefault_width_preset = 3\nsecondary_default_width_preset = 2\n"
+            );
+            let mut config: Config = toml::from_str(&source).unwrap();
+            let warnings = config.validate();
+            assert_eq!(config.layout.width_presets, [0.333, 0.5, 0.667]);
+            assert_eq!(config.layout.height_presets, [0.333, 0.5, 0.667]);
+            for field in ["layout.width_presets", "layout.height_presets"] {
+                assert!(warnings.iter().any(|warning| warning.field == field));
+            }
+            assert_eq!(config.layout.default_width_fraction_for(true), 0.667);
+            assert_eq!(config.layout.default_width_fraction_for(false), 0.5);
+        }
     }
 
     #[test]

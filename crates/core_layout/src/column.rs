@@ -268,7 +268,7 @@ impl Column {
     /// for columns with more than 20 windows.
     pub fn set_height_weight(&mut self, index: usize, weight: f64) {
         let n = self.windows.len();
-        if n <= 1 || index >= n {
+        if n <= 1 || index >= n || !weight.is_finite() {
             return;
         }
         self.ensure_height_weights();

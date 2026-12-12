@@ -9,9 +9,18 @@ pub enum PresetCycle {
     Wrap,
 }
 
-fn cycle_preset(presets: &[f64], current: f64, cycle: PresetCycle) -> Option<f64> {
-    let mut sorted = presets.to_vec();
+fn sorted_finite_presets(presets: &[f64]) -> Vec<f64> {
+    let mut sorted: Vec<_> = presets
+        .iter()
+        .copied()
+        .filter(|preset| preset.is_finite())
+        .collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted
+}
+
+fn cycle_preset(presets: &[f64], current: f64, cycle: PresetCycle) -> Option<f64> {
+    let sorted = sorted_finite_presets(presets);
     const TOLERANCE: f64 = 0.005;
     let target = match cycle {
         PresetCycle::Down => sorted
@@ -596,7 +605,7 @@ impl Workspace {
     }
 
     fn cycle_height_impl(&mut self, presets: &[f64], cycle: PresetCycle) -> bool {
-        if presets.is_empty() {
+        if !presets.iter().any(|preset| preset.is_finite()) {
             return false;
         }
         let fr = self.focused_row;
@@ -681,8 +690,7 @@ impl Workspace {
         let min_width = self.column_effective_min_width(column);
         let min_frac = (min_width + gap) as f64 / base as f64;
 
-        let mut sorted = presets.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let sorted = sorted_finite_presets(presets);
 
         let nearest = sorted
             .iter()
@@ -732,8 +740,7 @@ impl Workspace {
 
         let current_weight = current_height as f64 / available_height as f64;
 
-        let mut sorted = presets.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let sorted = sorted_finite_presets(presets);
 
         sorted
             .iter()
