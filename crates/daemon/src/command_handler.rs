@@ -2131,13 +2131,10 @@ impl AppState {
             None => self.workspace_placements(monitor, current_idx),
         };
 
-        // Overview snapshot mode: grab the outgoing windows NOW, while
-        // they are still on screen, so their cards show a real frame
-        // after they move offscreen below. Skipped otherwise (PrintWindow
-        // per window is not free).
+        // Request best-effort snapshots before the outgoing windows are parked.
         if self.config.overview.render == crate::config::OverviewRender::Snapshot {
             for placement in &old_placements {
-                let _ = leopardwm_platform_win32::snapshot::snapshot_capture(placement.window_id);
+                self.request_overview_snapshot(placement.window_id);
             }
         }
 
@@ -2684,7 +2681,7 @@ impl AppState {
 
         if idx != self.active_workspace_idx(monitor) {
             if self.config.overview.render == crate::config::OverviewRender::Snapshot {
-                let _ = leopardwm_platform_win32::snapshot::snapshot_capture(focused_hwnd);
+                self.request_overview_snapshot(focused_hwnd);
             }
             if !self.is_application_fullscreen(focused_hwnd) {
                 #[cfg(not(test))]

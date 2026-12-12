@@ -392,6 +392,7 @@ const WM_OVERVIEW_START_ANIM: u32 = WM_USER + 6;
 
 const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
 const WM_OVERVIEW_REPLAY_INPUT: u32 = WM_USER + 8;
+const WM_OVERVIEW_SNAPSHOT_READY: u32 = WM_USER + 9;
 
 const ANIM_TIMER_ID: usize = 1;
 
@@ -561,6 +562,7 @@ struct OverviewState {
     model: OverviewModel,
     visible: bool,
     cycle: u64,
+    snapshot_repaint_pending: Option<u64>,
     window_rect: Rect,
     hovered: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
@@ -679,6 +681,7 @@ static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
         model: OverviewModel::default(),
         visible: false,
         cycle: 0,
+        snapshot_repaint_pending: None,
         window_rect: Rect::new(0, 0, 0, 0),
         hovered: None,
         selected: None,
@@ -709,6 +712,32 @@ fn send_event(event: OverviewEvent) {
     let tx = state().event_tx.clone();
     if let Some(tx) = tx {
         let _ = tx.send(event);
+    }
+}
+
+pub(crate) fn snapshot_completed() {
+    let Some(target) = INPUT_SESSION.target() else {
+        return;
+    };
+    let mut s = state();
+    if INPUT_SESSION.target() != Some(target) {
+        return;
+    }
+    let Some(cycle) = s.queue_snapshot_repaint() else {
+        return;
+    };
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    if unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_OVERVIEW_SNAPSHOT_READY,
+            WPARAM(0),
+            LPARAM(cycle as isize),
+        )
+    }
+    .is_err()
+    {
+        s.snapshot_repaint_pending = None;
     }
 }
 
@@ -2079,6 +2108,29 @@ enum OverviewInputResult {
 }
 
 impl OverviewState {
+    fn queue_snapshot_repaint(&mut self) -> Option<u64> {
+        if is_closing_state(self)
+            || !self
+                .model
+                .rows
+                .iter()
+                .any(|row| row.cards.iter().any(|card| card.snapshot))
+            || self.snapshot_repaint_pending == Some(self.cycle)
+        {
+            return None;
+        }
+        self.snapshot_repaint_pending = Some(self.cycle);
+        Some(self.cycle)
+    }
+
+    fn take_snapshot_repaint(&mut self, cycle: u64) -> bool {
+        if self.snapshot_repaint_pending != Some(cycle) {
+            return false;
+        }
+        self.snapshot_repaint_pending = None;
+        self.cycle == cycle && !is_closing_state(self)
+    }
+
     fn is_current_cycle(&self, cycle: u64) -> bool {
         self.cycle == cycle
     }
@@ -2393,6 +2445,12 @@ unsafe extern "system" fn overview_wnd_proc(
         }
         WM_PAINT => {
             paint_frame(hwnd);
+            LRESULT(0)
+        }
+        WM_OVERVIEW_SNAPSHOT_READY => {
+            if state().take_snapshot_repaint(lparam.0 as u64) {
+                render_overlay(hwnd);
+            }
             LRESULT(0)
         }
         WM_OVERVIEW_REPLAY_INPUT => {
@@ -4139,6 +4197,26 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_repaints_coalesce_and_do_not_cross_cycles() {
+        let mut model = glide_model(0);
+        model.rows[0].cards[0].snapshot = true;
+        let mut s = overlay_state(model);
+        assert_eq!(s.queue_snapshot_repaint(), Some(0));
+        assert_eq!(s.queue_snapshot_repaint(), None);
+        assert!(s.take_snapshot_repaint(0));
+        assert_eq!(s.queue_snapshot_repaint(), Some(0));
+        s.visible = false;
+        assert!(!s.take_snapshot_repaint(0));
+        assert_eq!(s.queue_snapshot_repaint(), None);
+        s.cycle = 1;
+        s.visible = true;
+        assert_eq!(s.queue_snapshot_repaint(), Some(1));
+        assert!(!s.take_snapshot_repaint(0));
+        assert!(s.take_snapshot_repaint(1));
+        assert_eq!(s.queue_snapshot_repaint(), Some(1));
+    }
+
+    #[test]
     fn directional_navigation_uses_arrow_selection_rules() {
         let mut model = glide_model(0);
         model.rows[0].cards[0].rect = Rect::new(0, 0, 100, 100);
@@ -4623,6 +4701,7 @@ mod tests {
             model,
             visible: true,
             cycle: 0,
+            snapshot_repaint_pending: None,
             window_rect: Rect::new(0, 0, 1920, 1080),
             hovered: None,
             selected: None,

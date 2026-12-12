@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Opening the overview, switching workspaces, and moving windows between workspaces no longer block on snapshot capture.** (#240)
 - **Extreme gap values no longer overflow layout calculations.** Thanks to @bberka for the report. (#247)
 - **Power source and power saver notifications are now unregistered when the system-event window is recreated on reload.** (#244)
 - **Window rule column widths now account for gaps the same way as width presets.** (#253)

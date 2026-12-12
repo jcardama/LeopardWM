@@ -377,9 +377,14 @@ impl AppState {
         Some((work_area, model))
     }
 
-    /// Capture snapshots of the focused monitor's active-workspace
-    /// windows (the ones PrintWindow can grab meaningfully). No-op unless
-    /// `[overview] render = "snapshot"`.
+    pub(crate) fn request_overview_snapshot(&self, wid: u64) {
+        if let Some(&lifetime) = self.managed_lifetime_tokens.get(&wid) {
+            let _ = leopardwm_platform_win32::snapshot::snapshot_capture(wid, lifetime);
+        }
+    }
+
+    /// Request snapshots of the focused monitor's active-workspace windows.
+    /// No-op unless `[overview] render = "snapshot"`.
     pub(crate) fn capture_overview_snapshots(&self) {
         if self.config.overview.render != crate::config::OverviewRender::Snapshot {
             return;
@@ -391,7 +396,7 @@ impl AppState {
         };
         for wid in ws.all_window_ids() {
             if !ws.is_minimized(wid) {
-                let _ = leopardwm_platform_win32::snapshot::snapshot_capture(wid);
+                self.request_overview_snapshot(wid);
             }
         }
     }
@@ -658,9 +663,7 @@ impl AppState {
         // Aborting BEFORE the model build also clears `ghost_handles`, so
         // those windows get live preview cards instead of placeholders.
         self.abort_active_ghost_transition();
-        // Snapshot mode: the active workspace's windows are still on
-        // screen — refresh their snapshots so the overlay never shows a
-        // stale frame for them.
+        // Request a best-effort refresh while active windows are still on screen.
         self.capture_overview_snapshots();
         let Some((overlay_rect, model)) = self.build_overview_model() else {
             info!("Overview not shown: no non-empty workspaces on the focused monitor");
