@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Power source and power saver notifications are now unregistered when the system-event window is recreated on reload.** (#244)
 - **Window rule column widths now account for gaps the same way as width presets.** (#253)
 
 ## 0.4.4
