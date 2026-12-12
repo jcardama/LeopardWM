@@ -87,7 +87,7 @@ fn current_user_sid_string() -> Option<String> {
         // First call sizes the buffer (fails with insufficient-buffer; expected).
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        if len == 0 {
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
             let _ = CloseHandle(token);
             return None;
         }
@@ -101,8 +101,12 @@ fn current_user_sid_string() -> Option<String> {
         );
         let _ = CloseHandle(token);
         res.ok()?;
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() || len as usize > buf.len() {
+            return None;
+        }
 
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        // The byte buffer may be unaligned; the copied SID pointer still points into it.
+        let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
         let mut psid = PWSTR::null();
         ConvertSidToStringSidW(token_user.User.Sid, &mut psid).ok()?;
         let s = psid.to_string().ok();
