@@ -1837,8 +1837,10 @@ if (window.matchMedia) {
 function val(id) { return document.getElementById(id).value; }
 function num(id) { return parseInt(document.getElementById(id).value, 10) || 0; }
 var selectedWidthPresetRow = null;
+var selectedSecondaryWidthPresetRow = null;
 var lastValidWidthPresets = [0.333, 0.5, 0.667];
 var lastValidDefaultWidthPreset = 1;
+var lastValidSecondaryWidthPreset = null;
 var gestureCaptureSecs = 0;
 function addPresetRow(kind, value) {
   var tbody = document.getElementById(kind + '-presets-body');
@@ -1857,6 +1859,7 @@ function addPresetRow(kind, value) {
 function removePresetRow(button, kind) {
   var row = button.closest('tr');
   if (row === selectedWidthPresetRow) selectedWidthPresetRow = null;
+  if (row === selectedSecondaryWidthPresetRow) selectedSecondaryWidthPresetRow = null;
   row.remove();
   if (kind === 'width') refreshDefaultWidthPresetOptions();
   autoSave(0);
@@ -1880,7 +1883,9 @@ function refreshDefaultWidthPresetOptions(selectedValue) {
 
   if (selectedValue != null) {
     var requested = parseInt(selectedValue, 10);
-    selectedIndex = requested >= 1 && requested <= entries.length ? requested - 1 : (entries.length ? 0 : -1);
+    var requestedRow = document.querySelectorAll('#width-presets-body tr')[requested - 1];
+    selectedIndex = entries.findIndex(function(entry) { return entry.row === requestedRow; });
+    if (selectedIndex === -1) selectedIndex = entries.length ? 0 : -1;
     selectedWidthPresetRow = selectedIndex >= 0 ? entries[selectedIndex].row : null;
   } else if (selectedIndex === -1) {
     selectedIndex = entries.length ? 0 : -1;
@@ -1898,6 +1903,16 @@ function refreshDefaultWidthPresetOptions(selectedValue) {
     });
     lastValidWidthPresets = entries.map(function(entry) { return entry.value; });
     lastValidDefaultWidthPreset = selectedIndex + 1;
+  }
+  if (lastValidSecondaryWidthPreset != null && entries.length) {
+    var secondaryIndex = entries.findIndex(function(entry) { return entry.row === selectedSecondaryWidthPresetRow; });
+    if (secondaryIndex === -1) {
+      secondaryIndex = 0;
+      if (!selectedSecondaryWidthPresetRow || !selectedSecondaryWidthPresetRow.isConnected) {
+        selectedSecondaryWidthPresetRow = entries[secondaryIndex].row;
+      }
+    }
+    lastValidSecondaryWidthPreset = secondaryIndex + 1;
   }
   cb.classList.remove('open');
   cb.innerHTML = '<button class="combobox-trigger" type="button"><span class="combobox-text">' + escHtml(triggerText) + '</span>' + chevron + '</button>' +
@@ -1997,6 +2012,10 @@ function init(cfg) {
   lastValidWidthPresets = (cfg.layout.width_presets || [0.333,0.5,0.667]).slice();
   lastValidDefaultWidthPreset = cfg.layout.default_width_preset || 1;
   lastValidWidthPresets.forEach(function(v) { addPresetRow('width', v); });
+  lastValidSecondaryWidthPreset = cfg.layout.secondary_default_width_preset == null
+    ? null : cfg.layout.secondary_default_width_preset;
+  selectedSecondaryWidthPresetRow = lastValidSecondaryWidthPreset != null
+    ? document.querySelectorAll('#width-presets-body tr')[lastValidSecondaryWidthPreset - 1] : null;
   refreshDefaultWidthPresetOptions(cfg.layout.default_width_preset || 1);
   document.getElementById('height-presets-body').innerHTML = '';
   (cfg.layout.height_presets || [0.333,0.5,0.667]).forEach(function(v) { addPresetRow('height', v); });
@@ -2969,6 +2988,9 @@ function readConfig(splitReads) {
       port: configSnapshot.glazewm_compat ? configSnapshot.glazewm_compat.port : 6123
     }
   };
+  if (lastValidSecondaryWidthPreset != null) {
+    controlled.layout.secondary_default_width_preset = lastValidSecondaryWidthPreset;
+  }
   var result = JSON.parse(JSON.stringify(configSnapshot));
   delete result.high_contrast;
   delete result.auto_start;
@@ -3706,6 +3728,7 @@ eval(section('function hotkeyRowKey(', 'function readRules()'));
 eval(section('function readConfig(', 'function readWorkspaceNames()'));
 global.readPresets = () => [0.5];
 global.lastValidDefaultWidthPreset = 1;
+global.lastValidSecondaryWidthPreset = null;
 global.lastValidWidthPresets = [0.5];
 global.num = () => 0; global.cbVal = global.val = () => ''; global.checked = () => false;
 global.inputToHex = () => ''; global.readWorkspaceRows = global.readRules = global.readWorkspaceNames = () => [];
@@ -3843,6 +3866,7 @@ eval(section('function parseWorkspaceInput(', 'function escAttr('));
 eval(section('function readConfig(', 'function readWorkspaceNames()'));
 global.readPresets = () => [0.5];
 global.lastValidDefaultWidthPreset = 1;
+global.lastValidSecondaryWidthPreset = null;
 global.lastValidWidthPresets = [0.5];
 global.readRules = global.readWorkspaceNames = global.readDisabledHotkeys = () => [];
 global.readHotkeys = () => ({});
@@ -4230,6 +4254,154 @@ global.setTimeout = originalTimeout; global.clearTimeout = originalClearTimeout;
             "script": super::tray_config_script(&config).unwrap(),
             "config": config,
         });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "Needs Node.js on PATH for the optional Settings JavaScript check"]
+    fn filtered_width_presets_preserve_selected_fractions_on_save_and_reload() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let configs: Vec<_> = ["", "secondary_default_width_preset = 3", "secondary_default_width_preset = 4"]
+            .iter()
+            .map(|secondary| {
+                let source = format!(
+                    "[layout]\nwidth_presets = [nan, 1.5, 0.25, 0.75]\ndefault_width_preset = 3\n{secondary}\n"
+                );
+                let mut config: crate::config::Config = toml::from_str(&source).unwrap();
+                config.validate();
+                assert_eq!(config.layout.width_presets, [1.5, 0.25, 0.75]);
+                assert_eq!(config.layout.default_width_preset, 2);
+                config
+            })
+            .collect();
+        let script = r#"
+const assert = require('assert');
+const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+function section(start, end) {
+  const a = payload.html.indexOf(start), b = payload.html.indexOf(end, a);
+  assert(a >= 0 && b > a, 'missing Settings function: ' + start);
+  return payload.html.slice(a, b);
+}
+function element() {
+  return { value: '', checked: false, dataset: {}, hidden: true,
+    classList: { add() {}, remove() {} },
+    querySelectorAll() { return []; }, querySelector() { return element(); },
+    hasChildNodes() { return true; }, addEventListener() {} };
+}
+const controls = {}, rows = {width: [], height: []};
+const bodies = Object.fromEntries(Object.keys(rows).map(kind => [kind, {
+  appendChild(row) { rows[kind].push(row); row.isConnected = true; row.kind = kind; },
+  set innerHTML(_) { rows[kind].forEach(row => { row.isConnected = false; }); rows[kind].length = 0; }
+}]));
+global.document = {
+  getElementById(id) {
+    if (id === 'width-presets-body') return bodies.width;
+    if (id === 'height-presets-body') return bodies.height;
+    return controls[id] ||= element();
+  },
+  querySelectorAll(selector) {
+    if (selector === '#width-presets-body tr') return rows.width;
+    if (selector === '#height-presets-body tr') return rows.height;
+    return [];
+  },
+  createElement() {
+    const input = element(), button = element();
+    const row = { isConnected: false,
+      set innerHTML(markup) { input.value = markup.match(/class="preset-val" value="([^"]*)"/)[1]; },
+      querySelector(selector) { return selector === '.row-delete' ? button : input; },
+      remove() { rows[this.kind].splice(rows[this.kind].indexOf(this), 1); this.isConnected = false; } };
+    button.closest = () => row;
+    return row;
+  }
+};
+global.window = { _initConfig: {} };
+global.wrapAllInputs = global.initCombobox = global.autoSave = () => {};
+global.t = (key, args) => args ? String(args.percent) : key;
+global.escHtml = value => String(value);
+global.deleteIcon = '';
+global.loadHotkeysSorted = global.renderFailedHotkeys = global.addRuleRow = global.updateScrollLabels = () => {};
+global.readRules = global.readWorkspaceNames = global.readDisabledHotkeys = global.readWorkspaceRows = () => [];
+global.readHotkeys = () => ({});
+global.readScrollModifier = () => 'none';
+global.readRowSplit = (_, fallback) => fallback;
+eval(section('function val(id)', 'function applyTrayConfig('));
+eval(section('function init(cfg)', '/* ── Delete icon'));
+eval(section('function readConfig(', 'function readWorkspaceNames()'));
+const failures = [];
+function check(name, fn) { try { fn(); } catch (error) { failures.push(name + ': ' + error.message); } }
+for (const [index, config] of payload.configs.entries()) {
+  const original = JSON.parse(JSON.stringify(config));
+  init(config);
+  document.getElementById('layout-gap').value = '37';
+  const saved = readConfig();
+  const secondary = [null, 1, 2][index];
+  check(index + ' unrelated edit', () => assert.strictEqual(saved.layout.gap, 37));
+  check(index + ' filtered presets', () => assert.deepStrictEqual(saved.layout.width_presets, [0.25, 0.75]));
+  check(index + ' primary index', () => assert.strictEqual(saved.layout.default_width_preset, 1));
+  check(index + ' secondary index or absence', () => assert.strictEqual(saved.layout.secondary_default_width_preset, secondary));
+  check(index + ' repeated save', () => assert.deepStrictEqual(readConfig().layout, saved.layout));
+  check(index + ' input unchanged', () => assert.deepStrictEqual(config, original));
+  applyReloadConfig(saved);
+  const reloaded = readConfig();
+  check(index + ' reloaded presets', () => assert.deepStrictEqual(reloaded.layout.width_presets, [0.25, 0.75]));
+  check(index + ' reloaded primary fraction', () => assert.strictEqual(reloaded.layout.width_presets[reloaded.layout.default_width_preset - 1], 0.25));
+  check(index + ' reloaded secondary index or absence', () => assert.strictEqual(reloaded.layout.secondary_default_width_preset, secondary));
+  if (secondary !== null) {
+    check(index + ' reloaded secondary fraction', () => assert.strictEqual(
+      reloaded.layout.width_presets[reloaded.layout.secondary_default_width_preset - 1], [null, 0.25, 0.75][index]));
+  }
+}
+const edited = JSON.parse(JSON.stringify(payload.configs[2]));
+edited.layout.width_presets = [0.25, 0.5, 0.75];
+edited.layout.default_width_preset = 2;
+edited.layout.secondary_default_width_preset = 3;
+init(edited);
+function editRow(index, value) {
+  rows.width[index].querySelector('input').value = value;
+  refreshDefaultWidthPresetOptions();
+}
+editRow(0, '');
+let current = readConfig().layout;
+check('edit before selections', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.5, 0.75], 1, 2]));
+editRow(1, '');
+editRow(2, '');
+current = readConfig().layout;
+check('all-invalid fallback', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.75], 1, 1]));
+editRow(1, '0.5');
+editRow(2, '0.75');
+current = readConfig().layout;
+check('restore edited selections', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.5, 0.75], 1, 2]));
+removePresetRow(rows.width[1].querySelector('.row-delete'), 'width');
+current = readConfig().layout;
+check('delete selected primary', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.75], 1, 1]));
+assert.deepStrictEqual(failures, []);
+"#;
+        let mut child = Command::new("node")
+            .args(["-e", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Node.js is required for the Settings JavaScript test");
+        let payload = serde_json::json!({ "html": SETTINGS_HTML, "configs": configs });
         child
             .stdin
             .take()
