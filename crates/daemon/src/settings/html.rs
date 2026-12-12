@@ -1904,15 +1904,9 @@ function refreshDefaultWidthPresetOptions(selectedValue) {
     lastValidWidthPresets = entries.map(function(entry) { return entry.value; });
     lastValidDefaultWidthPreset = selectedIndex + 1;
   }
-  if (lastValidSecondaryWidthPreset != null && entries.length) {
+  if (entries.length) {
     var secondaryIndex = entries.findIndex(function(entry) { return entry.row === selectedSecondaryWidthPresetRow; });
-    if (secondaryIndex === -1) {
-      secondaryIndex = 0;
-      if (!selectedSecondaryWidthPresetRow || !selectedSecondaryWidthPresetRow.isConnected) {
-        selectedSecondaryWidthPresetRow = entries[secondaryIndex].row;
-      }
-    }
-    lastValidSecondaryWidthPreset = secondaryIndex + 1;
+    lastValidSecondaryWidthPreset = secondaryIndex >= 0 ? secondaryIndex + 1 : null;
   }
   cb.classList.remove('open');
   cb.innerHTML = '<button class="combobox-trigger" type="button"><span class="combobox-text">' + escHtml(triggerText) + '</span>' + chevron + '</button>' +
@@ -2988,7 +2982,7 @@ function readConfig(splitReads) {
       port: configSnapshot.glazewm_compat ? configSnapshot.glazewm_compat.port : 6123
     }
   };
-  if (lastValidSecondaryWidthPreset != null) {
+  if (lastValidSecondaryWidthPreset != null || (configSnapshot.layout && configSnapshot.layout.secondary_default_width_preset != null)) {
     controlled.layout.secondary_default_width_preset = lastValidSecondaryWidthPreset;
   }
   var result = JSON.parse(JSON.stringify(configSnapshot));
@@ -4392,6 +4386,36 @@ removePresetRow(rows.width[1].querySelector('.row-delete'), 'width');
 current = readConfig().layout;
 check('delete selected primary', () => assert.deepStrictEqual(
   [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.75], 1, 1]));
+
+init(edited);
+editRow(2, '');
+current = readConfig().layout;
+check('invalid secondary inherits primary', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.25, 0.5], 2, null]));
+editRow(2, '0.75');
+current = readConfig().layout;
+check('restore invalid secondary', () => assert.strictEqual(current.secondary_default_width_preset, 3));
+removePresetRow(rows.width[2].querySelector('.row-delete'), 'width');
+current = readConfig().layout;
+check('deleted secondary inherits primary', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.25, 0.5], 2, null]));
+check('deleted secondary stays cleared on repeated save', () => assert.strictEqual(readConfig().layout.secondary_default_width_preset, null));
+
+const filtered = JSON.parse(JSON.stringify(edited));
+filtered.layout.width_presets = [1.5, 0.5, 0.75];
+filtered.layout.secondary_default_width_preset = 1;
+init(filtered);
+current = readConfig().layout;
+check('initially filtered secondary inherits primary', () => assert.deepStrictEqual(
+  [current.width_presets, current.default_width_preset, current.secondary_default_width_preset], [[0.5, 0.75], 1, null]));
+editRow(0, '0.25');
+check('restore initially filtered secondary', () => assert.strictEqual(readConfig().layout.secondary_default_width_preset, 1));
+
+const absent = JSON.parse(JSON.stringify(edited));
+delete absent.layout.secondary_default_width_preset;
+applyReloadConfig(absent);
+current = readConfig().layout;
+check('reload clears configured secondary', () => assert(!('secondary_default_width_preset' in current)));
 assert.deepStrictEqual(failures, []);
 "#;
         let mut child = Command::new("node")
