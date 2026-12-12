@@ -1785,6 +1785,27 @@ impl Config {
             self.layout.rows.gap = 0;
         }
 
+        const MAX_LAYOUT_GAP: i32 = 65_535;
+        for (field, val) in [
+            ("layout.gap", &mut self.layout.gap),
+            ("layout.outer_gap_left", &mut self.layout.outer_gap_left),
+            ("layout.outer_gap_right", &mut self.layout.outer_gap_right),
+            ("layout.outer_gap_top", &mut self.layout.outer_gap_top),
+            ("layout.outer_gap_bottom", &mut self.layout.outer_gap_bottom),
+            ("layout.rows.gap", &mut self.layout.rows.gap),
+        ] {
+            if *val > MAX_LAYOUT_GAP {
+                warnings.push(ConfigWarning {
+                    field: field.to_string(),
+                    message: format!(
+                        "{} ({}) exceeds max, clamped to {}",
+                        field, *val, MAX_LAYOUT_GAP
+                    ),
+                });
+                *val = MAX_LAYOUT_GAP;
+            }
+        }
+
         for (idx, rule) in self.window_rules.iter_mut().enumerate() {
             match rule.row {
                 Some(_) if rule.action == WindowAction::Float => {
@@ -2916,6 +2937,99 @@ mod tests {
             toml::from_str("[glazewm_compat]\nenabled = true\nport = 17000").unwrap();
         let restored: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
         assert_eq!(restored.glazewm_compat, configured.glazewm_compat);
+    }
+
+    #[test]
+    fn gap_overflow_config_bounds_and_warnings() {
+        let fields = [
+            "layout.gap",
+            "layout.outer_gap_left",
+            "layout.outer_gap_right",
+            "layout.outer_gap_top",
+            "layout.outer_gap_bottom",
+            "layout.rows.gap",
+        ];
+        for (input, expected, warned) in [
+            (-1, 0, true),
+            (101, 101, false),
+            (65_535, 65_535, false),
+            (65_536, 65_535, true),
+            (i32::MAX, 65_535, true),
+        ] {
+            let mut config = Config::parse(&format!(
+                "[layout]
+                 gap = {input}
+                 outer_gap_left = {input}
+                 outer_gap_right = {input}
+                 outer_gap_top = {input}
+                 outer_gap_bottom = {input}
+                 [layout.rows]
+                 gap = {input}"
+            ))
+            .unwrap();
+            let warnings = config.validate();
+            let values = [
+                config.layout.gap,
+                config.layout.outer_gap_left,
+                config.layout.outer_gap_right,
+                config.layout.outer_gap_top,
+                config.layout.outer_gap_bottom,
+                config.layout.rows.gap,
+            ];
+            assert_eq!(values, [expected; 6], "input {input}");
+            for field in fields {
+                assert_eq!(
+                    warnings.iter().any(|warning| warning.field == field),
+                    warned,
+                    "input {input}, field {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gap_overflow_legacy_outer_gap_is_validated_after_migration() {
+        let mut config = Config::parse(
+            "[layout]
+outer_gap = 65536",
+        )
+        .unwrap();
+        let warnings = config.validate();
+        assert_eq!(
+            [
+                config.layout.outer_gap_left,
+                config.layout.outer_gap_right,
+                config.layout.outer_gap_top,
+                config.layout.outer_gap_bottom,
+            ],
+            [65_535; 4]
+        );
+        for field in [
+            "layout.outer_gap_left",
+            "layout.outer_gap_right",
+            "layout.outer_gap_top",
+            "layout.outer_gap_bottom",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.field == field),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn gap_overflow_raw_tab_reserve_saturates_before_scaling() {
+        let mut config = Config::default();
+        config.layout.gap = i32::MAX;
+        config.appearance.tab_strip_height = 32;
+        let params = crate::helpers::ScaledLayoutParams::from_config(
+            &config.layout,
+            &config.appearance,
+            1.0,
+            1920,
+            true,
+        );
+        assert_eq!(params.tab_strip_reserve_px, i32::MAX);
     }
 
     #[test]

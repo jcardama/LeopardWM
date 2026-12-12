@@ -89,7 +89,8 @@ impl ScaledLayoutParams {
         // active tab — same spacing as between adjacent columns and
         // within a Vertical column. Reusing `layout.gap` keeps the
         // visual rhythm consistent across the workspace.
-        let strip_with_gap = appearance.tab_strip_height as i32 + layout.gap.max(0);
+        let strip_height = appearance.tab_strip_height.min(i32::MAX as u32) as i32;
+        let strip_with_gap = strip_height.saturating_add(layout.gap.max(0));
         let tab_strip_reserve_px = scale_px(strip_with_gap, scale_factor);
 
         let base = viewport_width

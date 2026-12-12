@@ -3,6 +3,10 @@ use crate::*;
 
 use crate::workspace::Workspace;
 
+fn screen_coordinate(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 impl Workspace {
     /// Calculate the sub-viewport rectangles for each row in the workspace.
     pub fn row_rects(&self, viewport: Rect) -> Vec<Rect> {
@@ -44,7 +48,7 @@ impl Workspace {
         }
 
         let mut rects = Vec::with_capacity(num_rows);
-        let mut cur_y = viewport.y + outer_top;
+        let mut cur_y = viewport.y.saturating_add(outer_top);
         for h in row_heights {
             rects.push(Rect::new(viewport.x, cur_y, viewport.width, h));
             cur_y = cur_y.saturating_add(h).saturating_add(row_gap);
@@ -194,7 +198,9 @@ impl Workspace {
 
             // Transform to screen coordinates:
             // strip_x → screen_x = strip_x - scroll_offset + row_rect.x + outer_left
-            let natural_screen_x = col_strip_x - viewport_left + row_rect.x + outer_left;
+            let natural_screen_x = i64::from(col_strip_x) - i64::from(viewport_left)
+                + i64::from(row_rect.x)
+                + i64::from(outer_left);
 
             let visibility = if col_strip_right <= viewport_left {
                 Visibility::OffScreenLeft
@@ -208,37 +214,37 @@ impl Workspace {
             // Fit against the row's resting scroll target so scroll animations keep a
             // steady width instead of resizing apps on every frame.
             let mut draw_width = eff_width;
-            let mut draw_screen_x = natural_screen_x;
+            let mut draw_screen_x = screen_coordinate(natural_screen_x);
             if allow_fit_unfocused
                 && self.fit_unfocused
                 && visibility == Visibility::Visible
                 && col_idx != row.focused_column
             {
-                let view_left = row_rect.x + outer_left;
-                let view_right = view_left.saturating_add(vis_w);
+                let view_left = i64::from(row_rect.x) + i64::from(outer_left);
+                let view_right = view_left + i64::from(vis_w);
                 let target_viewport_left = row
                     .active_animation
                     .as_ref()
                     .map_or(row.scroll_offset, |animation| animation.target())
                     .round() as i32;
-                let target_screen_x = col_strip_x - target_viewport_left + view_left;
+                let target_screen_x =
+                    i64::from(col_strip_x) - i64::from(target_viewport_left) + view_left;
                 let clipped_left = target_screen_x.max(view_left);
-                let clipped_right = target_screen_x.saturating_add(eff_width).min(view_right);
+                let clipped_right = (target_screen_x + i64::from(eff_width)).min(view_right);
                 let clipped_width = clipped_right - clipped_left;
                 let min_width = MIN_COLUMN_WIDTH.max(self.column_effective_min_width(column));
-                if clipped_width >= min_width && clipped_width < eff_width {
+                if clipped_width >= i64::from(min_width) && clipped_width < i64::from(eff_width) {
                     let left_trim = clipped_left - target_screen_x;
-                    draw_screen_x = natural_screen_x.saturating_add(left_trim);
-                    draw_width = clipped_width;
+                    draw_screen_x = screen_coordinate(natural_screen_x + left_trim);
+                    draw_width = clipped_width as i32;
                 }
             }
 
             let col_screen_x = match visibility {
-                Visibility::OffScreenRight => {
-                    natural_screen_x.max(row_rect.x.saturating_add(row_rect.width))
-                }
+                Visibility::OffScreenRight => screen_coordinate(natural_screen_x)
+                    .max(row_rect.x.saturating_add(row_rect.width)),
                 Visibility::OffScreenLeft => {
-                    natural_screen_x.min(row_rect.x.saturating_sub(eff_width))
+                    screen_coordinate(natural_screen_x).min(row_rect.x.saturating_sub(eff_width))
                 }
                 Visibility::Visible => draw_screen_x,
             };
@@ -299,7 +305,7 @@ impl Workspace {
                 .sum::<f64>()
                 .max(0.001);
 
-            let mut current_y = row_rect.y + column_top_reserve;
+            let mut current_y = row_rect.y.saturating_add(column_top_reserve);
             let mut allocated_height = 0;
 
             for (win_idx, &(_, window_id)) in visible_windows.iter().enumerate() {

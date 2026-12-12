@@ -25,6 +25,81 @@ mod tests {
     }
 
     #[test]
+    fn gap_overflow_equalize_inner_gaps() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        for id in 1..=3 {
+            ws.insert_window(id, Some(400)).unwrap();
+        }
+        ws.set_gap(1_100_000_000);
+        ws.equalize_column_widths(1920);
+        assert!(ws
+            .columns()
+            .iter()
+            .all(|column| column.width() == MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn gap_overflow_equalize_outer_gaps() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        for id in 1..=3 {
+            ws.insert_window(id, Some(400)).unwrap();
+        }
+        ws.set_outer_gaps(1_500_000_000, 1_500_000_000, 0, 0);
+        ws.equalize_column_widths(1920);
+        assert!(ws
+            .columns()
+            .iter()
+            .all(|column| column.width() == MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn gap_overflow_full_strip_inner_gap_screen_x() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window(2, Some(400)).unwrap();
+        ws.set_gap(i32::MAX);
+        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600));
+        assert_eq!(placements.last().unwrap().rect.x, i32::MAX);
+    }
+
+    #[test]
+    fn gap_overflow_full_strip_left_gap_screen_x() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.set_outer_gaps(i32::MAX, 0, 0, 0);
+        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600));
+        assert_eq!(placements[0].rect.x, i32::MAX);
+    }
+
+    #[test]
+    fn gap_overflow_top_gap_saturates_row_origin() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.set_outer_gaps(0, 0, i32::MAX, 0);
+        let placements = ws.compute_placements(Rect::new(120, 40, 1000, 600));
+        assert_eq!(placements[0].rect.y, i32::MAX);
+        assert_eq!(placements[0].rect.height, 0);
+    }
+
+    #[test]
+    fn gap_overflow_tab_reserve_saturates_second_row_origin() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window_in_row(1, 1, Some(400)).unwrap();
+        ws.insert_window_in_row_column(2, 1, 0).unwrap();
+        assert!(ws.toggle_focused_column_tabbed_mode());
+        ws.set_tab_strip_reserve_px(32);
+        ws.set_row_gap(i32::MAX);
+        let placements = ws.compute_placements(Rect::new(120, 40, 1000, 600));
+        let active = placements
+            .iter()
+            .find(|placement| placement.visibility == Visibility::Visible)
+            .unwrap();
+        assert_eq!(active.rect.y, i32::MAX);
+        assert_eq!(active.rect.height, 0);
+    }
+
+    #[test]
     fn offscreen_column_keeps_its_strip_position_in_layout_geometry() {
         let mut ws = Workspace::with_gaps(0, 0);
         for (id, width) in [(1, 900), (2, 400), (3, 400)] {

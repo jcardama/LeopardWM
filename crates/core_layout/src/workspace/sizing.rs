@@ -302,17 +302,21 @@ impl Workspace {
             .iter()
             .map(|c| self.is_column_active(c))
             .collect();
-        let active_count = active_flags.iter().filter(|&&a| a).count() as i32;
+        let active_count = active_flags.iter().filter(|&&a| a).count() as i64;
         if active_count == 0 {
             return;
         }
 
-        let outer_left = self.outer_gap_left.max(0);
-        let outer_right = self.outer_gap_right.max(0);
-        let gap = self.gap.max(0);
-        let total_gaps = gap * (active_count - 1) + outer_left + outer_right;
-        let per_column =
-            ((viewport_width - total_gaps).max(MIN_COLUMN_WIDTH * active_count)) / active_count;
+        let outer_left = i64::from(self.outer_gap_left.max(0));
+        let outer_right = i64::from(self.outer_gap_right.max(0));
+        let gap = i64::from(self.gap.max(0));
+        let total_gaps = gap
+            .saturating_mul(active_count - 1)
+            .saturating_add(outer_left)
+            .saturating_add(outer_right);
+        let per_column = (i64::from(viewport_width).saturating_sub(total_gaps) / active_count)
+            .clamp(i64::from(MIN_COLUMN_WIDTH), i64::from(i32::MAX))
+            as i32;
 
         for (col, &is_active) in self.rows[fr].columns.iter_mut().zip(active_flags.iter()) {
             if is_active {
@@ -484,7 +488,7 @@ impl Workspace {
         }
         let prev_width = column.width();
         let current_frac =
-            self.effective_column_width(column).saturating_add(gap) as f64 / base as f64;
+            (i64::from(self.effective_column_width(column)) + i64::from(gap)) as f64 / base as f64;
 
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
             let new_width = self.column_width_for_fraction(frac, viewport_width);
@@ -686,9 +690,9 @@ impl Workspace {
             return None;
         }
 
-        let current_frac = (current_width + gap) as f64 / base as f64;
+        let current_frac = (i64::from(current_width) + i64::from(gap)) as f64 / base as f64;
         let min_width = self.column_effective_min_width(column);
-        let min_frac = (min_width + gap) as f64 / base as f64;
+        let min_frac = (i64::from(min_width) + i64::from(gap)) as f64 / base as f64;
 
         let sorted = sorted_finite_presets(presets);
 
