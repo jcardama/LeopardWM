@@ -245,10 +245,10 @@ fn spawn_mouse_hook_thread(
                         break;
                     }
                     if msg.message == WM_FOCUS_LOCK_MASK {
-                        // Queued before this hook was replaced: the mask belongs to its owner.
-                        MOUSE_OWNER.run_if_current(|| {
-                            crate::keyboard_hook::mask_focus_lock(msg.wParam.0 as u32)
-                        });
+                        inject_focus_lock_mask(
+                            || crate::keyboard_hook::pending_focus_lock_mask(msg.wParam.0 as u32),
+                            |mask| crate::keyboard_hook::send_menu_mask(mask),
+                        );
                         continue;
                     }
                     let _ = DispatchMessageW(&msg);
@@ -260,6 +260,13 @@ fn spawn_mouse_hook_thread(
         .map_err(|e| {
             Win32Error::HookInstallFailed(format!("Failed to spawn mouse hook thread: {}", e))
         })
+}
+
+/// Inject the focus-lock mask a hover queued for this hook. `query` reads live
+/// modifier state, which can take long enough for the hook to be replaced, so
+/// ownership is checked after it, immediately before `inject`.
+fn inject_focus_lock_mask(query: impl FnOnce() -> Option<u16>, inject: impl FnOnce(u16)) -> bool {
+    query().is_some_and(|mask| MOUSE_OWNER.run_if_current(|| inject(mask)))
 }
 
 /// Advance the tracker for one hover and hand the resulting event to the
@@ -428,6 +435,31 @@ mod tests {
                 Ok(WindowEvent::MouseEnterWindow(100, false))
             ),
             "a stale hover must not consume the replacement's first transition"
+        );
+    }
+
+    #[test]
+    fn focus_lock_mask_is_dropped_when_the_hook_is_replaced_during_the_modifier_query() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let hook = install_idle_hook(mpsc::channel().0).unwrap();
+        let _bound = BoundThread::new(hook.generation);
+
+        let mut injected = None;
+        let sent = inject_focus_lock_mask(|| Some(0xE8), |mask| injected = Some(mask));
+        assert_eq!((sent, injected), (true, Some(0xE8)), "the owner injects");
+
+        let mut injected = None;
+        let sent = inject_focus_lock_mask(
+            || {
+                MOUSE_OWNER.retire(hook.generation, clear_mouse_state);
+                Some(0xE8)
+            },
+            |mask| injected = Some(mask),
+        );
+        assert_eq!(
+            (sent, injected),
+            (false, None),
+            "a mask queried before the hook was replaced must not be injected"
         );
     }
 
