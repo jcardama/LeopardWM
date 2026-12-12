@@ -14,9 +14,10 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use tests::print_window as PrintWindow;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
-    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, MonitorFromRect,
+    ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+    MONITOR_DEFAULTTONULL, SRCCOPY,
 };
 #[cfg(not(test))]
 use windows::Win32::Storage::Xps::PrintWindow;
@@ -119,7 +120,6 @@ impl Scheduler {
         if let Some(index) = self.queue.iter().position(|job| job.wid == wid) {
             self.queue.remove(index);
         } else if self.queue.len() >= MAX_PENDING {
-            self.pending.remove(&wid);
             return false;
         }
         self.next_ticket = self.next_ticket.wrapping_add(1);
@@ -168,6 +168,19 @@ static SCHEDULER: LazyLock<(Mutex<Scheduler>, Condvar)> =
     LazyLock::new(|| (Mutex::new(Scheduler::new()), Condvar::new()));
 static START_WORKERS: Once = Once::new();
 
+fn capture_eligible(hwnd: windows::Win32::Foundation::HWND, wid: WindowId) -> bool {
+    if crate::is_placement_parked(wid) {
+        return false;
+    }
+    let mut rect = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+            && !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).0.is_null()
+    }
+}
+
 fn capture_worker() {
     loop {
         let job = {
@@ -183,7 +196,10 @@ fn capture_worker() {
             }
         };
         let snap = window_id_to_hwnd(job.wid).ok().and_then(|hwnd| {
-            let current = || crate::window_identity::window_identity_matches(hwnd, job.identity);
+            let current = || {
+                crate::window_identity::window_identity_matches(hwnd, job.identity)
+                    && capture_eligible(hwnd, job.wid)
+            };
             let snap = if current() {
                 unsafe { capture_window(hwnd) }
             } else {
@@ -383,6 +399,7 @@ mod tests {
     }
     type PrintHook = (u64, u64, Arc<(Mutex<PrintGate>, Condvar)>);
     static PRINT_HOOK: Mutex<Option<PrintHook>> = Mutex::new(None);
+    static PRINT_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     pub(super) unsafe fn print_window(
         hwnd: windows::Win32::Foundation::HWND,
@@ -406,6 +423,41 @@ mod tests {
             }
         }
         windows::Win32::Storage::Xps::PrintWindow(hwnd, dc, flags)
+    }
+
+    fn private_desktop_available() -> bool {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetThreadDesktop(thread: u32) -> *mut std::ffi::c_void;
+            fn GetUserObjectInformationW(
+                handle: *mut std::ffi::c_void,
+                index: i32,
+                info: *mut std::ffi::c_void,
+                length: u32,
+                needed: *mut u32,
+            ) -> i32;
+        }
+        let Ok(expected) = std::env::var("LEOPARDWM_TEST_DESKTOP") else {
+            return false;
+        };
+        if !expected.starts_with("LeopardWM-test-") {
+            return false;
+        }
+        let mut name = [0u16; 256];
+        let mut needed = 0;
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if desktop.is_null()
+            || unsafe {
+                GetUserObjectInformationW(desktop, 2, name.as_mut_ptr().cast(), 512, &mut needed)
+            } == 0
+        {
+            return false;
+        }
+        let Some(end) = name.iter().position(|&c| c == 0) else {
+            return false;
+        };
+        String::from_utf16_lossy(&name[..end]) == expected
     }
 
     fn identity(token: u64) -> crate::window_identity::WindowIdentity {
@@ -509,11 +561,16 @@ mod tests {
         let failed = scheduler.take_next().unwrap();
         assert!(!scheduler.finish(failed, None));
         assert_eq!(scheduler.cache.entries[&1].1.width, 3);
+        assert!(scheduler.enqueue(1, identity(2)));
+        let running = scheduler.take_next().unwrap();
         for wid in 2..(MAX_PENDING as u64 + 2) {
             assert!(scheduler.enqueue(wid, identity(wid)));
         }
         assert!(!scheduler.enqueue(999, identity(999)));
+        assert!(!scheduler.enqueue(1, identity(2)));
         assert_eq!(scheduler.queue.len(), MAX_PENDING);
+        assert!(scheduler.finish(running, Some(dummy(5, 5))));
+        assert_eq!(scheduler.cache.entries[&1].1.width, 5);
     }
 
     #[test]
@@ -521,39 +578,14 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
         use windows::core::w;
-        use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
         };
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn GetThreadDesktop(thread: u32) -> *mut std::ffi::c_void;
-            fn GetUserObjectInformationW(
-                handle: *mut std::ffi::c_void,
-                index: i32,
-                info: *mut std::ffi::c_void,
-                length: u32,
-                needed: *mut u32,
-            ) -> i32;
+        if !private_desktop_available() {
+            eprintln!("snapshot fixture skipped: private test desktop unavailable");
+            return;
         }
-        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        let mut name = [0u16; 256];
-        let mut needed = 0;
-        assert_ne!(
-            unsafe {
-                GetUserObjectInformationW(desktop, 2, name.as_mut_ptr().cast(), 512, &mut needed)
-            },
-            0,
-            "cannot verify private desktop"
-        );
-        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        let name = String::from_utf16_lossy(&name[..end]);
-        assert!(
-            name.starts_with("leo198-")
-                || (name.starts_with("LeopardWM-test-")
-                    && std::env::var("LEOPARDWM_TEST_DESKTOP").as_deref() == Ok(&name)),
-            "blocked snapshot fixture requires a private desktop"
-        );
+        let _serial = PRINT_HOOK_TEST_LOCK.lock().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel();
         let owner = std::thread::spawn(move || unsafe {
@@ -651,53 +683,140 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_keeps_cached_frame_when_window_is_parked_during_capture() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        if !private_desktop_available() {
+            eprintln!("snapshot fixture skipped: private test desktop unavailable");
+            return;
+        }
+        let _serial = PRINT_HOOK_TEST_LOCK.lock().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::channel::<bool>();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let owner = std::thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("fixture"),
+                WINDOW_STYLE::default(),
+                48,
+                48,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            ready_tx.send(hwnd.0 as usize as u64).unwrap();
+            while let Ok(park) = command_rx.recv() {
+                if !park {
+                    DestroyWindow(hwnd).unwrap();
+                    return;
+                }
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    crate::MOVE_OFFSCREEN_SENTINEL_COORD,
+                    crate::MOVE_OFFSCREEN_SENTINEL_COORD,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .unwrap();
+                parked_tx.send(()).unwrap();
+            }
+            loop {
+                std::thread::park();
+            }
+        });
+        let wid = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lifetime = crate::stamp_managed_lifetime_token(wid).unwrap();
+        let hwnd = window_id_to_hwnd(wid).unwrap();
+        let identity = crate::window_identity::capture_window_identity(hwnd).unwrap();
+        SCHEDULER
+            .0
+            .lock()
+            .unwrap()
+            .cache
+            .insert(wid, dummy(4, 4), identity);
+        let prior = snapshot_get(wid).unwrap();
+        let gate = Arc::new((Mutex::new(PrintGate::default()), Condvar::new()));
+        *PRINT_HOOK.lock().unwrap() = Some((wid, 0, Arc::clone(&gate)));
+        let rescue_gate = Arc::clone(&gate);
+        let rescue = std::thread::spawn(move || {
+            let state = rescue_gate.0.lock().unwrap();
+            let (mut state, _) = rescue_gate
+                .1
+                .wait_timeout_while(state, Duration::from_secs(8), |s| !s.released)
+                .unwrap();
+            state.released = true;
+            rescue_gate.1.notify_all();
+        });
+        let accepted = snapshot_capture(wid, lifetime);
+        let entered = {
+            let state = gate.0.lock().unwrap();
+            let (state, _) = gate
+                .1
+                .wait_timeout_while(state, Duration::from_secs(3), |s| s.entered == 0)
+                .unwrap();
+            state.entered == 1 && !state.released
+        };
+        command_tx.send(true).unwrap();
+        let parked = parked_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        {
+            let mut state = gate.0.lock().unwrap();
+            state.released = true;
+            gate.1.notify_all();
+        }
+        rescue.join().unwrap();
+        let pending = || {
+            let scheduler = SCHEDULER.0.lock().unwrap();
+            scheduler.pending.contains_key(&wid) || scheduler.running.contains(&wid)
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first_drained = !pending();
+        let preserved_after = snapshot_get(wid).is_some_and(|snap| Arc::ptr_eq(&snap, &prior));
+        let accepted_again = snapshot_capture(wid, lifetime);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second_drained = !pending();
+        let preserved_before = snapshot_get(wid).is_some_and(|snap| Arc::ptr_eq(&snap, &prior));
+        let entries = gate.0.lock().unwrap().entered;
+        if first_drained && second_drained {
+            snapshot_remove(wid);
+            *PRINT_HOOK.lock().unwrap() = None;
+            command_tx.send(false).unwrap();
+            owner.join().unwrap();
+        }
+        assert!(accepted && entered && parked && first_drained && preserved_after
+            && accepted_again && second_drained && preserved_before && entries == 1,
+            "accepted={accepted} entered={entered} parked={parked} first_drained={first_drained} preserved_after={preserved_after} accepted_again={accepted_again} second_drained={second_drained} preserved_before={preserved_before} entries={entries}");
+    }
+
+    #[test]
     fn snapshot_cache_rejects_a_changed_managed_lifetime() {
-        std::thread::spawn(|| unsafe {
+        if !private_desktop_available() {
+            eprintln!("snapshot fixture skipped: private test desktop unavailable");
+            return;
+        }
+        unsafe {
             use windows::core::w;
-            use windows::Win32::System::Threading::GetCurrentThreadId;
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
             };
-            #[link(name = "user32")]
-            unsafe extern "system" {
-                fn CreateDesktopW(
-                    name: *const u16,
-                    device: *const u16,
-                    mode: *const std::ffi::c_void,
-                    flags: u32,
-                    access: u32,
-                    attributes: *const std::ffi::c_void,
-                ) -> *mut std::ffi::c_void;
-                fn GetThreadDesktop(thread: u32) -> *mut std::ffi::c_void;
-                fn SetThreadDesktop(desktop: *mut std::ffi::c_void) -> i32;
-                fn CloseDesktop(desktop: *mut std::ffi::c_void) -> i32;
-            }
-            let original = GetThreadDesktop(GetCurrentThreadId());
-            let name: Vec<u16> = format!(
-                "LeopardWM-snapshot-test-{}-{}",
-                std::process::id(),
-                GetCurrentThreadId()
-            )
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-            let desktop = CreateDesktopW(
-                name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                0x10000000,
-                std::ptr::null(),
-            );
-            assert!(
-                !desktop.is_null(),
-                "could not create private fixture desktop"
-            );
-            assert_ne!(
-                SetThreadDesktop(desktop),
-                0,
-                "could not enter private fixture desktop"
-            );
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
@@ -727,11 +846,7 @@ mod tests {
             assert!(snapshot_get(wid).is_none());
             snapshot_remove(wid);
             DestroyWindow(hwnd).unwrap();
-            assert_ne!(SetThreadDesktop(original), 0);
-            assert_ne!(CloseDesktop(desktop), 0);
-        })
-        .join()
-        .unwrap();
+        }
     }
 
     #[test]

@@ -355,6 +355,15 @@ pub(crate) fn prepare_workspace_for_focus(
 }
 
 impl AppState {
+    #[cfg(not(test))]
+    fn park_workspace_window(&self, wid: u64) {
+        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+            let _ = leopardwm_platform_win32::queue_window_offscreen(wid);
+        } else {
+            let _ = leopardwm_platform_win32::move_window_offscreen(wid);
+        }
+    }
+
     pub(crate) fn workspace_placements(
         &self,
         monitor: leopardwm_platform_win32::MonitorId,
@@ -2224,7 +2233,7 @@ impl AppState {
             if !animating || placement.visibility != Visibility::Visible {
                 #[cfg(not(test))]
                 if !self.paused {
-                    let _ = leopardwm_platform_win32::move_window_offscreen(placement.window_id);
+                    self.park_workspace_window(placement.window_id);
                 }
             }
         }
@@ -2685,7 +2694,7 @@ impl AppState {
             }
             if !self.is_application_fullscreen(focused_hwnd) {
                 #[cfg(not(test))]
-                let _ = leopardwm_platform_win32::move_window_offscreen(focused_hwnd);
+                self.park_workspace_window(focused_hwnd);
             }
         }
 

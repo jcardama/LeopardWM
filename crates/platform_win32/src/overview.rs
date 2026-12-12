@@ -563,6 +563,8 @@ struct OverviewState {
     visible: bool,
     cycle: u64,
     snapshot_repaint_pending: Option<u64>,
+    alpha_render_generation: u64,
+    alpha_snapshot_generation: u64,
     window_rect: Rect,
     hovered: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
@@ -682,6 +684,8 @@ static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
         visible: false,
         cycle: 0,
         snapshot_repaint_pending: None,
+        alpha_render_generation: 0,
+        alpha_snapshot_generation: 0,
         window_rect: Rect::new(0, 0, 0, 0),
         hovered: None,
         selected: None,
@@ -716,6 +720,10 @@ fn send_event(event: OverviewEvent) {
 }
 
 pub(crate) fn snapshot_completed() {
+    post_snapshot_repaint(true);
+}
+
+fn post_snapshot_repaint(snapshot_only: bool) {
     let Some(target) = INPUT_SESSION.target() else {
         return;
     };
@@ -723,10 +731,11 @@ pub(crate) fn snapshot_completed() {
     if INPUT_SESSION.target() != Some(target) {
         return;
     }
-    let Some(cycle) = s.queue_snapshot_repaint() else {
+    let Some(cycle) = s.queue_snapshot_repaint(snapshot_only) else {
         return;
     };
     let hwnd = HWND(target.hwnd as *mut c_void);
+    crate::window_ops::record_post_message("overview::snapshot_ready", hwnd);
     if unsafe {
         PostMessageW(
             Some(hwnd),
@@ -2108,13 +2117,14 @@ enum OverviewInputResult {
 }
 
 impl OverviewState {
-    fn queue_snapshot_repaint(&mut self) -> Option<u64> {
+    fn queue_snapshot_repaint(&mut self, snapshot_only: bool) -> Option<u64> {
         if is_closing_state(self)
-            || !self
-                .model
-                .rows
-                .iter()
-                .any(|row| row.cards.iter().any(|card| card.snapshot))
+            || (snapshot_only
+                && !self
+                    .model
+                    .rows
+                    .iter()
+                    .any(|row| row.cards.iter().any(|card| card.snapshot)))
             || self.snapshot_repaint_pending == Some(self.cycle)
         {
             return None;
@@ -2129,6 +2139,18 @@ impl OverviewState {
         }
         self.snapshot_repaint_pending = None;
         self.cycle == cycle && !is_closing_state(self)
+    }
+
+    fn alpha_render_superseded(
+        &self,
+        cycle: u64,
+        generation: u64,
+        snapshot_generation: u64,
+        rendered_snapshot: bool,
+    ) -> bool {
+        self.visible
+            && (self.cycle != cycle || self.alpha_render_generation != generation)
+            && (rendered_snapshot || self.alpha_snapshot_generation != snapshot_generation)
     }
 
     fn is_current_cycle(&self, cycle: u64) -> bool {
@@ -2547,17 +2569,42 @@ fn render_overlay(hwnd: HWND) {
         }
         return;
     }
-    let (model, hovered, selected, rect) = {
-        let s = state();
+    let (model, hovered, selected, rect, cycle, generation, snapshot_generation, rendered_snapshot) = {
+        let mut s = state();
         if !s.visible {
             return;
         }
-        (s.model.clone(), s.hovered, s.selected, s.window_rect)
+        s.alpha_render_generation = s.alpha_render_generation.wrapping_add(1);
+        let rendered_snapshot = s
+            .model
+            .rows
+            .iter()
+            .any(|row| row.cards.iter().any(|card| card.snapshot));
+        if rendered_snapshot {
+            s.alpha_snapshot_generation = s.alpha_snapshot_generation.wrapping_add(1);
+        }
+        (
+            s.model.clone(),
+            s.hovered,
+            s.selected,
+            s.window_rect,
+            s.cycle,
+            s.alpha_render_generation,
+            s.alpha_snapshot_generation,
+            rendered_snapshot,
+        )
     };
     if rect.width <= 0 || rect.height <= 0 {
         return;
     }
     unsafe { render_and_update(hwnd, rect, &model, hovered, selected) }
+    let needs_redraw = {
+        let s = state();
+        s.alpha_render_superseded(cycle, generation, snapshot_generation, rendered_snapshot)
+    };
+    if needs_redraw {
+        post_snapshot_repaint(false);
+    }
 }
 
 /// A frame rendered into a premultiplied 32bpp top-down DIB, selected
@@ -4197,23 +4244,48 @@ mod tests {
     }
 
     #[test]
+    fn alpha_snapshot_repaints_after_an_older_render_finishes_last() {
+        let mut model = glide_model(0);
+        model.rows[0].cards[0].snapshot = true;
+        let mut s = overlay_state(model);
+        s.backdrop = BackdropMode::AlphaDim;
+        s.alpha_render_generation = 2;
+        s.alpha_snapshot_generation = 1;
+        assert!(!s.alpha_render_superseded(0, 2, 1, true));
+        assert!(s.alpha_render_superseded(0, 1, 1, true));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        assert!(s.take_snapshot_repaint(0));
+        s.visible = false;
+        assert!(!s.alpha_render_superseded(0, 1, 1, true));
+        s.visible = true;
+        s.cycle = 1;
+        s.model.rows[0].cards[0].snapshot = false;
+        assert!(s.alpha_render_superseded(0, 2, 1, true));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        assert_eq!(s.queue_snapshot_repaint(false), Some(1));
+        assert!(s.take_snapshot_repaint(1));
+        assert!(!s.alpha_render_superseded(1, 1, 1, false));
+        assert!(s.alpha_render_superseded(1, 1, 0, false));
+    }
+
+    #[test]
     fn snapshot_repaints_coalesce_and_do_not_cross_cycles() {
         let mut model = glide_model(0);
         model.rows[0].cards[0].snapshot = true;
         let mut s = overlay_state(model);
-        assert_eq!(s.queue_snapshot_repaint(), Some(0));
-        assert_eq!(s.queue_snapshot_repaint(), None);
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
         assert!(s.take_snapshot_repaint(0));
-        assert_eq!(s.queue_snapshot_repaint(), Some(0));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
         s.visible = false;
         assert!(!s.take_snapshot_repaint(0));
-        assert_eq!(s.queue_snapshot_repaint(), None);
+        assert_eq!(s.queue_snapshot_repaint(true), None);
         s.cycle = 1;
         s.visible = true;
-        assert_eq!(s.queue_snapshot_repaint(), Some(1));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(1));
         assert!(!s.take_snapshot_repaint(0));
         assert!(s.take_snapshot_repaint(1));
-        assert_eq!(s.queue_snapshot_repaint(), Some(1));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(1));
     }
 
     #[test]
@@ -4702,6 +4774,8 @@ mod tests {
             visible: true,
             cycle: 0,
             snapshot_repaint_pending: None,
+            alpha_render_generation: 0,
+            alpha_snapshot_generation: 0,
             window_rect: Rect::new(0, 0, 1920, 1080),
             hovered: None,
             selected: None,
