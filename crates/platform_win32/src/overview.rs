@@ -1635,6 +1635,7 @@ fn apply_model_update(s: &mut OverviewState, model: OverviewModel) -> bool {
     if s.model == model {
         return false;
     }
+    s.invalidate_accent_frame();
     let prev_wid = s.selection_window_id();
     let hover_wid = s
         .hovered
@@ -2133,6 +2134,11 @@ impl OverviewState {
         self.accent_render_generation = self.accent_render_generation.wrapping_add(1);
     }
 
+    fn invalidate_accent_frame(&mut self) {
+        self.needs_full_render = true;
+        self.supersede_accent_frame();
+    }
+
     fn begin_accent_frame(&mut self) -> AccentFrame {
         self.supersede_accent_frame();
         AccentFrame {
@@ -2244,8 +2250,12 @@ impl OverviewState {
         let previous_selection = self.selected;
         let model_changed = apply_model_update(self, model);
         self.selected = locate_card(&self.model, wid).or(self.selected);
+        let selection_changed = self.selected != previous_selection;
+        if selection_changed && !model_changed {
+            self.invalidate_accent_frame();
+        }
         self.pending_move = false;
-        Some(model_changed || self.selected != previous_selection)
+        Some(model_changed || selection_changed)
     }
 
     fn handle_input(&mut self, vk: u16) -> OverviewInputResult {
@@ -2614,8 +2624,7 @@ fn render_overlay(hwnd: HWND) {
         // instead of re-blitting it.
         {
             let mut s = state();
-            s.needs_full_render = true;
-            s.supersede_accent_frame();
+            s.invalidate_accent_frame();
         }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3211,43 +3220,44 @@ unsafe fn paint_frame(hwnd: HWND) {
 /// Install a freshly-built hover cache, re-apply the live hover state
 /// (the cache base is hover-free), and blit the working frame — all
 /// under one state lock so a concurrent hide can't free it mid-blit.
-unsafe fn install_hover_cache_and_blit(
-    hdc: HDC,
-    mut cache: HoverCache,
-    frame: &AccentFrame,
-) -> bool {
-    let (stale, repaint) = {
-        let mut guard = state();
-        let s = &mut *guard;
-        if s.accept_accent_frame(frame) {
-            if let Some(card) = s
-                .hovered
-                .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
-            {
-                let covered = body_is_covered(card, &s.thumbnails);
-                repaint_card_in_cache(&mut cache, card, true, covered, s.model.accent_bgr);
-            }
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                cache.w,
-                cache.h,
-                Some(HDC(cache.work_dc as *mut c_void)),
-                0,
-                0,
-                SRCCOPY,
-            );
-            s.needs_full_render = false;
-            (s.hover_cache.replace(cache), false)
-        } else {
-            (Some(cache), s.visible)
-        }
-    };
+unsafe fn install_hover_cache_and_blit(hdc: HDC, cache: HoverCache, frame: &AccentFrame) -> bool {
+    let (stale, repaint) = install_hover_cache_locked(&mut state(), hdc, cache, frame);
     if let Some(old) = stale {
         free_hover_cache(old);
     }
     repaint
+}
+
+unsafe fn install_hover_cache_locked(
+    s: &mut OverviewState,
+    hdc: HDC,
+    mut cache: HoverCache,
+    frame: &AccentFrame,
+) -> (Option<HoverCache>, bool) {
+    if s.accept_accent_frame(frame) {
+        if let Some(card) = s
+            .hovered
+            .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
+        {
+            let covered = body_is_covered(card, &s.thumbnails);
+            repaint_card_in_cache(&mut cache, card, true, covered, s.model.accent_bgr);
+        }
+        let _ = BitBlt(
+            hdc,
+            0,
+            0,
+            cache.w,
+            cache.h,
+            Some(HDC(cache.work_dc as *mut c_void)),
+            0,
+            0,
+            SRCCOPY,
+        );
+        s.needs_full_render = false;
+        (s.hover_cache.replace(cache), false)
+    } else {
+        (Some(cache), s.visible)
+    }
 }
 
 /// Build the hover cache from one full render: base = the hover-free
@@ -4479,42 +4489,137 @@ mod tests {
     }
 
     #[test]
-    fn accent_frame_rejects_move_completion_and_newer_frame_ordering() {
-        for (model_changed, selection_changed) in [(true, false), (false, true)] {
-            let mut s = three_card_state();
-            s.needs_full_render = false;
-            let frame = s.begin_accent_frame();
-            assert!(s.accept_accent_frame(&frame));
-            assert!(matches!(
-                s.handle_input(OVERVIEW_MOVE_UP),
-                OverviewInputResult::Event(_)
-            ));
-            let mut completion = s.model.clone();
-            if model_changed {
-                completion.rows[0].cards[0].title = "Updated title".into();
-            }
-            let wid = if selection_changed { 8 } else { 7 };
-            assert_eq!(s.complete_window_move(completion, wid, 1), Some(true));
-            assert!(!s.accept_accent_frame(&frame));
-            assert!(s.needs_full_render);
+    fn model_and_move_publication_dirty_cache_and_reject_old_frame() {
+        unsafe fn build(frame: &AccentFrame, w: i32, h: i32) -> HoverCache {
+            let input = FrameInput {
+                model: &frame.model,
+                hovered: None,
+                selected: frame.selected,
+                mode: frame.mode,
+                thumb_wids: &frame.thumb_wids,
+            };
+            build_hover_cache(w, h, &input).unwrap()
         }
 
-        let mut s = three_card_state();
-        let older = s.begin_accent_frame();
-        let newer = s.begin_accent_frame();
-        assert!(!s.accept_accent_frame(&older));
-        assert!(s.accept_accent_frame(&newer));
-        s.supersede_accent_frame();
-        s.needs_full_render = true;
-        assert!(!s.accept_accent_frame(&newer));
-        assert!(s.needs_full_render);
+        unsafe fn sentinel(target: HDC, source: HDC) -> COLORREF {
+            let source_pixel = GetPixel(source, 0, 0);
+            assert_ne!(source_pixel, COLORREF(u32::MAX));
+            let rop = if source_pixel == COLORREF(0) {
+                WHITENESS
+            } else {
+                BLACKNESS
+            };
+            assert!(PatBlt(target, 0, 0, 16, 16, rop).as_bool());
+            let pixel = GetPixel(target, 0, 0);
+            assert_ne!(pixel, source_pixel);
+            pixel
+        }
 
-        let reopened = s.begin_accent_frame();
-        s.visible = false;
-        assert!(!s.accept_accent_frame(&reopened));
-        s.visible = true;
-        s.cycle += 1;
-        assert!(!s.accept_accent_frame(&reopened));
+        unsafe {
+            for (model_update, selection_change) in [(true, false), (false, false), (false, true)] {
+                let mut s = three_card_state();
+                s.window_rect = Rect::new(0, 0, 640, 480);
+                let old_frame = s.begin_accent_frame();
+                let existing = build(&old_frame, 640, 480);
+                let old_dc = existing.work_dc;
+                s.hover_cache = Some(existing);
+                s.needs_full_render = false;
+                let old_generation = s.accent_render_generation;
+                let stale = build(&old_frame, 640, 480);
+                let target = build(&old_frame, 16, 16);
+                let target_dc = HDC(target.work_dc as *mut c_void);
+                let before = sentinel(target_dc, HDC(stale.work_dc as *mut c_void));
+
+                if model_update {
+                    let mut model = s.model.clone();
+                    model.rows[0].cards[0].title = "Updated title".into();
+                    assert!(apply_model_update(&mut s, model));
+                } else {
+                    assert!(matches!(
+                        s.handle_input(OVERVIEW_MOVE_UP),
+                        OverviewInputResult::Event(_)
+                    ));
+                    let mut model = s.model.clone();
+                    if !selection_change {
+                        model.rows[0].cards[0].title = "Updated title".into();
+                    }
+                    assert_eq!(
+                        s.complete_window_move(model, if selection_change { 8 } else { 7 }, 1),
+                        Some(true)
+                    );
+                }
+                assert!(
+                    s.needs_full_render,
+                    "publication must dirty the settled cache before render_overlay"
+                );
+                assert_ne!(s.accent_render_generation, old_generation);
+                let (discard, repaint) =
+                    install_hover_cache_locked(&mut s, target_dc, stale, &old_frame);
+                assert!(
+                    repaint,
+                    "a rejected visible frame must request another paint"
+                );
+                assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, old_dc);
+                assert!(s.needs_full_render);
+                assert_eq!(GetPixel(target_dc, 0, 0), before);
+                free_hover_cache(discard.unwrap());
+
+                let current = s.begin_accent_frame();
+                let replacement = build(&current, 640, 480);
+                let replacement_dc = replacement.work_dc;
+                let expected = GetPixel(HDC(replacement_dc as *mut c_void), 0, 0);
+                assert_ne!(expected, before);
+                let (discard, repaint) =
+                    install_hover_cache_locked(&mut s, target_dc, replacement, &current);
+                assert!(!repaint);
+                assert!(!s.needs_full_render);
+                assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, replacement_dc);
+                assert_eq!(GetPixel(target_dc, 0, 0), expected);
+                free_hover_cache(discard.unwrap());
+
+                for (visible, newer_frame, reopen) in [
+                    (true, true, false),
+                    (false, false, false),
+                    (true, false, true),
+                ] {
+                    s.visible = true;
+                    let late_frame = s.begin_accent_frame();
+                    let late = build(&late_frame, 640, 480);
+                    let before = sentinel(target_dc, HDC(late.work_dc as *mut c_void));
+                    if newer_frame {
+                        s.begin_accent_frame();
+                    }
+                    if reopen {
+                        s.cycle += 1;
+                    }
+                    s.visible = visible;
+                    let (discard, repaint) =
+                        install_hover_cache_locked(&mut s, target_dc, late, &late_frame);
+                    assert_eq!(repaint, visible);
+                    assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, replacement_dc);
+                    assert_eq!(GetPixel(target_dc, 0, 0), before);
+                    free_hover_cache(discard.unwrap());
+                }
+                free_hover_cache(s.hover_cache.take().unwrap());
+                free_hover_cache(target);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_model_and_move_leave_accent_cache_valid() {
+        let mut s = three_card_state();
+        s.needs_full_render = false;
+        let generation = s.accent_render_generation;
+        let model = s.model.clone();
+        assert!(!apply_model_update(&mut s, model.clone()));
+        assert!(matches!(
+            s.handle_input(OVERVIEW_MOVE_UP),
+            OverviewInputResult::Event(_)
+        ));
+        assert_eq!(s.complete_window_move(model, 7, 1), Some(false));
+        assert!(!s.needs_full_render);
+        assert_eq!(s.accent_render_generation, generation);
     }
 
     #[test]

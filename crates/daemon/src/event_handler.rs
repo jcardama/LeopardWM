@@ -5090,6 +5090,7 @@ mod snapshot_follow_tests {
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
         };
 
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
         let window = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
