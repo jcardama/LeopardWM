@@ -604,14 +604,10 @@ unsafe extern "system" fn mouse_press_hook_proc(
         if MODIFIER_DRAG_HWND.load(Ordering::Relaxed) != 0 {
             let mouse = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             if mouse.dwExtraInfo != SELF_INJECTED_INPUT_TAG {
-                let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
-                let primary_vk = if swapped { 0x02 } else { 0x01 };
-                if GetAsyncKeyState(primary_vk) >= 0 {
-                    SWALLOW_MODIFIER_PRIMARY_UP.store(false, Ordering::Release);
-                    let _ = finish_modifier_drag(Some(mouse.pt));
-                } else {
-                    update_modifier_drag(mouse.pt);
-                }
+                // The press that started this drag was swallowed by this hook, so
+                // GetAsyncKeyState never sees the button as down on some Windows
+                // builds. Rely on the swallowed button-up to end the drag instead.
+                update_modifier_drag(mouse.pt);
             }
         }
         return CallNextHookEx(None, ncode, wparam, lparam);
