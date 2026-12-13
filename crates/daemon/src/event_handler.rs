@@ -5085,30 +5085,8 @@ mod snapshot_follow_tests {
     fn editor_pull_cancels_capture_only_after_successful_insert() {
         use crate::state::TestApplyPlacementsBehavior;
         use std::time::{Duration, Instant};
-        use windows::core::w;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-        };
 
-        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
-        let window = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                w!("config.toml"),
-                WINDOW_STYLE::default(),
-                0,
-                0,
-                200,
-                100,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        let hwnd = window.0 as u64;
+        let hwnd = 0;
         for duplicate in [false, true] {
             let monitor = MonitorInfo {
                 monitor_path: None,
@@ -5149,9 +5127,9 @@ mod snapshot_follow_tests {
             assert_eq!(state.try_edit_config_pull(hwnd, 1, 1), !duplicate);
             let canceled = CANCELED.with(|canceled| canceled.borrow_mut().take().unwrap());
             assert_eq!(canceled, if duplicate { vec![] } else { vec![hwnd] });
+            assert!(state.workspaces[&1][0].contains_window(hwnd));
             assert_eq!(state.workspaces[&1][1].contains_window(hwnd), duplicate);
         }
-        unsafe { DestroyWindow(window).unwrap() };
     }
 
     #[test]
