@@ -362,7 +362,7 @@ pub(crate) mod snapshot_return_observation {
         pub(crate) static CANCELED: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn snapshot_cancel_pending(wid: u64) {
+    pub(crate) fn snapshot_cancel_pending(wid: u64) {
         leopardwm_platform_win32::snapshot::snapshot_cancel_pending(wid);
         CANCELED.with(|canceled| {
             if let Some(canceled) = canceled.borrow_mut().as_mut() {
@@ -373,9 +373,9 @@ pub(crate) mod snapshot_return_observation {
 }
 
 #[cfg(not(test))]
-use leopardwm_platform_win32::snapshot::snapshot_cancel_pending;
+pub(crate) use leopardwm_platform_win32::snapshot::snapshot_cancel_pending;
 #[cfg(test)]
-use snapshot_return_observation::snapshot_cancel_pending;
+pub(crate) use snapshot_return_observation::snapshot_cancel_pending;
 
 impl AppState {
     pub(crate) fn cancel_incoming_snapshots(&self, placements: &[WindowPlacement]) {

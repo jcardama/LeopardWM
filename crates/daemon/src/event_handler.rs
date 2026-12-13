@@ -2112,6 +2112,7 @@ impl AppState {
             }
             return false;
         }
+        crate::command_handler::snapshot_cancel_pending(hwnd);
         if from_mid != to_mid {
             self.forget_stashed_windows(&[hwnd]);
         }
@@ -5079,6 +5080,78 @@ mod snapshot_follow_tests {
     use super::*;
     use crate::command_handler::snapshot_return_observation::CANCELED;
     use crate::config::OverviewRender;
+
+    #[test]
+    fn editor_pull_cancels_capture_only_after_successful_insert() {
+        use crate::state::TestApplyPlacementsBehavior;
+        use std::time::{Duration, Instant};
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("config.toml"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let hwnd = window.0 as u64;
+        for duplicate in [false, true] {
+            let monitor = MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            };
+            let mut state = AppState::new_with_config(config::Config::default(), vec![monitor]);
+            state.config.overview.render = OverviewRender::Snapshot;
+            state.reduce_motion = true;
+            state.injected_apply_placements_behavior =
+                Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+            state.injected_window_info.insert(
+                hwnd,
+                leopardwm_platform_win32::WindowInfo {
+                    hwnd,
+                    title: "config.toml - editor".into(),
+                    class_name: "STATIC".into(),
+                    process_id: std::process::id(),
+                    rect: Rect::new(0, 0, 200, 100),
+                    visible: true,
+                },
+            );
+            state.ensure_workspace_exists(1, 1);
+            state.workspaces.get_mut(&1).unwrap()[1]
+                .insert_window(hwnd, None)
+                .unwrap();
+            if duplicate {
+                state.workspaces.get_mut(&1).unwrap()[0]
+                    .insert_window(hwnd, None)
+                    .unwrap();
+            }
+            state.pending_edit_config_pull = Some((Instant::now(), "config.toml".into()));
+            CANCELED.with(|canceled| *canceled.borrow_mut() = Some(Vec::new()));
+            assert_eq!(state.try_edit_config_pull(hwnd, 1, 1), !duplicate);
+            let canceled = CANCELED.with(|canceled| canceled.borrow_mut().take().unwrap());
+            assert_eq!(canceled, if duplicate { vec![] } else { vec![hwnd] });
+            assert_eq!(state.workspaces[&1][1].contains_window(hwnd), duplicate);
+        }
+        unsafe { DestroyWindow(window).unwrap() };
+    }
 
     #[test]
     fn focus_follow_invalidates_only_incoming_snapshot_captures() {

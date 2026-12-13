@@ -565,6 +565,7 @@ struct OverviewState {
     snapshot_repaint_pending: Option<u64>,
     alpha_render_generation: u64,
     alpha_snapshot_generation: u64,
+    accent_render_generation: u64,
     window_rect: Rect,
     hovered: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
@@ -644,6 +645,16 @@ struct HoverCache {
     h: i32,
 }
 
+struct AccentFrame {
+    model: OverviewModel,
+    selected: Option<(usize, usize)>,
+    rect: Rect,
+    mode: BackdropMode,
+    thumb_wids: HashSet<u64>,
+    cycle: u64,
+    generation: u64,
+}
+
 /// A hover cache built from the show-time chrome render plus the state
 /// snapshot it reflects. [`adopt_pending_hover_cache`] installs it at
 /// open-settle only when the snapshot still matches the live state — a
@@ -686,6 +697,7 @@ static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
         snapshot_repaint_pending: None,
         alpha_render_generation: 0,
         alpha_snapshot_generation: 0,
+        accent_render_generation: 0,
         window_rect: Rect::new(0, 0, 0, 0),
         hovered: None,
         selected: None,
@@ -2117,6 +2129,43 @@ enum OverviewInputResult {
 }
 
 impl OverviewState {
+    fn supersede_accent_frame(&mut self) {
+        self.accent_render_generation = self.accent_render_generation.wrapping_add(1);
+    }
+
+    fn begin_accent_frame(&mut self) -> AccentFrame {
+        self.supersede_accent_frame();
+        AccentFrame {
+            model: self.model.clone(),
+            selected: self.selected,
+            rect: self.window_rect,
+            mode: self.backdrop,
+            thumb_wids: self.thumbnails.keys().copied().collect(),
+            cycle: self.cycle,
+            generation: self.accent_render_generation,
+        }
+    }
+
+    fn accept_accent_frame(&mut self, frame: &AccentFrame) -> bool {
+        let current = self.visible
+            && self.cycle == frame.cycle
+            && self.accent_render_generation == frame.generation
+            && self.model == frame.model
+            && self.selected == frame.selected
+            && self.window_rect == frame.rect
+            && self.backdrop == frame.mode
+            && self.thumbnails.len() == frame.thumb_wids.len()
+            && self
+                .thumbnails
+                .keys()
+                .all(|wid| frame.thumb_wids.contains(wid))
+            && !(self.anim.is_some() && !self.chrome_steps.is_empty());
+        if !current && self.visible {
+            self.needs_full_render = true;
+        }
+        current
+    }
+
     fn queue_snapshot_repaint(&mut self, snapshot_only: bool) -> Option<u64> {
         if is_closing_state(self)
             || (snapshot_only
@@ -2563,7 +2612,11 @@ fn render_overlay(hwnd: HWND) {
         // Model/selection changed: the cached working frame is stale —
         // the next WM_PAINT must re-render (and rebuild the cache)
         // instead of re-blitting it.
-        state().needs_full_render = true;
+        {
+            let mut s = state();
+            s.needs_full_render = true;
+            s.supersede_accent_frame();
+        }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -3126,42 +3179,47 @@ unsafe fn paint_frame(hwnd: HWND) {
         let _ = EndPaint(hwnd, &ps);
         return;
     }
-    let (model, selected, rect, mode, visible, thumb_wids) = {
-        let s = state();
-        (
-            s.model.clone(),
-            s.selected,
-            s.window_rect,
-            s.backdrop,
-            s.visible,
-            s.thumbnails.keys().copied().collect::<HashSet<u64>>(),
-        )
+    let (frame, visible) = {
+        let mut s = state();
+        (s.begin_accent_frame(), s.visible)
     };
-    if visible && mode != BackdropMode::AlphaDim && rect.width > 0 && rect.height > 0 {
+    let mut repaint = false;
+    if visible
+        && frame.mode != BackdropMode::AlphaDim
+        && frame.rect.width > 0
+        && frame.rect.height > 0
+    {
         // The cache base must be hover-free: the live hover is re-applied
         // as a card repaint inside install_hover_cache_and_blit.
         let input = FrameInput {
-            model: &model,
+            model: &frame.model,
             hovered: None,
-            selected,
-            mode,
-            thumb_wids: &thumb_wids,
+            selected: frame.selected,
+            mode: frame.mode,
+            thumb_wids: &frame.thumb_wids,
         };
-        if let Some(cache) = build_hover_cache(rect.width, rect.height, &input) {
-            install_hover_cache_and_blit(hdc, cache);
+        if let Some(cache) = build_hover_cache(frame.rect.width, frame.rect.height, &input) {
+            repaint = install_hover_cache_and_blit(hdc, cache, &frame);
         }
     }
     let _ = EndPaint(hwnd, &ps);
+    if repaint {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 /// Install a freshly-built hover cache, re-apply the live hover state
 /// (the cache base is hover-free), and blit the working frame — all
 /// under one state lock so a concurrent hide can't free it mid-blit.
-unsafe fn install_hover_cache_and_blit(hdc: HDC, mut cache: HoverCache) {
-    let stale = {
+unsafe fn install_hover_cache_and_blit(
+    hdc: HDC,
+    mut cache: HoverCache,
+    frame: &AccentFrame,
+) -> bool {
+    let (stale, repaint) = {
         let mut guard = state();
         let s = &mut *guard;
-        if s.visible {
+        if s.accept_accent_frame(frame) {
             if let Some(card) = s
                 .hovered
                 .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
@@ -3181,15 +3239,15 @@ unsafe fn install_hover_cache_and_blit(hdc: HDC, mut cache: HoverCache) {
                 SRCCOPY,
             );
             s.needs_full_render = false;
-            s.hover_cache.replace(cache)
+            (s.hover_cache.replace(cache), false)
         } else {
-            // Hidden while rendering: don't resurrect 28MB of cache.
-            Some(cache)
+            (Some(cache), s.visible)
         }
     };
     if let Some(old) = stale {
         free_hover_cache(old);
     }
+    repaint
 }
 
 /// Build the hover cache from one full render: base = the hover-free
@@ -3271,6 +3329,7 @@ fn adopt_pending_hover_cache() -> bool {
             return false;
         };
         if pending_matches_state(&p, &s) {
+            s.supersede_accent_frame();
             s.needs_full_render = false;
             (s.hover_cache.replace(p.cache), true)
         } else {
@@ -4420,6 +4479,45 @@ mod tests {
     }
 
     #[test]
+    fn accent_frame_rejects_move_completion_and_newer_frame_ordering() {
+        for (model_changed, selection_changed) in [(true, false), (false, true)] {
+            let mut s = three_card_state();
+            s.needs_full_render = false;
+            let frame = s.begin_accent_frame();
+            assert!(s.accept_accent_frame(&frame));
+            assert!(matches!(
+                s.handle_input(OVERVIEW_MOVE_UP),
+                OverviewInputResult::Event(_)
+            ));
+            let mut completion = s.model.clone();
+            if model_changed {
+                completion.rows[0].cards[0].title = "Updated title".into();
+            }
+            let wid = if selection_changed { 8 } else { 7 };
+            assert_eq!(s.complete_window_move(completion, wid, 1), Some(true));
+            assert!(!s.accept_accent_frame(&frame));
+            assert!(s.needs_full_render);
+        }
+
+        let mut s = three_card_state();
+        let older = s.begin_accent_frame();
+        let newer = s.begin_accent_frame();
+        assert!(!s.accept_accent_frame(&older));
+        assert!(s.accept_accent_frame(&newer));
+        s.supersede_accent_frame();
+        s.needs_full_render = true;
+        assert!(!s.accept_accent_frame(&newer));
+        assert!(s.needs_full_render);
+
+        let reopened = s.begin_accent_frame();
+        s.visible = false;
+        assert!(!s.accept_accent_frame(&reopened));
+        s.visible = true;
+        s.cycle += 1;
+        assert!(!s.accept_accent_frame(&reopened));
+    }
+
+    #[test]
     fn move_completion_repaints_only_model_or_selection_changes() {
         for (model_changed, selection_changed, repaint) in [
             (false, false, false),
@@ -4776,6 +4874,7 @@ mod tests {
             snapshot_repaint_pending: None,
             alpha_render_generation: 0,
             alpha_snapshot_generation: 0,
+            accent_render_generation: 0,
             window_rect: Rect::new(0, 0, 1920, 1080),
             hovered: None,
             selected: None,
