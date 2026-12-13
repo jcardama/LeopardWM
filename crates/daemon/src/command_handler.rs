@@ -354,7 +354,38 @@ pub(crate) fn prepare_workspace_for_focus(
     false
 }
 
+#[cfg(test)]
+pub(crate) mod snapshot_return_observation {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(crate) static CANCELED: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn snapshot_cancel_pending(wid: u64) {
+        leopardwm_platform_win32::snapshot::snapshot_cancel_pending(wid);
+        CANCELED.with(|canceled| {
+            if let Some(canceled) = canceled.borrow_mut().as_mut() {
+                canceled.push(wid);
+            }
+        });
+    }
+}
+
+#[cfg(not(test))]
+use leopardwm_platform_win32::snapshot::snapshot_cancel_pending;
+#[cfg(test)]
+use snapshot_return_observation::snapshot_cancel_pending;
+
 impl AppState {
+    pub(crate) fn cancel_incoming_snapshots(&self, placements: &[WindowPlacement]) {
+        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+            for placement in placements {
+                snapshot_cancel_pending(placement.window_id);
+            }
+        }
+    }
+
     #[cfg(not(test))]
     fn park_workspace_window(&self, wid: u64) {
         if self.config.overview.render == crate::config::OverviewRender::Snapshot {
@@ -2189,11 +2220,7 @@ impl AppState {
         new_placements.retain(|p| {
             !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
         });
-        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
-            for placement in &new_placements {
-                leopardwm_platform_win32::snapshot::snapshot_cancel_pending(placement.window_id);
-            }
-        }
+        self.cancel_incoming_snapshots(&new_placements);
 
         let mut start_rects = std::collections::HashMap::new();
         let mut exit_rects = std::collections::HashMap::new();

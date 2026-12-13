@@ -2220,6 +2220,7 @@ impl AppState {
         new_placements.retain(|p| {
             !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
         });
+        self.cancel_incoming_snapshots(&new_placements);
 
         let mut start_rects = std::collections::HashMap::new();
         let mut exit_rects = std::collections::HashMap::new();
@@ -5070,6 +5071,50 @@ mod edit_config_match_tests {
         .is_some());
         assert_eq!(ws.column_count_for_row(1), 1);
         assert_eq!(ws.column_for_row(1, 0).unwrap().windows(), &[100, 101]);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_follow_tests {
+    use super::*;
+    use crate::command_handler::snapshot_return_observation::CANCELED;
+    use crate::config::OverviewRender;
+
+    #[test]
+    fn focus_follow_invalidates_only_incoming_snapshot_captures() {
+        for (render, expected) in [
+            (OverviewRender::Snapshot, vec![102, 103]),
+            (OverviewRender::Live, vec![]),
+            (OverviewRender::Placeholder, vec![]),
+        ] {
+            let monitor = MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            };
+            let mut state = AppState::new_with_config(config::Config::default(), vec![monitor]);
+            state.config.overview.render = render;
+            state.reduce_motion = true;
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .insert_window(101, None)
+                .unwrap();
+            state.ensure_workspace_exists(1, 1);
+            let incoming = &mut state.workspaces.get_mut(&1).unwrap()[1];
+            incoming.insert_window(102, None).unwrap();
+            incoming.insert_window(103, None).unwrap();
+
+            CANCELED.with(|canceled| *canceled.borrow_mut() = Some(Vec::new()));
+            state.follow_workspace_without_stealing_focus(1, 1, None);
+            let mut canceled = CANCELED.with(|canceled| canceled.borrow_mut().take().unwrap());
+            canceled.sort_unstable();
+            assert_eq!(canceled, expected);
+        }
     }
 }
 
