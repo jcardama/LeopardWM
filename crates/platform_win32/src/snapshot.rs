@@ -143,9 +143,13 @@ impl Scheduler {
         Some(job)
     }
 
-    fn remove(&mut self, wid: WindowId) {
+    fn cancel_pending(&mut self, wid: WindowId) {
         self.pending.remove(&wid);
         self.queue.retain(|job| job.wid != wid);
+    }
+
+    fn remove(&mut self, wid: WindowId) {
+        self.cancel_pending(wid);
         self.cache.remove(wid);
     }
 
@@ -201,7 +205,7 @@ fn capture_worker() {
                     && capture_eligible(hwnd, job.wid)
             };
             let snap = if current() {
-                unsafe { capture_window(hwnd) }
+                unsafe { capture_window(hwnd, job) }
             } else {
                 None
             };
@@ -264,6 +268,15 @@ pub fn snapshot_get(wid: WindowId) -> Option<Arc<Snapshot>> {
     crate::window_identity::window_identity_matches(hwnd, identity).then_some(snap)
 }
 
+/// Invalidate pending captures without discarding the last valid image.
+pub fn snapshot_cancel_pending(wid: WindowId) {
+    SCHEDULER
+        .0
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .cancel_pending(wid);
+}
+
 /// Invalidate queued and in-flight captures as well as the cached image.
 pub fn snapshot_remove(wid: WindowId) {
     SCHEDULER
@@ -318,7 +331,10 @@ fn scaled_dims(w: i32, h: i32) -> (i32, i32) {
     )
 }
 
-unsafe fn capture_window(hwnd: windows::Win32::Foundation::HWND) -> Option<Snapshot> {
+unsafe fn capture_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    job: CaptureJob,
+) -> Option<Snapshot> {
     let mut rect = RECT::default();
     GetWindowRect(hwnd, &mut rect).ok()?;
     let w = i64::from(rect.right) - i64::from(rect.left);
@@ -333,7 +349,7 @@ unsafe fn capture_window(hwnd: windows::Win32::Foundation::HWND) -> Option<Snaps
     let (w, h) = (w as i32, h as i32);
 
     let screen_dc = GetDC(None);
-    let result = capture_into_dibs(screen_dc, hwnd, w, h);
+    let result = capture_into_dibs(screen_dc, hwnd, w, h, job);
     ReleaseDC(None, screen_dc);
     result
 }
@@ -343,8 +359,20 @@ unsafe fn capture_into_dibs(
     hwnd: windows::Win32::Foundation::HWND,
     w: i32,
     h: i32,
+    job: CaptureJob,
 ) -> Option<Snapshot> {
     let full = make_dib(screen_dc, w, h)?;
+    let current = SCHEDULER
+        .0
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .get(&job.wid)
+        == Some(&job.ticket);
+    if !current {
+        release_dib(full);
+        return None;
+    }
     crate::window_ops::record_snapshot_capture();
     if !PrintWindow(hwnd, full.dc, PW_RENDERFULLCONTENT).as_bool() {
         release_dib(full);
@@ -571,6 +599,49 @@ mod tests {
         assert_eq!(scheduler.queue.len(), MAX_PENDING);
         assert!(scheduler.finish(running, Some(dummy(5, 5))));
         assert_eq!(scheduler.cache.entries[&1].1.width, 5);
+    }
+
+    #[test]
+    fn retirement_invalidates_queued_and_dequeued_jobs_across_readmission() {
+        let mut scheduler = Scheduler::new();
+        scheduler.cache.insert(1, dummy(4, 4), identity(1));
+        assert!(scheduler.enqueue(1, identity(1)));
+        scheduler.remove(1);
+        assert!(scheduler.take_next().is_none());
+        assert!(!scheduler.cache.entries.contains_key(&1));
+
+        assert!(scheduler.enqueue(1, identity(1)));
+        let retired = scheduler.take_next().unwrap();
+        scheduler.remove(1);
+        assert_ne!(scheduler.pending.get(&1), Some(&retired.ticket));
+        assert!(scheduler.enqueue(1, identity(2)));
+        assert!(!scheduler.finish(retired, Some(dummy(8, 8))));
+        assert!(!scheduler.cache.entries.contains_key(&1));
+        let replacement = scheduler.take_next().unwrap();
+        assert!(scheduler.finish(replacement, Some(dummy(3, 3))));
+        assert_eq!(scheduler.cache.entries[&1].1.width, 3);
+    }
+
+    #[test]
+    fn return_invalidates_pending_capture_without_evicting_cached_image() {
+        let mut scheduler = Scheduler::new();
+        scheduler.cache.insert(1, dummy(4, 4), identity(1));
+        let prior = Arc::clone(&scheduler.cache.entries[&1].1);
+
+        assert!(scheduler.enqueue(1, identity(1)));
+        scheduler.cancel_pending(1);
+        assert!(scheduler.take_next().is_none());
+        assert!(Arc::ptr_eq(&scheduler.cache.entries[&1].1, &prior));
+
+        assert!(scheduler.enqueue(1, identity(1)));
+        let in_flight = scheduler.take_next().unwrap();
+        scheduler.cancel_pending(1);
+        assert!(scheduler.enqueue(1, identity(1)));
+        assert!(!scheduler.finish(in_flight, Some(dummy(8, 8))));
+        assert!(Arc::ptr_eq(&scheduler.cache.entries[&1].1, &prior));
+        let next_departure = scheduler.take_next().unwrap();
+        assert!(scheduler.finish(next_departure, Some(dummy(3, 3))));
+        assert_eq!(scheduler.cache.entries[&1].1.width, 3);
     }
 
     #[test]
@@ -855,6 +926,11 @@ mod tests {
 
         assert!(!snapshot_capture(0, 1));
         assert!(snapshot_get(0).is_none());
-        assert!(unsafe { capture_window(HWND::default()) }.is_none());
+        let job = CaptureJob {
+            wid: 0,
+            identity: identity(1),
+            ticket: 1,
+        };
+        assert!(unsafe { capture_window(HWND::default(), job) }.is_none());
     }
 }

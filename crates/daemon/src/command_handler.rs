@@ -2113,7 +2113,7 @@ impl AppState {
                 if !self.is_application_fullscreen(*wid) {
                     #[cfg(not(test))]
                     if !self.paused {
-                        let _ = leopardwm_platform_win32::move_window_offscreen(*wid);
+                        self.park_workspace_window(*wid);
                     }
                 }
             }
@@ -2189,6 +2189,11 @@ impl AppState {
         new_placements.retain(|p| {
             !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
         });
+        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+            for placement in &new_placements {
+                leopardwm_platform_win32::snapshot::snapshot_cancel_pending(placement.window_id);
+            }
+        }
 
         let mut start_rects = std::collections::HashMap::new();
         let mut exit_rects = std::collections::HashMap::new();
@@ -2669,6 +2674,12 @@ impl AppState {
             );
         } else if is_floating {
             self.move_origins.remove(&focused_hwnd);
+        }
+
+        if idx == self.active_workspace_idx(monitor)
+            && self.config.overview.render == crate::config::OverviewRender::Snapshot
+        {
+            leopardwm_platform_win32::snapshot::snapshot_cancel_pending(focused_hwnd);
         }
 
         if matches!(focus_action, MoveFocusAction::DeferToFollow) {

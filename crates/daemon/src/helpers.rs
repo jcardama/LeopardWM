@@ -749,6 +749,7 @@ impl AppState {
                     .is_some_and(|drag| drag.is_tiled && drag.hwnd == *hwnd)
                 || crate::managed_lifetime::is_stashed_scratchpad(self.scratchpad, *hwnd);
             if !still_managed {
+                leopardwm_platform_win32::snapshot::snapshot_remove(*hwnd);
                 leopardwm_platform_win32::forget_stale_frame_refresh(*hwnd);
             }
             still_managed
