@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Switching to a new window's rule-assigned workspace no longer shifts a lone right-aligned column when the new window fits beside it.**
 - **Window-operation diagnostics now count LeopardWM's own layered-window paints and overview backdrop accent calls.**
 - **Workspace subscribers are now notified when a workspace switch commits but applying its layout fails.**
 - **Moving a fullscreen tiled window up or down across a workspace edge while following it no longer exits fullscreen in a separate layout before the workspace switch.**

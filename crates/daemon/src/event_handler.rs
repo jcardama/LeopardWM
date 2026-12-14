@@ -1623,7 +1623,7 @@ impl AppState {
                         && !layout_failed
                         && !rule_sticky
                     {
-                        self.switch_to_rule_workspace(monitor_id, target_idx, hwnd);
+                        self.switch_to_rule_workspace(monitor_id, target_idx, hwnd, skip_reveal);
                     }
                     return if layout_failed {
                         AdmitOutcome::AdmittedPlacementFailed
@@ -1667,8 +1667,9 @@ impl AppState {
         monitor_id: leopardwm_platform_win32::MonitorId,
         target_idx: usize,
         hwnd: u64,
+        skip_reveal: bool,
     ) {
-        self.prepare_window_focus_for_workspace_switch(monitor_id, target_idx, hwnd);
+        self.prepare_window_focus_for_workspace_switch(monitor_id, target_idx, hwnd, skip_reveal);
         let _ = self.switch_workspace_on_monitor(
             monitor_id,
             (target_idx + 1) as u8,

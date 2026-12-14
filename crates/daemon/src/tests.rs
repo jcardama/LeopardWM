@@ -23450,6 +23450,93 @@ fn oversized_left_admission_reveals_new_column() {
 }
 
 #[test]
+fn rule_switch_preserves_right_aligned_admission_and_reveals_non_fitting_tile() {
+    use crate::event_handler::{AdmissionKind, AdmitOutcome};
+    use leopardwm_core_layout::{CenterColumns, CenteringMode, ColumnAlignment};
+
+    for explicit_switch in [false, true] {
+        for new_width in [200, 800] {
+            let mut config = test_config();
+            config.animation.scroll_duration_ms = 0;
+            config.behavior.switch_to_rule_workspace = !explicit_switch;
+            config.window_rules = vec![crate::config::WindowRule {
+                match_class: Some("TestWindowClass".to_string()),
+                action: crate::config::WindowAction::Tile,
+                open_on_workspace: Some(2),
+                switch_to_workspace: explicit_switch.then_some(true),
+                ..Default::default()
+            }];
+            let mut monitors = test_monitors();
+            monitors[0].rect = Rect::new(0, 0, 1000, 800);
+            monitors[0].work_area = monitors[0].rect;
+            let mut state = AppState::new_with_config(config, monitors);
+            state.reduce_motion = true;
+            state.injected_apply_placements_behavior = Some(
+                TestApplyPlacementsBehavior::SleepAndSucceed(std::time::Duration::ZERO),
+            );
+            let monitor = state.focused_monitor;
+            let viewport = state.viewport_width_for(monitor);
+            assert_eq!(viewport, 1000);
+            state.ensure_workspace_exists(monitor, 1);
+            let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[1];
+            workspace.set_gap(10);
+            workspace.set_outer_gaps(0, 0, 0, 0);
+            workspace.set_center_columns(CenterColumns::Off);
+            workspace.set_centering_mode(CenteringMode::Center);
+            workspace.set_center_past_edges(true);
+            workspace.set_reduce_motion(true);
+            workspace.set_default_column_width(new_width);
+            workspace.insert_window(1, Some(300)).unwrap();
+            workspace.align_focused_column_animated(ColumnAlignment::Right, viewport);
+            let old_right = workspace.column_x(0) - workspace.scroll_offset().round() as i32 + 300;
+            assert_eq!(old_right, 1000);
+            state
+                .injected_window_info
+                .insert(100, make_test_window_info(100));
+            assert_eq!(
+                state.try_admit_window_at_with_native_ops(
+                    100,
+                    AdmissionKind::Automatic,
+                    Some(1000),
+                    |_| false,
+                    |_| Ok(true),
+                ),
+                AdmitOutcome::Admitted
+            );
+            assert_eq!(state.active_workspace_idx(monitor), 1);
+            let workspace = &state.workspaces[&monitor][1];
+            assert_eq!(workspace.focused_window(), Some(100));
+            assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
+            assert_eq!(workspace.column_for_row(0, 0).unwrap().width(), new_width);
+            assert_eq!(workspace.column_for_row(0, 1).unwrap().windows(), &[1]);
+            assert!(workspace.column_is_fully_visible_for_row(0, 0, viewport));
+            let right = workspace.column_x(1) - workspace.scroll_offset().round() as i32 + 300;
+            if new_width == 200 {
+                assert_eq!(right, old_right, "explicit_switch={explicit_switch}");
+            } else {
+                assert_ne!(right, old_right, "non-fitting tile must be revealed");
+            }
+
+            state.previous_focused_hwnd = Some(1);
+            state.last_prune_at = Some(std::time::Instant::now());
+            state.injected_focus_user_initiated = Some(true);
+            state.handle_window_event(WindowEvent::Focused(100, 1001));
+            assert_eq!(state.previous_focused_hwnd, Some(100));
+            let workspace = &state.workspaces[&monitor][1];
+            assert_eq!(workspace.focused_window(), Some(100));
+            assert!(workspace.column_is_fully_visible_for_row(0, 0, viewport));
+            if new_width == 200 {
+                assert_eq!(
+                    workspace.column_x(1) - workspace.scroll_offset().round() as i32 + 300,
+                    old_right,
+                    "focus settlement moved the old column; explicit_switch={explicit_switch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn right_aligned_admission_keeps_workspace_focus_policy() {
     use crate::event_handler::{AdmissionKind, AdmitOutcome};
     for (background, focus_new) in [(false, false), (true, false), (true, true)] {

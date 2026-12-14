@@ -2536,7 +2536,7 @@ impl AppState {
             self.sync_foreground_window();
             return response;
         }
-        self.prepare_window_focus_for_workspace_switch(monitor, idx, hwnd);
+        self.prepare_window_focus_for_workspace_switch(monitor, idx, hwnd, false);
         self.switch_workspace_carrying(monitor, index, direction, false, Some(hwnd), old_placements)
     }
 
@@ -2547,6 +2547,7 @@ impl AppState {
         monitor: MonitorId,
         target_idx: usize,
         hwnd: u64,
+        skip_reveal: bool,
     ) {
         let is_floating = self
             .workspaces
@@ -2565,7 +2566,9 @@ impl AppState {
             {
                 let _ = workspace.focus_window(hwnd);
                 workspace.stop_animation();
-                workspace.ensure_focused_visible(viewport_width);
+                if !skip_reveal {
+                    workspace.ensure_focused_visible(viewport_width);
+                }
             }
         }
     }
