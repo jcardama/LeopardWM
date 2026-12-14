@@ -7,14 +7,122 @@ use crate::state::{
     TRANSIENT_WINDOW_THRESHOLD, WINDOW_MOVE_RECHECK_FIGHT_WINDOW,
 };
 use crate::ui_sync::DepartureCause;
+#[cfg(test)]
+use hover_notification_test::retry_rejected_hover;
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_ipc::log_text;
 #[cfg(not(test))]
-use leopardwm_platform_win32::enumerate_monitors;
+use leopardwm_platform_win32::{enumerate_monitors, retry_rejected_hover};
 use leopardwm_platform_win32::{
     find_monitor_for_rect, get_process_executable, is_shift_key_pressed, MonitorInfo, WindowEvent,
 };
 use tracing::{debug, info, warn};
+
+#[cfg(test)]
+mod hover_notification_test {
+    thread_local! {
+        pub(super) static NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn retry_rejected_hover(hwnd: u64) {
+        NOTIFICATIONS.with(|notifications| {
+            if let Some(notifications) = notifications.borrow_mut().as_mut() {
+                notifications.push(hwnd);
+            }
+        });
+        leopardwm_platform_win32::retry_rejected_hover(hwnd);
+    }
+
+    fn state(enabled: bool) -> super::AppState {
+        use leopardwm_core_layout::Rect;
+        let mut config = super::config::Config::default();
+        config.behavior.focus_follows_mouse = enabled;
+        config.behavior.focus_new_windows = false;
+        let mut state = super::AppState::new_with_config(
+            config,
+            vec![super::MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".into(),
+                scale_factor: 1.0,
+            }],
+        );
+        state.reduce_motion = true;
+        state.injected_window_info.insert(
+            0,
+            leopardwm_platform_win32::WindowInfo {
+                hwnd: 0,
+                title: "Fixture".into(),
+                class_name: "FixtureClass".into(),
+                process_id: std::process::id(),
+                rect: Rect::new(0, 0, 800, 600),
+                visible: true,
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn title_and_uncloak_notify_even_for_managed_without_pending_retry() {
+        use leopardwm_platform_win32::WindowEvent;
+        for enabled in [false, true] {
+            let mut state = state(enabled);
+            NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+            state.handle_window_event(WindowEvent::TitleChanged(0));
+            state.handle_window_event(WindowEvent::Uncloaked(0, 1));
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .insert_window(0, None)
+                .unwrap();
+            state.handle_window_event(WindowEvent::TitleChanged(0));
+            state.handle_window_event(WindowEvent::Uncloaked(0, 2));
+            let notifications = NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
+            assert_eq!(
+                notifications,
+                if enabled { vec![0, 0, 0, 0] } else { vec![] }
+            );
+        }
+    }
+
+    #[test]
+    fn admission_notifies_with_focus_new_windows_disabled_even_if_placement_fails() {
+        use crate::state::TestApplyPlacementsBehavior;
+        use std::time::Duration;
+        for (enabled, fail) in [(false, false), (true, false), (true, true)] {
+            let mut state = state(enabled);
+            state.paused = false;
+            state.injected_apply_placements_behavior = Some(if fail {
+                TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO)
+            } else {
+                TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO)
+            });
+            NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+            let outcome = state.try_admit_window_at_with_native_ops(
+                0,
+                super::AdmissionKind::Automatic,
+                None,
+                |_| false,
+                |_| Ok(false),
+            );
+            let notifications = NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
+            assert_eq!(
+                outcome,
+                if fail {
+                    super::AdmitOutcome::AdmittedPlacementFailed
+                } else {
+                    super::AdmitOutcome::Admitted
+                }
+            );
+            assert_eq!(notifications, if enabled { vec![0] } else { vec![] });
+            assert_eq!(state.previous_focused_hwnd, None);
+        }
+    }
+}
 
 const FOCUS_INPUT_RECENT_MS: u32 = 1500;
 pub(crate) const MINIMIZE_HANDOFF_WINDOW_MS: u32 = 500; // Windows timestamps post-minimize focus handoff events after the minimize.
@@ -454,6 +562,14 @@ impl AppState {
     }
 
     pub(crate) fn handle_window_event(&mut self, event: WindowEvent) {
+        match &event {
+            WindowEvent::Uncloaked(hwnd, _) | WindowEvent::TitleChanged(hwnd)
+                if self.config.behavior.focus_follows_mouse =>
+            {
+                retry_rejected_hover(*hwnd);
+            }
+            _ => {}
+        }
         if let WindowEvent::Uncloaked(hwnd, _) = &event {
             if !self.has_pending_uncloak_retry(*hwnd) {
                 return;
@@ -1090,6 +1206,14 @@ impl AppState {
         );
         if replaced {
             self.reconcile_replaced_lifetime_admission(hwnd);
+        }
+        if self.config.behavior.focus_follows_mouse
+            && matches!(
+                outcome,
+                AdmitOutcome::Admitted | AdmitOutcome::AdmittedPlacementFailed
+            )
+        {
+            retry_rejected_hover(hwnd);
         }
         if outcome == AdmitOutcome::ShellCloaked && kind == AdmissionKind::Automatic {
             let on_current_desktop = self.window_on_current_virtual_desktop(hwnd);
