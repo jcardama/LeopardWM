@@ -6920,40 +6920,60 @@ fn detached_workspace_move_rejects_source_gone_after_preflight() {
     dragged.resume();
     neighbor.resume();
     for gone in [false, true] {
-        let hwnd = dragged.window_id;
-        let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, true);
-        state.config.behavior.follow_window_to_workspace = true;
-        if gone {
-            state.injected_managed_gone_after_reads.set(Some((hwnd, 2)));
-        }
+        for last_window in [false, true] {
+            let hwnd = dragged.window_id;
+            let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, false);
+            if last_window {
+                state
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .remove_window(neighbor.window_id)
+                    .unwrap();
+            }
+            state.config.behavior.follow_window_to_workspace = true;
+            state.snap_disabled_hwnds.insert(hwnd);
+            if gone {
+                state.injected_managed_gone_after_reads.set(Some((hwnd, 2)));
+            }
 
-        assert_eq!(
-            state.handle_command(IpcCommand::MoveToWorkspaceNext),
-            IpcResponse::Ok
-        );
-        assert_eq!(state.injected_managed_gone_after_reads.get(), None);
-        assert!(state.drag_state.is_none());
-        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
-        assert!(state
-            .workspaces
-            .values()
-            .flatten()
-            .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
-        if gone {
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert_eq!(state.injected_managed_gone_after_reads.get(), None);
+            assert!(state.drag_state.is_none());
             assert!(state
                 .workspaces
                 .values()
                 .flatten()
-                .all(|ws| !ws.contains_window(hwnd)));
-            assert_eq!(state.active_workspace_idx(1), 0);
-        } else {
-            assert_eq!(state.active_workspace_idx(1), 1);
-            assert!(state.workspaces[&1][1].contains_window(hwnd));
+                .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+            if gone {
+                assert!(state
+                    .workspaces
+                    .values()
+                    .flatten()
+                    .all(|ws| !ws.contains_window(hwnd)));
+                assert!(!state.snap_disabled_hwnds.contains(&hwnd));
+                assert!(!state.managed_lifetime_tokens.contains_key(&hwnd));
+                assert_eq!(state.active_workspace_idx(1), 0);
+                assert_eq!(
+                    state.workspaces[&1][0].focused_window(),
+                    (!last_window).then_some(neighbor.window_id)
+                );
+                assert_eq!(state.pending_last_window_departure.is_some(), last_window);
+            } else {
+                assert_eq!(state.active_workspace_idx(1), 1);
+                assert!(state.workspaces[&1][1].contains_window(hwnd));
+            }
+            assert_eq!(
+                state.workspaces[&1][0].contains_window(neighbor.window_id),
+                !last_window
+            );
+            assert!(state.workspaces[&1]
+                .iter()
+                .skip(1)
+                .all(|ws| !ws.contains_window(neighbor.window_id)));
         }
-        assert!(state.workspaces[&1]
-            .iter()
-            .skip(1)
-            .all(|ws| !ws.contains_window(neighbor.window_id)));
     }
 }
 
