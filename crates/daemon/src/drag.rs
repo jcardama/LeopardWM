@@ -161,6 +161,7 @@ impl AppState {
         drag.removed_from_source
             && drag.is_tiled
             && leopardwm_platform_win32::is_valid_window(drag.hwnd)
+            && !self.managed_lifetime_replaced(drag.hwnd)
             && self.restore_drag_source(drag)
     }
 

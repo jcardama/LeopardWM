@@ -2806,6 +2806,12 @@ impl AppState {
             MoveFocusAction::SyncNow | MoveFocusAction::SyncDetached
         ) {
             self.sync_foreground_window();
+            if matches!(focus_action, MoveFocusAction::SyncDetached)
+                && self.previous_focused_hwnd.is_none()
+                && !self.selected_workspace_is_genuinely_empty()
+            {
+                self.release_parked_foreground();
+            }
         }
         info!("Moved window {} to workspace {}", focused_hwnd, index);
         IpcResponse::Ok

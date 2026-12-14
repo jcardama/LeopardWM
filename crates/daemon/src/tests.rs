@@ -6811,6 +6811,99 @@ fn detached_float_preview_failed_restore_never_moves_neighbor() {
 }
 
 #[test]
+fn detached_workspace_move_rejects_replaced_lifetime() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for missing_token in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+        state.injected_live_hwnds.insert(dragged.window_id);
+        state.record_managed_lifetime(dragged.window_id, None);
+        if missing_token {
+            state.injected_managed_tokens.remove(&dragged.window_id);
+        } else {
+            *state
+                .injected_managed_tokens
+                .get_mut(&dragged.window_id)
+                .unwrap() += 1;
+        }
+        state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+        let before = state.snapshot_layout();
+        assert!(handle_input_command(
+            &mut state,
+            IpcCommand::MoveToWorkspaceNext,
+            Some(neighbor.window_id),
+        )
+        .is_none());
+        assert_eq!(state.snapshot_layout(), before);
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        assert!(state.foreground_release_requests.is_empty());
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        assert!(state.drag_state.is_none());
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(state.workspaces[&1]
+            .iter()
+            .all(|ws| !ws.contains_window(dragged.window_id)));
+        assert!(state.workspaces[&1]
+            .iter()
+            .skip(1)
+            .all(|ws| !ws.contains_window(neighbor.window_id)));
+    }
+}
+
+#[test]
+fn detached_workspace_move_releases_foreground_without_source_focus() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for floating in [false, true] {
+        for empty in [false, true] {
+            let mut state =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, floating);
+            let source = state.focused_workspace_mut().unwrap();
+            if empty {
+                if floating {
+                    source.remove_floating(neighbor.window_id);
+                } else {
+                    source.remove_window(neighbor.window_id).unwrap();
+                }
+            } else {
+                assert!(source.mark_minimized(neighbor.window_id));
+            }
+            state.previous_focused_hwnd = Some(dragged.window_id);
+            state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+            state.config.behavior.follow_window_to_workspace = false;
+
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert_eq!(state.active_workspace_idx(1), 0);
+            assert_eq!(state.previous_focused_hwnd, None);
+            assert_eq!(state.selected_workspace_is_genuinely_empty(), empty);
+            assert!(state.workspaces[&1][1].contains_window(dragged.window_id));
+            assert_eq!(
+                state.foreground_release_requests,
+                vec![(dragged.window_id, Rect::new(0, 0, 1920, 1040))]
+            );
+        }
+    }
+}
+
+#[test]
 fn tiled_float_preview_removes_single_column_and_restores_position() {
     let mut state = tiled_preview_regression_state(false);
     let before = state.snapshot_layout();
