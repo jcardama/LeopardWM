@@ -133,6 +133,12 @@ impl WorkspacesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayoutConfig {
+    /// Automatically fit up to three columns; additional columns scroll.
+    #[serde(default)]
+    pub auto_column_width: bool,
+    /// Width fractions for one, two, and three or more active columns.
+    #[serde(default = "default_auto_column_widths")]
+    pub auto_column_widths: [f64; 3],
     /// Gap between columns in pixels.
     #[serde(default = "default_gap")]
     pub gap: i32,
@@ -503,6 +509,10 @@ fn default_width_preset() -> usize {
     1
 }
 
+fn default_auto_column_widths() -> [f64; 3] {
+    [1.0, 0.5, 1.0 / 3.0]
+}
+
 fn default_height_presets() -> Vec<f64> {
     vec![0.333, 0.5, 0.667]
 }
@@ -510,6 +520,8 @@ fn default_height_presets() -> Vec<f64> {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
+            auto_column_width: false,
+            auto_column_widths: default_auto_column_widths(),
             gap: default_gap(),
             outer_gap_left: default_outer_gap(),
             outer_gap_right: default_outer_gap(),
@@ -1815,6 +1827,16 @@ impl Config {
                     rule.row = Some(leopardwm_core_layout::MAX_ROWS as u8);
                 }
                 _ => {}
+            }
+        }
+
+        for (index, width) in self.layout.auto_column_widths.iter_mut().enumerate() {
+            if !width.is_finite() || !(0.05..=1.0).contains(width) {
+                *width = default_auto_column_widths()[index];
+                warnings.push(ConfigWarning {
+                    field: format!("layout.auto_column_widths[{index}]"),
+                    message: "Width must be between 0.05 and 1.0; using default".to_string(),
+                });
             }
         }
 
@@ -4158,6 +4180,25 @@ secondary_default_width_preset = 4
         assert_eq!(config.layout.outer_gap_left, 0);
         assert_eq!(config.layout.outer_gap_top, 0);
         assert!(warnings.iter().any(|w| w.field == "layout.outer_gap_left"));
+    }
+
+    #[test]
+    fn auto_column_width_config_defaults_and_validation() {
+        let mut config: Config = toml::from_str(
+            "[layout]\nauto_column_width = true\nauto_column_widths = [0.8, 0.0, 1.5]",
+        )
+        .unwrap();
+        assert!(config.layout.auto_column_width);
+        let warnings = config.validate();
+        assert_eq!(config.layout.auto_column_widths, [0.8, 0.5, 1.0 / 3.0]);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.field.starts_with("layout.auto_column_widths"))
+                .count(),
+            2
+        );
+        assert!(!Config::default().layout.auto_column_width);
     }
 
     #[test]

@@ -5,6 +5,8 @@ use crate::column::Column;
 use crate::types::WindowId;
 use crate::workspace::MaximizedColumnState;
 
+pub(crate) type AutoWidthSignature = (Vec<Vec<WindowId>>, i32, i32, i32, i32, [u64; 3]);
+
 /// Maximum number of rows supported in a workspace.
 pub const MAX_ROWS: usize = 4;
 
@@ -32,6 +34,8 @@ pub struct WorkspaceRow {
     pub(crate) fit_release: std::cell::RefCell<Option<FitRelease>>,
     #[serde(skip)]
     pub(crate) edge_alignment: Option<EdgeAlignment>,
+    #[serde(skip)]
+    pub(crate) auto_width_signature: Option<AutoWidthSignature>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +69,7 @@ impl Default for WorkspaceRow {
             maximized_column: None,
             fit_release: Default::default(),
             edge_alignment: None,
+            auto_width_signature: None,
         }
     }
 }

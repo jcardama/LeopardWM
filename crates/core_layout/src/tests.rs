@@ -15,6 +15,44 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    #[test]
+    fn auto_width_fits_three_then_scrolls_and_preserves_manual_resize() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        for id in 1..=4 {
+            ws.insert_window(id, None).unwrap();
+            ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0]));
+            let expected = 1200 / (id.min(3) as i32);
+            assert!(ws.columns().iter().all(|column| column.width() == expected));
+        }
+        let placements = ws.compute_placements(Rect::new(0, 0, 1200, 800));
+        assert_eq!(placements[3].visibility, Visibility::OffScreenRight);
+        ws.set_column_width(0, 800).unwrap();
+        assert!(!ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0])));
+        assert_eq!(ws.columns()[0].width(), 800);
+        ws.remove_window(4).unwrap();
+        assert!(ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0])));
+        assert!(ws.columns().iter().all(|column| column.width() == 400));
+        assert!(ws.mark_minimized(3));
+        ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0]));
+        assert_eq!(ws.columns()[0].width(), 600);
+    }
+
+    #[test]
+    fn auto_width_uses_custom_fractions_and_centers_single_column() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_center_columns(CenterColumns::Single);
+        ws.insert_window(1, None).unwrap();
+        ws.auto_size_columns(1200, Some([0.75, 0.4, 0.3]));
+        ws.ensure_focused_visible(1200);
+        let viewport = Rect::new(0, 0, 1200, 800);
+        let placement = &ws.compute_placements(viewport)[0];
+        assert_eq!(placement.rect.width, 900);
+        assert_eq!(placement.rect.x, 150);
+        ws.insert_window(2, None).unwrap();
+        ws.auto_size_columns(1200, Some([0.75, 0.4, 0.3]));
+        assert!(ws.columns().iter().all(|column| column.width() == 480));
+    }
+
     fn placement_geometry(
         placements: Vec<WindowPlacement>,
     ) -> Vec<(WindowId, Rect, Visibility, usize)> {

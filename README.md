@@ -166,6 +166,13 @@ Start the daemon:
 
 A default config is created automatically at `%APPDATA%\leopardwm\config\config.toml`. Customize via the tray icon → Settings, or edit the file directly.
 
+To automatically size columns per row, set `auto_column_width = true` and
+`auto_column_widths = [1.0, 0.5, 0.3333333333333333]` under `[layout]`.
+The three fractions apply to one, two, or three or more active columns.
+Set `center_columns = "single"` to center a single column. Widths
+are recalculated when the row composition or viewport changes; manual width
+changes remain until the next recalculation. Floating windows do not count.
+
 By default, resizing a tiled window with the mouse snaps to width and height presets. Set `mouse_resize = "free"` under `[layout]`, or choose Free under Settings → Layout → Mouse resize, to keep the dragged size instead.
 
 By default, partially visible tiled columns can overlap another monitor. Set `offscreen_mode = "park"` under `[layout]`, or choose Park off-screen under Settings → Layout → Off-screen columns, to move columns that would overlap another monitor outside the virtual screen. Oversized columns retain the default behavior.

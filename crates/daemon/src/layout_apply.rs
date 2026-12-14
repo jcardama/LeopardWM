@@ -550,6 +550,28 @@ impl AppState {
         pending_apply_workers
     }
 
+    fn update_auto_column_widths(&mut self) {
+        let monitor_ids: Vec<_> = self.workspaces.keys().copied().collect();
+        for monitor_id in monitor_ids {
+            let width = self.viewport_width_for(monitor_id);
+            let index = self.active_workspace_idx(monitor_id);
+            if let Some(workspace) = self
+                .workspaces
+                .get_mut(&monitor_id)
+                .and_then(|workspaces| workspaces.get_mut(index))
+            {
+                let auto_widths = self
+                    .config
+                    .layout
+                    .auto_column_width
+                    .then_some(self.config.layout.auto_column_widths);
+                if workspace.auto_size_columns(width, auto_widths) {
+                    workspace.ensure_focused_visible(width);
+                }
+            }
+        }
+    }
+
     pub(crate) fn send_animation_frame(
         &mut self,
         worker: &animation_worker::AnimationWorkerHandle,
@@ -567,6 +589,7 @@ impl AppState {
         // composition change occurring during an active animation would leave
         // stale per-sibling constraints in effect for the remaining frames.
         self.commit_pending_min_size_clears();
+        self.update_auto_column_widths();
         self.reconcile_workspace_scroll_bounds();
         let mut all_placements = Vec::new();
         for (monitor_id, ws_vec) in &self.workspaces {
@@ -750,6 +773,7 @@ impl AppState {
         // here rather than eagerly at the mutation site so that a timed-out /
         // paused apply path cannot leave constraints cleared indefinitely.
         self.commit_pending_min_size_clears();
+        self.update_auto_column_widths();
         self.reconcile_workspace_scroll_bounds();
 
         let mut all_placements = self.collect_apply_placements();

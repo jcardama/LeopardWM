@@ -276,6 +276,68 @@ impl Workspace {
         }
     }
 
+    /// Resize active columns when a row's composition or viewport changes.
+    /// Manual resizing remains effective until the next such change.
+    pub fn auto_size_columns(&mut self, viewport_width: i32, widths: Option<[f64; 3]>) -> bool {
+        let mut changed = false;
+        for row_index in 0..self.rows.len() {
+            let Some(widths) = widths else {
+                self.rows[row_index].auto_width_signature = None;
+                continue;
+            };
+            if self.rows[row_index].maximized_column.is_some() {
+                continue;
+            }
+            let active: Vec<bool> = self.rows[row_index]
+                .columns
+                .iter()
+                .map(|column| self.is_column_active(column))
+                .collect();
+            let identities: Vec<Vec<WindowId>> = self.rows[row_index]
+                .columns
+                .iter()
+                .zip(&active)
+                .filter(|(_, active)| **active)
+                .map(|(column, _)| column.windows().to_vec())
+                .collect();
+            let count = identities.len().min(3) as i32;
+            let signature = (
+                identities,
+                viewport_width,
+                self.gap,
+                self.outer_gap_left,
+                self.outer_gap_right,
+                widths.map(f64::to_bits),
+            );
+            if self.rows[row_index].auto_width_signature.as_ref() == Some(&signature) {
+                continue;
+            }
+            self.rows[row_index].auto_width_signature = Some(signature);
+            if count == 0 {
+                continue;
+            }
+            let available = viewport_width
+                .saturating_sub(self.outer_gap_left.max(0))
+                .saturating_sub(self.outer_gap_right.max(0));
+            let fraction = widths[(count - 1) as usize];
+            let fraction = if fraction.is_finite() {
+                fraction.clamp(0.05, 1.0)
+            } else {
+                1.0 / f64::from(count)
+            };
+            let width = (((available + self.gap.max(0)) as f64 * fraction).floor() as i32
+                - self.gap.max(0))
+            .max(MIN_COLUMN_WIDTH);
+            for (column, active) in self.rows[row_index].columns.iter_mut().zip(active) {
+                if active && column.width() != width {
+                    column.set_width(width);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Equalize all column widths in the focused row to share the viewport equally.
     pub fn equalize_column_widths(&mut self, viewport_width: i32) {
         let fr = self.focused_row;
