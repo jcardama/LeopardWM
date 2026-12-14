@@ -32325,6 +32325,13 @@ fn switch_with_focused_sticky() -> AppState {
 }
 
 fn switch_with_focused_sticky_on(monitors: Vec<MonitorInfo>) -> AppState {
+    switch_with_focused_sticky_and_outgoing(monitors, None)
+}
+
+fn switch_with_focused_sticky_and_outgoing(
+    monitors: Vec<MonitorInfo>,
+    outgoing_floating: Option<bool>,
+) -> AppState {
     let mut state = AppState::new_with_config(test_config(), monitors);
     let mon = state.focused_monitor;
     state
@@ -32334,6 +32341,16 @@ fn switch_with_focused_sticky_on(monitors: Vec<MonitorInfo>) -> AppState {
         .unwrap();
     float_focused_window(&mut state, 100);
     state.toggle_sticky();
+    if let Some(floating) = outgoing_floating {
+        let source = state.focused_workspace_mut().unwrap();
+        if floating {
+            source
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+        } else {
+            source.insert_window(300, Some(800)).unwrap();
+        }
+    }
     // Destination workspace has its own tiled window (focus magnet).
     state.ensure_workspace_exists(mon, 1);
     state.workspaces.get_mut(&mon).unwrap()[1]
@@ -32418,6 +32435,24 @@ fn sticky_slide_hover_window_changes_focus_without_losing_retry_on_rejection() {
         state.finish_sticky_animation_landing(false);
         assert_eq!(state.previous_focused_hwnd, Some(target));
         assert!(state.sticky_windows.contains(&100));
+    }
+}
+
+#[test]
+fn sticky_slide_hover_outgoing_window_keeps_landing_retry() {
+    for floating in [false, true] {
+        let mut state = switch_with_focused_sticky_and_outgoing(test_monitors(), Some(floating));
+        let mon = state.focused_monitor;
+        assert!(state.workspaces[&mon][0].contains_window(300));
+        assert_eq!(state.active_workspace_idx(mon), 1);
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+
+        assert!(state.apply_focus_follows_mouse(300));
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+        state.paused = false;
+        state.finish_sticky_animation_landing(false);
+        assert_eq!(state.previous_focused_hwnd, Some(100));
+        assert_eq!(state.pending_sticky_refocus, None);
     }
 }
 

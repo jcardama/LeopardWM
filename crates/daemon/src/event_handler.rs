@@ -4826,6 +4826,8 @@ impl AppState {
                 return false;
             }
 
+            let monitor_changed = self.focused_monitor != monitor_id;
+            let target_is_active = ws_idx == self.active_workspace_idx(monitor_id);
             self.focused_monitor = monitor_id;
 
             let viewport_width = self.viewport_width_for(monitor_id);
@@ -4835,10 +4837,22 @@ impl AppState {
                 .get_mut(&monitor_id)
                 .and_then(|v| v.get_mut(ws_idx))
             {
-                if workspace.is_floating(hwnd) {
-                    if self.pending_sticky_refocus != Some(hwnd) {
-                        self.pending_sticky_refocus = None;
+                let is_floating = workspace.is_floating(hwnd);
+                if !is_floating {
+                    if let Err(e) = workspace.focus_window(hwnd) {
+                        debug!(
+                            "Failed to focus window {} for focus-follows-mouse: {}",
+                            hwnd, e
+                        );
+                        return false;
                     }
+                }
+                if monitor_changed
+                    || (target_is_active && self.pending_sticky_refocus != Some(hwnd))
+                {
+                    self.pending_sticky_refocus = None;
+                }
+                if is_floating {
                     self.previous_focused_hwnd = Some(hwnd);
                     // Draw the focus border here. Pre-setting previous_focused_hwnd
                     // above makes the OS-side EVENT_SYSTEM_FOREGROUND dedup at the
@@ -4857,16 +4871,6 @@ impl AppState {
                     );
                     self.broadcast_focused_window_if_changed(monitor_id as i64, Some(hwnd));
                     return true;
-                }
-                if let Err(e) = workspace.focus_window(hwnd) {
-                    debug!(
-                        "Failed to focus window {} for focus-follows-mouse: {}",
-                        hwnd, e
-                    );
-                    return false;
-                }
-                if self.pending_sticky_refocus != Some(hwnd) {
-                    self.pending_sticky_refocus = None;
                 }
                 debug!(
                     "Focus-follows-mouse: focused window {} on monitor {}",
