@@ -2192,6 +2192,7 @@ impl AppState {
             None => -slide_height,
         };
 
+        let following_move = carried.is_some();
         let mut old_placements = match carried {
             Some(placements) => placements,
             None => self.workspace_placements(monitor, current_idx),
@@ -2264,17 +2265,25 @@ impl AppState {
             );
         }
 
-        for placement in &old_placements {
+        // Keep the settled vertical targets: an entering window may still be
+        // partly offscreen when its replacement slide starts.
+        let mut outgoing_starts = following_move.then(|| old_placements.clone());
+        if let (Some(starts), Some(transition)) = (&mut outgoing_starts, &self.layout_transition) {
+            Self::interpolate_existing_placements(transition, starts);
+        }
+        for (index, placement) in old_placements.iter().enumerate() {
             if placement.visibility != Visibility::Visible {
                 continue;
             }
-            let rect = placement.rect;
+            let rect = outgoing_starts
+                .as_ref()
+                .map_or(placement.rect, |starts| starts[index].rect);
             start_rects.insert(placement.window_id, rect);
             exit_rects.insert(
                 placement.window_id,
                 leopardwm_core_layout::Rect::new(
                     rect.x,
-                    rect.y - y_offset,
+                    placement.rect.y - y_offset,
                     rect.width,
                     rect.height,
                 ),
@@ -2471,9 +2480,6 @@ impl AppState {
         // layout pass; the workspace slide below presents the move in one go.
         let old_placements = will_follow.then(|| {
             let mut placements = self.workspace_placements(monitor, current_idx);
-            if let Some(transition) = &self.layout_transition {
-                Self::interpolate_existing_placements(transition, &mut placements);
-            }
             // The moved window enters from the slide edge like the rest of
             // the destination, so it is not part of the outgoing set.
             placements.retain(|p| p.window_id != hwnd);

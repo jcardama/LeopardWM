@@ -27559,46 +27559,117 @@ fn test_follow_workspace_move_continues_inflight_column_motion() {
 
 #[test]
 fn test_follow_workspace_move_interrupts_slide_without_carrying_prior_exits() {
-    let (mut state, monitor, moved) = deferred_switch_onto_three_columns();
-    state.config.behavior.follow_window_to_workspace = true;
-    let transition = state.layout_transition.as_mut().unwrap();
-    transition.elapsed_ms = 50;
-    assert!(transition.exit_rects.contains_key(&101));
-    let start = transition.start_rects[&202];
-    let destination = state
-        .workspace_placements(monitor, 1)
-        .into_iter()
-        .find(|placement| placement.window_id == 202)
-        .unwrap()
-        .rect;
-    let current_y = start.y + ((destination.y - start.y) as f64 * 0.578125).round() as i32;
-    assert!(current_y > start.y.min(destination.y) && current_y < start.y.max(destination.y));
-    let current = Rect::new(
-        destination.x,
-        current_y,
-        destination.width,
-        destination.height,
-    );
+    for (origin, first, second, direction, reversal) in [
+        (
+            0,
+            IpcCommand::MoveToWorkspaceNext,
+            IpcCommand::MoveToWorkspaceNext,
+            1,
+            false,
+        ),
+        (
+            0,
+            IpcCommand::MoveToWorkspaceNext,
+            IpcCommand::MoveToWorkspacePrev,
+            -1,
+            true,
+        ),
+        (
+            2,
+            IpcCommand::MoveToWorkspacePrev,
+            IpcCommand::MoveToWorkspacePrev,
+            -1,
+            false,
+        ),
+        (
+            2,
+            IpcCommand::MoveToWorkspacePrev,
+            IpcCommand::MoveToWorkspaceNext,
+            1,
+            true,
+        ),
+    ] {
+        let mut config = test_config();
+        config.behavior.follow_window_to_workspace = true;
+        config.animation.easing = leopardwm_core_layout::Easing::EaseOut;
+        config.animation.workspace_switch_duration_ms = 200;
+        let mut monitors = test_monitors();
+        monitors[0].rect = Rect::new(300, 200, 1920, 1080);
+        monitors[0].work_area = Rect::new(300, 200, 1920, 1040);
+        let mut state = AppState::new_with_config(config, monitors);
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, 2);
+        state.active_workspace.insert(monitor, origin);
+        let workspaces = state.workspaces.get_mut(&monitor).unwrap();
+        workspaces[origin].insert_window(100, Some(500)).unwrap();
+        workspaces[origin].insert_window(101, Some(500)).unwrap();
+        workspaces[origin].focus_window(100).unwrap();
+        workspaces[1].insert_window(201, Some(500)).unwrap();
+        workspaces[1].insert_window(202, Some(500)).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
 
-    assert_eq!(
-        state.handle_command(IpcCommand::MoveToWorkspaceNext),
-        IpcResponse::Ok
-    );
-    let replacement = state.layout_transition.as_ref().expect("follow slide");
-    assert_eq!(replacement.start_rects[&202], current);
-    assert_eq!(
-        replacement.exit_rects[&202],
-        Rect::new(
-            current.x,
-            current.y - state.monitors[&monitor].work_area.height,
-            current.width,
-            current.height,
-        )
-    );
-    assert!(!replacement.start_rects.contains_key(&101));
-    assert!(!replacement.exit_rects.contains_key(&101));
-    assert!(!replacement.exit_rects.contains_key(&moved));
-    assert!(replacement.start_rects.contains_key(&moved));
+        assert_eq!(state.handle_command(first), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(monitor), 1);
+        let transition = state
+            .layout_transition
+            .as_mut()
+            .expect("first follow slide");
+        transition.elapsed_ms = 50;
+        assert!(transition.exit_rects.contains_key(&101));
+        let start = transition.start_rects[&202];
+        let settled = state
+            .workspace_placements(monitor, 1)
+            .into_iter()
+            .find(|placement| placement.window_id == 202)
+            .unwrap()
+            .rect;
+        let current_y = start.y + ((settled.y - start.y) as f64 * 0.578125).round() as i32;
+        assert!(current_y > start.y.min(settled.y) && current_y < start.y.max(settled.y));
+        let current = Rect::new(settled.x, current_y, settled.width, settled.height);
+        let work_area = state.monitors[&monitor].work_area;
+
+        assert_eq!(state.handle_command(second), IpcResponse::Ok);
+        let replacement = state
+            .layout_transition
+            .as_ref()
+            .expect("replacement follow slide");
+        assert_eq!(replacement.start_rects[&202], current);
+        let exit = replacement.exit_rects[&202];
+        assert_eq!(
+            exit,
+            Rect::new(
+                current.x,
+                settled.y - direction * work_area.height,
+                current.width,
+                current.height,
+            )
+        );
+        if direction > 0 {
+            assert!(exit.y + exit.height <= work_area.y);
+        } else {
+            assert!(exit.y >= work_area.y + work_area.height);
+        }
+        assert_eq!(replacement.start_rects.contains_key(&101), reversal);
+        assert!(!replacement.exit_rects.contains_key(&101));
+        assert!(!replacement.exit_rects.contains_key(&100));
+        let destination = state.active_workspace_idx(monitor);
+        let moved = state
+            .workspace_placements(monitor, destination)
+            .into_iter()
+            .find(|placement| placement.window_id == 100)
+            .unwrap()
+            .rect;
+        assert_eq!(
+            replacement.start_rects[&100],
+            Rect::new(
+                moved.x,
+                moved.y + direction * work_area.height,
+                moved.width,
+                moved.height,
+            )
+        );
+    }
 }
 
 #[test]
