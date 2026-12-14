@@ -3799,7 +3799,22 @@ implicitInput.emit('mousedown', {button:0});
 onRecordedChord('Ctrl+Alt+F24');
 check('recorded implicit default', () => assert.equal(readConfig().hotkeys['Ctrl+Alt+F24'], 'move_window_left'));
 assert.deepStrictEqual(failures, []);
+const loaded = payload.migrated.hotkeys;
+const {disabled, scroll_modifier, ...loadedBindings} = loaded;
+loadHotkeysSorted(loadedBindings, scroll_modifier, disabled);
+global.configSnapshot = payload.migrated;
+global.num = id => id === 'layout-gap' ? 37 : 0;
+const saved = readConfig();
+assert.strictEqual(saved.layout.gap, 37);
+for (const id of ['cycle_width_up', 'cycle_width_down']) {
+  assert.strictEqual(saved.hotkeys.disabled.filter(value => value === id).length, 1);
+  assert(!Object.values(saved.hotkeys).includes(id));
+}
+process.stdout.write(JSON.stringify(saved.hotkeys));
 "#;
+        let migrated = crate::tests::parse_hotkey_test_config(
+            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n",
+        );
         let mut child = Command::new("node")
             .args(["-e", script])
             .stdin(Stdio::piped())
@@ -3811,6 +3826,7 @@ assert.deepStrictEqual(failures, []);
             "html": SETTINGS_HTML,
             "hotkeyCatalog": leopardwm_ipc::hotkeys::hotkey_catalog(),
             "hotkeyCategories": leopardwm_ipc::hotkeys::hotkey_categories(),
+            "migrated": &migrated,
         });
         child
             .stdin
@@ -3825,6 +3841,20 @@ assert.deepStrictEqual(failures, []);
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let saved: crate::config::HotkeyConfig = serde_json::from_slice(&output.stdout).unwrap();
+        let reloaded = crate::tests::parse_hotkey_test_config(&format!(
+            "[hotkeys]\n{}",
+            toml::to_string(&saved).unwrap()
+        ));
+        let effective = |config: &crate::config::HotkeyConfig| {
+            crate::hotkey_resolution::resolve_hotkeys(config)
+                .bindings
+                .into_iter()
+                .filter(|binding| binding.executable)
+                .map(|binding| (binding.binding, binding.action_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(effective(&reloaded.hotkeys), effective(&migrated.hotkeys));
     }
 
     #[test]

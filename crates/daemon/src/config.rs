@@ -2297,6 +2297,16 @@ impl Config {
         config.layout.migrate_outer_gap();
 
         Self::migrate_hotkey_bindings(&mut config.hotkeys.bindings);
+        let mut migrated_disabled = HashSet::new();
+        config.hotkeys.disabled.retain_mut(|action| {
+            let canonical = canonical_action_id(action);
+            if matches!(canonical.as_str(), "cycle_width_up" | "cycle_width_down") {
+                *action = canonical;
+                migrated_disabled.insert(action.clone())
+            } else {
+                true
+            }
+        });
 
         Self::merge_default_hotkeys(&mut config.hotkeys);
 

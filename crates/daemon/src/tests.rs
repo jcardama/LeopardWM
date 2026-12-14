@@ -12757,6 +12757,98 @@ fn test_cmd_query_focused_empty() {
     }
 }
 
+pub(crate) fn parse_hotkey_test_config(content: &str) -> config::Config {
+    static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "leopardwm-hotkey-config-{}-{}.toml",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, content.as_bytes()).unwrap();
+    drop(file);
+    let result = config::Config::load_from_path(&path);
+    std::fs::remove_file(path).unwrap();
+    result.unwrap()
+}
+
+#[test]
+fn test_cmd_query_hotkeys_migrates_disabled_resize_actions() {
+    for (disabled, expected, up_disabled, down_disabled) in [
+        (r#"["resize_grow"]"#, vec!["cycle_width_up"], true, false),
+        (
+            r#"["resize_shrink"]"#,
+            vec!["cycle_width_down"],
+            false,
+            true,
+        ),
+        (
+            r#"["unrelated-A", "RESIZE-GROW", "other", "cycle_width_up", "resize-grow", "CYCLE-WIDTH-DOWN", "resize_shrink", "unrelated-A"]"#,
+            vec![
+                "unrelated-A",
+                "cycle_width_up",
+                "other",
+                "cycle_width_down",
+                "unrelated-A",
+            ],
+            true,
+            true,
+        ),
+    ] {
+        let config = parse_hotkey_test_config(&format!("[hotkeys]\ndisabled = {disabled}\n"));
+        assert_eq!(config.hotkeys.disabled, expected);
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let IpcResponse::HotkeyList { hotkeys, .. } =
+            state.handle_command(IpcCommand::QueryHotkeys)
+        else {
+            panic!("Expected HotkeyList");
+        };
+        for (id, chord, disabled) in [
+            ("cycle_width_up", "Ctrl+Alt+=", up_disabled),
+            ("cycle_width_down", "Ctrl+Alt+-", down_disabled),
+        ] {
+            let action = hotkeys.iter().find(|entry| entry.action_id == id).unwrap();
+            assert_eq!(action.enabled, !disabled, "{id}");
+            assert_eq!(
+                action.bindings,
+                if disabled { vec![] } else { vec![chord] },
+                "{id}"
+            );
+        }
+        let focus = hotkeys
+            .iter()
+            .find(|entry| entry.action_id == "focus_left")
+            .unwrap();
+        assert_eq!(focus.bindings, vec!["Ctrl+Alt+H"]);
+    }
+
+    let config = parse_hotkey_test_config(
+        r#"[hotkeys]
+ disabled = ["resize_grow", "resize_shrink"]
+ "Ctrl+Alt+F24" = "cycle_width_up"
+ "Ctrl+Alt+-" = "focus_next"
+ "#,
+    );
+    let mut state = AppState::new_with_config(config, test_monitors());
+    let IpcResponse::HotkeyList { hotkeys, .. } = state.handle_command(IpcCommand::QueryHotkeys)
+    else {
+        panic!("Expected HotkeyList");
+    };
+    for (id, bindings) in [
+        ("cycle_width_up", vec!["Ctrl+Alt+F24"]),
+        ("cycle_width_down", vec![]),
+        ("focus_next", vec!["Ctrl+Alt+-"]),
+    ] {
+        let action = hotkeys.iter().find(|entry| entry.action_id == id).unwrap();
+        assert_eq!(action.enabled, !bindings.is_empty(), "{id}");
+        assert_eq!(action.bindings, bindings, "{id}");
+    }
+}
+
 #[test]
 fn test_cmd_query_hotkeys_returns_catalog_order_and_defaults() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
