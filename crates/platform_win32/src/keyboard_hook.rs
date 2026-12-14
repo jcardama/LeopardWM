@@ -42,7 +42,7 @@ pub struct HotkeyBind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardHookEvent {
     /// A configured hotkey matched.
-    Hotkey(HotkeyEvent),
+    Hotkey(HotkeyEvent, Option<u64>),
     /// A Settings recorder captured a chord.
     Recorded { modifiers: Modifiers, vk: u32 },
 }
@@ -1038,7 +1038,10 @@ fn commit_action_if_owner(action: Action) -> bool {
         .commit(|| match action {
             Action::SwallowHotkey {
                 event, emit: true, ..
-            } => send_event(KeyboardHookEvent::Hotkey(event)),
+            } => send_event(KeyboardHookEvent::Hotkey(
+                event,
+                crate::get_foreground_window(),
+            )),
             Action::SwallowRecorded { modifiers, vk, .. } => {
                 send_event(KeyboardHookEvent::Recorded { modifiers, vk });
                 // One-shot capture closes the swallow window before JS posts its stop event.
@@ -1473,7 +1476,7 @@ mod tests {
         );
         assert!(matches!(
             replaced.events.try_recv(),
-            Ok(KeyboardHookEvent::Hotkey(HotkeyEvent { id: 7 }))
+            Ok(KeyboardHookEvent::Hotkey(HotkeyEvent { id: 7 }, _))
         ));
     }
 

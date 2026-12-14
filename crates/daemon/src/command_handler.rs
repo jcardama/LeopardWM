@@ -1516,13 +1516,20 @@ impl AppState {
         }
     }
 
-    fn close_window_target(&self) -> Option<u64> {
+    pub(crate) fn focused_command_target(&self) -> Option<u64> {
         self.focused_floating_window()
             .or_else(|| self.focused_workspace().and_then(|ws| ws.focused_window()))
     }
 
+    pub(crate) fn workspace_move_target(&self) -> Option<u64> {
+        let ws = self.focused_workspace()?;
+        self.previous_focused_hwnd
+            .filter(|hwnd| ws.contains_window(*hwnd))
+            .or_else(|| ws.focused_window())
+    }
+
     fn handle_close_window(&mut self) -> IpcResponse {
-        if let Some(hwnd) = self.close_window_target() {
+        if let Some(hwnd) = self.focused_command_target() {
             if let Err(e) = leopardwm_platform_win32::close_window(hwnd) {
                 return IpcResponse::error(format!("Failed to close window: {}", e));
             }
@@ -2381,22 +2388,8 @@ impl AppState {
             return IpcResponse::Ok;
         }
 
-        // Get focused window — prefer the OS-foreground window (previous_focused_hwnd)
-        // so that floating windows can also be moved between workspaces.
-        // Fall back to tiled focus if previous_focused_hwnd is not on this workspace.
-        let focused_hwnd = {
-            let tiled_focus = self.focused_workspace().and_then(|ws| ws.focused_window());
-            let os_focus = self.previous_focused_hwnd.and_then(|hwnd| {
-                self.workspaces
-                    .get(&monitor)
-                    .and_then(|v| v.get(current_idx))
-                    .filter(|ws| ws.contains_window(hwnd))
-                    .map(|_| hwnd)
-            });
-            match os_focus.or(tiled_focus) {
-                Some(hwnd) => hwnd,
-                None => return IpcResponse::Ok,
-            }
+        let Some(focused_hwnd) = self.workspace_move_target() else {
+            return IpcResponse::Ok;
         };
 
         self.move_window_from_active_workspace(focused_hwnd, index, direction)
@@ -3798,10 +3791,10 @@ mod floating_policy_tests {
     #[test]
     fn close_targets_the_focused_floating_window() {
         let mut state = floating_focus_state();
-        assert_eq!(state.close_window_target(), Some(FLOATING));
+        assert_eq!(state.focused_command_target(), Some(FLOATING));
 
         state.previous_focused_hwnd = Some(201);
-        assert_eq!(state.close_window_target(), Some(201));
+        assert_eq!(state.focused_command_target(), Some(201));
     }
 
     #[test]

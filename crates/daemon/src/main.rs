@@ -492,7 +492,9 @@ fn install_hotkey_hook(
                 .spawn(move || {
                     while let Ok(event) = rx.recv() {
                         let event = match event {
-                            KeyboardHookEvent::Hotkey(event) => DaemonEvent::Hotkey(event),
+                            KeyboardHookEvent::Hotkey(event, foreground) => {
+                                DaemonEvent::Hotkey(event, foreground)
+                            }
                             KeyboardHookEvent::Recorded { modifiers, vk } => {
                                 DaemonEvent::RecordedHotkey { modifiers, vk }
                             }
@@ -1558,13 +1560,13 @@ fn gesture_hook_change(installed: bool, enabled: bool, retry_install: bool) -> G
 }
 
 fn forward_gestures(
-    receiver: std::sync::mpsc::Receiver<GestureEvent>,
+    receiver: std::sync::mpsc::Receiver<leopardwm_platform_win32::GestureInput>,
     sender: mpsc::Sender<DaemonEvent>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
-    while let Ok(event) = receiver.recv() {
-        let mut event = DaemonEvent::Gesture(event);
+    while let Ok((event, foreground)) = receiver.recv() {
+        let mut event = DaemonEvent::Gesture(event, foreground);
         let mut backpressured = false;
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -2270,10 +2272,91 @@ fn handle_recorded_hotkey(hotkey_state: &mut HotkeyState, modifiers: Modifiers, 
     }
 }
 
+fn input_targets_focused_window(cmd: &IpcCommand) -> bool {
+    use IpcCommand::*;
+    matches!(
+        cmd,
+        MoveColumnLeft
+            | MoveColumnRight
+            | MoveColumnToStart
+            | MoveColumnToEnd
+            | MoveWindowLeft
+            | MoveWindowRight
+            | ExpelToLeft
+            | ExpelToRight
+            | ConsumeFromLeft
+            | ConsumeFromRight
+            | MoveWindowUp
+            | MoveWindowDown
+            | MoveWindowToRowUp
+            | MoveWindowToRowDown
+            | MoveWindowToMonitorLeft
+            | MoveWindowToMonitorRight
+            | MoveWindowToMonitorUp
+            | MoveWindowToMonitorDown
+            | Resize { .. }
+            | NudgeLeft
+            | NudgeRight
+            | CloseWindow
+            | ToggleFloating
+            | Float
+            | Tile
+            | ToggleFullscreen
+            | ScratchpadStash
+            | ToggleSticky
+            | SetColumnWidth { .. }
+            | CenterColumn
+            | AlignColumnLeft
+            | AlignColumnRight
+            | MaximizeColumn
+            | CycleWidth
+            | CycleWidthUp
+            | CycleWidthDown
+            | CycleHeight
+            | CycleHeightUp
+            | CycleHeightDown
+            | EqualizeColumnHeights
+            | MoveToWorkspace { .. }
+            | MoveToWorkspacePrev
+            | MoveToWorkspaceNext
+            | ToggleTabbed
+    )
+}
+
+fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u64>) -> bool {
+    if !input_targets_focused_window(cmd) {
+        return true;
+    }
+    #[cfg(test)]
+    let current = state.injected_foreground_hwnd.flatten();
+    #[cfg(not(test))]
+    let current = leopardwm_platform_win32::get_foreground_window();
+    let target = state.focused_command_target();
+    let workspace_move_target = if matches!(
+        cmd,
+        IpcCommand::MoveToWorkspace { .. }
+            | IpcCommand::MoveToWorkspacePrev
+            | IpcCommand::MoveToWorkspaceNext
+    ) {
+        state.workspace_move_target()
+    } else {
+        target
+    };
+    captured.is_some()
+        && captured == current
+        && captured == target
+        && captured == workspace_move_target
+        && (!matches!(cmd, IpcCommand::ToggleSticky)
+            || state
+                .previous_focused_hwnd
+                .is_none_or(|hwnd| Some(hwnd) == captured))
+}
+
 /// Handle a global hotkey press; returns true when the daemon should shut down.
 async fn handle_hotkey_event(
     ctx: &mut EventLoopCtx<'_>,
     hotkey_event: leopardwm_platform_win32::HotkeyEvent,
+    foreground: Option<u64>,
 ) -> bool {
     let mut requested_shutdown: Option<ShutdownMode> = None;
     let (should_animate, is_resize, column_rect, hint_duration) =
@@ -2285,6 +2368,9 @@ async fn handle_hotkey_event(
             } else {
                 let is_resize = matches!(cmd, IpcCommand::Resize { .. });
                 let mut state = ctx.state.lock().await;
+                if !input_command_allowed(&state, &cmd, foreground) {
+                    return false;
+                }
                 let response = state.handle_command(cmd);
                 if let IpcResponse::Error { message } = response {
                     warn!("Hotkey command failed: {}", log_text::text(message));
@@ -2375,7 +2461,11 @@ fn diagnose_gesture_dispatch(event: GestureEvent, command: &str) -> GestureComma
 }
 
 /// Handle a touchpad/scroll gesture; returns true when the daemon should shut down.
-async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: GestureEvent) -> bool {
+async fn handle_gesture_event(
+    ctx: &mut EventLoopCtx<'_>,
+    gesture_event: GestureEvent,
+    foreground: Option<u64>,
+) -> bool {
     let gesture_config = {
         let state = ctx.state.lock().await;
         state.config.gestures.clone()
@@ -2409,6 +2499,9 @@ async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: Gesture
             }
             {
                 let mut state = ctx.state.lock().await;
+                if !input_command_allowed(&state, &cmd, foreground) {
+                    return false;
+                }
                 let response = state.handle_command(cmd);
                 if let IpcResponse::Error { message } = response {
                     warn!("Gesture command failed: {}", log_text::text(message));
@@ -4514,16 +4607,16 @@ async fn main() -> Result<()> {
                 }
             }
             DaemonEvent::WindowEvent(win_event) => process_window_event(&mut ctx, win_event).await,
-            DaemonEvent::Hotkey(hotkey_event) => {
-                if handle_hotkey_event(&mut ctx, hotkey_event).await {
+            DaemonEvent::Hotkey(hotkey_event, foreground) => {
+                if handle_hotkey_event(&mut ctx, hotkey_event, foreground).await {
                     break;
                 }
             }
             DaemonEvent::RecordedHotkey { modifiers, vk } => {
                 handle_recorded_hotkey(ctx.hotkey_state, modifiers, vk);
             }
-            DaemonEvent::Gesture(gesture_event) => {
-                if handle_gesture_event(&mut ctx, gesture_event).await {
+            DaemonEvent::Gesture(gesture_event, foreground) => {
+                if handle_gesture_event(&mut ctx, gesture_event, foreground).await {
                     break;
                 }
             }

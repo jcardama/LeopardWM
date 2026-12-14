@@ -12588,10 +12588,10 @@ fn test_gesture_hook_reconciles_desired_and_actual_state() {
 fn test_gesture_forwarder_cancels_with_full_daemon_channel() {
     let (event_tx, mut event_rx) = mpsc::channel(1);
     event_tx
-        .try_send(DaemonEvent::Gesture(GestureEvent::ScrollUp))
+        .try_send(DaemonEvent::Gesture(GestureEvent::ScrollUp, None))
         .unwrap();
     let (gesture_tx, gesture_rx) = std::sync::mpsc::channel();
-    gesture_tx.send(GestureEvent::ScrollDown).unwrap();
+    gesture_tx.send((GestureEvent::ScrollDown, None)).unwrap();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     use tracing_subscriber::layer::SubscriberExt;
     struct BackpressureObserver(std::sync::mpsc::Sender<()>);
@@ -12624,7 +12624,7 @@ fn test_gesture_forwarder_cancels_with_full_daemon_channel() {
     );
     assert!(matches!(
         event_rx.try_recv(),
-        Ok(DaemonEvent::Gesture(GestureEvent::ScrollUp))
+        Ok(DaemonEvent::Gesture(GestureEvent::ScrollUp, None))
     ));
     assert!(event_rx.try_recv().is_err());
 }
@@ -17863,6 +17863,337 @@ macro_rules! test_event_loop_ctx {
             },
         }
     };
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InputSource {
+    Hotkey,
+    Gesture,
+    Ipc,
+}
+
+async fn dispatch_test_input(
+    ctx: &mut EventLoopCtx<'_>,
+    source: InputSource,
+    cmd: IpcCommand,
+    gesture_command: &str,
+    captured: Option<u64>,
+) {
+    match source {
+        InputSource::Ipc => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle_ipc_command(ctx, cmd, tx).await;
+            assert_eq!(rx.await.unwrap(), IpcResponse::Ok);
+        }
+        InputSource::Gesture => {
+            ctx.state.lock().await.config.gestures.scroll_up = gesture_command.into();
+            handle_gesture_event(ctx, GestureEvent::ScrollUp, captured).await;
+        }
+        InputSource::Hotkey => {
+            ctx.hotkey_state.mapping.insert(42, cmd);
+            handle_hotkey_event(
+                ctx,
+                leopardwm_platform_win32::HotkeyEvent { id: 42 },
+                captured,
+            )
+            .await;
+        }
+    }
+}
+
+async fn input_width_case(
+    source: InputSource,
+    (captured, current, previous): (Option<u64>, Option<u64>, Option<u64>),
+    floating: bool,
+) -> bool {
+    let mut config = test_config();
+    config.gestures.enabled = true;
+    config.gestures.scroll_up = "cycle_width_up".into();
+    let mut app = AppState::new_with_config(config, test_monitors());
+    let ws = app.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(800)).unwrap();
+    ws.insert_window(200, Some(800)).unwrap();
+    ws.focus_window(100).unwrap();
+    if floating {
+        ws.add_floating(300, Rect::new(100, 100, 400, 300)).unwrap();
+    }
+    app.previous_focused_hwnd = previous;
+    app.injected_foreground_hwnd = Some(current);
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    let before = {
+        let app = state.lock().await;
+        let ws = app.focused_workspace().unwrap();
+        if floating {
+            ws.floating_windows()[0].rect.width
+        } else {
+            ws.columns()[ws.focused_column_index()].width()
+        }
+    };
+    dispatch_test_input(
+        &mut ctx,
+        source,
+        IpcCommand::CycleWidthUp,
+        "cycle_width_up",
+        captured,
+    )
+    .await;
+    let app = state.lock().await;
+    let ws = app.focused_workspace().unwrap();
+    let after = if floating {
+        ws.floating_windows()[0].rect.width
+    } else {
+        ws.columns()[ws.focused_column_index()].width()
+    };
+    before != after
+}
+
+async fn input_width_handoffs(source: InputSource) {
+    let mut changes = Vec::new();
+    for foregrounds in [
+        (Some(100), Some(999), None),
+        (Some(999), Some(100), Some(100)),
+        (Some(999), Some(999), None),
+        (Some(100), Some(200), Some(200)),
+        (Some(200), Some(200), Some(200)),
+        (None, Some(100), Some(100)),
+        (Some(100), None, Some(100)),
+    ] {
+        changes.push((
+            foregrounds,
+            input_width_case(source, foregrounds, false).await,
+        ));
+    }
+    assert!(
+        changes.iter().all(|(_, changed)| !changed),
+        "{source:?}: {changes:?}"
+    );
+}
+
+#[tokio::test]
+async fn input_hotkey_width_handoffs() {
+    input_width_handoffs(InputSource::Hotkey).await;
+}
+
+#[tokio::test]
+async fn input_gesture_width_handoffs() {
+    input_width_handoffs(InputSource::Gesture).await;
+}
+
+#[tokio::test]
+async fn input_preserves_stable_targets_and_explicit_ipc() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        assert!(input_width_case(source, (Some(100), Some(100), Some(100)), false).await);
+        assert!(input_width_case(source, (Some(300), Some(300), Some(300)), true).await);
+    }
+    assert!(input_width_case(InputSource::Ipc, (None, Some(999), None), false).await);
+}
+
+#[derive(Clone, Copy)]
+enum InputCommandCase {
+    StaleSticky,
+    Resize,
+    Close,
+    PreservedCommands,
+}
+
+async fn input_command_case(source: InputSource, case: InputCommandCase) {
+    let mut config = test_config();
+    config.gestures.enabled = true;
+    let mut app = AppState::new_with_config(config, test_monitors());
+    let target = if matches!(case, InputCommandCase::Close) {
+        0
+    } else {
+        100
+    };
+    let ws = app.focused_workspace_mut().unwrap();
+    ws.insert_window(target, Some(400)).unwrap();
+    ws.insert_window(200, Some(800)).unwrap();
+    ws.focus_window(target).unwrap();
+    let foreground = if matches!(case, InputCommandCase::StaleSticky) {
+        100
+    } else {
+        999
+    };
+    app.previous_focused_hwnd = if matches!(case, InputCommandCase::StaleSticky) {
+        Some(200)
+    } else {
+        None
+    };
+    app.injected_foreground_hwnd = Some(Some(foreground));
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    match case {
+        InputCommandCase::StaleSticky => {
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::ToggleSticky,
+                "toggle_sticky",
+                Some(foreground),
+            )
+            .await;
+            assert!(state.lock().await.sticky_windows.is_empty());
+        }
+        InputCommandCase::Resize => {
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::Resize { delta: 100 },
+                "resize_grow",
+                Some(foreground),
+            )
+            .await;
+            assert_eq!(
+                state.lock().await.focused_workspace().unwrap().columns()[0].width(),
+                400
+            );
+        }
+        InputCommandCase::Close => {
+            use tracing::instrument::WithSubscriber;
+            use tracing_subscriber::layer::SubscriberExt;
+            struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+            impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+                fn on_event(
+                    &self,
+                    event: &tracing::Event<'_>,
+                    _: tracing_subscriber::layer::Context<'_, S>,
+                ) {
+                    if *event.metadata().level() == tracing::Level::WARN {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::CloseWindow,
+                "close_window",
+                Some(foreground),
+            )
+            .with_subscriber(subscriber)
+            .await;
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                0,
+                "invalid close target must not reach dispatch"
+            );
+        }
+        InputCommandCase::PreservedCommands => {
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::FocusRight,
+                "focus_right",
+                Some(foreground),
+            )
+            .await;
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .focused_workspace()
+                    .unwrap()
+                    .focused_window(),
+                Some(200)
+            );
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::EqualizeColumnWidths,
+                "equalize_widths",
+                Some(foreground),
+            )
+            .await;
+            let widths: Vec<_> = state
+                .lock()
+                .await
+                .focused_workspace()
+                .unwrap()
+                .columns()
+                .iter()
+                .map(|col| col.width())
+                .collect();
+            assert_eq!(widths[0], widths[1]);
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::SwitchWorkspace { index: 2 },
+                "switch_workspace_2",
+                Some(foreground),
+            )
+            .await;
+            assert_eq!(state.lock().await.active_workspace_idx(1), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn input_hotkey_rejects_stale_sticky_target() {
+    input_command_case(InputSource::Hotkey, InputCommandCase::StaleSticky).await;
+}
+
+#[tokio::test]
+async fn input_gesture_rejects_stale_sticky_target() {
+    input_command_case(InputSource::Gesture, InputCommandCase::StaleSticky).await;
+}
+
+#[tokio::test]
+async fn input_resize_rejects_unmanaged_foreground() {
+    input_command_case(InputSource::Hotkey, InputCommandCase::Resize).await;
+}
+
+#[tokio::test]
+async fn input_hotkey_close_rejects_unmanaged_foreground() {
+    input_command_case(InputSource::Hotkey, InputCommandCase::Close).await;
+}
+
+#[tokio::test]
+async fn input_gesture_close_rejects_unmanaged_foreground() {
+    input_command_case(InputSource::Gesture, InputCommandCase::Close).await;
+}
+
+#[tokio::test]
+async fn input_navigation_workspace_and_equalize_remain_available() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        input_command_case(source, InputCommandCase::PreservedCommands).await;
+    }
 }
 
 async fn settled_detached_drag_cleanup() -> (bool, bool) {
