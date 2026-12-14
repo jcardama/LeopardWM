@@ -18196,6 +18196,140 @@ async fn input_navigation_workspace_and_equalize_remain_available() {
     }
 }
 
+#[tokio::test]
+async fn input_moves_reject_stale_previous_window() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        for (cmd, action) in [
+            (
+                IpcCommand::MoveWindowToMonitorRight,
+                "move_to_monitor_right",
+            ),
+            (IpcCommand::MoveWindowDown, "move_window_down"),
+        ] {
+            let mut config = test_config();
+            config.gestures.enabled = true;
+            config.behavior.workspace_edge_wrap = config::WorkspaceEdgeWrap::Wrap;
+            config.behavior.follow_window_to_workspace = false;
+            let mut app = AppState::new_with_config(config, two_monitors());
+            app.injected_apply_placements_behavior =
+                Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+            let ws = app.focused_workspace_mut().unwrap();
+            ws.insert_window(0, None).unwrap();
+            ws.insert_window(100, None).unwrap();
+            ws.focus_window(100).unwrap();
+            app.previous_focused_hwnd = Some(0);
+            app.injected_foreground_hwnd = Some(Some(100));
+            let cancelled = app.apply_worker_cancelled.clone();
+            let epoch = app.apply_epoch.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let state = Arc::new(Mutex::new(app));
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+            let settings_tx = Arc::new(settings_tx);
+            let worker =
+                animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                    .unwrap();
+            let quit = quit_fallback::QuitFallback::new(
+                cancelled,
+                epoch,
+                || {},
+                |_| {},
+                |_| {},
+                quit_fallback::QuitTiming::default(),
+            );
+            let mut ctx =
+                test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+            dispatch_test_input(&mut ctx, source, cmd.clone(), action, Some(100)).await;
+            let app = state.lock().await;
+            assert!(
+                app.workspaces[&1][0].contains_window(0),
+                "{source:?} {cmd:?}"
+            );
+            assert!(
+                app.workspaces[&1][0].contains_window(100),
+                "{source:?} {cmd:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn input_toggle_ignore_rejects_handoffs_and_unselected_managed_windows() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        for (captured, current) in [
+            (Some(100), Some(200)),
+            (Some(200), Some(200)),
+            (None, Some(100)),
+            (Some(100), None),
+        ] {
+            let mut config = test_config();
+            config.gestures.enabled = true;
+            let mut app = AppState::new_with_config(config, test_monitors());
+            let ws = app.focused_workspace_mut().unwrap();
+            ws.insert_window(100, None).unwrap();
+            ws.insert_window(200, None).unwrap();
+            ws.focus_window(100).unwrap();
+            app.injected_foreground_hwnd = Some(current);
+            app.injected_identity_stamp_error = Some("stop before native work".into());
+            let cancelled = app.apply_worker_cancelled.clone();
+            let epoch = app.apply_epoch.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let state = Arc::new(Mutex::new(app));
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+            let settings_tx = Arc::new(settings_tx);
+            let worker =
+                animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                    .unwrap();
+            let quit = quit_fallback::QuitFallback::new(
+                cancelled,
+                epoch,
+                || {},
+                |_| {},
+                |_| {},
+                quit_fallback::QuitTiming::default(),
+            );
+            let mut ctx =
+                test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::ToggleIgnore,
+                "toggle_ignore",
+                captured,
+            )
+            .await;
+            let app = state.lock().await;
+            assert!(
+                app.injected_identity_stamp_error.is_some(),
+                "{source:?} {captured:?} {current:?}"
+            );
+            assert!(app.focused_workspace().unwrap().contains_window(200));
+            drop(app);
+            if captured == Some(100) && current == Some(200) {
+                let mut app = state.lock().await;
+                app.injected_foreground_hwnd = Some(Some(100));
+                app.injected_next_foreground_hwnd = Some(Some(200));
+                app.injected_identity_stamp_error = None;
+                app.injected_identity_clear_error = Some("keep token for assertion".into());
+                app.injected_native_restore_error = Some("stop before native work".into());
+                drop(app);
+                dispatch_test_input(
+                    &mut ctx,
+                    source,
+                    IpcCommand::ToggleIgnore,
+                    "toggle_ignore",
+                    Some(100),
+                )
+                .await;
+                let app = state.lock().await;
+                assert!(app.injected_lifetime_tokens.contains_key(&100));
+                assert!(!app.injected_lifetime_tokens.contains_key(&200));
+            }
+        }
+    }
+}
+
 async fn settled_detached_drag_cleanup() -> (bool, bool) {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.focused_workspace_mut()

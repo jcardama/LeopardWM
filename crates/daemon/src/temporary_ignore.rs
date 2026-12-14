@@ -64,6 +64,10 @@ impl AppState {
             Ok(hwnd) => hwnd,
             Err(message) => return IpcResponse::error(message),
         };
+        self.toggle_ignore_hwnd(hwnd)
+    }
+
+    pub(crate) fn toggle_ignore_hwnd(&mut self, hwnd: u64) -> IpcResponse {
         if self.find_window_workspace(hwnd).is_some() {
             self.temporarily_unmanage(hwnd)
         } else {

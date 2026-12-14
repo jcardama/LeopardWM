@@ -2337,6 +2337,12 @@ fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u6
         IpcCommand::MoveToWorkspace { .. }
             | IpcCommand::MoveToWorkspacePrev
             | IpcCommand::MoveToWorkspaceNext
+            | IpcCommand::MoveWindowUp
+            | IpcCommand::MoveWindowDown
+            | IpcCommand::MoveWindowToMonitorLeft
+            | IpcCommand::MoveWindowToMonitorRight
+            | IpcCommand::MoveWindowToMonitorUp
+            | IpcCommand::MoveWindowToMonitorDown
     ) {
         state.workspace_move_target()
     } else {
@@ -2350,6 +2356,26 @@ fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u6
             || state
                 .previous_focused_hwnd
                 .is_none_or(|hwnd| Some(hwnd) == captured))
+}
+
+fn handle_input_command(
+    state: &mut AppState,
+    cmd: IpcCommand,
+    captured: Option<u64>,
+) -> Option<IpcResponse> {
+    if matches!(cmd, IpcCommand::ToggleIgnore) {
+        let (Some(current), true) = state.departing_foreground_evidence()? else {
+            return None;
+        };
+        if captured != Some(current)
+            || (state.find_window_workspace(current).is_some()
+                && state.focused_command_target() != Some(current))
+        {
+            return None;
+        }
+        return Some(state.with_icon_refresh_scope(|state| state.toggle_ignore_hwnd(current)));
+    }
+    input_command_allowed(state, &cmd, captured).then(|| state.handle_command(cmd))
 }
 
 /// Handle a global hotkey press; returns true when the daemon should shut down.
@@ -2368,10 +2394,9 @@ async fn handle_hotkey_event(
             } else {
                 let is_resize = matches!(cmd, IpcCommand::Resize { .. });
                 let mut state = ctx.state.lock().await;
-                if !input_command_allowed(&state, &cmd, foreground) {
+                let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
                     return false;
-                }
-                let response = state.handle_command(cmd);
+                };
                 if let IpcResponse::Error { message } = response {
                     warn!("Hotkey command failed: {}", log_text::text(message));
                 }
@@ -2499,10 +2524,9 @@ async fn handle_gesture_event(
             }
             {
                 let mut state = ctx.state.lock().await;
-                if !input_command_allowed(&state, &cmd, foreground) {
+                let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
                     return false;
-                }
-                let response = state.handle_command(cmd);
+                };
                 if let IpcResponse::Error { message } = response {
                     warn!("Gesture command failed: {}", log_text::text(message));
                 }

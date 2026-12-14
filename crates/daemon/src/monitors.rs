@@ -792,20 +792,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn monitor_move_target(&self) -> Option<u64> {
-        // Prefer the OS-foreground window so floating windows can be moved too.
-        let ws = self.focused_workspace()?;
-        self.previous_focused_hwnd
-            .filter(|&hwnd| ws.contains_window(hwnd))
-            .or_else(|| ws.focused_window())
-    }
-
     /// Move the focused window to another monitor using an all-or-nothing update.
     pub(crate) fn move_focused_window_to_monitor_transactional(
         &mut self,
         target_monitor: MonitorId,
     ) -> std::result::Result<Option<u64>, String> {
-        let Some(window_id) = self.monitor_move_target() else {
+        let Some(window_id) = self.workspace_move_target() else {
             return Ok(None);
         };
         self.move_window_to_monitor_transactional(window_id, target_monitor)
