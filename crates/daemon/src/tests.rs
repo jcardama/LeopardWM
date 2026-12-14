@@ -6911,6 +6911,53 @@ fn detached_workspace_move_checks_managed_lifetime() {
 }
 
 #[test]
+fn detached_workspace_move_rejects_source_gone_after_preflight() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for gone in [false, true] {
+        let hwnd = dragged.window_id;
+        let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, true);
+        state.config.behavior.follow_window_to_workspace = true;
+        if gone {
+            state.injected_managed_gone_after_reads.set(Some((hwnd, 2)));
+        }
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        assert_eq!(state.injected_managed_gone_after_reads.get(), None);
+        assert!(state.drag_state.is_none());
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(state
+            .workspaces
+            .values()
+            .flatten()
+            .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+        if gone {
+            assert!(state
+                .workspaces
+                .values()
+                .flatten()
+                .all(|ws| !ws.contains_window(hwnd)));
+            assert_eq!(state.active_workspace_idx(1), 0);
+        } else {
+            assert_eq!(state.active_workspace_idx(1), 1);
+            assert!(state.workspaces[&1][1].contains_window(hwnd));
+        }
+        assert!(state.workspaces[&1]
+            .iter()
+            .skip(1)
+            .all(|ws| !ws.contains_window(neighbor.window_id)));
+    }
+}
+
+#[test]
 fn detached_drag_cancellation_cleans_replaced_lifetime() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged =

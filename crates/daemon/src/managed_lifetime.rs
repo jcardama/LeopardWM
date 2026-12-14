@@ -62,14 +62,20 @@ impl AppState {
     }
 
     pub(crate) fn lifetime_replaced_since(&self, hwnd: u64, recorded: Option<u64>) -> bool {
+        self.lifetime_replacement_status(hwnd, recorded)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn lifetime_replacement_status(
+        &self,
+        hwnd: u64,
+        recorded: Option<u64>,
+    ) -> Result<bool, IdentityReadError> {
         let Some(recorded) = recorded else {
-            return false;
+            return Ok(false);
         };
-        match self.read_managed_identity(hwnd) {
-            Ok(None) => true,
-            Ok(Some(token)) => token != recorded,
-            Err(_) => false,
-        }
+        self.read_managed_identity(hwnd)
+            .map(|current| current != Some(recorded))
     }
 
     /// A recorded member survives Destroyed only on a matching token or a
@@ -237,6 +243,18 @@ impl AppState {
                 || self.injected_lifetime_tokens.contains_key(&hwnd);
             if !live {
                 return Err(IdentityReadError::Gone);
+            }
+            if let Some((target, remaining)) = self
+                .injected_managed_gone_after_reads
+                .get()
+                .filter(|(target, _)| *target == hwnd)
+            {
+                if remaining == 0 {
+                    self.injected_managed_gone_after_reads.set(None);
+                    return Err(IdentityReadError::Gone);
+                }
+                self.injected_managed_gone_after_reads
+                    .set(Some((target, remaining - 1)));
             }
             Ok(self.injected_managed_tokens.get(&hwnd).copied())
         }

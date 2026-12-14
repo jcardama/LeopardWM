@@ -2422,7 +2422,7 @@ impl AppState {
                     return IpcResponse::Ok;
                 }
             }
-            let restored = self.cancel_drag_for_workspace_switch();
+            let restored = self.cancel_drag_for_workspace_move();
             self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
             if !restored
                 || !self

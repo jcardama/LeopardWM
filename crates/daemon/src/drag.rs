@@ -164,16 +164,33 @@ impl AppState {
         &mut self,
         drag: &DragState,
     ) -> Result<bool, ReplacedDragSource> {
+        self.restore_removed_drag_source_checked(drag, false)
+    }
+
+    fn restore_removed_drag_source_checked(
+        &mut self,
+        drag: &DragState,
+        reject_gone: bool,
+    ) -> Result<bool, ReplacedDragSource> {
         if !drag.removed_from_source
             || !drag.is_tiled
             || !leopardwm_platform_win32::is_valid_window(drag.hwnd)
         {
             return Ok(false);
         }
-        if self.managed_lifetime_replaced(drag.hwnd) {
-            self.depart_confirmed_replaced_lifetime(drag.hwnd);
-            self.forget_snap_for_window(drag.hwnd);
-            return Err(ReplacedDragSource);
+        match self.lifetime_replacement_status(
+            drag.hwnd,
+            self.managed_lifetime_tokens.get(&drag.hwnd).copied(),
+        ) {
+            Ok(true) => {
+                self.depart_confirmed_replaced_lifetime(drag.hwnd);
+                self.forget_snap_for_window(drag.hwnd);
+                return Err(ReplacedDragSource);
+            }
+            Err(crate::temporary_ignore::IdentityReadError::Gone) if reject_gone => {
+                return Ok(false);
+            }
+            _ => {}
         }
         Ok(self.restore_drag_source(drag))
     }
@@ -192,10 +209,19 @@ impl AppState {
     }
 
     pub(crate) fn cancel_drag_for_workspace_switch(&mut self) -> bool {
+        self.cancel_drag_for_workspace(false)
+    }
+
+    pub(crate) fn cancel_drag_for_workspace_move(&mut self) -> bool {
+        self.cancel_drag_for_workspace(true)
+    }
+
+    fn cancel_drag_for_workspace(&mut self, reject_gone: bool) -> bool {
         if let Some(drag) = self.drag_state.take() {
             leopardwm_platform_win32::disarm_drag_float();
             self.clear_drag_placeholder();
-            self.restore_removed_drag_source(&drag).unwrap_or(false)
+            self.restore_removed_drag_source_checked(&drag, reject_gone)
+                .unwrap_or(false)
         } else {
             false
         }

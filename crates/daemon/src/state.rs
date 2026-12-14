@@ -800,6 +800,8 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) injected_managed_tokens: HashMap<u64, u64>,
     #[cfg(test)]
+    pub(crate) injected_managed_gone_after_reads: std::cell::Cell<Option<(u64, usize)>>,
+    #[cfg(test)]
     pub(crate) injected_live_hwnds: HashSet<u64>,
     #[cfg(test)]
     pub(crate) next_injected_lifetime_token: u64,
@@ -1278,6 +1280,8 @@ impl AppState {
             injected_lifetime_tokens: HashMap::new(),
             #[cfg(test)]
             injected_managed_tokens: HashMap::new(),
+            #[cfg(test)]
+            injected_managed_gone_after_reads: std::cell::Cell::new(None),
             #[cfg(test)]
             injected_live_hwnds: HashSet::new(),
             #[cfg(test)]
