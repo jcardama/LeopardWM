@@ -95,6 +95,11 @@ impl AppState {
         if !self.is_managed_member(hwnd) || !self.managed_lifetime_replaced(hwnd) {
             return false;
         }
+        self.depart_confirmed_replaced_lifetime(hwnd);
+        true
+    }
+
+    pub(crate) fn depart_confirmed_replaced_lifetime(&mut self, hwnd: u64) {
         debug!("Departing recycled managed hwnd {hwnd} so the replacement can be admitted");
         self.depart_destroyed_or_hidden_window(
             hwnd,
@@ -105,7 +110,6 @@ impl AppState {
         // so it cannot reject the replacement. Created checks suppression after
         // this helper; enumeration does not.
         self.recently_hidden_hwnds.remove(&hwnd);
-        true
     }
 
     /// `true` when admission must stop because this HWND is still the recorded window.

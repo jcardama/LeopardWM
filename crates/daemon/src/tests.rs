@@ -6911,6 +6911,99 @@ fn detached_workspace_move_checks_managed_lifetime() {
 }
 
 #[test]
+fn detached_drag_cancellation_cleans_replaced_lifetime() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for missing in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+        let origin = crate::state::MoveOrigin {
+            monitor: 1,
+            ws_idx: 0,
+            row: 0,
+            column: 0,
+            sibling: None,
+        };
+        state.move_origins.insert(dragged.window_id, origin);
+        state.move_origins.insert(
+            neighbor.window_id,
+            crate::state::MoveOrigin {
+                sibling: Some(dragged.window_id),
+                ..origin
+            },
+        );
+        if missing {
+            state.injected_managed_tokens.remove(&dragged.window_id);
+        } else {
+            *state
+                .injected_managed_tokens
+                .get_mut(&dragged.window_id)
+                .unwrap() += 1;
+        }
+
+        assert!(!state.cancel_drag_for_workspace_switch());
+        assert!(state.drag_state.is_none());
+        assert!(!state.move_origins.contains_key(&dragged.window_id));
+        assert_eq!(state.move_origins[&neighbor.window_id].sibling, None);
+        assert!(!state
+            .managed_lifetime_tokens
+            .contains_key(&dragged.window_id));
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(!state.workspaces[&1][0].contains_window(dragged.window_id));
+    }
+}
+
+#[test]
+fn detached_move_recovers_source_focus_after_minimize_event() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    let survivor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(1000, 100, 300, 300));
+    dragged.resume();
+    neighbor.resume();
+    survivor.resume();
+    for floating in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+        state.previous_focused_hwnd = Some(neighbor.window_id);
+        state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+        state.config.behavior.follow_window_to_workspace = false;
+        if floating {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .add_floating(survivor.window_id, Rect::new(1000, 100, 300, 300))
+                .unwrap();
+        }
+        state.handle_window_event(WindowEvent::Minimized(neighbor.window_id, 0));
+        assert_eq!(state.previous_focused_hwnd, None);
+        if !floating {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .append_window_no_focus(survivor.window_id, Some(300))
+                .unwrap();
+        }
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        assert!(state.workspaces[&1][1].contains_window(dragged.window_id));
+        assert_eq!(state.previous_focused_hwnd, Some(survivor.window_id));
+        assert!(state.foreground_release_requests.is_empty());
+    }
+}
+
+#[test]
 fn detached_workspace_move_releases_foreground_without_source_focus() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged =

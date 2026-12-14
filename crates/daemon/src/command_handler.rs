@@ -2410,8 +2410,7 @@ impl AppState {
         let detached = self.detached_float_preview();
         let focused_hwnd = if let Some(hwnd) = detached {
             if leopardwm_platform_win32::is_valid_window(hwnd) {
-                if self.managed_lifetime_replaced(hwnd) {
-                    self.depart_replaced_managed_lifetime(hwnd);
+                if self.depart_replaced_managed_lifetime(hwnd) {
                     return IpcResponse::Ok;
                 }
                 if self
@@ -2780,7 +2779,8 @@ impl AppState {
         }
 
         if matches!(focus_action, MoveFocusAction::SyncDetached)
-            && self.previous_focused_hwnd == Some(focused_hwnd)
+            && (self.previous_focused_hwnd.is_none()
+                || self.previous_focused_hwnd == Some(focused_hwnd))
         {
             let target = self.focused_workspace().and_then(|ws| {
                 ws.focused_visible_window().or_else(|| {

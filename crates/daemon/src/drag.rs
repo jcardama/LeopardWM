@@ -158,11 +158,18 @@ impl AppState {
     }
 
     pub(crate) fn restore_removed_drag_source(&mut self, drag: &DragState) -> bool {
-        drag.removed_from_source
-            && drag.is_tiled
-            && leopardwm_platform_win32::is_valid_window(drag.hwnd)
-            && !self.managed_lifetime_replaced(drag.hwnd)
-            && self.restore_drag_source(drag)
+        if !drag.removed_from_source
+            || !drag.is_tiled
+            || !leopardwm_platform_win32::is_valid_window(drag.hwnd)
+        {
+            return false;
+        }
+        if self.managed_lifetime_replaced(drag.hwnd) {
+            self.depart_confirmed_replaced_lifetime(drag.hwnd);
+            self.forget_snap_for_window(drag.hwnd);
+            return false;
+        }
+        self.restore_drag_source(drag)
     }
 
     pub(crate) fn detached_float_preview(&self) -> Option<u64> {
