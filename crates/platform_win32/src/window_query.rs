@@ -4,7 +4,7 @@ use leopardwm_core_layout::{Rect, WindowId};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, GWL_STYLE, WS_CAPTION,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
@@ -303,12 +303,11 @@ pub fn is_window_effectively_visible(hwnd: WindowId) -> bool {
     }
 }
 
-/// Check if the Shift key is currently held down.
+/// Check if either Shift key is currently held down.
 ///
-/// Uses `GetKeyState` to poll the keyboard state. Returns `true`
-/// if the high bit is set (key is down).
+/// Polls the asynchronous state because the daemon thread does not pump keyboard messages.
 pub fn is_shift_key_pressed() -> bool {
-    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
 /// Get the current mouse cursor position in screen coordinates.
