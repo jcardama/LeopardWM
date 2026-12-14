@@ -48,12 +48,18 @@ pub(crate) fn command_may_move_focus(cmd: &IpcCommand) -> bool {
             | IpcCommand::WorkspaceNext
             | IpcCommand::WorkspacePrev
             | IpcCommand::WorkspaceLast
+            | IpcCommand::MoveToWorkspace { .. }
+            | IpcCommand::MoveToWorkspaceNext
+            | IpcCommand::MoveToWorkspacePrev
             | IpcCommand::FocusLeft
             | IpcCommand::FocusRight
             | IpcCommand::FocusUp
             | IpcCommand::FocusDown
             | IpcCommand::FocusStart
             | IpcCommand::FocusEnd
+            | IpcCommand::FocusRowUp
+            | IpcCommand::FocusRowDown
+            | IpcCommand::FocusRow { .. }
             | IpcCommand::FocusFloating
             | IpcCommand::FocusTiling
             | IpcCommand::SwitchFocusFloatingTiling
@@ -61,6 +67,12 @@ pub(crate) fn command_may_move_focus(cmd: &IpcCommand) -> bool {
             | IpcCommand::FocusMonitorRight
             | IpcCommand::FocusMonitorUp
             | IpcCommand::FocusMonitorDown
+            | IpcCommand::MoveWindowToMonitorLeft
+            | IpcCommand::MoveWindowToMonitorRight
+            | IpcCommand::MoveWindowToMonitorUp
+            | IpcCommand::MoveWindowToMonitorDown
+            | IpcCommand::ScratchpadStash
+            | IpcCommand::ScratchpadToggle
     )
 }
 

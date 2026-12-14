@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **CLI row focus, window moves between workspaces or monitors, and scratchpad commands now request foreground permission for the daemon when they may change focus.** Windows may still deny the request.
 - **Disabled resize shortcuts stay disabled after upgrading or saving Settings.**
 - **Window and column hotkeys and gestures no longer act on a previously selected window after focus moves elsewhere.**
 - **Overview and workspace operations no longer wait directly for snapshot capture.** (#240)
