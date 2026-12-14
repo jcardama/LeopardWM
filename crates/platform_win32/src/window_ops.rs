@@ -413,6 +413,32 @@ pub(crate) fn record_dwm_set_window_attribute(
 }
 
 #[inline]
+pub(crate) fn record_update_layered_window(site: &'static str, hwnd: HWND) {
+    record_hwnd_op(
+        site,
+        "UpdateLayeredWindow",
+        hwnd,
+        WindowOpCounters {
+            raw_api_calls: 1,
+            ..Default::default()
+        },
+    );
+}
+
+#[inline]
+pub(crate) fn record_set_window_composition_attribute(site: &'static str, hwnd: HWND) {
+    record_hwnd_op(
+        site,
+        "SetWindowCompositionAttribute",
+        hwnd,
+        WindowOpCounters {
+            raw_api_calls: 1,
+            ..Default::default()
+        },
+    );
+}
+
+#[inline]
 pub(crate) fn record_set_layered_window_attributes(site: &'static str, hwnd: HWND) {
     record_hwnd_op(
         site,
@@ -664,6 +690,10 @@ mod tests {
         record_set_layered_window_attributes("t::layered", dummy.0);
         record_set_window_rgn("t::rgn", dummy.0);
 
+        record_update_layered_window("t::paint", dummy.0);
+        record_update_layered_window("t::paint", dummy.0);
+        record_set_window_composition_attribute("t::accent", dummy.0);
+
         // Cross-process messages (NOT raw_api_calls)
         record_send_message_timeout("t::smto", dummy.0);
         record_post_message("t::post", dummy.0);
@@ -688,7 +718,7 @@ mod tests {
         assert_eq!(snap.snapshot_captures, 1);
 
         let s = snap.self_ops;
-        assert_eq!(s.raw_api_calls, 16);
+        assert_eq!(s.raw_api_calls, 19);
         assert_eq!(s.move_resize, 4); // swp_combo + defer + move + placement
         assert_eq!(s.z_order, 2); // swp_combo + bring_to_top
         assert_eq!(s.style, 7); // swp_combo + gwl_style + gwlp_exstyle + dwm_border + dwm_corner + layered + rgn
@@ -700,7 +730,22 @@ mod tests {
 
         assert_eq!(s.primary_ops_sum(), 4 + 2 + 7 + 3 + 1);
         assert_eq!(s.total_ops_including_focus(), 4 + 2 + 7 + 3 + 1 + 1);
-        assert_eq!(s.total_all_xproc(), 16 + 2 + 2);
+        assert_eq!(s.total_all_xproc(), 19 + 2 + 2);
+        for (site, api, count) in [
+            ("t::paint", "UpdateLayeredWindow", 2),
+            ("t::accent", "SetWindowCompositionAttribute", 1),
+        ] {
+            let entry = snap.sites.iter().find(|entry| entry.site == site).unwrap();
+            assert_eq!(entry.api, api);
+            assert!(!entry.foreign);
+            assert_eq!(
+                entry.counters,
+                WindowOpCounters {
+                    raw_api_calls: count,
+                    ..Default::default()
+                }
+            );
+        }
 
         // Non-style SetWindowLong/Ptr calls must not appear in sites.
         assert!(
@@ -730,6 +775,10 @@ mod tests {
         for hwnd in [HWND::default(), HWND_MESSAGE] {
             unsafe { SetLastError(ERROR_ACCESS_DENIED) };
             record_post_message("t::invalid_last_error", hwnd);
+            assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED, "{hwnd:?}");
+            record_update_layered_window("t::invalid_paint", hwnd);
+            assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED, "{hwnd:?}");
+            record_set_window_composition_attribute("t::invalid_accent", hwnd);
             assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED, "{hwnd:?}");
         }
     }
@@ -818,6 +867,42 @@ mod tests {
         assert!(!has_matching_recorder(&wrong, 1, "SetWindowPos"));
     }
 
+    #[test]
+    fn source_audit_detects_paint_and_accent_invocations_not_lookups() {
+        let sample = r#"
+let address = GetProcAddress(user32, s!("SetWindowCompositionAttribute"));
+let set_window_composition_attribute = transmute(address);
+UpdateLayeredWindow(hwnd);
+set_window_composition_attribute(hwnd, data);
+crate::window_ops::record_update_layered_window("paint", hwnd);
+UpdateLayeredWindow(hwnd);
+crate::window_ops::record_set_window_composition_attribute("accent", hwnd);
+set_window_composition_attribute(hwnd, data);
+// UpdateLayeredWindow(hwnd);
+#[cfg(test)]
+fn excluded() { UpdateLayeredWindow(hwnd); }
+"#;
+        let masked = mask_cfg_test_sections(&strip_comments_and_strings(sample));
+        let lines: Vec<_> = masked.lines().collect();
+        let calls: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                line_audited_api_call(line)
+                    .map(|api| (api, has_matching_recorder(&lines, index, api)))
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("UpdateLayeredWindow", false),
+                ("set_window_composition_attribute", false),
+                ("UpdateLayeredWindow", true),
+                ("set_window_composition_attribute", true),
+            ]
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Source-audit regression test: guarantees every production Win32 window-op
     // call in `crates/platform_win32/src/` has an adjacent `window_ops::record_*`.
@@ -837,6 +922,8 @@ mod tests {
         "SetWindowLongPtrW",
         "DwmSetWindowAttribute",
         "SetLayeredWindowAttributes",
+        "UpdateLayeredWindow",
+        "set_window_composition_attribute",
         "SetWindowRgn",
         "SendMessageTimeoutW",
         "PostMessageW",
@@ -865,6 +952,10 @@ mod tests {
             "SetWindowLongPtrW" => "window_ops::record_set_window_long_ptr(",
             "DwmSetWindowAttribute" => "window_ops::record_dwm_set_window_attribute(",
             "SetLayeredWindowAttributes" => "window_ops::record_set_layered_window_attributes(",
+            "UpdateLayeredWindow" => "window_ops::record_update_layered_window(",
+            "set_window_composition_attribute" => {
+                "window_ops::record_set_window_composition_attribute("
+            }
             "SetWindowRgn" => "window_ops::record_set_window_rgn(",
             "SendMessageTimeoutW" => "window_ops::record_send_message_timeout(",
             "PostMessageW" => "window_ops::record_post_message(",

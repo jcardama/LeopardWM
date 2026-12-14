@@ -830,7 +830,8 @@ unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>
     else {
         return false;
     };
-    let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
+    let set_window_composition_attribute: SetWindowCompositionAttributeFn =
+        std::mem::transmute(proc_addr);
     let mut policy = AccentPolicy {
         accent_state,
         accent_flags: 0,
@@ -842,7 +843,8 @@ unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>
         pv_data: std::ptr::addr_of_mut!(policy).cast(),
         cb_data: std::mem::size_of::<AccentPolicy>(),
     };
-    set_attr(hwnd, &mut data).as_bool()
+    crate::window_ops::record_set_window_composition_attribute("overview::backdrop_accent", hwnd);
+    set_window_composition_attribute(hwnd, &mut data).as_bool()
 }
 
 /// Try acrylic, then blur, and use the layered fallback if both fail.
@@ -1097,6 +1099,7 @@ unsafe fn update_mask_window(hwnd: HWND, rect: Rect, caps: &[CornerCap]) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("overview::mask_paint", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(hdc_screen),
@@ -3500,6 +3503,7 @@ unsafe fn render_and_update(
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("overview::frame_paint", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(dib.hdc_screen),

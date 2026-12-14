@@ -588,6 +588,7 @@ impl BorderFrame {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
 
+            crate::window_ops::record_update_layered_window("border::paint", self.hwnd);
             let _ = UpdateLayeredWindow(
                 self.hwnd,
                 Some(hdc_screen),
