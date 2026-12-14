@@ -220,7 +220,11 @@ impl AppState {
             return false;
         }
         if matches!(status, Ok(true)) {
+            self.drag_state.take();
+            leopardwm_platform_win32::disarm_drag_float();
+            self.clear_drag_placeholder();
             self.depart_confirmed_replaced_lifetime(hwnd);
+            self.forget_snap_for_window(hwnd);
             return false;
         }
 

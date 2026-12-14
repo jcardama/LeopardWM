@@ -6935,6 +6935,18 @@ fn detached_workspace_move_rejects_source_gone_after_preflight() {
             if gone {
                 state.injected_managed_gone_after_reads.set(Some((hwnd, 2)));
             }
+            let neighbor_before = if gone && !last_window {
+                let before = state.last_placed_layout_rects[&neighbor.window_id];
+                state
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .set_column_width(0, 600)
+                    .unwrap();
+                assert_ne!(state.snapshot_layout()[&neighbor.window_id], before);
+                Some(before)
+            } else {
+                None
+            };
 
             assert_eq!(
                 state.handle_command(IpcCommand::MoveToWorkspaceNext),
@@ -6961,6 +6973,11 @@ fn detached_workspace_move_rejects_source_gone_after_preflight() {
                     (!last_window).then_some(neighbor.window_id)
                 );
                 assert_eq!(state.pending_last_window_departure.is_some(), last_window);
+                if let Some(before) = neighbor_before {
+                    let placed = state.last_placed_layout_rects[&neighbor.window_id];
+                    assert_ne!(placed, before);
+                    assert_eq!(placed, state.snapshot_layout()[&neighbor.window_id]);
+                }
             } else {
                 assert_eq!(state.active_workspace_idx(1), 1);
                 assert!(state.workspaces[&1][1].contains_window(hwnd));
