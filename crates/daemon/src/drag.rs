@@ -8,6 +8,9 @@ use leopardwm_core_layout::{workspace::state::default_floating_size, Rect, Visib
 use leopardwm_platform_win32::{find_monitor_for_rect, is_shift_key_pressed, MonitorId};
 use tracing::{debug, info, warn};
 
+#[derive(Debug)]
+pub(crate) struct ReplacedDragSource;
+
 impl AppState {
     /// Remove the drag placeholder window from all workspaces on all monitors.
     pub(crate) fn clear_drag_placeholder(&mut self) -> bool {
@@ -157,19 +160,22 @@ impl AppState {
         }
     }
 
-    pub(crate) fn restore_removed_drag_source(&mut self, drag: &DragState) -> bool {
+    pub(crate) fn restore_removed_drag_source(
+        &mut self,
+        drag: &DragState,
+    ) -> Result<bool, ReplacedDragSource> {
         if !drag.removed_from_source
             || !drag.is_tiled
             || !leopardwm_platform_win32::is_valid_window(drag.hwnd)
         {
-            return false;
+            return Ok(false);
         }
         if self.managed_lifetime_replaced(drag.hwnd) {
             self.depart_confirmed_replaced_lifetime(drag.hwnd);
             self.forget_snap_for_window(drag.hwnd);
-            return false;
+            return Err(ReplacedDragSource);
         }
-        self.restore_drag_source(drag)
+        Ok(self.restore_drag_source(drag))
     }
 
     pub(crate) fn detached_float_preview(&self) -> Option<u64> {
@@ -189,7 +195,7 @@ impl AppState {
         if let Some(drag) = self.drag_state.take() {
             leopardwm_platform_win32::disarm_drag_float();
             self.clear_drag_placeholder();
-            self.restore_removed_drag_source(&drag)
+            self.restore_removed_drag_source(&drag).unwrap_or(false)
         } else {
             false
         }
@@ -325,7 +331,7 @@ impl AppState {
         drag: &DragState,
         mut rect: Rect,
         cursor: Option<(i32, i32)>,
-    ) -> bool {
+    ) -> Result<bool, ReplacedDragSource> {
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let target_monitor = cursor
             .and_then(|(x, y)| monitors.iter().find(|monitor| monitor.contains_point(x, y)))
@@ -349,20 +355,20 @@ impl AppState {
             .and_then(|v| v.get(target_idx))
             .is_none()
         {
-            return false;
+            return Ok(false);
         }
         self.clear_drag_placeholder();
-        self.restore_removed_drag_source(drag);
+        self.restore_removed_drag_source(drag)?;
         let viewport = self.layout_viewport(drag.source_monitor);
         let Some(source) = self
             .workspaces
             .get_mut(&drag.source_monitor)
             .and_then(|v| v.get_mut(drag.source_workspace_idx))
         else {
-            return false;
+            return Ok(false);
         };
         if !source.float_window_at(drag.hwnd, rect, viewport) {
-            return false;
+            return Ok(false);
         }
         if (target_monitor, target_idx) != (drag.source_monitor, drag.source_workspace_idx) {
             source.remove_floating(drag.hwnd);
@@ -386,7 +392,7 @@ impl AppState {
         }
         self.sync_foreground_window();
         info!("Window {} floated by drag at {:?}", drag.hwnd, rect);
-        true
+        Ok(true)
     }
 
     pub(crate) fn finalize_floating_tiled_drop(&mut self, drag: &DragState, rect: Rect) -> bool {
@@ -479,7 +485,7 @@ impl AppState {
     }
 
     fn abandon_tiled_drop(&mut self, drag: &DragState) {
-        self.restore_removed_drag_source(drag);
+        let _ = self.restore_removed_drag_source(drag);
         self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
     }
 

@@ -3597,24 +3597,30 @@ impl AppState {
             return;
         }
 
-        if !self.paused
-            && drag.drop_toggled
-            && leopardwm_platform_win32::get_window_visible_rect(hwnd).is_some_and(|rect| {
-                drag.start_visible_rect.is_some_and(|start| start != rect)
-                    && self.finalize_float_drag(
+        if !self.paused && drag.drop_toggled {
+            if let Some(rect) = leopardwm_platform_win32::get_window_visible_rect(hwnd) {
+                if drag.start_visible_rect.is_some_and(|start| start != rect) {
+                    match self.finalize_float_drag(
                         &drag,
                         rect,
                         leopardwm_platform_win32::get_cursor_pos(),
-                    )
-            })
-        {
-            leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
-            return;
+                    ) {
+                        Ok(true) => {
+                            leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(_) => return,
+                    }
+                }
+            }
         }
 
         if drag.drop_toggled {
             self.clear_drag_placeholder();
-            self.restore_removed_drag_source(&drag);
+            if self.restore_removed_drag_source(&drag).is_err() {
+                return;
+            }
             self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
             return;
@@ -3622,7 +3628,7 @@ impl AppState {
 
         let Some(win_info) = self.lookup_window_info(hwnd) else {
             self.clear_drag_placeholder();
-            self.restore_removed_drag_source(&drag);
+            let _ = self.restore_removed_drag_source(&drag);
             self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
             return;
@@ -3666,7 +3672,7 @@ impl AppState {
         rect: &Rect,
     ) {
         self.clear_drag_placeholder();
-        self.restore_removed_drag_source(drag);
+        let _ = self.restore_removed_drag_source(drag);
         let target_viewport = self.layout_viewport(target_monitor);
         let target_ws_idx = self.active_workspace_idx(target_monitor);
         let target_row = self

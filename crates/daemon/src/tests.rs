@@ -6959,6 +6959,75 @@ fn detached_drag_cancellation_cleans_replaced_lifetime() {
 }
 
 #[test]
+fn moved_float_preview_release_rejects_replaced_lifetime() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,
+    };
+
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    let hwnd = dragged.window_id;
+    let native = HWND(hwnd as *mut _);
+
+    for missing in [false, true] {
+        let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, false);
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        state.drag_state.as_mut().unwrap().start_visible_rect = Some(start);
+        move_float_drag_fixture(hwnd, start.x + 100, start.y);
+        let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        assert_ne!(released, start);
+        unsafe {
+            let style = GetWindowLongW(native, GWL_STYLE);
+            SetWindowLongW(native, GWL_STYLE, style | WS_MAXIMIZEBOX.0 as i32);
+        }
+        assert!(leopardwm_platform_win32::remove_maximizebox(hwnd).unwrap());
+        assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+            Duration::from_secs(5)
+        ));
+        state.snap_disabled_hwnds.insert(hwnd);
+        if missing {
+            state.injected_managed_tokens.remove(&hwnd);
+        } else {
+            *state.injected_managed_tokens.get_mut(&hwnd).unwrap() += 1;
+        }
+
+        state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+
+        assert!(state.drag_state.is_none());
+        assert!(!state.managed_lifetime_tokens.contains_key(&hwnd));
+        assert!(!state.snap_disabled_hwnds.contains(&hwnd));
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(state
+            .workspaces
+            .values()
+            .flatten()
+            .all(|ws| { !ws.contains_window(hwnd) && !ws.contains_window(DRAG_PLACEHOLDER_HWND) }));
+        assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+            Duration::from_secs(5)
+        ));
+        assert_eq!(
+            unsafe { GetWindowLongW(native, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
+        assert_eq!(
+            leopardwm_platform_win32::get_window_visible_rect(hwnd),
+            Some(released)
+        );
+    }
+}
+
+#[test]
 fn detached_move_recovers_source_focus_after_minimize_event() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged =
@@ -7282,7 +7351,9 @@ fn float_drop_after_peer_closes_preserves_survivor_weights() {
         .remove_window(owners[2].window_id)
         .unwrap();
     let drag = state.drag_state.take().unwrap();
-    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None));
+    assert!(state
+        .finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None)
+        .unwrap());
     let ws = state.focused_workspace().unwrap();
     assert!(ws.is_floating(hwnd));
     let column = ws.column(0).unwrap();
@@ -7649,7 +7720,9 @@ fn tiled_float_drop_preserves_normalized_peer_weights() {
     seed_drag_session(&mut state, dragged.window_id);
     state.toggle_drag_drop(dragged.window_id);
     let drag = state.drag_state.take().unwrap();
-    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None));
+    assert!(state
+        .finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None)
+        .unwrap());
     let ws = state.focused_workspace().unwrap();
     assert!(ws.is_floating(dragged.window_id));
     let weights = ws.column(0).unwrap().height_weights();
@@ -8843,7 +8916,9 @@ fn float_drag_uses_active_workspace_on_drop_monitor() {
     let drag = state.drag_state.take().unwrap();
     let dropped = Rect::new(2100, 100, 960, 600);
 
-    assert!(state.finalize_float_drag(&drag, dropped, Some((3000, 650))));
+    assert!(state
+        .finalize_float_drag(&drag, dropped, Some((3000, 650)))
+        .unwrap());
 
     assert!(!state.workspaces[&1][0].contains_window(hwnd));
     assert!(!state.workspaces[&2][0].contains_window(hwnd));
@@ -8887,7 +8962,9 @@ fn float_drag_uses_cursor_monitor_and_contains_cursor() {
         seed_drag_session(&mut state, hwnd);
         let drag = state.drag_state.take().unwrap();
 
-        assert!(state.finalize_float_drag(&drag, Rect::new(1100, 100, 1700, 900), cursor));
+        assert!(state
+            .finalize_float_drag(&drag, Rect::new(1100, 100, 1700, 900), cursor)
+            .unwrap());
 
         let target = &state.workspaces[&target_monitor][0];
         let floated = target.floating_windows().iter().find(|w| w.id == hwnd);
@@ -16742,7 +16819,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                         };
                         let rect = Rect::new(3840, 0, 500, 500);
                         if mode == "float_drop" {
-                            assert!(state.finalize_float_drag(&drag, rect, None));
+                            assert!(state.finalize_float_drag(&drag, rect, None).unwrap());
                         } else if mode == "drag_column" {
                             state.execute_cross_monitor_drag(100, &drag, 3, 0, &rect);
                         } else if mode == "drag_placeholder" {
