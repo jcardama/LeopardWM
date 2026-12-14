@@ -6680,18 +6680,36 @@ fn detached_float_preview_workspace_moves_target_dragged_window() {
     );
     assert!(ordinary.workspaces[&1][1].contains_window(dragged.window_id));
     assert!(ordinary.workspaces[&1][0].contains_window(neighbor.window_id));
+    let other = display_change_regression::PlacementOwner::spawn_at(Rect::new(900, 100, 300, 300));
+    other.resume();
+    let mut selected = detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+    selected
+        .focused_workspace_mut()
+        .unwrap()
+        .add_floating(other.window_id, Rect::new(900, 100, 300, 300))
+        .unwrap();
+    selected.config.behavior.follow_window_to_workspace = false;
+    assert_eq!(
+        selected.handle_command(IpcCommand::MoveToWorkspaceNext),
+        IpcResponse::Ok
+    );
+    assert_eq!(selected.previous_focused_hwnd, Some(neighbor.window_id));
     for follow in [false, true] {
         for floating in [false, true] {
-            for (cmd, destination) in [
-                (IpcCommand::MoveToWorkspace { index: 2 }, 1),
-                (IpcCommand::MoveToWorkspaceNext, 1),
-                (IpcCommand::MoveToWorkspacePrev, 8),
+            for (cmd, destination, dragged_was_focused) in [
+                (IpcCommand::MoveToWorkspace { index: 2 }, 1, false),
+                (IpcCommand::MoveToWorkspaceNext, 1, false),
+                (IpcCommand::MoveToWorkspacePrev, 8, false),
+                (IpcCommand::MoveToWorkspaceNext, 1, true),
             ] {
                 let mut state = detached_workspace_move_fixture(
                     dragged.window_id,
                     neighbor.window_id,
                     floating,
                 );
+                if dragged_was_focused {
+                    state.previous_focused_hwnd = Some(dragged.window_id);
+                }
                 state.config.behavior.follow_window_to_workspace = follow;
                 assert_eq!(state.handle_command(cmd), IpcResponse::Ok);
                 let source = &state.workspaces[&1][0];
@@ -18667,61 +18685,66 @@ async fn detached_workspace_move_input_requires_stable_dragged_foreground() {
     dragged.resume();
     neighbor.resume();
     for source in [InputSource::Hotkey, InputSource::Gesture, InputSource::Ipc] {
-        for (captured, current, accepted) in [
-            (Some(dragged.window_id), Some(dragged.window_id), true),
-            (Some(neighbor.window_id), Some(dragged.window_id), false),
-            (Some(dragged.window_id), Some(neighbor.window_id), false),
-            (Some(neighbor.window_id), Some(neighbor.window_id), false),
-            (None, Some(dragged.window_id), false),
-            (Some(dragged.window_id), None, false),
+        for (cmd, binding, destination) in [
+            (
+                IpcCommand::MoveToWorkspace { index: 2 },
+                "move_to_workspace_2",
+                1,
+            ),
+            (IpcCommand::MoveToWorkspacePrev, "move_to_workspace_prev", 8),
+            (IpcCommand::MoveToWorkspaceNext, "move_to_workspace_next", 1),
         ] {
-            let mut app =
-                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
-            app.config.gestures.enabled = true;
-            app.injected_foreground_hwnd = Some(current);
-            let cancelled = app.apply_worker_cancelled.clone();
-            let epoch = app.apply_epoch.clone();
-            #[allow(clippy::arc_with_non_send_sync)]
-            let state = Arc::new(Mutex::new(app));
-            let (event_tx, _event_rx) = mpsc::channel(8);
-            let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
-            let settings_tx = Arc::new(settings_tx);
-            let worker =
-                animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
-                    .unwrap();
-            let quit = quit_fallback::QuitFallback::new(
-                cancelled,
-                epoch,
-                || {},
-                |_| {},
-                |_| {},
-                quit_fallback::QuitTiming::default(),
-            );
-            let mut ctx =
-                test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
-            dispatch_test_input(
-                &mut ctx,
-                source,
-                IpcCommand::MoveToWorkspaceNext,
-                "move_to_workspace_next",
-                captured,
-            )
-            .await;
-            let app = state.lock().await;
-            let moved = matches!(source, InputSource::Ipc) || accepted;
-            assert_eq!(
-                app.drag_state.is_none(),
-                moved,
-                "{source:?} {captured:?} {current:?}"
-            );
-            assert!(app.workspaces[&1][0].contains_window(neighbor.window_id));
-            assert_eq!(
-                app.workspaces[&1]
-                    .iter()
-                    .skip(1)
-                    .any(|ws| ws.contains_window(dragged.window_id)),
-                moved
-            );
+            for (captured, current, accepted) in [
+                (Some(dragged.window_id), Some(dragged.window_id), true),
+                (Some(neighbor.window_id), Some(dragged.window_id), false),
+                (Some(dragged.window_id), Some(neighbor.window_id), false),
+                (Some(neighbor.window_id), Some(neighbor.window_id), false),
+                (None, Some(dragged.window_id), false),
+                (Some(dragged.window_id), None, false),
+            ] {
+                let mut app =
+                    detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+                app.config.gestures.enabled = true;
+                app.injected_foreground_hwnd = Some(current);
+                let cancelled = app.apply_worker_cancelled.clone();
+                let epoch = app.apply_epoch.clone();
+                #[allow(clippy::arc_with_non_send_sync)]
+                let state = Arc::new(Mutex::new(app));
+                let (event_tx, _event_rx) = mpsc::channel(8);
+                let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+                let settings_tx = Arc::new(settings_tx);
+                let worker = animation_worker::AnimationWorkerHandle::spawn(
+                    event_tx.clone(),
+                    cancelled.clone(),
+                )
+                .unwrap();
+                let quit = quit_fallback::QuitFallback::new(
+                    cancelled,
+                    epoch,
+                    || {},
+                    |_| {},
+                    |_| {},
+                    quit_fallback::QuitTiming::default(),
+                );
+                let mut ctx =
+                    test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+                dispatch_test_input(&mut ctx, source, cmd.clone(), binding, captured).await;
+                let app = state.lock().await;
+                let moved = matches!(source, InputSource::Ipc) || accepted;
+                assert_eq!(
+                    app.drag_state.is_none(),
+                    moved,
+                    "{source:?} {cmd:?} {captured:?} {current:?}"
+                );
+                assert!(app.workspaces[&1][0].contains_window(neighbor.window_id));
+                assert_eq!(
+                    app.workspaces[&1]
+                        .get(destination)
+                        .is_some_and(|ws| ws.contains_window(dragged.window_id)),
+                    moved,
+                    "{source:?} {cmd:?} {captured:?} {current:?}"
+                );
+            }
         }
     }
 }

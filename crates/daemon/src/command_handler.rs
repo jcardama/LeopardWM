@@ -56,6 +56,7 @@ enum WorkspaceCommandChange {
 #[derive(Clone, Copy)]
 enum MoveFocusAction {
     SyncNow,
+    SyncDetached,
     DeferToFollow,
     Suppress,
 }
@@ -672,15 +673,15 @@ impl AppState {
                 Some(IpcResponse::Ok)
             }
             IpcCommand::MoveToWorkspace { index } => {
-                Some(self.move_window_from_active_workspace(hwnd, index, None))
+                Some(self.move_window_from_active_workspace(hwnd, index, None, false))
             }
             IpcCommand::MoveToWorkspacePrev => {
                 let index = self.relative_workspace_index(false);
-                Some(self.move_window_from_active_workspace(hwnd, index, Some(false)))
+                Some(self.move_window_from_active_workspace(hwnd, index, Some(false), false))
             }
             IpcCommand::MoveToWorkspaceNext => {
                 let index = self.relative_workspace_index(true);
-                Some(self.move_window_from_active_workspace(hwnd, index, Some(true)))
+                Some(self.move_window_from_active_workspace(hwnd, index, Some(true), false))
             }
             IpcCommand::MoveWindowToMonitorLeft => {
                 Some(self.move_to_monitor(Some(hwnd), monitor_left_of, "left"))
@@ -869,6 +870,24 @@ impl AppState {
         })
     }
 
+    fn visible_floating_focus_target(
+        &self,
+        ws: &Workspace,
+        key: (MonitorId, usize),
+    ) -> Option<u64> {
+        self.floating_focus
+            .get(&key)
+            .copied()
+            .filter(|id| ws.is_floating(*id) && !ws.is_minimized(*id))
+            .or_else(|| {
+                ws.floating_windows()
+                    .iter()
+                    .rev()
+                    .find(|window| !ws.is_minimized(window.id))
+                    .map(|window| window.id)
+            })
+    }
+
     fn focus_layer(&mut self, cmd: &IpcCommand) -> IpcResponse {
         let Some(ws) = self.focused_workspace() else {
             return IpcResponse::Ok;
@@ -896,18 +915,7 @@ impl AppState {
             if matches!(cmd, IpcCommand::FocusTiling) {
                 return IpcResponse::Ok;
             }
-            let target = self
-                .floating_focus
-                .get(&key)
-                .copied()
-                .filter(|id| ws.is_floating(*id) && !ws.is_minimized(*id))
-                .or_else(|| {
-                    ws.floating_windows()
-                        .iter()
-                        .rev()
-                        .find(|window| !ws.is_minimized(window.id))
-                        .map(|window| window.id)
-                });
+            let target = self.visible_floating_focus_target(ws, key);
             if let Some(target) = target {
                 self.previous_focused_hwnd = Some(target);
                 self.sync_foreground_window();
@@ -2399,7 +2407,8 @@ impl AppState {
             return IpcResponse::Ok;
         }
 
-        let focused_hwnd = if let Some(hwnd) = self.detached_float_preview() {
+        let detached = self.detached_float_preview();
+        let focused_hwnd = if let Some(hwnd) = detached {
             let restored = self.cancel_drag_for_workspace_switch();
             self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
             if !restored
@@ -2416,7 +2425,7 @@ impl AppState {
             return IpcResponse::Ok;
         };
 
-        self.move_window_from_active_workspace(focused_hwnd, index, direction)
+        self.move_window_from_active_workspace(focused_hwnd, index, direction, detached.is_some())
     }
 
     fn move_window_from_active_workspace(
@@ -2424,6 +2433,7 @@ impl AppState {
         hwnd: u64,
         index: u8,
         direction: Option<bool>,
+        detached: bool,
     ) -> IpcResponse {
         let monitor = self.focused_monitor;
         let current_idx = self.active_workspace_idx(monitor);
@@ -2432,6 +2442,8 @@ impl AppState {
             && usize::from(index - 1) != current_idx;
         let focus_action = if will_follow {
             MoveFocusAction::DeferToFollow
+        } else if detached {
+            MoveFocusAction::SyncDetached
         } else {
             MoveFocusAction::SyncNow
         };
@@ -2769,16 +2781,30 @@ impl AppState {
             }
         }
         let apply_result = match focus_action {
-            MoveFocusAction::SyncNow | MoveFocusAction::DeferToFollow => {
-                self.apply_layout_before_focus_sync()
-            }
+            MoveFocusAction::SyncNow
+            | MoveFocusAction::SyncDetached
+            | MoveFocusAction::DeferToFollow => self.apply_layout_before_focus_sync(),
             MoveFocusAction::Suppress => self.apply_layout(),
         };
         if let Err(e) = apply_result {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         self.sync_taskbar_buttons();
-        if matches!(focus_action, MoveFocusAction::SyncNow) {
+        if matches!(focus_action, MoveFocusAction::SyncDetached)
+            && self.previous_focused_hwnd == Some(focused_hwnd)
+        {
+            let target = self
+                .focused_workspace()
+                .filter(|ws| ws.focused_visible_window().is_none())
+                .and_then(|ws| self.visible_floating_focus_target(ws, (monitor, current_idx)));
+            if let Some(target) = target {
+                self.previous_focused_hwnd = Some(target);
+            }
+        }
+        if matches!(
+            focus_action,
+            MoveFocusAction::SyncNow | MoveFocusAction::SyncDetached
+        ) {
             self.sync_foreground_window();
         }
         info!("Moved window {} to workspace {}", focused_hwnd, index);
