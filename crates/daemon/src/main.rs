@@ -2186,6 +2186,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             if let WindowEvent::Uncloaked(hwnd, _) = win_event {
                 if !state.has_pending_uncloak_retry(hwnd) {
+                    state.handle_window_event(win_event);
                     return;
                 }
             }

@@ -19,9 +19,9 @@ use leopardwm_platform_win32::{
 use tracing::{debug, info, warn};
 
 #[cfg(test)]
-mod hover_notification_test {
+pub(crate) mod hover_notification_test {
     thread_local! {
-        pub(super) static NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
+        pub(crate) static NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -64,29 +64,6 @@ mod hover_notification_test {
             },
         );
         state
-    }
-
-    #[test]
-    fn title_and_uncloak_notify_even_for_managed_without_pending_retry() {
-        use leopardwm_platform_win32::WindowEvent;
-        for enabled in [false, true] {
-            let mut state = state(enabled);
-            NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
-            state.handle_window_event(WindowEvent::TitleChanged(0));
-            state.handle_window_event(WindowEvent::Uncloaked(0, 1));
-            state
-                .focused_workspace_mut()
-                .unwrap()
-                .insert_window(0, None)
-                .unwrap();
-            state.handle_window_event(WindowEvent::TitleChanged(0));
-            state.handle_window_event(WindowEvent::Uncloaked(0, 2));
-            let notifications = NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
-            assert_eq!(
-                notifications,
-                if enabled { vec![0, 0, 0, 0] } else { vec![] }
-            );
-        }
     }
 
     #[test]

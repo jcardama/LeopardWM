@@ -18712,6 +18712,60 @@ async fn f11_in_the_foreground_tile_reaches_the_writer_through_the_end_of_event_
 }
 
 #[tokio::test]
+async fn title_and_uncloak_notify_without_pending_retry_through_event_loop() {
+    use crate::event_handler::hover_notification_test::NOTIFICATIONS;
+
+    for enabled in [false, true] {
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        app.config.behavior.focus_follows_mouse = enabled;
+        app.config.behavior.focus_new_windows = false;
+        app.reduce_motion = true;
+        app.injected_window_info.insert(0, make_test_window_info(0));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+        for managed in [false, true] {
+            if managed {
+                state
+                    .lock()
+                    .await
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .insert_window(0, None)
+                    .unwrap();
+            }
+            assert!(!state.lock().await.has_pending_uncloak_retry(0));
+            for event in [WindowEvent::TitleChanged(0), WindowEvent::Uncloaked(0, 1)] {
+                NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+                process_window_event(&mut ctx, event).await;
+                let notifications = NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
+                assert_eq!(notifications, if enabled { vec![0] } else { vec![] });
+                let app = state.lock().await;
+                assert_eq!(app.focused_workspace().unwrap().contains_window(0), managed);
+                assert_eq!(app.previous_focused_hwnd, None);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.config.behavior.focus_follows_mouse = true;

@@ -143,6 +143,7 @@ pub fn retry_rejected_hover(window: WindowId) {
     let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
     if tracker.rejected && tracker.window == Some(window) {
         tracker.window = None;
+        tracker.last_raw_monitor = None;
         tracker.rejected = false;
     }
     if tracker.probe_window == Some(window) {
@@ -316,6 +317,7 @@ fn track_hover(
             );
             if invalidated {
                 tracker.window = None;
+                tracker.last_raw_monitor = None;
                 tracker.rejected = false;
             }
             drop(tracker);
@@ -608,6 +610,34 @@ mod tests {
             Ok(WindowEvent::MouseEnterWindow(200, false))
         ));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn invalidated_rejected_hover_allows_same_monitor_desktop_enter() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        for in_flight in [false, true] {
+            let (sender, events) = mpsc::channel();
+            let hook = install_idle_hook(sender).unwrap();
+            let _bound = BoundThread::new(hook.generation);
+            process_hover(Some(100), Some(1), || {
+                if in_flight {
+                    retry_rejected_hover(100);
+                }
+                (false, false, 0, false)
+            });
+            if !in_flight {
+                retry_rejected_hover(100);
+            }
+            assert!(events.try_recv().is_err());
+            for _ in 0..2 {
+                process_hover(None, Some(1), || (false, true, 0, false));
+            }
+            assert!(matches!(
+                events.try_recv(),
+                Ok(WindowEvent::MouseEnterEmptyMonitor(1, false))
+            ));
+            assert!(events.try_recv().is_err());
+        }
     }
 
     #[test]
