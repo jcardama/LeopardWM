@@ -770,7 +770,7 @@ unsafe extern "system" fn keyboard_ll_hook_proc(
 }
 
 unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if ncode < 0 || !KEYBOARD_OWNER.is_current() {
+    if ncode < 0 {
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
@@ -779,6 +779,12 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
         WM_KEYUP | WM_SYSKEYUP => KeyMsg::Up,
         _ => KeyMsg::Other,
     };
+    let foreground = (msg == KeyMsg::Down)
+        .then(crate::get_foreground_window)
+        .flatten();
+    if !KEYBOARD_OWNER.is_current() {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     // Only decides whether stale overview press ownership is dropped. Routing
     // looks the overview up again once matching is done.
@@ -825,7 +831,7 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
                     "Hotkey dropped as repeat"
                 );
             }
-            apply_action(action, overview_target, ncode, wparam, lparam)
+            apply_action(action, foreground, overview_target, ncode, wparam, lparam)
         }
         None => CallNextHookEx(None, ncode, wparam, lparam),
     }
@@ -1033,15 +1039,12 @@ fn decide_key_down(
 /// Commit the Rust-only effects of `action` (events to the receiver, recorder
 /// state), but only while this hook thread still owns that state. `false`
 /// means the hook was replaced: the key must pass and nothing may be sent.
-fn commit_action_if_owner(action: Action) -> bool {
+fn commit_action_if_owner(action: Action, foreground: Option<u64>) -> bool {
     KEYBOARD_OWNER
         .commit(|| match action {
             Action::SwallowHotkey {
                 event, emit: true, ..
-            } => send_event(KeyboardHookEvent::Hotkey(
-                event,
-                crate::get_foreground_window(),
-            )),
+            } => send_event(KeyboardHookEvent::Hotkey(event, foreground)),
             Action::SwallowRecorded { modifiers, vk, .. } => {
                 send_event(KeyboardHookEvent::Recorded { modifiers, vk });
                 // One-shot capture closes the swallow window before JS posts its stop event.
@@ -1071,10 +1074,11 @@ enum Verdict {
 /// hook chains the key and sends nothing.
 fn resolve_action(
     action: Action,
+    foreground: Option<u64>,
     post_overview: impl FnOnce(crate::overview::OverviewInput),
     send_mask: impl FnOnce(u16),
 ) -> Verdict {
-    if commit_action_if_owner(action) {
+    if commit_action_if_owner(action, foreground) {
         perform_action(action, post_overview, send_mask)
     } else {
         Verdict::Chain
@@ -1114,6 +1118,7 @@ fn send_mask_if_current(mask: Option<u16>, send_mask: impl FnOnce(u16)) {
 
 unsafe fn apply_action(
     action: Action,
+    foreground: Option<u64>,
     overview_target: Option<crate::overview::OverviewInputTarget>,
     ncode: i32,
     wparam: WPARAM,
@@ -1121,6 +1126,7 @@ unsafe fn apply_action(
 ) -> LRESULT {
     let verdict = resolve_action(
         action,
+        foreground,
         |input| {
             if let Some(target) = overview_target {
                 crate::overview::post_input(target, input);
@@ -1424,6 +1430,7 @@ mod tests {
         let effects = std::sync::atomic::AtomicUsize::new(0);
         let verdict = resolve_action(
             action,
+            Some(123),
             |_| {
                 effects.fetch_add(1, Ordering::SeqCst);
             },
@@ -1476,7 +1483,7 @@ mod tests {
         );
         assert!(matches!(
             replaced.events.try_recv(),
-            Ok(KeyboardHookEvent::Hotkey(HotkeyEvent { id: 7 }, _))
+            Ok(KeyboardHookEvent::Hotkey(HotkeyEvent { id: 7 }, Some(123)))
         ));
     }
 
@@ -1488,7 +1495,7 @@ mod tests {
         // Retired between the commit and the overview post: the input never
         // reached the overview, so the key must not be swallowed.
         let owner = OwnedHook::claim();
-        assert!(commit_action_if_owner(overview_action()));
+        assert!(commit_action_if_owner(overview_action(), None));
         retire_keyboard_owner(owner.generation);
         let effects = std::sync::atomic::AtomicUsize::new(0);
         let skipped_post = perform_action(
@@ -1505,7 +1512,7 @@ mod tests {
         // Retired while posting: the post happened and is not revocable, but
         // the mask that follows it is not sent.
         let owner = OwnedHook::claim();
-        assert!(commit_action_if_owner(overview_action()));
+        assert!(commit_action_if_owner(overview_action(), None));
         let masks = std::sync::atomic::AtomicUsize::new(0);
         let retired_in_post = perform_action(
             overview_action(),

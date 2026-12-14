@@ -18197,6 +18197,103 @@ async fn input_navigation_workspace_and_equalize_remain_available() {
 }
 
 #[tokio::test]
+async fn input_nudges_pan_tiled_strip_but_guard_floating_window() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        let mut config = test_config();
+        config.gestures.enabled = true;
+        config.behavior.move_step = 50;
+        let mut app = AppState::new_with_config(config, test_monitors());
+        app.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let ws = app.focused_workspace_mut().unwrap();
+        for hwnd in [100, 200, 400] {
+            ws.insert_window(hwnd, Some(1000)).unwrap();
+        }
+        ws.set_scroll_offset(200.0);
+        app.injected_foreground_hwnd = Some(Some(999));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+        for (cmd, gesture, expected) in [
+            (IpcCommand::NudgeLeft, "nudge_left", 250.0),
+            (IpcCommand::NudgeRight, "nudge_right", 200.0),
+        ] {
+            dispatch_test_input(&mut ctx, source, cmd, gesture, Some(999)).await;
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .focused_workspace()
+                    .unwrap()
+                    .scroll_offset(),
+                expected
+            );
+        }
+        {
+            let mut app = state.lock().await;
+            app.focused_workspace_mut()
+                .unwrap()
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+            app.previous_focused_hwnd = Some(300);
+        }
+        for (cmd, gesture) in [
+            (IpcCommand::NudgeLeft, "nudge_left"),
+            (IpcCommand::NudgeRight, "nudge_right"),
+        ] {
+            dispatch_test_input(&mut ctx, source, cmd, gesture, Some(999)).await;
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .focused_workspace()
+                    .unwrap()
+                    .floating_windows()[0]
+                    .rect
+                    .x,
+                100
+            );
+        }
+        state.lock().await.injected_foreground_hwnd = Some(Some(300));
+        dispatch_test_input(
+            &mut ctx,
+            source,
+            IpcCommand::NudgeLeft,
+            "nudge_left",
+            Some(300),
+        )
+        .await;
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .focused_workspace()
+                .unwrap()
+                .floating_windows()[0]
+                .rect
+                .x,
+            50
+        );
+    }
+}
+
+#[tokio::test]
 async fn input_moves_reject_stale_previous_window() {
     for source in [InputSource::Hotkey, InputSource::Gesture] {
         for (cmd, action) in [
