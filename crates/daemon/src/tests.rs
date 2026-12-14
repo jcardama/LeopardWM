@@ -27481,6 +27481,127 @@ fn test_follow_window_to_workspace_carries_pre_move_source_placements() {
 }
 
 #[test]
+fn test_follow_workspace_move_continues_inflight_column_motion() {
+    for (source, target, command, enter_direction) in [
+        (0, 1, IpcCommand::MoveToWorkspaceNext, 1),
+        (1, 0, IpcCommand::MoveToWorkspacePrev, -1),
+    ] {
+        let mut config = test_config();
+        config.animation.easing = leopardwm_core_layout::Easing::EaseOut;
+        config.animation.layout_duration_ms = 400;
+        config.behavior.follow_window_to_workspace = true;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, source);
+        state.active_workspace.insert(monitor, source);
+        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[source];
+        workspace.set_reduce_motion(true);
+        workspace.insert_window(100, Some(600)).unwrap();
+        workspace.insert_window(101, Some(600)).unwrap();
+        workspace.focus_window(100).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveColumnRight),
+            IpcResponse::Ok
+        );
+        let transition = state.layout_transition.as_mut().expect("column transition");
+        transition.elapsed_ms = 100;
+        let start = transition.start_rects[&101];
+        let target_rect = state
+            .workspace_placements(monitor, source)
+            .into_iter()
+            .find(|placement| placement.window_id == 101)
+            .unwrap()
+            .rect;
+        assert_ne!(start.x, target_rect.x);
+        let current_x = start.x + ((target_rect.x - start.x) as f64 * 0.578125).round() as i32;
+        assert!(current_x > start.x.min(target_rect.x) && current_x < start.x.max(target_rect.x));
+        let current = Rect::new(
+            current_x,
+            target_rect.y,
+            target_rect.width,
+            target_rect.height,
+        );
+
+        assert_eq!(state.handle_command(command), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(monitor), target);
+        let transition = state.layout_transition.as_ref().expect("follow slide");
+        assert_eq!(transition.start_rects[&101], current);
+        assert_eq!(
+            transition.exit_rects[&101],
+            Rect::new(
+                current.x,
+                current.y - enter_direction * state.monitors[&monitor].work_area.height,
+                current.width,
+                current.height,
+            )
+        );
+        assert!(!transition.exit_rects.contains_key(&100));
+        let destination = state
+            .workspace_placements(monitor, target)
+            .into_iter()
+            .find(|placement| placement.window_id == 100)
+            .unwrap()
+            .rect;
+        assert_eq!(
+            transition.start_rects[&100],
+            Rect::new(
+                destination.x,
+                destination.y + enter_direction * state.monitors[&monitor].work_area.height,
+                destination.width,
+                destination.height,
+            )
+        );
+    }
+}
+
+#[test]
+fn test_follow_workspace_move_interrupts_slide_without_carrying_prior_exits() {
+    let (mut state, monitor, moved) = deferred_switch_onto_three_columns();
+    state.config.behavior.follow_window_to_workspace = true;
+    let transition = state.layout_transition.as_mut().unwrap();
+    transition.elapsed_ms = 50;
+    assert!(transition.exit_rects.contains_key(&101));
+    let start = transition.start_rects[&202];
+    let destination = state
+        .workspace_placements(monitor, 1)
+        .into_iter()
+        .find(|placement| placement.window_id == 202)
+        .unwrap()
+        .rect;
+    let current_y = start.y + ((destination.y - start.y) as f64 * 0.578125).round() as i32;
+    assert!(current_y > start.y.min(destination.y) && current_y < start.y.max(destination.y));
+    let current = Rect::new(
+        destination.x,
+        current_y,
+        destination.width,
+        destination.height,
+    );
+
+    assert_eq!(
+        state.handle_command(IpcCommand::MoveToWorkspaceNext),
+        IpcResponse::Ok
+    );
+    let replacement = state.layout_transition.as_ref().expect("follow slide");
+    assert_eq!(replacement.start_rects[&202], current);
+    assert_eq!(
+        replacement.exit_rects[&202],
+        Rect::new(
+            current.x,
+            current.y - state.monitors[&monitor].work_area.height,
+            current.width,
+            current.height,
+        )
+    );
+    assert!(!replacement.start_rects.contains_key(&101));
+    assert!(!replacement.exit_rects.contains_key(&101));
+    assert!(!replacement.exit_rects.contains_key(&moved));
+    assert!(replacement.start_rects.contains_key(&moved));
+}
+
+#[test]
 fn test_follow_window_to_workspace_updates_source_scroll_for_remaining_focus() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let mon = state.focused_monitor;

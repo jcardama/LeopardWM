@@ -2471,6 +2471,9 @@ impl AppState {
         // layout pass; the workspace slide below presents the move in one go.
         let old_placements = will_follow.then(|| {
             let mut placements = self.workspace_placements(monitor, current_idx);
+            if let Some(transition) = &self.layout_transition {
+                Self::interpolate_existing_placements(transition, &mut placements);
+            }
             // The moved window enters from the slide edge like the rest of
             // the destination, so it is not part of the outgoing set.
             placements.retain(|p| p.window_id != hwnd);

@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Following a window to another workspace now slides the remaining windows out from their current animated positions.**
 - **Moving a dragged tiled window to another workspace during its floating preview now moves that window instead of a neighbor.**
 - **Focusing or moving a window left or right between monitors now selects the monitor in that direction, including in stacked layouts.**
 - **Pressing or releasing Shift during a tiled drag now updates the preview and drop behavior.**

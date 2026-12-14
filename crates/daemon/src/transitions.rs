@@ -612,16 +612,24 @@ impl AppState {
         }
     }
 
-    pub(crate) fn apply_transition_interpolation(
+    pub(crate) fn interpolate_existing_placements(
         transition: &LayoutTransition,
-        placements: &mut Vec<leopardwm_core_layout::WindowPlacement>,
+        placements: &mut [leopardwm_core_layout::WindowPlacement],
     ) {
         let t = transition.eased_progress();
-        for p in placements.iter_mut() {
+        for p in placements {
             if let Some(start) = transition.start_rects.get(&p.window_id) {
                 p.rect = interpolate_rect(*start, p.rect, t);
             }
         }
+    }
+
+    pub(crate) fn apply_transition_interpolation(
+        transition: &LayoutTransition,
+        placements: &mut Vec<leopardwm_core_layout::WindowPlacement>,
+    ) {
+        Self::interpolate_existing_placements(transition, placements);
+        let t = transition.eased_progress();
         for (wid, target) in &transition.exit_rects {
             if let Some(start) = transition.start_rects.get(wid) {
                 placements.push(leopardwm_core_layout::WindowPlacement {
