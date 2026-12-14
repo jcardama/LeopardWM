@@ -227,6 +227,26 @@ fn auto_column_width_is_applied_without_animation() {
 }
 
 #[test]
+fn auto_width_target_is_ready_before_layout_transition_starts() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.behavior.swap_chain_ghost_animation = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(0, Some(400))
+        .unwrap();
+    let before = state.snapshot_layout();
+    state.start_layout_transition_with_duration(before.clone(), 100);
+    let target = state.snapshot_layout();
+    assert!(target[&0].width > before[&0].width);
+    state.tick_animations(25);
+    assert_eq!(state.snapshot_layout(), target);
+    let transition = state.layout_transition.as_ref().unwrap();
+    assert_eq!(transition.start_rects, before);
+}
+
+#[test]
 fn test_application_fullscreen_detector_prefers_chrome_and_rejects_maximized() {
     use crate::event_handler::detect_application_fullscreen;
 

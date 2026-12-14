@@ -190,6 +190,8 @@ impl AppState {
         mut start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
     ) {
+        // Finalize target geometry before ghosts capture it or interpolation begins.
+        self.update_auto_column_widths();
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
         // sources, and tells the worker to abort the fade.
@@ -257,6 +259,7 @@ impl AppState {
         exit_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
     ) {
+        self.update_auto_column_widths();
         if self.reduce_motion {
             return;
         }

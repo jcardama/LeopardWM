@@ -24,6 +24,7 @@ mod tests {
             let expected = 1200 / (id.min(3) as i32);
             assert!(ws.columns().iter().all(|column| column.width() == expected));
         }
+        ws.set_scroll_offset(0.0);
         let placements = ws.compute_placements(Rect::new(0, 0, 1200, 800));
         assert_eq!(placements[3].visibility, Visibility::OffScreenRight);
         ws.set_column_width(0, 800).unwrap();
@@ -51,6 +52,19 @@ mod tests {
         ws.insert_window(2, None).unwrap();
         ws.auto_size_columns(1200, Some([0.75, 0.4, 0.3]));
         assert!(ws.columns().iter().all(|column| column.width() == 480));
+    }
+
+    #[test]
+    fn auto_width_discards_scroll_target_for_previous_geometry() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.animate_scroll_to(700.0, Some(100), None);
+        ws.tick_animation(25);
+        ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0]));
+        assert!(!ws.is_animating());
+        assert_eq!(ws.effective_scroll_offset(), 0.0);
+        ws.tick_animation(200);
+        assert_eq!(ws.effective_scroll_offset(), 0.0);
     }
 
     fn placement_geometry(

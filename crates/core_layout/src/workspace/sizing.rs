@@ -328,11 +328,20 @@ impl Workspace {
             let width = (((available + self.gap.max(0)) as f64 * fraction).floor() as i32
                 - self.gap.max(0))
             .max(MIN_COLUMN_WIDTH);
+            let mut row_changed = false;
             for (column, active) in self.rows[row_index].columns.iter_mut().zip(active) {
                 if active && column.width() != width {
                     column.set_width(width);
-                    changed = true;
+                    row_changed = true;
                 }
+            }
+            if row_changed {
+                // A scroll target computed for the previous widths is no longer valid.
+                if let Some(animation) = self.rows[row_index].active_animation.take() {
+                    self.rows[row_index].scroll_offset = animation.current_offset();
+                }
+                self.ensure_focused_visible_for_row(row_index, viewport_width);
+                changed = true;
             }
         }
         changed

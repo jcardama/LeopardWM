@@ -550,7 +550,7 @@ impl AppState {
         pending_apply_workers
     }
 
-    fn update_auto_column_widths(&mut self) {
+    pub(crate) fn update_auto_column_widths(&mut self) {
         let monitor_ids: Vec<_> = self.workspaces.keys().copied().collect();
         for monitor_id in monitor_ids {
             let width = self.viewport_width_for(monitor_id);
@@ -565,9 +565,7 @@ impl AppState {
                     .layout
                     .auto_column_width
                     .then_some(self.config.layout.auto_column_widths);
-                if workspace.auto_size_columns(width, auto_widths) {
-                    workspace.ensure_focused_visible(width);
-                }
+                workspace.auto_size_columns(width, auto_widths);
             }
         }
     }
@@ -589,7 +587,6 @@ impl AppState {
         // composition change occurring during an active animation would leave
         // stale per-sibling constraints in effect for the remaining frames.
         self.commit_pending_min_size_clears();
-        self.update_auto_column_widths();
         self.reconcile_workspace_scroll_bounds();
         let mut all_placements = Vec::new();
         for (monitor_id, ws_vec) in &self.workspaces {
