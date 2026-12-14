@@ -6634,6 +6634,164 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
     state
 }
 
+fn detached_workspace_move_fixture(hwnd: u64, neighbor: u64, floating: bool) -> AppState {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, neighbor] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(hwnd, Some(400)).unwrap();
+    if floating {
+        ws.add_floating(neighbor, Rect::new(100, 100, 300, 300))
+            .unwrap();
+    } else {
+        ws.insert_window(neighbor, Some(400)).unwrap();
+    }
+    ws.focus_window(hwnd).unwrap();
+    state.previous_focused_hwnd = Some(hwnd);
+    seed_drag_session(&mut state, hwnd);
+    state.toggle_drag_drop(hwnd);
+    if floating {
+        state.previous_focused_hwnd = Some(neighbor);
+    }
+    state
+}
+
+#[test]
+fn detached_float_preview_workspace_moves_target_dragged_window() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    let mut ordinary =
+        detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+    ordinary.cancel_drag_for_workspace_switch();
+    ordinary.previous_focused_hwnd = Some(dragged.window_id);
+    assert_eq!(
+        ordinary.handle_command(IpcCommand::MoveToWorkspaceNext),
+        IpcResponse::Ok
+    );
+    assert!(ordinary.workspaces[&1][1].contains_window(dragged.window_id));
+    assert!(ordinary.workspaces[&1][0].contains_window(neighbor.window_id));
+    for follow in [false, true] {
+        for floating in [false, true] {
+            for (cmd, destination) in [
+                (IpcCommand::MoveToWorkspace { index: 2 }, 1),
+                (IpcCommand::MoveToWorkspaceNext, 1),
+                (IpcCommand::MoveToWorkspacePrev, 8),
+            ] {
+                let mut state = detached_workspace_move_fixture(
+                    dragged.window_id,
+                    neighbor.window_id,
+                    floating,
+                );
+                state.config.behavior.follow_window_to_workspace = follow;
+                assert_eq!(state.handle_command(cmd), IpcResponse::Ok);
+                let source = &state.workspaces[&1][0];
+                let target = &state.workspaces[&1][destination];
+                assert!(!source.contains_window(dragged.window_id));
+                assert!(source.contains_window(neighbor.window_id));
+                assert!(target.contains_window(dragged.window_id));
+                assert!(!target.is_floating(dragged.window_id));
+                assert!(!target.contains_window(neighbor.window_id));
+                assert_eq!(
+                    state.active_workspace_idx(1),
+                    if follow { destination } else { 0 }
+                );
+                assert_eq!(target.focused_window(), Some(dragged.window_id));
+                if follow {
+                    assert_eq!(state.previous_focused_hwnd, Some(dragged.window_id));
+                } else {
+                    assert_eq!(state.previous_focused_hwnd, Some(neighbor.window_id));
+                    if floating {
+                        assert_eq!(state.focused_floating_window(), Some(neighbor.window_id));
+                    } else {
+                        assert_eq!(source.focused_window(), Some(neighbor.window_id));
+                    }
+                }
+                assert!(state.drag_state.is_none());
+                assert!(state
+                    .workspaces
+                    .values()
+                    .flatten()
+                    .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+            }
+        }
+    }
+}
+
+#[test]
+fn detached_float_preview_invalid_and_vertical_moves_leave_drag_intact() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for floating in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, floating);
+        state.config.behavior.workspace_edge_wrap = config::WorkspaceEdgeWrap::Wrap;
+        for cmd in [
+            IpcCommand::MoveToWorkspace { index: 0 },
+            IpcCommand::MoveToWorkspace { index: 10 },
+            IpcCommand::MoveToWorkspace { index: 1 },
+            IpcCommand::MoveWindowUp,
+            IpcCommand::MoveWindowDown,
+        ] {
+            let invalid = matches!(cmd, IpcCommand::MoveToWorkspace { index: 0 | 10 });
+            let before = state.snapshot_layout();
+            let response = state.handle_command(cmd);
+            assert_eq!(matches!(response, IpcResponse::Error { .. }), invalid);
+            assert_eq!(state.snapshot_layout(), before);
+            assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+            assert_eq!(state.active_workspace_idx(1), 0);
+            assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        }
+    }
+}
+
+#[test]
+fn detached_float_preview_failed_restore_never_moves_neighbor() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for invalid_handle in [false, true] {
+        let hwnd = if invalid_handle { 0 } else { dragged.window_id };
+        let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, true);
+        if !invalid_handle {
+            state.drag_state.as_mut().unwrap().source_row = usize::MAX;
+        }
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        assert!(state.drag_state.is_none());
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(!state.workspaces[&1]
+            .iter()
+            .skip(1)
+            .any(|ws| ws.contains_window(neighbor.window_id) || ws.contains_window(hwnd)));
+        assert!(state
+            .workspaces
+            .values()
+            .flatten()
+            .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+    }
+}
+
 #[test]
 fn tiled_float_preview_removes_single_column_and_restores_position() {
     let mut state = tiled_preview_regression_state(false);
@@ -18496,6 +18654,75 @@ async fn input_nudges_pan_tiled_strip_but_guard_floating_window() {
                 .x,
             50
         );
+    }
+}
+
+#[tokio::test]
+async fn detached_workspace_move_input_requires_stable_dragged_foreground() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for source in [InputSource::Hotkey, InputSource::Gesture, InputSource::Ipc] {
+        for (captured, current, accepted) in [
+            (Some(dragged.window_id), Some(dragged.window_id), true),
+            (Some(neighbor.window_id), Some(dragged.window_id), false),
+            (Some(dragged.window_id), Some(neighbor.window_id), false),
+            (Some(neighbor.window_id), Some(neighbor.window_id), false),
+            (None, Some(dragged.window_id), false),
+            (Some(dragged.window_id), None, false),
+        ] {
+            let mut app =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+            app.config.gestures.enabled = true;
+            app.injected_foreground_hwnd = Some(current);
+            let cancelled = app.apply_worker_cancelled.clone();
+            let epoch = app.apply_epoch.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let state = Arc::new(Mutex::new(app));
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+            let settings_tx = Arc::new(settings_tx);
+            let worker =
+                animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                    .unwrap();
+            let quit = quit_fallback::QuitFallback::new(
+                cancelled,
+                epoch,
+                || {},
+                |_| {},
+                |_| {},
+                quit_fallback::QuitTiming::default(),
+            );
+            let mut ctx =
+                test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::MoveToWorkspaceNext,
+                "move_to_workspace_next",
+                captured,
+            )
+            .await;
+            let app = state.lock().await;
+            let moved = matches!(source, InputSource::Ipc) || accepted;
+            assert_eq!(
+                app.drag_state.is_none(),
+                moved,
+                "{source:?} {captured:?} {current:?}"
+            );
+            assert!(app.workspaces[&1][0].contains_window(neighbor.window_id));
+            assert_eq!(
+                app.workspaces[&1]
+                    .iter()
+                    .skip(1)
+                    .any(|ws| ws.contains_window(dragged.window_id)),
+                moved
+            );
+        }
     }
 }
 

@@ -640,6 +640,17 @@ impl AppState {
     // policy so an ignored column command does not drop fullscreen either.
     // Some means dispatch is complete; None continues normal dispatch.
     fn apply_floating_policy(&mut self, cmd: &IpcCommand) -> Option<IpcResponse> {
+        if self.detached_float_preview().is_some() {
+            match cmd {
+                IpcCommand::MoveToWorkspace { .. }
+                | IpcCommand::MoveToWorkspacePrev
+                | IpcCommand::MoveToWorkspaceNext => return None,
+                IpcCommand::MoveWindowUp | IpcCommand::MoveWindowDown => {
+                    return Some(IpcResponse::Ok);
+                }
+                _ => {}
+            }
+        }
         let hwnd = self.focused_floating_window()?;
         match floating_policy(cmd) {
             FloatingPolicy::Target => self.handle_floating_target(cmd, hwnd),
@@ -2388,7 +2399,20 @@ impl AppState {
             return IpcResponse::Ok;
         }
 
-        let Some(focused_hwnd) = self.workspace_move_target() else {
+        let focused_hwnd = if let Some(hwnd) = self.detached_float_preview() {
+            let restored = self.cancel_drag_for_workspace_switch();
+            self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
+            if !restored
+                || !self
+                    .focused_workspace()
+                    .is_some_and(|ws| ws.contains_window(hwnd) && !ws.is_floating(hwnd))
+            {
+                return IpcResponse::Ok;
+            }
+            hwnd
+        } else if let Some(hwnd) = self.workspace_move_target() {
+            hwnd
+        } else {
             return IpcResponse::Ok;
         };
 

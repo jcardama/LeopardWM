@@ -2335,6 +2335,16 @@ fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u6
     let current = state.injected_foreground_hwnd.flatten();
     #[cfg(not(test))]
     let current = leopardwm_platform_win32::get_foreground_window();
+    if matches!(
+        cmd,
+        IpcCommand::MoveToWorkspace { .. }
+            | IpcCommand::MoveToWorkspacePrev
+            | IpcCommand::MoveToWorkspaceNext
+    ) {
+        if let Some(hwnd) = state.detached_float_preview() {
+            return captured == Some(hwnd) && current == Some(hwnd);
+        }
+    }
     let target = state.focused_command_target();
     let workspace_move_target = if matches!(
         cmd,

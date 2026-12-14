@@ -157,20 +157,33 @@ impl AppState {
         }
     }
 
-    pub(crate) fn restore_removed_drag_source(&mut self, drag: &DragState) {
-        if drag.removed_from_source
+    pub(crate) fn restore_removed_drag_source(&mut self, drag: &DragState) -> bool {
+        drag.removed_from_source
             && drag.is_tiled
             && leopardwm_platform_win32::is_valid_window(drag.hwnd)
-        {
-            self.restore_drag_source(drag);
-        }
+            && self.restore_drag_source(drag)
     }
 
-    pub(crate) fn cancel_drag_for_workspace_switch(&mut self) {
+    pub(crate) fn detached_float_preview(&self) -> Option<u64> {
+        self.drag_state
+            .as_ref()
+            .filter(|drag| {
+                drag.is_tiled
+                    && drag.drop_toggled
+                    && drag.removed_from_source
+                    && drag.source_monitor == self.focused_monitor
+                    && drag.source_workspace_idx == self.active_workspace_idx(self.focused_monitor)
+            })
+            .map(|drag| drag.hwnd)
+    }
+
+    pub(crate) fn cancel_drag_for_workspace_switch(&mut self) -> bool {
         if let Some(drag) = self.drag_state.take() {
             leopardwm_platform_win32::disarm_drag_float();
             self.clear_drag_placeholder();
-            self.restore_removed_drag_source(&drag);
+            self.restore_removed_drag_source(&drag)
+        } else {
+            false
         }
     }
 
