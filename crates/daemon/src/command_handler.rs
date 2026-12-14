@@ -54,6 +54,13 @@ enum WorkspaceCommandChange {
 }
 
 #[derive(Clone, Copy)]
+enum VerticalWorkspaceMove {
+    WithinWorkspace,
+    Blocked,
+    CrossEdge,
+}
+
+#[derive(Clone, Copy)]
 enum MoveFocusAction {
     SyncNow,
     SyncDetached,
@@ -204,9 +211,10 @@ fn fullscreen_policy(cmd: &IpcCommand) -> FullscreenPolicy {
         | FocusRowDown
         | FocusRow { .. } => FullscreenPolicy::FollowFocus,
         MoveColumnLeft | MoveColumnRight | MoveColumnToStart | MoveColumnToEnd | MoveWindowLeft
-        | MoveWindowRight | MoveWindowUp | MoveWindowDown | MoveWindowToRowUp
-        | MoveWindowToRowDown | ExpelToLeft | ExpelToRight | ConsumeFromLeft | ConsumeFromRight
-        | ToggleTabbed => FullscreenPolicy::Exit,
+        | MoveWindowRight | MoveWindowToRowUp | MoveWindowToRowDown | ExpelToLeft
+        | ExpelToRight | ConsumeFromLeft | ConsumeFromRight | ToggleTabbed => {
+            FullscreenPolicy::Exit
+        }
         Resize { .. }
         | Scroll { .. }
         | NudgeLeft
@@ -227,7 +235,8 @@ fn fullscreen_policy(cmd: &IpcCommand) -> FullscreenPolicy {
         | FocusFloating
         | FocusTiling
         | SwitchFocusFloatingTiling => FullscreenPolicy::Suppress,
-        ToggleFloating | Float | Tile => FullscreenPolicy::Allow,
+        // Vertical moves decide whether to exit after resolving the workspace edge.
+        MoveWindowUp | MoveWindowDown | ToggleFloating | Float | Tile => FullscreenPolicy::Allow,
         _ => FullscreenPolicy::Allow,
     }
 }
@@ -1714,16 +1723,25 @@ impl AppState {
     /// `workspace_edge_wrap` on, a press at the workspace's top/bottom edge moves
     /// the focused window to the adjacent workspace instead of no-oping.
     fn move_window_vertical(&mut self, up: bool) -> IpcResponse {
-        if self.config.behavior.workspace_edge_wrap != WorkspaceEdgeWrap::Off
-            && self.focus_at_vertical_edge(up)
-        {
-            let current = self.active_workspace_idx(self.focused_monitor);
-            if self.config.behavior.workspace_edge_wrap == WorkspaceEdgeWrap::Clamp
-                && ((up && current == 0) || (!up && current == 8))
-            {
-                return IpcResponse::Ok;
+        let edge_move = self.vertical_workspace_move(up);
+        let followed_fullscreen_edge_move = matches!(edge_move, VerticalWorkspaceMove::CrossEdge)
+            && self.config.behavior.follow_window_to_workspace
+            && self.focused_workspace().is_some_and(|ws| {
+                ws.fullscreen_window_id().is_some_and(|hwnd| {
+                    !ws.is_floating(hwnd)
+                        && ws.focused_window() == Some(hwnd)
+                        && self.workspace_move_target() == Some(hwnd)
+                })
+            });
+        if !followed_fullscreen_edge_move {
+            self.exit_fullscreen_if_active();
+        }
+        match edge_move {
+            VerticalWorkspaceMove::CrossEdge => {
+                return self.handle_move_to_workspace_relative(!up);
             }
-            return self.handle_move_to_workspace_relative(!up);
+            VerticalWorkspaceMove::Blocked => return IpcResponse::Ok,
+            VerticalWorkspaceMove::WithinWorkspace => {}
         }
         let move_across_rows = self.config.behavior.move_window_across_rows;
         self.execute_checked_workspace_command(true, move |ws, vw| {
@@ -1744,6 +1762,19 @@ impl AppState {
                 WorkspaceCommandChange::None
             }
         })
+    }
+
+    fn vertical_workspace_move(&self, up: bool) -> VerticalWorkspaceMove {
+        let mode = self.config.behavior.workspace_edge_wrap;
+        if mode == WorkspaceEdgeWrap::Off || !self.focus_at_vertical_edge(up) {
+            return VerticalWorkspaceMove::WithinWorkspace;
+        }
+        let current = self.active_workspace_idx(self.focused_monitor);
+        if mode == WorkspaceEdgeWrap::Clamp && ((up && current == 0) || (!up && current == 8)) {
+            VerticalWorkspaceMove::Blocked
+        } else {
+            VerticalWorkspaceMove::CrossEdge
+        }
     }
 
     /// Whether vertical focus/move is pinned at the top (`up = true`) or bottom

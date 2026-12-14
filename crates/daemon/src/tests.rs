@@ -27432,6 +27432,69 @@ fn test_follow_window_to_workspace_wrap_slide_direction() {
 }
 
 #[test]
+fn followed_fullscreen_vertical_edge_move_has_no_intermediate_handoff() {
+    use crate::config::WorkspaceEdgeWrap;
+
+    for (source, target, command, mode, direction) in [
+        (0, 8, IpcCommand::MoveWindowUp, WorkspaceEdgeWrap::Wrap, -1),
+        (8, 0, IpcCommand::MoveWindowDown, WorkspaceEdgeWrap::Wrap, 1),
+        (1, 0, IpcCommand::MoveWindowUp, WorkspaceEdgeWrap::Clamp, -1),
+        (
+            7,
+            8,
+            IpcCommand::MoveWindowDown,
+            WorkspaceEdgeWrap::Clamp,
+            1,
+        ),
+    ] {
+        let mut config = test_config();
+        config.behavior.follow_window_to_workspace = true;
+        config.behavior.workspace_edge_wrap = mode;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, source.max(target));
+        state.active_workspace.insert(monitor, source);
+        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[source];
+        workspace.insert_window(100, Some(600)).unwrap();
+        workspace.insert_window(101, Some(600)).unwrap();
+        workspace.focus_window(100).unwrap();
+        assert!(workspace.toggle_fullscreen_window(100));
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
+        let applies_before = state.layout_apply_count;
+        state.foreground_sync_targets.clear();
+        state.foreground_release_requests.clear();
+
+        assert_eq!(state.handle_command(command), IpcResponse::Ok);
+        assert_eq!(state.layout_apply_count - applies_before, 1);
+        assert_eq!(state.foreground_sync_targets, [Some(100)]);
+        assert!(state.foreground_release_requests.is_empty());
+        assert_eq!(state.active_workspace_idx(monitor), target);
+        let source_ws = &state.workspaces[&monitor][source];
+        let target_ws = &state.workspaces[&monitor][target];
+        assert!(!source_ws.contains_window(100));
+        assert!(source_ws.contains_window(101));
+        assert_eq!(source_ws.fullscreen_window_id(), None);
+        assert!(target_ws.contains_window(100));
+        assert_eq!(target_ws.fullscreen_window_id(), None);
+        assert_eq!(target_ws.focused_window(), Some(100));
+        assert_eq!(state.previous_focused_hwnd, Some(100));
+        let destination = state
+            .workspace_placements(monitor, target)
+            .into_iter()
+            .find(|placement| placement.window_id == 100)
+            .unwrap()
+            .rect;
+        let slide = state.layout_transition.as_ref().expect("follow slide");
+        assert_eq!(
+            slide.start_rects[&100].y,
+            destination.y + direction * state.monitors[&monitor].work_area.height
+        );
+        assert!(!slide.exit_rects.contains_key(&100));
+    }
+}
+
+#[test]
 fn test_follow_window_to_workspace_carries_pre_move_source_placements() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let mon = state.focused_monitor;

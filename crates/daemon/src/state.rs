@@ -790,6 +790,10 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) injected_foreground_hwnd: Option<Option<u64>>,
     #[cfg(test)]
+    pub(crate) layout_apply_count: usize,
+    #[cfg(test)]
+    pub(crate) foreground_sync_targets: Vec<Option<u64>>,
+    #[cfg(test)]
     pub(crate) foreground_release_requests: Vec<(u64, Rect)>,
     #[cfg(test)]
     pub(crate) injected_foreground_is_valid: Option<bool>,
@@ -1270,6 +1274,10 @@ impl AppState {
             injected_visible_hwnds: HashSet::new(),
             #[cfg(test)]
             injected_foreground_hwnd: None,
+            #[cfg(test)]
+            layout_apply_count: 0,
+            #[cfg(test)]
+            foreground_sync_targets: Vec::new(),
             #[cfg(test)]
             foreground_release_requests: Vec::new(),
             #[cfg(test)]

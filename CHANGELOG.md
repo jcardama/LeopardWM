@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Moving a fullscreen tiled window up or down across a workspace edge while following it no longer exits fullscreen in a separate layout before the workspace switch.**
 - **Following a window to another workspace now slides the remaining windows out from their current animated positions.**
 - **Moving a dragged tiled window to another workspace during its floating preview now moves that window instead of a neighbor.**
 - **Focusing or moving a window left or right between monitors now selects the monitor in that direction, including in stacked layouts.**

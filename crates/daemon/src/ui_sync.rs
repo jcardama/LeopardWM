@@ -693,6 +693,8 @@ impl AppState {
             self.focused_workspace()
                 .and_then(|ws| ws.focused_visible_window())
         });
+        #[cfg(test)]
+        self.foreground_sync_targets.push(focused_hwnd);
 
         if let Some(hwnd) = focused_hwnd {
             self.show_border(hwnd);
