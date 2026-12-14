@@ -2409,6 +2409,20 @@ impl AppState {
 
         let detached = self.detached_float_preview();
         let focused_hwnd = if let Some(hwnd) = detached {
+            if leopardwm_platform_win32::is_valid_window(hwnd) {
+                if self.managed_lifetime_replaced(hwnd) {
+                    self.depart_replaced_managed_lifetime(hwnd);
+                    return IpcResponse::Ok;
+                }
+                if self
+                    .managed_lifetime_tokens
+                    .get(&hwnd)
+                    .copied()
+                    .is_none_or(|token| self.readable_managed_token(hwnd) != Some(token))
+                {
+                    return IpcResponse::Ok;
+                }
+            }
             let restored = self.cancel_drag_for_workspace_switch();
             self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
             if !restored
@@ -2765,6 +2779,31 @@ impl AppState {
             }
         }
 
+        if matches!(focus_action, MoveFocusAction::SyncDetached)
+            && self.previous_focused_hwnd == Some(focused_hwnd)
+        {
+            let target = self.focused_workspace().and_then(|ws| {
+                ws.focused_visible_window().or_else(|| {
+                    ws.rows()
+                        .iter()
+                        .flat_map(|row| row.columns())
+                        .flat_map(|column| column.windows())
+                        .copied()
+                        .find(|&id| {
+                            id != crate::state::DRAG_PLACEHOLDER_HWND && !ws.is_minimized(id)
+                        })
+                })
+            });
+            if let Some(target) = target {
+                let _ = self.focused_workspace_mut().unwrap().focus_window(target);
+            } else if let Some(target) = self
+                .focused_workspace()
+                .and_then(|ws| self.visible_floating_focus_target(ws, (monitor, current_idx)))
+            {
+                self.previous_focused_hwnd = Some(target);
+            }
+        }
+
         let viewport_width = self.viewport_width_for(monitor);
         if let Some(workspace) = self
             .workspaces
@@ -2790,17 +2829,6 @@ impl AppState {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         self.sync_taskbar_buttons();
-        if matches!(focus_action, MoveFocusAction::SyncDetached)
-            && self.previous_focused_hwnd == Some(focused_hwnd)
-        {
-            let target = self
-                .focused_workspace()
-                .filter(|ws| ws.focused_visible_window().is_none())
-                .and_then(|ws| self.visible_floating_focus_target(ws, (monitor, current_idx)));
-            if let Some(target) = target {
-                self.previous_focused_hwnd = Some(target);
-            }
-        }
         if matches!(
             focus_action,
             MoveFocusAction::SyncNow | MoveFocusAction::SyncDetached

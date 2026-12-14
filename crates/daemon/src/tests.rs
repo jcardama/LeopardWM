@@ -6653,6 +6653,8 @@ fn detached_workspace_move_fixture(hwnd: u64, neighbor: u64, floating: bool) -> 
     }
     ws.focus_window(hwnd).unwrap();
     state.previous_focused_hwnd = Some(hwnd);
+    state.injected_live_hwnds.insert(hwnd);
+    state.record_managed_lifetime(hwnd, None);
     seed_drag_session(&mut state, hwnd);
     state.toggle_drag_drop(hwnd);
     if floating {
@@ -6811,7 +6813,7 @@ fn detached_float_preview_failed_restore_never_moves_neighbor() {
 }
 
 #[test]
-fn detached_workspace_move_rejects_replaced_lifetime() {
+fn detached_workspace_move_checks_managed_lifetime() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged =
         display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
@@ -6819,18 +6821,53 @@ fn detached_workspace_move_rejects_replaced_lifetime() {
         display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
     dragged.resume();
     neighbor.resume();
-    for missing_token in [false, true] {
+    for identity in ["different", "missing", "unrecorded", "transient", "gone"] {
         let mut state =
             detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
-        state.injected_live_hwnds.insert(dragged.window_id);
-        state.record_managed_lifetime(dragged.window_id, None);
-        if missing_token {
-            state.injected_managed_tokens.remove(&dragged.window_id);
-        } else {
-            *state
-                .injected_managed_tokens
-                .get_mut(&dragged.window_id)
-                .unwrap() += 1;
+        state.move_origins.insert(
+            dragged.window_id,
+            crate::state::MoveOrigin {
+                monitor: 1,
+                ws_idx: 0,
+                row: 0,
+                column: 0,
+                sibling: None,
+            },
+        );
+        state.move_origins.insert(
+            neighbor.window_id,
+            crate::state::MoveOrigin {
+                monitor: 1,
+                ws_idx: 0,
+                row: 0,
+                column: 0,
+                sibling: Some(dragged.window_id),
+            },
+        );
+        match identity {
+            "different" => {
+                *state
+                    .injected_managed_tokens
+                    .get_mut(&dragged.window_id)
+                    .unwrap() += 1
+            }
+            "missing" => {
+                state.injected_managed_tokens.remove(&dragged.window_id);
+            }
+            "unrecorded" => {
+                state.managed_lifetime_tokens.remove(&dragged.window_id);
+            }
+            "transient" => {
+                state.injected_identity_read_error =
+                    Some(crate::temporary_ignore::IdentityReadError::Transient(
+                        "identity api failed".into(),
+                    ))
+            }
+            "gone" => {
+                state.injected_identity_read_error =
+                    Some(crate::temporary_ignore::IdentityReadError::Gone)
+            }
+            _ => unreachable!(),
         }
         state.injected_foreground_hwnd = Some(Some(dragged.window_id));
         let before = state.snapshot_layout();
@@ -6848,7 +6885,20 @@ fn detached_workspace_move_rejects_replaced_lifetime() {
             state.handle_command(IpcCommand::MoveToWorkspaceNext),
             IpcResponse::Ok
         );
-        assert!(state.drag_state.is_none());
+        let replaced = matches!(identity, "different" | "missing");
+        assert_eq!(state.drag_state.is_none(), replaced, "{identity}");
+        assert_eq!(
+            state.move_origins.contains_key(&dragged.window_id),
+            !replaced
+        );
+        assert_eq!(
+            state.move_origins[&neighbor.window_id].sibling,
+            (!replaced).then_some(dragged.window_id)
+        );
+        if !replaced {
+            assert_eq!(state.snapshot_layout(), before);
+            assert!(state.foreground_release_requests.is_empty());
+        }
         assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
         assert!(state.workspaces[&1]
             .iter()
@@ -6899,6 +6949,56 @@ fn detached_workspace_move_releases_foreground_without_source_focus() {
                 state.foreground_release_requests,
                 vec![(dragged.window_id, Rect::new(0, 0, 1920, 1040))]
             );
+        }
+    }
+
+    let visible =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(900, 100, 300, 300));
+    let float = display_change_regression::PlacementOwner::spawn_at(Rect::new(1200, 100, 300, 300));
+    visible.resume();
+    float.resume();
+    for has_float in [false, true] {
+        for focused_float in [false, true] {
+            if focused_float && !has_float {
+                continue;
+            }
+            let mut state =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+            let source = state.focused_workspace_mut().unwrap();
+            source.insert_window(visible.window_id, Some(300)).unwrap();
+            source.focus_window(neighbor.window_id).unwrap();
+            assert!(source.mark_minimized(neighbor.window_id));
+            if has_float {
+                source
+                    .add_floating(float.window_id, Rect::new(1200, 100, 300, 300))
+                    .unwrap();
+            }
+            state.previous_focused_hwnd = Some(if focused_float {
+                float.window_id
+            } else {
+                dragged.window_id
+            });
+            state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+            state.config.behavior.follow_window_to_workspace = false;
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.previous_focused_hwnd,
+                Some(if focused_float {
+                    float.window_id
+                } else {
+                    visible.window_id
+                })
+            );
+            if !focused_float {
+                assert_eq!(
+                    state.focused_workspace().unwrap().focused_window(),
+                    Some(visible.window_id)
+                );
+            }
+            assert!(state.foreground_release_requests.is_empty());
         }
     }
 }
