@@ -2350,7 +2350,16 @@ impl AppState {
             self.abort_layout_transition();
         }
 
+        let broadcast_workspace_changed = |state: &Self| {
+            state.broadcast_event(leopardwm_ipc::IpcEvent::WorkspaceChanged {
+                monitor: monitor as i64,
+                old_index: current_idx as u8,
+                new_index: idx as u8,
+                name: state.config.workspaces.name_for(idx),
+            });
+        };
         if let Err(e) = self.apply_layout_before_focus_sync() {
+            broadcast_workspace_changed(self);
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         // Hide the now-inactive workspace's windows from the taskbar (cloak).
@@ -2405,12 +2414,7 @@ impl AppState {
                 });
             }
         }
-        self.broadcast_event(leopardwm_ipc::IpcEvent::WorkspaceChanged {
-            monitor: monitor as i64,
-            old_index: current_idx as u8,
-            new_index: idx as u8,
-            name: self.config.workspaces.name_for(idx),
-        });
+        broadcast_workspace_changed(self);
         info!("Switched to workspace {}", index);
         IpcResponse::Ok
     }

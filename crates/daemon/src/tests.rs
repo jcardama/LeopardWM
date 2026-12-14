@@ -26451,29 +26451,141 @@ fn tiled_minimized_scratchpad_restores_after_workspace_return() {
 
 #[test]
 fn follow_move_apply_failure_does_not_sync_foreground() {
+    workspace_switch_apply_outcomes(true);
+}
+
+#[test]
+fn explicit_switch_apply_failure_reports_committed_workspace() {
+    workspace_switch_apply_outcomes(false);
+}
+
+fn workspace_switch_apply_outcomes(follow: bool) {
+    use leopardwm_ipc::IpcEvent;
+
+    for fail in [true, false] {
+        let mut config = test_config();
+        config.behavior.follow_window_to_workspace = follow;
+        config.workspaces.names = vec!["source".into(), "destination".into()];
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior = Some(if fail {
+            TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO)
+        } else {
+            TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO)
+        });
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(600)).unwrap();
+        ws.insert_window(101, Some(600)).unwrap();
+        ws.focus_window(100).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.previous_workspace.insert(1, 8);
+        let mut legacy = state.event_broadcaster.subscribe();
+        let mut workspace = state.workspace_event_broadcaster.subscribe();
+
+        for index in [0, 1] {
+            let command = if follow {
+                IpcCommand::MoveToWorkspace { index }
+            } else {
+                IpcCommand::SwitchWorkspace { index }
+            };
+            let response = state.handle_command(command);
+            if index == 0 {
+                assert!(matches!(response, IpcResponse::Error { .. }));
+            } else {
+                assert!(matches!(response, IpcResponse::Ok));
+            }
+        }
+        assert_eq!(state.active_workspace_idx(1), 0);
+        assert_eq!(state.previous_workspace.get(&1), Some(&8));
+        for receiver in [&mut legacy, &mut workspace] {
+            while let Ok(event) = receiver.try_recv() {
+                assert!(!matches!(event, IpcEvent::WorkspaceChanged { .. }));
+            }
+        }
+
+        let command = if follow {
+            IpcCommand::MoveToWorkspace { index: 2 }
+        } else {
+            IpcCommand::SwitchWorkspace { index: 2 }
+        };
+        let response = state.handle_command(command);
+        if fail {
+            match response {
+                IpcResponse::Error { message } => assert_eq!(
+                    message,
+                    "Failed to apply layout: injected apply_placements failure"
+                ),
+                other => panic!("expected placement error, got {other:?}"),
+            }
+            assert_eq!(state.previous_focused_hwnd, Some(100));
+        } else {
+            assert!(matches!(response, IpcResponse::Ok));
+        }
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert_eq!(state.previous_workspace.get(&1), Some(&0));
+        assert_eq!(
+            state
+                .injected_apply_placements_call_count
+                .load(Ordering::SeqCst),
+            1
+        );
+        if follow {
+            assert!(state.workspaces[&1][1].contains_window(100));
+        }
+        for receiver in [&mut legacy, &mut workspace] {
+            let mut changes = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                if fail {
+                    assert!(
+                        !matches!(event, IpcEvent::FocusedWindowChanged { .. }),
+                        "failed switch must not sync foreground"
+                    );
+                }
+                if let IpcEvent::WorkspaceChanged {
+                    monitor,
+                    old_index,
+                    new_index,
+                    name,
+                } = event
+                {
+                    changes.push((monitor, old_index, new_index, name));
+                }
+            }
+            assert_eq!(changes, vec![(1, 0, 1, Some("destination".into()))]);
+        }
+    }
+
+    if !follow {
+        return;
+    }
     let mut config = test_config();
     config.behavior.follow_window_to_workspace = true;
     let mut state = AppState::new_with_config(config, test_monitors());
-    state.paused = false;
-    state.reduce_motion = true;
-    state.injected_apply_placements_behavior =
-        Some(TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO));
-    let ws = state.focused_workspace_mut().unwrap();
-    ws.insert_window(100, Some(600)).unwrap();
-    ws.insert_window(101, Some(600)).unwrap();
-    ws.focus_window(100).unwrap();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(600))
+        .unwrap();
     state.previous_focused_hwnd = Some(100);
-    let mut events = state.event_broadcaster.subscribe();
-
-    assert!(matches!(
-        state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }),
-        IpcResponse::Error { .. }
-    ));
-    while let Ok(event) = events.try_recv() {
-        assert!(
-            !matches!(event, leopardwm_ipc::IpcEvent::FocusedWindowChanged { .. }),
-            "failed follow move must not sync foreground"
-        );
+    state.ensure_workspace_exists(1, 1);
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(100, Some(600))
+        .unwrap();
+    let mut legacy = state.event_broadcaster.subscribe();
+    let mut workspace = state.workspace_event_broadcaster.subscribe();
+    match state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }) {
+        IpcResponse::Error { message } => {
+            assert!(message.starts_with("Failed to add window to target workspace:"));
+        }
+        other => panic!("expected pre-switch move error, got {other:?}"),
+    }
+    assert_eq!(state.active_workspace_idx(1), 0);
+    assert!(!state.previous_workspace.contains_key(&1));
+    for receiver in [&mut legacy, &mut workspace] {
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event, IpcEvent::WorkspaceChanged { .. }));
+        }
     }
 }
 
