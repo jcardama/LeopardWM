@@ -4836,6 +4836,9 @@ impl AppState {
                 .and_then(|v| v.get_mut(ws_idx))
             {
                 if workspace.is_floating(hwnd) {
+                    if self.pending_sticky_refocus != Some(hwnd) {
+                        self.pending_sticky_refocus = None;
+                    }
                     self.previous_focused_hwnd = Some(hwnd);
                     // Draw the focus border here. Pre-setting previous_focused_hwnd
                     // above makes the OS-side EVENT_SYSTEM_FOREGROUND dedup at the
@@ -4861,6 +4864,9 @@ impl AppState {
                         hwnd, e
                     );
                     return false;
+                }
+                if self.pending_sticky_refocus != Some(hwnd) {
+                    self.pending_sticky_refocus = None;
                 }
                 debug!(
                     "Focus-follows-mouse: focused window {} on monitor {}",
@@ -4911,6 +4917,7 @@ impl AppState {
             return false;
         }
         self.focused_monitor = monitor_id;
+        self.pending_sticky_refocus = None;
         if let Some(fg) = foreground_hwnd.filter(|&fg| {
             foreground_is_managed_here
                 && self

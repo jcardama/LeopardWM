@@ -32321,7 +32321,11 @@ fn test_sticky_cleared_when_window_destroyed() {
 /// Pinned window focused + workspace switch: build the state, run the
 /// switch through the full IPC path, and return it for assertions.
 fn switch_with_focused_sticky() -> AppState {
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    switch_with_focused_sticky_on(test_monitors())
+}
+
+fn switch_with_focused_sticky_on(monitors: Vec<MonitorInfo>) -> AppState {
+    let mut state = AppState::new_with_config(test_config(), monitors);
     let mon = state.focused_monitor;
     state
         .focused_workspace_mut()
@@ -32382,6 +32386,142 @@ fn test_sticky_refocus_reasserts_after_landing_clobber() {
         "landing pass re-asserts focus on the pinned window"
     );
     assert_eq!(state.pending_sticky_refocus, None, "one-shot consumed");
+}
+
+#[test]
+fn sticky_slide_hover_window_changes_focus_without_losing_retry_on_rejection() {
+    let mut state = switch_with_focused_sticky();
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(state.apply_focus_follows_mouse(100));
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(!state.apply_focus_follows_mouse(999));
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    state.paused = false;
+    state.handle_window_event(WindowEvent::Focused(200, 0));
+    assert_eq!(state.previous_focused_hwnd, Some(200));
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.previous_focused_hwnd, Some(100));
+
+    for target in [200, 300] {
+        let mut state = switch_with_focused_sticky();
+        if target == 300 {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+        }
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+        assert!(state.apply_focus_follows_mouse(target));
+        assert_eq!(state.pending_sticky_refocus, None);
+        state.paused = false;
+        state.finish_sticky_animation_landing(false);
+        assert_eq!(state.previous_focused_hwnd, Some(target));
+        assert!(state.sticky_windows.contains(&100));
+    }
+}
+
+#[test]
+fn sticky_slide_hover_monitor_changes_focus_without_losing_retry_on_rejection() {
+    let mut state = switch_with_focused_sticky_on(two_monitors());
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(!state.apply_focus_follows_mouse_monitor(0, None));
+    assert!(!state.apply_focus_follows_mouse_monitor(1, None));
+    state.overview_open = true;
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
+    state.overview_open = false;
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(state.apply_focus_follows_mouse_monitor(2, None));
+    assert_eq!(state.pending_sticky_refocus, None);
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.previous_focused_hwnd, None);
+    assert!(state.sticky_windows.contains(&100));
+
+    let mut state = switch_with_focused_sticky_on(two_monitors());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(300, Some(800))
+        .unwrap();
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(state.apply_focus_follows_mouse_monitor(2, Some(300)));
+    assert_eq!(state.pending_sticky_refocus, None);
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.previous_focused_hwnd, Some(300));
+    assert!(state.sticky_windows.contains(&100));
+}
+
+#[tokio::test]
+async fn sticky_slide_rejected_mouse_events_keep_retry_until_a_valid_hover() {
+    let mut app = switch_with_focused_sticky();
+    app.paused = false;
+    app.config.behavior.focus_follows_mouse = false;
+    app.config.behavior.focus_follows_mouse_delay_ms = 20;
+    app.config.behavior.focus_lock_modifier = "none".to_string();
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    let generation = state.lock().await.focus_follows_mouse_generation;
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+    handle_focus_follows_mouse(
+        &mut ctx,
+        events::FocusFollowsMouseRequest {
+            target: events::FocusFollowsMouseTarget::Window(200),
+            generation,
+        },
+    )
+    .await;
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+
+    state.lock().await.config.behavior.focus_follows_mouse = true;
+    handle_focus_follows_mouse(
+        &mut ctx,
+        events::FocusFollowsMouseRequest {
+            target: events::FocusFollowsMouseTarget::Window(200),
+            generation: generation.wrapping_sub(1),
+        },
+    )
+    .await;
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
+    assert!(ctx.focus_follows_mouse_timer.is_none());
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, false)).await;
+    assert!(ctx.focus_follows_mouse_timer.is_some());
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+    let Some(DaemonEvent::FocusFollowsMouse(request)) =
+        tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected a focus request");
+    };
+    handle_focus_follows_mouse(&mut ctx, request).await;
+    let mut app = state.lock().await;
+    assert_eq!(app.pending_sticky_refocus, None);
+    app.finish_sticky_animation_landing(false);
+    assert_eq!(app.previous_focused_hwnd, Some(200));
 }
 
 fn switch_with_focused_sticky_tab() -> AppState {
