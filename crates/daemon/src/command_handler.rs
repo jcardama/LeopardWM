@@ -2285,7 +2285,7 @@ impl AppState {
                     rect.x,
                     placement.rect.y - y_offset,
                     rect.width,
-                    rect.height,
+                    placement.rect.height,
                 ),
             );
         }
