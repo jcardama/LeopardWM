@@ -247,6 +247,54 @@ fn auto_width_target_is_ready_before_layout_transition_starts() {
 }
 
 #[test]
+fn auto_width_and_position_share_animation_progress_or_apply_immediately() {
+    for reduce_motion in [false, true] {
+        let mut config = test_config();
+        config.layout.auto_column_width = true;
+        config.layout.auto_column_widths = [0.5, 0.5, 1.0 / 3.0];
+        config.animation.easing = leopardwm_core_layout::Easing::Linear;
+        config.animation.layout_duration_ms = 100;
+        config.behavior.swap_chain_ghost_animation = false;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.reduce_motion = reduce_motion;
+        state.paused = false;
+        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Single);
+        workspace.insert_window(0, Some(400)).unwrap();
+        let before = state.snapshot_layout();
+        assert_eq!(
+            state.start_layout_transition(before.clone()),
+            !reduce_motion
+        );
+        let target = state.snapshot_layout();
+        assert_ne!(before[&0].x, target[&0].x);
+        assert_ne!(before[&0].width, target[&0].width);
+        if reduce_motion {
+            assert!(state.layout_transition.is_none());
+            continue;
+        }
+        let viewport = state.layout_viewport(1);
+        for elapsed in [0, 25, 50, 75, 100] {
+            let transition = state.layout_transition.as_mut().unwrap();
+            transition.elapsed_ms = elapsed;
+            let mut frame = state.workspaces[&1][0].compute_placements(viewport);
+            AppState::apply_transition_interpolation(transition, &mut frame);
+            let progress = elapsed as f64 / 100.0;
+            let start = before[&0];
+            let end = target[&0];
+            assert_eq!(
+                frame[0].rect.x,
+                start.x + ((end.x - start.x) as f64 * progress).round() as i32
+            );
+            assert_eq!(
+                frame[0].rect.width,
+                start.width + ((end.width - start.width) as f64 * progress).round() as i32
+            );
+        }
+    }
+}
+
+#[test]
 fn test_application_fullscreen_detector_prefers_chrome_and_rejects_maximized() {
     use crate::event_handler::detect_application_fullscreen;
 

@@ -550,7 +550,17 @@ impl AppState {
         pending_apply_workers
     }
 
-    pub(crate) fn update_auto_column_widths(&mut self) {
+    /// Shared target preparation for animated and immediate layout application.
+    /// Frames interpolate toward this geometry without recalculating automatic widths.
+    /// Preparing widths after ghost capture can change the target mid-transition;
+    /// use this same preparation before transition setup and immediate placement.
+    pub(crate) fn prepare_layout_geometry(&mut self) {
+        self.commit_pending_min_size_clears();
+        self.update_auto_column_widths();
+        self.reconcile_workspace_scroll_bounds();
+    }
+
+    fn update_auto_column_widths(&mut self) {
         let monitor_ids: Vec<_> = self.workspaces.keys().copied().collect();
         for monitor_id in monitor_ids {
             let width = self.viewport_width_for(monitor_id);
@@ -769,9 +779,7 @@ impl AppState {
         // composition changes (add_window / insert_at / remove_window). Done
         // here rather than eagerly at the mutation site so that a timed-out /
         // paused apply path cannot leave constraints cleared indefinitely.
-        self.commit_pending_min_size_clears();
-        self.update_auto_column_widths();
-        self.reconcile_workspace_scroll_bounds();
+        self.prepare_layout_geometry();
 
         let mut all_placements = self.collect_apply_placements();
         let logically_empty = all_placements.is_empty();
