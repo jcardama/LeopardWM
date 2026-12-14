@@ -32457,6 +32457,38 @@ fn sticky_slide_hover_outgoing_window_keeps_landing_retry() {
 }
 
 #[test]
+fn sticky_slide_hover_back_after_focus_on_another_monitor() {
+    for target in [100, 200, 300] {
+        let mut state = switch_with_focused_sticky_and_outgoing(two_monitors(), Some(false));
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(400, Some(800))
+            .unwrap();
+        assert_eq!(state.focused_monitor, 1);
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+
+        state.handle_window_event(WindowEvent::Focused(400, 0));
+        assert_eq!(state.focused_monitor, 2);
+        assert_eq!(state.previous_focused_hwnd, Some(400));
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+
+        assert!(state.apply_focus_follows_mouse(target));
+        assert_eq!(state.focused_monitor, 1);
+        assert_eq!(state.pending_sticky_refocus, (target == 100).then_some(100));
+        state.paused = false;
+        if target == 100 {
+            state.handle_window_event(WindowEvent::Focused(200, 0));
+            assert_eq!(state.previous_focused_hwnd, Some(200));
+        }
+        state.finish_sticky_animation_landing(false);
+        assert_eq!(state.pending_sticky_refocus, None);
+        assert_eq!(
+            state.previous_focused_hwnd,
+            Some(if target == 100 { 100 } else { 200 })
+        );
+    }
+}
+
+#[test]
 fn sticky_slide_hover_monitor_changes_focus_without_losing_retry_on_rejection() {
     let mut state = switch_with_focused_sticky_on(two_monitors());
     assert_eq!(state.pending_sticky_refocus, Some(100));

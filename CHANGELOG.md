@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **With focus follows mouse on, hovering another window or monitor during a workspace slide no longer returns focus to the previously focused sticky window when the slide ends.**
+- **With focus follows mouse on, an accepted focus change to another window on the active workspace or another monitor during a workspace slide no longer returns focus to the previously focused sticky window when the slide ends.**
 - **Switching to a new window's rule-assigned workspace no longer shifts a lone right-aligned column when the new window fits beside it.**
 - **Window-operation diagnostics now count LeopardWM's own layered-window paints and overview backdrop accent calls.**
 - **Workspace subscribers are now notified when a workspace switch commits but applying its layout fails.**

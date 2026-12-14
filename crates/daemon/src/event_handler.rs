@@ -4847,8 +4847,8 @@ impl AppState {
                         return false;
                     }
                 }
-                if monitor_changed
-                    || (target_is_active && self.pending_sticky_refocus != Some(hwnd))
+                if self.pending_sticky_refocus != Some(hwnd)
+                    && (monitor_changed || target_is_active)
                 {
                     self.pending_sticky_refocus = None;
                 }
