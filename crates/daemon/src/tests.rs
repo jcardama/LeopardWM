@@ -14501,6 +14501,120 @@ fn horizontal_crossing_is_independent_of_vertical_workspace_wrap() {
 }
 
 #[test]
+fn direct_horizontal_monitor_commands_choose_by_geometry() {
+    let layouts = [
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(0, 1080, 1920, 1080)),
+                (3, Rect::new(1920, 0, 1920, 1080)),
+            ],
+            vec![(1, true, Some(3)), (3, false, Some(1)), (2, false, None)],
+        ),
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(0, 1080, 1920, 1080)),
+            ],
+            vec![
+                (1, false, None),
+                (1, true, None),
+                (2, false, None),
+                (2, true, None),
+            ],
+        ),
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(1920, 1080, 1920, 1080)),
+            ],
+            vec![(1, true, Some(2)), (2, false, Some(1))],
+        ),
+        (
+            vec![
+                (1, Rect::new(1000, 0, 400, 1080)),
+                (2, Rect::new(0, 0, 3000, 1080)),
+            ],
+            vec![(1, true, Some(2)), (2, false, Some(1))],
+        ),
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(1920, 0, 1920, 1080)),
+            ],
+            vec![(1, true, Some(2)), (2, false, Some(1))],
+        ),
+    ];
+
+    for (rects, cases) in layouts {
+        for reverse in [false, true] {
+            let mut monitors: Vec<_> = rects
+                .iter()
+                .map(|&(id, rect)| MonitorInfo {
+                    monitor_path: None,
+                    id,
+                    rect,
+                    work_area: rect,
+                    is_primary: id == 1,
+                    device_name: format!("DISPLAY{id}"),
+                    scale_factor: 1.0,
+                })
+                .collect();
+            if reverse {
+                monitors.reverse();
+            }
+            for &(source, right, target) in &cases {
+                for floating in [false, true] {
+                    for moving in [false, true] {
+                        let mut state = AppState::new_with_config(test_config(), monitors.clone());
+                        state.paused = true;
+                        state.config.appearance.active_border = false;
+                        state.config.behavior.mouse_follows_focus = false;
+                        state.injected_foreground_hwnd = Some(None);
+                        state.focused_monitor = source;
+                        let ws = state.focused_workspace_mut().unwrap();
+                        if floating {
+                            ws.add_floating(0, Rect::new(100, 100, 300, 300)).unwrap();
+                        } else {
+                            ws.insert_window(0, None).unwrap();
+                        }
+                        state.previous_focused_hwnd = Some(0);
+                        let command = match (moving, right) {
+                            (false, false) => IpcCommand::FocusMonitorLeft,
+                            (false, true) => IpcCommand::FocusMonitorRight,
+                            (true, false) => IpcCommand::MoveWindowToMonitorLeft,
+                            (true, true) => IpcCommand::MoveWindowToMonitorRight,
+                        };
+                        let context = format!(
+                            "rects={rects:?}, source={source}, right={right}, target={target:?}, reverse={reverse}, floating={floating}, moving={moving}"
+                        );
+                        assert_eq!(state.handle_command(command), IpcResponse::Ok, "{context}");
+                        assert_eq!(state.focused_monitor, target.unwrap_or(source), "{context}");
+                        if target.is_none() {
+                            assert_eq!(state.previous_focused_hwnd, Some(0), "{context}");
+                        }
+                        let window_monitor = if moving {
+                            target.unwrap_or(source)
+                        } else {
+                            source
+                        };
+                        for &(id, _) in &rects {
+                            let ws = &state.workspaces[&id][0];
+                            assert_eq!(ws.contains_window(0), id == window_monitor, "{context}");
+                            assert_eq!(
+                                ws.is_floating(0),
+                                floating && id == window_monitor,
+                                "{context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_cmd_focus_monitor_left_single() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let resp = state.handle_command(IpcCommand::FocusMonitorLeft);

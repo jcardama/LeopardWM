@@ -14,7 +14,7 @@ use leopardwm_ipc::{
 };
 use leopardwm_platform_win32::{
     enumerate_windows, get_process_executable, monitor_above, monitor_below, monitor_left_of,
-    monitor_right_of, monitor_to_left, monitor_to_right, ManageBlock, MonitorId, MonitorInfo,
+    monitor_right_of, ManageBlock, MonitorId, MonitorInfo,
 };
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
@@ -672,10 +672,10 @@ impl AppState {
                 Some(self.move_window_from_active_workspace(hwnd, index, Some(true)))
             }
             IpcCommand::MoveWindowToMonitorLeft => {
-                Some(self.move_to_monitor(Some(hwnd), monitor_to_left, "left"))
+                Some(self.move_to_monitor(Some(hwnd), monitor_left_of, "left"))
             }
             IpcCommand::MoveWindowToMonitorRight => {
-                Some(self.move_to_monitor(Some(hwnd), monitor_to_right, "right"))
+                Some(self.move_to_monitor(Some(hwnd), monitor_right_of, "right"))
             }
             IpcCommand::MoveWindowToMonitorUp => {
                 Some(self.move_to_monitor(Some(hwnd), monitor_above, "up"))
@@ -1052,8 +1052,8 @@ impl AppState {
             }
             IpcCommand::MoveWindowToRowUp => self.move_window_to_adjacent_row(true),
             IpcCommand::MoveWindowToRowDown => self.move_window_to_adjacent_row(false),
-            IpcCommand::FocusMonitorLeft => self.focus_monitor(cross_selector.unwrap_or(monitor_to_left), "left"),
-            IpcCommand::FocusMonitorRight => self.focus_monitor(cross_selector.unwrap_or(monitor_to_right), "right"),
+            IpcCommand::FocusMonitorLeft => self.focus_monitor(cross_selector.unwrap_or(monitor_left_of), "left"),
+            IpcCommand::FocusMonitorRight => self.focus_monitor(cross_selector.unwrap_or(monitor_right_of), "right"),
             IpcCommand::FocusMonitorUp => self.focus_monitor(monitor_above, "up"),
             IpcCommand::FocusMonitorDown => self.focus_monitor(monitor_below, "down"),
             IpcCommand::MoveWindowToMonitorLeft => self.dispatch_horizontal_monitor_move(cross_selector, false),
@@ -1747,9 +1747,9 @@ impl AppState {
         if let Some(select) = cross_selector {
             self.move_column_to_monitor(select, right)
         } else if right {
-            self.move_to_monitor(None, monitor_to_right, "right")
+            self.move_to_monitor(None, monitor_right_of, "right")
         } else {
-            self.move_to_monitor(None, monitor_to_left, "left")
+            self.move_to_monitor(None, monitor_left_of, "left")
         }
     }
 
