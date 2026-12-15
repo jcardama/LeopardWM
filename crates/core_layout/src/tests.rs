@@ -31,7 +31,9 @@ mod tests {
         assert!(!ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0])));
         assert_eq!(ws.columns()[0].width(), 800);
         ws.remove_window(4).unwrap();
-        assert!(ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0])));
+        assert!(!ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0])));
+        assert_eq!(ws.columns()[0].width(), 800);
+        ws.reset_automatic_column_widths(1200, [1.0, 0.5, 1.0 / 3.0]);
         assert!(ws.columns().iter().all(|column| column.width() == 400));
         assert!(ws.mark_minimized(3));
         ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0]));
@@ -65,6 +67,50 @@ mod tests {
         assert_eq!(ws.effective_scroll_offset(), 0.0);
         ws.tick_animation(200);
         assert_eq!(ws.effective_scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn auto_width_preserves_manual_width_when_stack_is_reordered() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, None).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        let widths = Some([1.0, 0.5, 1.0 / 3.0]);
+        ws.auto_size_columns(1200, widths);
+        ws.set_column_width(0, 700).unwrap();
+        ws.columns_mut()[0].swap_windows(0, 1);
+        assert!(!ws.auto_size_columns(1200, widths));
+        assert_eq!(ws.columns()[0].width(), 700);
+        ws.insert_window_in_column(3, 0).unwrap();
+        assert!(!ws.auto_size_columns(1200, widths));
+        assert_eq!(ws.columns()[0].width(), 700);
+    }
+
+    #[test]
+    fn manual_widths_survive_new_columns_close_and_serialization_until_reset() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        let widths = Some([1.0, 0.5, 1.0 / 3.0]);
+        for id in 1..=4 {
+            ws.insert_window(id, Some(400)).unwrap();
+            ws.auto_size_columns(1200, widths);
+            ws.set_column_width((id - 1) as usize, 1200).unwrap();
+        }
+        ws.insert_window(5, Some(400)).unwrap();
+        ws.auto_size_columns(1200, widths);
+        assert_eq!(
+            ws.columns().iter().map(|c| c.width()).collect::<Vec<_>>(),
+            vec![1200, 1200, 1200, 1200, 400]
+        );
+        ws.remove_window(5).unwrap();
+        ws.remove_window(4).unwrap();
+        ws.auto_size_columns(1200, widths);
+        assert!(ws.columns().iter().all(|c| c.width() == 1200));
+        let data = serde_json::to_string(&ws).unwrap();
+        let mut restored: Workspace = serde_json::from_str(&data).unwrap();
+        restored.remove_window(3).unwrap();
+        restored.auto_size_columns(1200, widths);
+        assert!(restored.columns().iter().all(|c| c.width() == 1200));
+        restored.reset_automatic_column_widths(1200, [1.0, 0.5, 1.0 / 3.0]);
+        assert!(restored.columns().iter().all(|c| c.width() == 600));
     }
 
     fn placement_geometry(

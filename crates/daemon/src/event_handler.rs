@@ -2202,16 +2202,7 @@ impl AppState {
 
         self.set_active_workspace_with_history(monitor_id, ws_idx);
         self.rehome_sticky_windows();
-        let viewport_width = self.viewport_width_for(monitor_id);
-        if let Some(workspace) = self
-            .workspaces
-            .get_mut(&monitor_id)
-            .and_then(|v| v.get_mut(ws_idx))
-        {
-            workspace.commit_pending_min_size_clears();
-            workspace.reconcile_scroll_bounds(viewport_width);
-        }
-
+        self.prepare_workspace_geometry(monitor_id, ws_idx);
         let mut new_placements = self.workspace_placements(monitor_id, ws_idx);
         let sticky_followers = self.sticky_followers();
         old_placements.retain(|p| !sticky_followers.contains(&p.window_id));
@@ -4813,6 +4804,16 @@ impl AppState {
             monitor_id, active_ws_empty, foreground_is_managed_here
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod auto_width_switch_tests {
+    #[test]
+    fn auto_width_focus_follow_switch_prepares_incoming_geometry() {
+        let mut state = crate::tests::auto_width_destination_test_state();
+        state.follow_workspace_without_stealing_focus(1, 1, None);
+        crate::tests::assert_auto_width_incoming_geometry(&state);
     }
 }
 

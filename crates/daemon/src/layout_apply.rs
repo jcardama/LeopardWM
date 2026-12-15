@@ -560,6 +560,30 @@ impl AppState {
         self.reconcile_workspace_scroll_bounds();
     }
 
+    /// A destination must be settled before its incoming slide rectangles are read.
+    /// Unlike a normal apply, always clamp its scroll, including JustInView mode.
+    pub(crate) fn prepare_workspace_geometry(
+        &mut self,
+        monitor: leopardwm_platform_win32::MonitorId,
+        index: usize,
+    ) {
+        let width = self.viewport_width_for(monitor);
+        let widths = self
+            .config
+            .layout
+            .auto_column_width
+            .then_some(self.config.layout.auto_column_widths);
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor)
+            .and_then(|workspaces| workspaces.get_mut(index))
+        {
+            workspace.commit_pending_min_size_clears();
+            workspace.auto_size_columns(width, widths);
+            workspace.reconcile_scroll_bounds(width);
+        }
+    }
+
     fn update_auto_column_widths(&mut self) {
         let monitor_ids: Vec<_> = self.workspaces.keys().copied().collect();
         for monitor_id in monitor_ids {

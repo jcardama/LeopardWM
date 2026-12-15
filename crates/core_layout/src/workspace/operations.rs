@@ -369,6 +369,7 @@ impl Workspace {
             let column = &mut self.rows[fr].columns[foc];
             column.set_width(new_width);
             if column.width() != prev_width {
+                column.manual_width = true;
                 changed = true;
             }
             for wid in column.windows() {

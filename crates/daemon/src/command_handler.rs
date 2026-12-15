@@ -355,6 +355,21 @@ pub(crate) fn prepare_workspace_for_focus(
 }
 
 impl AppState {
+    fn reset_or_equalize_column_widths(&mut self) -> IpcResponse {
+        let auto_widths = self
+            .config
+            .layout
+            .auto_column_width
+            .then_some(self.config.layout.auto_column_widths);
+        self.execute_workspace_command(true, false, move |ws, vw| {
+            if let Some(widths) = auto_widths {
+                ws.reset_automatic_column_widths(vw, widths);
+            } else {
+                ws.equalize_column_widths(vw);
+            }
+            ws.ensure_focused_visible_animated(vw);
+        })
+    }
     pub(crate) fn workspace_placements(
         &self,
         monitor: leopardwm_platform_win32::MonitorId,
@@ -1125,13 +1140,7 @@ impl AppState {
                 ws.center_focused_column_animated(vw);
                 info!("Maximize column: {}", if entering { "on" } else { "off" });
             }),
-            IpcCommand::EqualizeColumnWidths => {
-                self.execute_workspace_command(true, false, |ws, vw| {
-                    ws.equalize_column_widths(vw);
-                    ws.ensure_focused_visible_animated(vw);
-                    info!("Equalized column widths");
-                })
-            }
+            IpcCommand::EqualizeColumnWidths => self.reset_or_equalize_column_widths(),
             IpcCommand::CycleWidth
             | IpcCommand::CycleHeight
             | IpcCommand::CycleWidthUp
@@ -2168,11 +2177,9 @@ impl AppState {
                 );
             }
         }
-        if let Some(workspace) = self.focused_workspace_mut() {
-            workspace.commit_pending_min_size_clears();
-            workspace.reconcile_scroll_bounds(viewport_width);
-        }
-
+        // Sticky followers have moved; finalize destination widths before capturing
+        // the incoming slide rectangles, not later when starting the transition.
+        self.prepare_workspace_geometry(monitor, idx);
         let mut new_placements = self.workspace_placements(monitor, idx);
 
         // Keep sticky windows and their tabbed companions out of the slide.
@@ -2505,6 +2512,12 @@ impl AppState {
 
         // Capture the tiled column width before removal so the window re-tiles
         // at its chosen width on the target workspace instead of the default.
+        let manual_width = !is_floating
+            && self
+                .workspaces
+                .get(&monitor)
+                .and_then(|workspaces| workspaces.get(current_idx))
+                .is_some_and(|workspace| workspace.manual_width_for_window(focused_hwnd));
         let tiled_width = if is_floating {
             None
         } else {
@@ -2644,6 +2657,9 @@ impl AppState {
                 // A rejoin (Stack) doesn't move focus; focus the window so it is
                 // current when the user next switches to the target workspace,
                 // matching the default insert.
+                if manual_width && !matches!(landing, Landing::Stack(_, _)) {
+                    workspace.set_manual_width_for_window(focused_hwnd, true);
+                }
                 let _ = workspace.focus_window(focused_hwnd);
             }
         }

@@ -205,6 +205,59 @@ fn test_app_state_new() {
     assert_eq!(state.focused_monitor, 1);
 }
 
+pub(crate) fn auto_width_destination_test_state() -> AppState {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.layout.auto_column_widths = [0.5, 0.5, 1.0 / 3.0];
+    config.behavior.swap_chain_ghost_animation = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.reduce_motion = false;
+    state.ensure_workspace_exists(1, 1);
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(0, Some(400))
+        .unwrap();
+    state
+}
+
+pub(crate) fn assert_auto_width_incoming_geometry(state: &AppState) {
+    let viewport = state.layout_viewport(1);
+    let target = state.workspaces[&1][1].compute_placements_animated(viewport)[0].rect;
+    let start = state.layout_transition.as_ref().unwrap().start_rects[&0];
+    assert_ne!(target.width, 400, "destination must have been sized");
+    assert_eq!((start.x, start.width), (target.x, target.width));
+}
+
+#[test]
+fn auto_width_explicit_switch_prepares_incoming_geometry() {
+    let mut state = auto_width_destination_test_state();
+    assert!(matches!(
+        state.switch_workspace_on_monitor(1, 2, None, false, None),
+        IpcResponse::Ok
+    ));
+    assert_auto_width_incoming_geometry(&state);
+}
+
+#[test]
+fn auto_width_off_on_invalidates_inactive_workspace() {
+    let mut state = auto_width_destination_test_state();
+    let width = state.viewport_width_for(1);
+    let widths = Some(state.config.layout.auto_column_widths);
+    let workspace = &mut state.workspaces.get_mut(&1).unwrap()[1];
+    workspace.auto_size_columns(width, widths);
+    let expected = workspace.columns()[0].width();
+    // Simulate a non-manual width change while the workspace is inactive.
+    workspace.columns_mut()[0].set_width(400);
+    let mut config = state.config.clone();
+    config.layout.auto_column_width = false;
+    state.apply_config(config.clone());
+    config.layout.auto_column_width = true;
+    state.apply_config(config);
+    state.active_workspace.insert(1, 1);
+    state.prepare_layout_geometry();
+    assert_eq!(state.workspaces[&1][1].columns()[0].width(), expected);
+}
+
 #[test]
 fn auto_column_width_is_applied_without_animation() {
     let mut config = test_config();

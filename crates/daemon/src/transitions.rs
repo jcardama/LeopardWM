@@ -256,13 +256,13 @@ impl AppState {
     /// Workspace-switch transitions never use ghosts: windows slide offscreen
     /// or enter from offscreen, rather than the rapid visible async bursts
     /// that trigger the swap-chain bug.
+    /// Callers prepare destination geometry before constructing incoming rectangles.
     pub(crate) fn start_workspace_switch_transition(
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         exit_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
     ) {
-        self.prepare_layout_geometry();
         if self.reduce_motion {
             return;
         }
