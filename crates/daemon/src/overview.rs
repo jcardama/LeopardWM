@@ -715,13 +715,17 @@ impl AppState {
     // None closes toward the active workspace.
     pub(crate) fn hide_overview_animated(&mut self, target_workspace: Option<usize>) {
         let was_open = self.overview_open;
+        self.close_overview_without_refocus(target_workspace);
+        if was_open {
+            self.sync_foreground_window();
+        }
+    }
+
+    fn close_overview_without_refocus(&mut self, target_workspace: Option<usize>) {
         if let Some(overlay) = &self.overview_overlay {
             overlay.hide_animated(target_workspace);
         }
         self.overview_open = false;
-        if was_open {
-            self.sync_foreground_window();
-        }
     }
 
     pub(crate) fn activate_overview_window(&mut self, wid: u64) {
@@ -729,14 +733,20 @@ impl AppState {
     }
 
     fn activate_overview_window_inner(&mut self, wid: u64) {
-        // Resolve the target workspace BEFORE hiding so the close
-        // animation zooms toward the activated workspace's row.
-        let target = self.find_window_workspace(wid);
-        self.hide_overview_animated(target.map(|(_, ws_idx)| ws_idx));
-        let Some((monitor, ws_idx)) = target else {
+        let Some((monitor, ws_idx)) = self.find_window_workspace(wid) else {
+            self.hide_overview_animated(None);
             tracing::debug!("Overview activate: window {} no longer managed", wid);
             return;
         };
+        let switching = ws_idx != self.active_workspace_idx(monitor);
+        if switching {
+            // The switch samples the outgoing foreground to remember floating focus.
+            self.hide_overview_animated(Some(ws_idx));
+        } else {
+            // Refocusing the old window here can undo selection while the new
+            // window is still cloaked during the scroll.
+            self.close_overview_without_refocus(Some(ws_idx));
+        }
         let viewport_width = self.viewport_width_for(monitor);
         let follows_focus = self.config.behavior.fullscreen_follows_focus;
         let workspace = &mut self.workspaces.get_mut(&monitor).unwrap()[ws_idx];
@@ -744,7 +754,6 @@ impl AppState {
         if !floating {
             let _ = workspace.focus_window(wid);
         }
-        let switching = ws_idx != self.active_workspace_idx(monitor);
         self.focused_monitor = monitor;
         if switching {
             if !floating {
@@ -2172,6 +2181,12 @@ mod tests {
             Some(101),
             "hide_overview must sync focus back to the workspace's focused window"
         );
+
+        state.toggle_overview();
+        state.foreground_sync_targets.clear();
+        state.activate_overview_window(0);
+        assert!(!state.overview_open);
+        assert_eq!(state.foreground_sync_targets, [Some(101)]);
     }
 
     #[test]

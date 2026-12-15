@@ -26447,8 +26447,13 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
     let next = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
     old.resume();
     next.resume();
-    let mut border_updates = Vec::new();
-    for (reduce_motion, select_old) in [(true, false), (false, false), (false, true)] {
+    let full_width = test_monitors()[0].work_area.width;
+    for (reduce_motion, select_old, old_width) in [
+        (true, false, 1100),
+        (false, false, 1100),
+        (false, true, 1100),
+        (false, false, full_width),
+    ] {
         let selected = if select_old {
             old.window_id
         } else {
@@ -26466,7 +26471,7 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
         state.paused = false;
         let ws = state.focused_workspace_mut().unwrap();
         ws.set_reduce_motion(reduce_motion);
-        ws.insert_window(old.window_id, Some(1100)).unwrap();
+        ws.insert_window(old.window_id, Some(old_width)).unwrap();
         ws.insert_window(next.window_id, Some(1150)).unwrap();
         ws.focus_window(old.window_id).unwrap();
         ws.set_scroll_offset(0.0);
@@ -26487,6 +26492,23 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             selected
         );
         assert_eq!(state.is_animating(), !reduce_motion && !select_old);
+        assert_eq!(state.foreground_sync_targets, [Some(selected)]);
+        assert_eq!(
+            state.border_show_count.load(Ordering::Relaxed) - shows_before,
+            1
+        );
+        if old_width == full_width {
+            assert!(leopardwm_platform_win32::is_placement_cloaked(selected));
+            state.tick_animations(1000);
+            let suppress = state.pending_suppress_landing_focus_resync;
+            state.apply_layout().unwrap();
+            state.finish_sticky_animation_landing(suppress);
+            assert!(!leopardwm_platform_win32::is_placement_cloaked(selected));
+            assert_eq!(
+                state.foreground_sync_targets,
+                [Some(selected), Some(selected)]
+            );
+        }
         let selected_rect = state.compute_window_layout_rect(selected).unwrap();
         if reduce_motion {
             let old_rect = state.compute_window_layout_rect(old.window_id).unwrap();
@@ -26507,11 +26529,7 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             ),
             Some(selected_rect)
         );
-        border_updates.push(state.border_show_count.load(Ordering::Relaxed) - shows_before);
     }
-    // Closing the overview and syncing the selection each update the border;
-    // the layout between them must not update it a third time.
-    assert_eq!(border_updates, [2, 2, 2]);
 }
 
 #[test]
