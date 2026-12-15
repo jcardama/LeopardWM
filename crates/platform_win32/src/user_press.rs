@@ -260,6 +260,11 @@ fn drag_target_window(
         if pid == std::process::id() {
             return None;
         }
+        // Never grab a borderless-fullscreen window (typically a game): dragging
+        // it would pull it out of fullscreen and strand it mid-screen.
+        if crate::is_borderless_fullscreen_window(root.0 as usize as u64) {
+            return None;
+        }
         crate::should_emit_window_event(root).then_some(root)
     }
 }

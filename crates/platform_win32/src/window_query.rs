@@ -4,6 +4,9 @@ use leopardwm_core_layout::{Rect, WindowId};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, GWL_STYLE, WS_CAPTION,
@@ -235,6 +238,61 @@ pub fn is_frameless_fixed_size_window(hwnd: WindowId) -> bool {
     // A failed style query must not exclude an otherwise eligible window.
     style != 0 && is_frameless_fixed_size_style(style)
 }
+
+/// Whether `hwnd` is a frameless window covering its whole monitor, i.e. a
+/// borderless-fullscreen app (usually a game).
+///
+/// Admission leaves these unmanaged when `ignore_fullscreen_windows` is set,
+/// and modifier-drag must not grab them either: dragging a fullscreen app by a
+/// held modifier would move it out of fullscreen and strand it mid-screen.
+///
+/// A frameless window sized to the *work area* (taskbar still visible) does not
+/// match, because the monitor rect includes the taskbar band. Maximized windows
+/// keep `WS_CAPTION` and fail the frameless test first.
+pub fn is_borderless_fullscreen_window(hwnd: WindowId) -> bool {
+    if hwnd == 0 || !is_frameless_popup(hwnd) {
+        return false;
+    }
+    let Some(rect) = get_window_visible_rect(hwnd) else {
+        return false;
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    let mon = info.rcMonitor;
+    let monitor_rect = Rect::new(
+        mon.left,
+        mon.top,
+        mon.right - mon.left,
+        mon.bottom - mon.top,
+    );
+    rect_matches_monitor_bounds(rect, monitor_rect)
+}
+
+/// True when `rect` matches `monitor_rect` on all four edges within
+/// [`BORDERLESS_FULLSCREEN_TOLERANCE`]. Pure geometry so it is unit-testable
+/// without a live window.
+fn rect_matches_monitor_bounds(rect: Rect, monitor_rect: Rect) -> bool {
+    let tolerance = BORDERLESS_FULLSCREEN_TOLERANCE;
+    (rect.x - monitor_rect.x).abs() <= tolerance
+        && (rect.y - monitor_rect.y).abs() <= tolerance
+        && (rect.x.saturating_add(rect.width) - monitor_rect.x.saturating_add(monitor_rect.width))
+            .abs()
+            <= tolerance
+        && (rect.y.saturating_add(rect.height) - monitor_rect.y.saturating_add(monitor_rect.height))
+            .abs()
+            <= tolerance
+}
+
+/// DWM shadow insets can make the reported visible rect a few pixels smaller
+/// than the monitor on each edge, so allow a small slack like the admission
+/// fullscreen check does.
+const BORDERLESS_FULLSCREEN_TOLERANCE: i32 = 8;
 
 fn is_frameless_fixed_size_style(style: u32) -> bool {
     is_frameless_popup_style(style) && style & WS_THICKFRAME.0 == 0
@@ -623,6 +681,54 @@ mod tests {
     #[test]
     fn test_is_valid_window_zero_returns_false() {
         assert!(!is_valid_window(0));
+    }
+
+    #[test]
+    fn borderless_fullscreen_geometry_matches_monitor_rect() {
+        let monitor = Rect::new(0, 0, 3440, 1440);
+
+        // Exact cover: a borderless-fullscreen game.
+        assert!(rect_matches_monitor_bounds(monitor, monitor));
+
+        // DWM shadow insets shrink the visible rect a few pixels on each edge.
+        assert!(rect_matches_monitor_bounds(
+            Rect::new(1, 1, 3438, 1438),
+            monitor
+        ));
+
+        // Work-area sized (taskbar visible) does not cover the monitor.
+        assert!(!rect_matches_monitor_bounds(
+            Rect::new(0, 0, 3440, 1408),
+            monitor
+        ));
+
+        // A 50% tiled column never matches.
+        assert!(!rect_matches_monitor_bounds(
+            Rect::new(6, 38, 1711, 1396),
+            monitor
+        ));
+
+        // Offset far outside the tolerance fails.
+        assert!(!rect_matches_monitor_bounds(
+            Rect::new(0, 38, 3440, 1402),
+            monitor
+        ));
+    }
+
+    #[test]
+    fn borderless_fullscreen_requires_frameless_style() {
+        // Frameless: a borderless fullscreen game window.
+        assert!(is_frameless_popup_style(0));
+        // Caption + minimize box: a normal framed window, even if it covered
+        // the whole monitor (maximized), is never treated as borderless-fullscreen.
+        let framed = WS_CAPTION.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0;
+        assert!(!is_frameless_popup_style(framed));
+        assert!(!is_frameless_popup_style(WS_CAPTION.0 | WS_THICKFRAME.0));
+    }
+
+    #[test]
+    fn is_borderless_fullscreen_window_rejects_zero_hwnd() {
+        assert!(!is_borderless_fullscreen_window(0));
     }
 
     #[test]
