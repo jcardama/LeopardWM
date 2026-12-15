@@ -6780,6 +6780,80 @@ fn detached_float_preview_invalid_and_vertical_moves_leave_drag_intact() {
 }
 
 #[test]
+fn detached_float_preview_ignores_moves_until_focus_returns_to_source() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    let peer = display_change_regression::PlacementOwner::spawn_at(Rect::new(1100, 100, 300, 300));
+    let other = display_change_regression::PlacementOwner::spawn_at(Rect::new(1100, 500, 300, 300));
+    for owner in [&dragged, &neighbor, &peer, &other] {
+        owner.resume();
+    }
+    let id = other.window_id;
+    for follow in [false, true] {
+        for floating in [false, true] {
+            let mut state =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+            state.reconcile_monitors(two_monitors());
+            state.config.behavior.follow_window_to_workspace = follow;
+            state.config.behavior.workspace_edge_wrap = config::WorkspaceEdgeWrap::Wrap;
+            for hwnd in [peer.window_id, id] {
+                state
+                    .injected_window_info
+                    .insert(hwnd, make_test_window_info(hwnd));
+            }
+            let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+            ws.insert_window(peer.window_id, Some(400)).unwrap();
+            ws.insert_window_in_column(id, 0).unwrap();
+            ws.focus_window(id).unwrap();
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusMonitorRight),
+                IpcResponse::Ok
+            );
+            if floating {
+                assert_eq!(state.handle_command(IpcCommand::Float), IpcResponse::Ok);
+                assert_eq!(state.focused_floating_window(), Some(id));
+            }
+            let before = state.snapshot_layout();
+            for cmd in [
+                IpcCommand::MoveToWorkspaceNext,
+                IpcCommand::MoveToWorkspacePrev,
+                IpcCommand::MoveToWorkspace { index: 2 },
+                IpcCommand::MoveWindowDown,
+                IpcCommand::MoveWindowUp,
+            ] {
+                assert_eq!(state.handle_command(cmd), IpcResponse::Ok);
+                assert_eq!(state.find_window_workspace(id), Some((2, 0)));
+                assert_eq!(state.focused_monitor, 2);
+                assert_eq!(state.active_workspace_idx(2), 0);
+                if !floating {
+                    assert_eq!(
+                        state.workspaces[&2][0].columns()[0].windows(),
+                        &[peer.window_id, id]
+                    );
+                }
+                assert_eq!(state.snapshot_layout(), before);
+                assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+            }
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusMonitorLeft),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert!(state.workspaces[&1][1].contains_window(dragged.window_id));
+            assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+            assert_eq!(state.active_workspace_idx(1), usize::from(follow));
+            assert!(state.drag_state.is_none());
+        }
+    }
+}
+
+#[test]
 fn detached_float_preview_failed_restore_never_moves_neighbor() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let dragged =

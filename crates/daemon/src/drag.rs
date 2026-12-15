@@ -178,17 +178,10 @@ impl AppState {
         Ok(self.restore_drag_source(drag))
     }
 
-    pub(crate) fn detached_float_preview(&self) -> Option<u64> {
+    pub(crate) fn detached_float_preview(&self) -> Option<&DragState> {
         self.drag_state
             .as_ref()
-            .filter(|drag| {
-                drag.is_tiled
-                    && drag.drop_toggled
-                    && drag.removed_from_source
-                    && drag.source_monitor == self.focused_monitor
-                    && drag.source_workspace_idx == self.active_workspace_idx(self.focused_monitor)
-            })
-            .map(|drag| drag.hwnd)
+            .filter(|drag| drag.is_tiled && drag.drop_toggled && drag.removed_from_source)
     }
 
     pub(crate) fn cancel_drag_for_workspace_switch(&mut self) -> bool {

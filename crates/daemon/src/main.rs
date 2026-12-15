@@ -2341,8 +2341,8 @@ fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u6
             | IpcCommand::MoveToWorkspacePrev
             | IpcCommand::MoveToWorkspaceNext
     ) {
-        if let Some(hwnd) = state.detached_float_preview() {
-            return captured == Some(hwnd) && current == Some(hwnd);
+        if let Some(drag) = state.detached_float_preview() {
+            return captured == Some(drag.hwnd) && current == Some(drag.hwnd);
         }
     }
     let target = state.focused_command_target();

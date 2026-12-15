@@ -2451,8 +2451,11 @@ impl AppState {
             return IpcResponse::Ok;
         }
 
-        let detached = self.detached_float_preview();
-        let focused_hwnd = if let Some(hwnd) = detached {
+        let (focused_hwnd, detached) = if let Some(drag) = self.detached_float_preview() {
+            if drag.source_monitor != monitor || drag.source_workspace_idx != current_idx {
+                return IpcResponse::Ok;
+            }
+            let hwnd = drag.hwnd;
             if leopardwm_platform_win32::is_valid_window(hwnd) {
                 if self.depart_replaced_managed_lifetime(hwnd) {
                     return IpcResponse::Ok;
@@ -2475,14 +2478,14 @@ impl AppState {
             {
                 return IpcResponse::Ok;
             }
-            hwnd
+            (hwnd, true)
         } else if let Some(hwnd) = self.workspace_move_target() {
-            hwnd
+            (hwnd, false)
         } else {
             return IpcResponse::Ok;
         };
 
-        self.move_window_from_active_workspace(focused_hwnd, index, direction, detached.is_some())
+        self.move_window_from_active_workspace(focused_hwnd, index, direction, detached)
     }
 
     fn move_window_from_active_workspace(
