@@ -2090,6 +2090,13 @@ impl AppState {
                 replacement_hwnd: None,
             };
         };
+        // During an Overview reveal the placeholder holds foreground for the
+        // selected tile. It is not a replacement that can take over on close.
+        let foreground = foreground.filter(|&id| {
+            self.focus_placeholder
+                .as_ref()
+                .is_none_or(|placeholder| placeholder.window_id() != id)
+        });
         // Foreground evidence naming this HWND is the live replacement, not the
         // window that just left. Do not recover onto another managed window,
         // and do not bind the handle as a last-window replacement.

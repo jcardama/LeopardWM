@@ -759,14 +759,17 @@ impl AppState {
         suppress: bool,
     ) {
         self.pending_suppress_landing_focus_resync = false;
-        if !self
+        if self.landing_will_sync_focus(suppress) {
+            self.sync_foreground_window();
+        }
+    }
+
+    pub(crate) fn landing_will_sync_focus(&self, suppress: bool) -> bool {
+        !self
             .drag_state
             .as_ref()
             .is_some_and(|drag| drag.removed_from_source)
             && should_sync_foreground_on_animation_landing(self.paused, suppress)
-        {
-            self.sync_foreground_window();
-        }
     }
 }
 

@@ -1548,6 +1548,10 @@ impl OverviewOverlay {
             s.visible = false;
             s.anim = None;
         }
+        self.finish_instant_hide();
+    }
+
+    fn finish_instant_hide(&self) {
         sync_mask();
         crate::window_ops::record_show_window("overview::hide", self.hwnd);
         unsafe {
@@ -1568,18 +1572,30 @@ impl OverviewOverlay {
     /// other rows and chrome fade out while thumbnails return to their
     /// would-be window rects. The daemon may focus/switch underneath the glide.
     ///
-    /// Falls back to [`Self::hide`] when there is nothing to animate
+    /// Hides immediately when there is nothing to animate
     /// (`anim_ms == 0` or no live thumbnails); no-op if already closing.
     pub fn hide_animated(&self, target_workspace: Option<usize>) {
-        release_input();
-        let start = {
-            let mut s = state();
-            if !s.visible {
-                return;
+        self.close_with_handoff(target_workspace, |_| {});
+    }
+
+    /// Keep Windows from activating the previous window when Overview hides
+    /// before the selection has scrolled on screen. Never take foreground
+    /// back from a window the user has switched to in the meantime.
+    pub fn hide_for_reveal(
+        &self,
+        workspace: usize,
+        placeholder: &crate::focus_placeholder::FocusPlaceholder,
+    ) {
+        self.close_with_handoff(Some(workspace), |rect| {
+            if let Err(error) = placeholder.release_foreground(self.hwnd.0 as u64, rect) {
+                tracing::warn!("Overview foreground handoff failed: {error}");
             }
-            start_close(&mut s, target_workspace, false)
-        };
-        match start {
+        });
+    }
+
+    fn close_with_handoff(&self, target_workspace: Option<usize>, handoff: impl FnOnce(Rect)) {
+        release_input();
+        match begin_daemon_close(&STATE, target_workspace, handoff) {
             CloseStart::Started => {
                 // Rebuild faded copies from the full frame retained at open-settle.
                 // Ticks skip step blits until the copies exist, avoiding a timer race.
@@ -1598,7 +1614,7 @@ impl OverviewOverlay {
                 }
             }
             CloseStart::AlreadyClosing => {}
-            CloseStart::NotAnimatable => self.hide(),
+            CloseStart::NotAnimatable => self.finish_instant_hide(),
         }
     }
 }
@@ -1681,6 +1697,33 @@ enum CloseStart {
     /// Nothing to animate (`anim_ms == 0` or no registered gliders):
     /// the caller closes instantly instead.
     NotAnimatable,
+}
+
+fn begin_daemon_close(
+    shared: &Mutex<OverviewState>,
+    target_workspace: Option<usize>,
+    handoff: impl FnOnce(Rect),
+) -> CloseStart {
+    let (start, rect) = {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.visible {
+            return CloseStart::AlreadyClosing;
+        }
+        let start = start_close(&mut s, target_workspace, false);
+        match start {
+            CloseStart::AlreadyClosing => return start,
+            CloseStart::NotAnimatable => {
+                s.visible = false;
+                s.anim = None;
+            }
+            CloseStart::Started => {}
+        }
+        (start, s.window_rect)
+    };
+    // The handoff can synchronously re-enter user_close via WM_KILLFOCUS.
+    // It must see a committed close and be able to acquire the state lock.
+    handoff(rect);
+    start
 }
 
 /// Install a Closing [`AnimState`] toward `target_workspace`'s row
@@ -5075,6 +5118,34 @@ mod tests {
             CloseStart::NotAnimatable
         ));
         assert!(s.anim.is_none());
+    }
+
+    #[test]
+    fn reveal_handoff_cannot_start_a_second_close_on_focus_loss() {
+        for (ms, live) in [(0, true), (150, false), (150, true)] {
+            let mut s = overlay_state(glide_model(ms));
+            if live {
+                s.thumbnails.insert(7, ThumbnailHandle::fake());
+            }
+            let shared = Mutex::new(s);
+            let mut transferred = false;
+            let start = begin_daemon_close(&shared, Some(0), |_| {
+                // WM_KILLFOCUS can run synchronously during the handoff.
+                let mut s = shared
+                    .try_lock()
+                    .expect("handoff must not hold the state lock");
+                if s.visible {
+                    assert!(matches!(
+                        start_close(&mut s, None, true),
+                        CloseStart::AlreadyClosing
+                    ));
+                }
+                transferred = true;
+            });
+            assert!(transferred);
+            assert_eq!(matches!(start, CloseStart::Started), ms > 0 && live);
+            begin_daemon_close(&shared, Some(0), |_| panic!("duplicate handoff"));
+        }
     }
 
     #[test]

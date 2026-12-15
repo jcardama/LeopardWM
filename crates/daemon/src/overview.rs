@@ -715,17 +715,13 @@ impl AppState {
     // None closes toward the active workspace.
     pub(crate) fn hide_overview_animated(&mut self, target_workspace: Option<usize>) {
         let was_open = self.overview_open;
-        self.close_overview_without_refocus(target_workspace);
-        if was_open {
-            self.sync_foreground_window();
-        }
-    }
-
-    fn close_overview_without_refocus(&mut self, target_workspace: Option<usize>) {
         if let Some(overlay) = &self.overview_overlay {
             overlay.hide_animated(target_workspace);
         }
         self.overview_open = false;
+        if was_open {
+            self.sync_foreground_window();
+        }
     }
 
     pub(crate) fn activate_overview_window(&mut self, wid: u64) {
@@ -742,10 +738,6 @@ impl AppState {
         if switching {
             // The switch samples the outgoing foreground to remember floating focus.
             self.hide_overview_animated(Some(ws_idx));
-        } else {
-            // Refocusing the old window here can undo selection while the new
-            // window is still cloaked during the scroll.
-            self.close_overview_without_refocus(Some(ws_idx));
         }
         let viewport_width = self.viewport_width_for(monitor);
         let follows_focus = self.config.behavior.fullscreen_follows_focus;
@@ -785,7 +777,13 @@ impl AppState {
             if !floating && !revealed {
                 workspace.ensure_focused_visible_animated(viewport_width);
             }
-            if let Err(error) = self.apply_layout_before_focus_sync() {
+            let layout = self.apply_layout_before_focus_sync();
+            let completed = matches!(
+                layout,
+                Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
+            );
+            self.close_overview_for_selection(ws_idx, wid, completed);
+            if let Err(error) = layout {
                 warn!("Overview layout application failed: {}", error);
                 return;
             }
@@ -797,6 +795,32 @@ impl AppState {
             self.previous_focused_hwnd = floating.then_some(wid);
             crate::ui_sync::restore_minimized_for_focus(wid);
             self.sync_foreground_window();
+        }
+    }
+
+    fn close_overview_for_selection(&mut self, ws_idx: usize, wid: u64, layout_completed: bool) {
+        let was_open = std::mem::take(&mut self.overview_open);
+        // Hiding the foreground overlay while the tile is still cloaked can
+        // reactivate the old window and send the scroll back to its column.
+        let bridge = self.focus_placeholder.as_ref().filter(|_| {
+            was_open
+                && layout_completed
+                && self.landing_will_sync_focus(self.pending_suppress_landing_focus_resync)
+                && self.focused_workspace().is_some_and(|ws| {
+                    ws.focused_visible_window() == Some(wid)
+                        && ws.is_animating_for_row(ws.focused_row())
+                })
+                && leopardwm_platform_win32::is_placement_cloaked(wid)
+        });
+        if let Some(placeholder) = bridge {
+            #[cfg(test)]
+            self.foreground_sync_targets
+                .push(Some(placeholder.window_id()));
+            if let Some(overlay) = &self.overview_overlay {
+                overlay.hide_for_reveal(ws_idx, placeholder);
+            }
+        } else if let Some(overlay) = &self.overview_overlay {
+            overlay.hide_animated(Some(ws_idx));
         }
     }
 

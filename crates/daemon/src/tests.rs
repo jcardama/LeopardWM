@@ -26448,11 +26448,23 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
     old.resume();
     next.resume();
     let full_width = test_monitors()[0].work_area.width;
-    for (reduce_motion, select_old, old_width) in [
-        (true, false, 1100),
-        (false, false, 1100),
-        (false, true, 1100),
-        (false, false, full_width),
+    for (reduce_motion, select_old, old_width, interruption) in [
+        (
+            false,
+            false,
+            full_width,
+            Some(WindowEvent::Destroyed(next.window_id)),
+        ),
+        (true, false, 1100, None),
+        (false, false, 1100, None),
+        (false, true, 1100, None),
+        (false, false, full_width, None),
+        (
+            false,
+            false,
+            full_width,
+            Some(WindowEvent::Focused(old.window_id, 150)),
+        ),
     ] {
         let selected = if select_old {
             old.window_id
@@ -26477,6 +26489,12 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
         ws.set_scroll_offset(0.0);
         state.previous_focused_hwnd = Some(old.window_id);
         state.overview_open = true;
+        let placeholder =
+            leopardwm_platform_win32::focus_placeholder::FocusPlaceholder::new().unwrap();
+        let placeholder_id = placeholder.window_id();
+        state.focus_placeholder = Some(placeholder);
+        state.injected_press_count = Some(1);
+        state.injected_focus_user_initiated = Some(true);
 
         let shows_before = state.border_show_count.load(Ordering::Relaxed);
         state.activate_overview_window(selected);
@@ -26492,23 +26510,53 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             selected
         );
         assert_eq!(state.is_animating(), !reduce_motion && !select_old);
-        assert_eq!(state.foreground_sync_targets, [Some(selected)]);
+        if old_width == full_width {
+            assert_eq!(
+                state.foreground_sync_targets,
+                [Some(placeholder_id), Some(selected)]
+            );
+        } else {
+            assert_eq!(state.foreground_sync_targets, [Some(selected)]);
+        }
         assert_eq!(
             state.border_show_count.load(Ordering::Relaxed) - shows_before,
             1
         );
+        let final_target = if interruption.is_some() {
+            old.window_id
+        } else {
+            selected
+        };
         if old_width == full_width {
             assert!(leopardwm_platform_win32::is_placement_cloaked(selected));
+            assert!(state.tick_animations(150));
+            state.apply_layout().unwrap();
+            if let Some(event) = interruption {
+                if matches!(event, WindowEvent::Destroyed(_)) {
+                    state.injected_foreground_hwnd = Some(Some(placeholder_id));
+                    state.handle_window_event(event);
+                    assert_eq!(state.previous_focused_hwnd, Some(old.window_id));
+                    assert_eq!(
+                        state.foreground_sync_targets.last(),
+                        Some(&Some(old.window_id))
+                    );
+                    continue;
+                }
+                state.handle_window_event(event);
+            }
             state.tick_animations(1000);
             let suppress = state.pending_suppress_landing_focus_resync;
             state.apply_layout().unwrap();
             state.finish_sticky_animation_landing(suppress);
-            assert!(!leopardwm_platform_win32::is_placement_cloaked(selected));
+            assert!(!leopardwm_platform_win32::is_placement_cloaked(
+                final_target
+            ));
             assert_eq!(
                 state.foreground_sync_targets,
-                [Some(selected), Some(selected)]
+                [Some(placeholder_id), Some(selected), Some(final_target)]
             );
         }
+        let selected = final_target;
         let selected_rect = state.compute_window_layout_rect(selected).unwrap();
         if reduce_motion {
             let old_rect = state.compute_window_layout_rect(old.window_id).unwrap();

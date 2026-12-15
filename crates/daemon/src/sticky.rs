@@ -332,13 +332,7 @@ impl AppState {
         // Align pending sticky focus before the single landing sync so the
         // destination window is not activated first.
         let pending_sticky = self.pending_sticky_refocus.take();
-        let landing_will_sync = !self
-            .drag_state
-            .as_ref()
-            .is_some_and(|drag| drag.removed_from_source)
-            && !self.paused
-            && !landing_suppress_focus_resync;
-        let sticky_aligned = if landing_will_sync {
+        let sticky_aligned = if self.landing_will_sync_focus(landing_suppress_focus_resync) {
             pending_sticky.is_some_and(|wid| self.prepare_sticky_refocus(wid))
         } else {
             false

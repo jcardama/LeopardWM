@@ -1,4 +1,4 @@
-//! Transparent foreground target used when an empty workspace needs to release focus.
+//! Transparent foreground target for empty workspaces and off-screen Overview selections.
 
 use crate::Win32Error;
 use leopardwm_core_layout::{Rect, WindowId};
@@ -199,8 +199,13 @@ impl FocusPlaceholder {
         }
     }
 
+    /// The daemon's own foreground target is not an application replacement.
+    pub fn window_id(&self) -> WindowId {
+        self.hwnd as WindowId
+    }
+
     /// Move the placeholder onto the selected monitor and transfer foreground only
-    /// if the parked window remains foreground throughout the handoff.
+    /// if the expected window remains foreground throughout the handoff.
     pub fn release_foreground(
         &self,
         expected: WindowId,
