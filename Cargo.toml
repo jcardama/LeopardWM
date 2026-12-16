@@ -75,7 +75,7 @@ toml = "1.1"
 directories = "6"
 
 # WebView
-wry = "0.57"
+wry = "0.58"
 raw-window-handle = { version = "0.6", features = ["std"] }
 
 [profile.release]
