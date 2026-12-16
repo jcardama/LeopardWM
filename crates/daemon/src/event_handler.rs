@@ -3929,7 +3929,9 @@ impl AppState {
             }
             self.window_move_recheck_attempts.remove(hwnd);
             self.deferred_physical_landings.remove(hwnd);
-            self.deferred_compositor_nudge_windows.remove(hwnd);
+            if self.deferred_compositor_nudge_windows.remove(hwnd) {
+                leopardwm_platform_win32::clear_compositor_repair(*hwnd);
+            }
             false
         });
         let mut deferred = deferred.into_iter();
@@ -3947,7 +3949,9 @@ impl AppState {
             {
                 self.window_move_recheck_attempts.remove(&hwnd);
                 self.deferred_physical_landings.remove(&hwnd);
-                self.deferred_compositor_nudge_windows.remove(&hwnd);
+                if self.deferred_compositor_nudge_windows.remove(&hwnd) {
+                    leopardwm_platform_win32::clear_compositor_repair(hwnd);
+                }
                 continue;
             }
             if !replay_windows.contains(&hwnd)
@@ -3976,7 +3980,9 @@ impl AppState {
             if finalize_landing {
                 let needs_compositor_nudge = self.deferred_compositor_nudge_windows.remove(&hwnd);
                 if needs_compositor_nudge {
-                    self.post_animation_nudge_pending = true;
+                    // Repair only this window when it settles, instead of
+                    // re-nudging every sticky-compositor window in the batch.
+                    leopardwm_platform_win32::request_compositor_nudge(hwnd);
                 }
                 self.last_placed_layout_rects.remove(&hwnd);
                 if let Err(error) = self.apply_layout() {

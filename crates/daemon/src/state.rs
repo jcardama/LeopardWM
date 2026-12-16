@@ -1113,9 +1113,7 @@ impl AppState {
         }
 
         if focused_monitor == 0 {
-            if let Some(&first_id) = monitor_map.keys().next() {
-                focused_monitor = first_id;
-            }
+            focused_monitor = monitor_map.keys().next().copied().unwrap_or(0);
         }
 
         let platform_config = PlatformConfig::default();

@@ -270,6 +270,9 @@ pub fn dwm_uncloak_all() {
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
         records.clear();
     }
+    if let Ok(mut repair) = COMPOSITOR_REPAIR.lock() {
+        repair.clear();
+    }
     let global_ids: Vec<WindowId> = {
         let mut guard = lock_cloaked();
         match guard.as_mut() {
@@ -834,7 +837,6 @@ pub fn apply_display_change_placements(
 struct LandingRetryState {
     queued_endpoints: HashMap<WindowId, (i32, i32, i32, i32)>,
     pre_move_windows: HashMap<WindowId, PreMoveWindow>,
-    returning_from_offscreen: HashSet<WindowId>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,13 +855,18 @@ fn apply_placements_inner(
         .as_ref()
         .map_or_else(mover::generations, |cache| cache.mover_generations.clone());
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
-        for p in placements {
-            if p.visibility == Visibility::Visible
-                && !inert_entrants.contains(&p.window_id)
-                && records.remove(&p.window_id).is_some()
-            {
-                retry_state.returning_from_offscreen.insert(p.window_id);
-            }
+        let returned: Vec<WindowId> = placements
+            .iter()
+            .filter(|p| {
+                p.visibility == Visibility::Visible
+                    && !inert_entrants.contains(&p.window_id)
+                    && records.remove(&p.window_id).is_some()
+            })
+            .map(|p| p.window_id)
+            .collect();
+        drop(records);
+        for window_id in returned {
+            mark_compositor_repair(window_id);
         }
     }
     let empty_result = ApplyPlacementsResult::default();
@@ -916,16 +923,16 @@ fn apply_placements_inner(
     );
     // Uncloak before positioning so DWM composites returning windows at their
     // new rect before the landing measurement. The retry can repeat this safely.
-    retry_state
-        .returning_from_offscreen
-        .extend(uncloak_becoming_visible(&entries));
+    for window_id in uncloak_becoming_visible(&entries) {
+        mark_compositor_repair(window_id);
+    }
     let mut async_deferrals =
         pending_async_entries(&entries, async_flag == SET_WINDOW_POS_FLAGS(0));
     async_deferrals
         .pending
         .extend(owner_deferrals.pending.iter().copied());
     if async_flag == SET_WINDOW_POS_FLAGS(0)
-        && (post_animation_landing || !retry_state.returning_from_offscreen.is_empty())
+        && (post_animation_landing || any_compositor_repair_pending())
     {
         capture_pre_move_windows(&entries, &mut retry_state.pre_move_windows);
     }
@@ -1089,37 +1096,14 @@ fn apply_placements_inner(
     // sees "no size change" and never rebuilds. A brief (w-1 -> w) resize pair
     // forces a real delta through. Scoped to known-affected classes to avoid a
     // universal flicker tax.
-    if async_flag == SET_WINDOW_POS_FLAGS(0)
-        && (post_animation_landing || !retry_state.returning_from_offscreen.is_empty())
-    {
-        let landed: Vec<&DeferEntry> = entries
-            .iter()
-            .filter(|e| {
-                !failed_window_ids.contains(&e.window_id)
-                    && lands_synchronously(e, &async_deferrals.pending)
-                    && (post_animation_landing
-                        || retry_state.returning_from_offscreen.contains(&e.window_id))
-            })
-            .collect();
-        let nudge_targets: Vec<NudgeTarget> = landed
-            .iter()
-            .filter(|e| e.w > 1)
-            .map(|e| NudgeTarget {
-                window_id: e.window_id,
-                hwnd: e.hwnd,
-                x: e.x,
-                y: e.y,
-                w: e.w,
-                h: e.h,
-            })
-            .collect();
-        let nudge_rejected =
-            nudge_sticky_compositor_windows(&nudge_targets, &retry_state.pre_move_windows);
-        surface_child::reseat_offset_surface_children(surface_reseat_parents(
-            &landed,
+    if async_flag == SET_WINDOW_POS_FLAGS(0) {
+        run_compositor_repair_pass(
+            &entries,
+            &failed_window_ids,
+            &async_deferrals.pending,
+            post_animation_landing,
             &retry_state.pre_move_windows,
-            &nudge_rejected,
-        ));
+        );
     }
 
     let landings = if async_flag == SET_WINDOW_POS_FLAGS(0) {
@@ -1408,6 +1392,132 @@ struct OffscreenRecord {
 
 static OFFSCREEN_PLACEMENTS: std::sync::LazyLock<Mutex<HashMap<WindowId, OffscreenRecord>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Per-window DirectComposition repair intent.
+///
+/// Recorded when a window leaves off-screen parking, is uncloaked while
+/// becoming visible, or when the daemon asks for a repair after a deferred
+/// post-animation landing. Consumed only when the window actually lands
+/// synchronously while its HWND identity still matches, so a deferred return
+/// keeps its intent across later applies and a recycled HWND is never nudged.
+#[derive(Clone, Copy, Debug)]
+struct CompositorRepair {
+    identity: Option<WindowIdentity>,
+    pending: bool,
+}
+
+static COMPOSITOR_REPAIR: std::sync::LazyLock<Mutex<HashMap<WindowId, CompositorRepair>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn mark_compositor_repair(window_id: WindowId) {
+    let identity = crate::window_id_to_hwnd(window_id)
+        .ok()
+        .and_then(capture_window_identity);
+    if let Ok(mut repair) = COMPOSITOR_REPAIR.lock() {
+        if let Some(record) = repair.get_mut(&window_id) {
+            if record.identity.is_none() {
+                record.identity = identity;
+            }
+            record.pending = true;
+        } else {
+            repair.insert(
+                window_id,
+                CompositorRepair {
+                    identity,
+                    pending: true,
+                },
+            );
+        }
+    }
+}
+
+/// Request a DirectComposition repair (`(w-1 -> w)` nudge) for one window when
+/// it next lands synchronously. Used when a post-animation landing was deferred
+/// for one window so that settling it does not re-nudge the other windows in
+/// the batch.
+pub fn request_compositor_nudge(window_id: WindowId) {
+    mark_compositor_repair(window_id);
+}
+
+/// True when any window has an unconsumed repair intent, so a landing pass
+/// knows it must capture pre-move window identities before positioning.
+fn any_compositor_repair_pending() -> bool {
+    COMPOSITOR_REPAIR
+        .lock()
+        .ok()
+        .is_some_and(|repair| repair.values().any(|record| record.pending))
+}
+
+/// Consume the repair intents this landing pass can satisfy. A window is
+/// consumed only when it is visible, landed synchronously, did not fail, and
+/// its HWND identity still matches the window the intent was recorded for.
+/// Everything else stays pending for a later pass; intents whose HWND died or
+/// was recycled are dropped.
+fn consume_compositor_repair_targets(
+    entries: &[DeferEntry],
+    failed_window_ids: &HashSet<WindowId>,
+    pending_async: &HashSet<WindowId>,
+) -> HashSet<WindowId> {
+    let Ok(mut repair) = COMPOSITOR_REPAIR.lock() else {
+        return HashSet::new();
+    };
+    if repair.is_empty() {
+        return HashSet::new();
+    }
+    let entry_by_id: HashMap<WindowId, &DeferEntry> = entries
+        .iter()
+        .map(|entry| (entry.window_id, entry))
+        .collect();
+    repair.retain(|window_id, record| {
+        let Some(entry) = entry_by_id.get(window_id) else {
+            // Not in this batch (for example an inactive workspace): keep it.
+            return true;
+        };
+        !record
+            .identity
+            .is_some_and(|identity| !window_identity_matches(entry.hwnd, identity))
+    });
+    let mut targets = HashSet::new();
+    for entry in entries {
+        let Some(record) = repair.get(&entry.window_id) else {
+            continue;
+        };
+        if !record.pending
+            || entry.visibility != Visibility::Visible
+            || failed_window_ids.contains(&entry.window_id)
+            || pending_async.contains(&entry.window_id)
+            || !lands_synchronously(entry, pending_async)
+        {
+            continue;
+        }
+        targets.insert(entry.window_id);
+    }
+    for window_id in &targets {
+        if let Some(record) = repair.get_mut(window_id) {
+            record.pending = false;
+        }
+    }
+    targets
+}
+
+/// Drop any pending DirectComposition repair intent for one window. Called when
+/// the daemon abandons a deferred landing (window removed, hidden, or
+/// minimized) so a later unrelated apply never nudges it.
+pub fn clear_compositor_repair(window_id: WindowId) {
+    if let Ok(mut repair) = COMPOSITOR_REPAIR.lock() {
+        repair.remove(&window_id);
+    }
+}
+
+/// True when a repair intent for this window is still waiting to be consumed by
+/// a synchronous landing.
+pub fn compositor_repair_pending(window_id: WindowId) -> bool {
+    COMPOSITOR_REPAIR
+        .lock()
+        .ok()
+        .and_then(|repair| repair.get(&window_id).map(|record| record.pending))
+        .unwrap_or(false)
+}
 
 pub fn forget_offscreen_placement(window_id: WindowId) {
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
@@ -3222,6 +3332,61 @@ fn is_sticky_compositor_class(class: &str) -> bool {
     STICKY_COMPOSITOR_CLASSES.contains(&class)
 }
 
+/// Run the DirectComposition swap-chain repair for one synchronous landing pass.
+///
+/// Per-window repair intents owned by this module (`COMPOSITOR_REPAIR`) survive
+/// deferred landings and are consumed only when their window actually lands
+/// synchronously here, so settling a deferred window nudges only that window.
+/// A post-animation batch additionally nudges every landed sticky-compositor
+/// window it contains, as it always did.
+fn run_compositor_repair_pass(
+    entries: &[DeferEntry],
+    failed_window_ids: &HashSet<WindowId>,
+    pending_async: &HashSet<WindowId>,
+    post_animation_landing: bool,
+    pre_move_windows: &HashMap<WindowId, PreMoveWindow>,
+) {
+    let mut nudge_ids =
+        consume_compositor_repair_targets(entries, failed_window_ids, pending_async);
+    if post_animation_landing {
+        nudge_ids.extend(
+            entries
+                .iter()
+                .filter(|e| {
+                    !failed_window_ids.contains(&e.window_id)
+                        && lands_synchronously(e, pending_async)
+                })
+                .map(|e| e.window_id),
+        );
+    }
+    let landed: Vec<&DeferEntry> = entries
+        .iter()
+        .filter(|e| {
+            nudge_ids.contains(&e.window_id)
+                && !failed_window_ids.contains(&e.window_id)
+                && lands_synchronously(e, pending_async)
+        })
+        .collect();
+    let nudge_targets: Vec<NudgeTarget> = landed
+        .iter()
+        .filter(|e| e.w > 1)
+        .map(|e| NudgeTarget {
+            window_id: e.window_id,
+            hwnd: e.hwnd,
+            x: e.x,
+            y: e.y,
+            w: e.w,
+            h: e.h,
+        })
+        .collect();
+    let nudge_rejected = nudge_sticky_compositor_windows(&nudge_targets, pre_move_windows);
+    surface_child::reseat_offset_surface_children(surface_reseat_parents(
+        &landed,
+        pre_move_windows,
+        &nudge_rejected,
+    ));
+}
+
 fn lands_synchronously(entry: &DeferEntry, pending: &HashSet<WindowId>) -> bool {
     entry.visibility == Visibility::Visible
         && !pending.contains(&entry.window_id)
@@ -3664,6 +3829,113 @@ pub(crate) mod tests {
     // Owner probes sweep the process-global async-position map; the exclusive test
     // leaves a marked window whose owner thread does not pump messages.
     pub(crate) static OWNER_SWEEP: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    #[test]
+    fn compositor_repair_targets_only_include_marked_windows() {
+        let a = u64::MAX - 201;
+        let b = u64::MAX - 202;
+        request_compositor_nudge(a);
+        let entries = [
+            DeferEntry {
+                hwnd: HWND(std::ptr::dangling_mut::<std::ffi::c_void>()),
+                ..fresh_inset_entry(a, 0)
+            },
+            DeferEntry {
+                hwnd: HWND(std::ptr::dangling_mut::<std::ffi::c_void>()),
+                ..fresh_inset_entry(b, 0)
+            },
+        ];
+        let failed = HashSet::new();
+        let pending = HashSet::new();
+        assert!(any_compositor_repair_pending());
+        let targets = consume_compositor_repair_targets(&entries, &failed, &pending);
+        assert_eq!(targets, HashSet::from([a]));
+        assert!(!compositor_repair_pending(a));
+        assert!(!compositor_repair_pending(b));
+        // A second pass must not re-nudge the already-repaired window.
+        let again = consume_compositor_repair_targets(&entries, &failed, &pending);
+        assert!(again.is_empty());
+        // The batch-wide post-animation nudge still covers every landed
+        // sticky-compositor window regardless of per-window intents.
+        let landed: Vec<DeferEntry> = entries
+            .iter()
+            .filter(|e| lands_synchronously(e, &pending))
+            .map(|e| DeferEntry {
+                hwnd: e.hwnd,
+                ..fresh_inset_entry(e.window_id, 0)
+            })
+            .collect();
+        assert_eq!(landed.len(), 2);
+        clear_compositor_repair(a);
+        clear_compositor_repair(b);
+    }
+
+    #[test]
+    fn compositor_repair_intent_survives_a_deferred_return_and_clears_on_landing() {
+        let wid = u64::MAX - 203;
+        let hwnd = HWND(std::ptr::dangling_mut::<std::ffi::c_void>());
+        request_compositor_nudge(wid);
+        let entries = [DeferEntry {
+            hwnd,
+            ..fresh_inset_entry(wid, 0)
+        }];
+        // The window's queued async move has not landed yet: the intent must be
+        // kept for a later pass instead of expiring with this one.
+        let deferred = HashSet::from([wid]);
+        let targets = consume_compositor_repair_targets(&entries, &HashSet::new(), &deferred);
+        assert!(targets.is_empty());
+        assert!(compositor_repair_pending(wid));
+        // Next pass: it lands synchronously and the intent is consumed.
+        let landed = consume_compositor_repair_targets(&entries, &HashSet::new(), &HashSet::new());
+        assert_eq!(landed, HashSet::from([wid]));
+        assert!(!compositor_repair_pending(wid));
+        // And it is not nudged a second time.
+        let again = consume_compositor_repair_targets(&entries, &HashSet::new(), &HashSet::new());
+        assert!(again.is_empty());
+        clear_compositor_repair(wid);
+    }
+
+    #[test]
+    fn compositor_repair_intent_survives_a_batch_without_its_window() {
+        let wid = u64::MAX - 204;
+        request_compositor_nudge(wid);
+        assert!(compositor_repair_pending(wid));
+        // The window is on an inactive workspace, so it is absent from this
+        // batch. Its intent must survive for the same window lifetime, and the
+        // unrelated window in this batch must not become a nudge target.
+        let other = [DeferEntry {
+            hwnd: HWND(std::ptr::dangling_mut::<std::ffi::c_void>()),
+            ..fresh_inset_entry(u64::MAX - 205, 0)
+        }];
+        let targets = consume_compositor_repair_targets(&other, &HashSet::new(), &HashSet::new());
+        assert!(targets.is_empty());
+        assert!(compositor_repair_pending(wid));
+        // The daemon clears it explicitly when it abandons the landing.
+        clear_compositor_repair(wid);
+        assert!(!compositor_repair_pending(wid));
+    }
+
+    #[test]
+    fn compositor_repair_intent_requires_a_synchronous_visible_landing() {
+        let wid = u64::MAX - 206;
+        request_compositor_nudge(wid);
+        let parked = [DeferEntry {
+            hwnd: HWND(std::ptr::dangling_mut::<std::ffi::c_void>()),
+            visibility: Visibility::OffScreenLeft,
+            ..fresh_inset_entry(wid, 0)
+        }];
+        let targets = consume_compositor_repair_targets(&parked, &HashSet::new(), &HashSet::new());
+        assert!(targets.is_empty());
+        assert!(compositor_repair_pending(wid));
+        let failed = HashSet::from([wid]);
+        let visible = [DeferEntry {
+            hwnd: HWND(std::ptr::dangling_mut::<std::ffi::c_void>()),
+            ..fresh_inset_entry(wid, 0)
+        }];
+        assert!(consume_compositor_repair_targets(&visible, &failed, &HashSet::new()).is_empty());
+        assert!(compositor_repair_pending(wid));
+        clear_compositor_repair(wid);
+    }
 
     #[test]
     fn test_uncloak_all_managed_with_invalid_ids() {

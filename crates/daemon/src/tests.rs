@@ -36117,6 +36117,133 @@ fn test_persisted_signature_detects_unfocused_row_changes() {
 }
 
 #[test]
+fn test_two_window_post_animation_deferral_nudges_only_the_deferred_window() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let landed_wid = u64::MAX - 199;
+    let deferred_wid = u64::MAX - 200;
+    for wid in [landed_wid, deferred_wid] {
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(wid, Some(480))
+            .unwrap();
+        assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
+    }
+    let placements = state.workspaces[&1][0].compute_placements(state.layout_viewport(1));
+    let rect_of = |wid: u64| placements.iter().find(|p| p.window_id == wid).unwrap().rect;
+    let landing = |wid: u64, deferred: bool| leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect_of(wid),
+        actual_visible_rect: (!deferred).then(|| rect_of(wid)),
+        actual_outer_rect: (!deferred).then(|| rect_of(wid)),
+        failed: false,
+        unreadable: false,
+        measurement_deferred: deferred,
+    };
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
+        // 1. Post-animation landing: one window lands, the other defers.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![landing(landed_wid, false), landing(deferred_wid, true)],
+            },
+        },
+        // 2. A later, ordinary (non post-animation) apply settles the deferred one.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![landing(landed_wid, false), landing(deferred_wid, false)],
+            },
+        },
+    ]));
+    state.post_animation_nudge_pending = true;
+    state.apply_layout().unwrap();
+    assert!(!state.post_animation_nudge_pending);
+    assert_eq!(
+        state.deferred_compositor_nudge_windows,
+        std::collections::HashSet::from([deferred_wid]),
+        "only the deferred window may carry a pending compositor repair"
+    );
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(
+        landed_wid
+    ));
+    assert!(leopardwm_platform_win32::compositor_repair_pending(
+        deferred_wid
+    ));
+
+    // The ordinary landing settles the deferred window; its repair intent is
+    // consumed by that landing without a post-animation flag.
+    state.apply_layout().unwrap();
+    assert!(state.deferred_compositor_nudge_windows.is_empty());
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(
+        deferred_wid
+    ));
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(
+        landed_wid
+    ));
+}
+
+#[test]
+fn test_stale_compositor_repair_request_is_abandoned_when_window_leaves_batch() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let wid = u64::MAX - 201;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(960))
+        .unwrap();
+    let rect = state.workspaces[&1][0]
+        .compute_placements(state.layout_viewport(1))
+        .into_iter()
+        .find(|p| p.window_id == wid)
+        .unwrap()
+        .rect;
+    let deferred = leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect,
+        actual_visible_rect: None,
+        actual_outer_rect: None,
+        failed: false,
+        unreadable: false,
+        measurement_deferred: true,
+    };
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![deferred],
+            },
+        },
+        // The window is gone from the batch on the next successful landing.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: Vec::new(),
+            },
+        },
+    ]));
+    state.post_animation_nudge_pending = true;
+    state.apply_layout().unwrap();
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+    assert!(leopardwm_platform_win32::compositor_repair_pending(wid));
+
+    // Remove the window from layout; the next successful landing no longer
+    // includes it, so the stale intent must be abandoned.
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .remove_window(wid)
+        .unwrap();
+    state.apply_layout().unwrap();
+    assert!(!state.deferred_compositor_nudge_windows.contains(&wid));
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
+}
+
+#[test]
 fn test_deferred_post_animation_landing_preserves_compositor_nudge_until_finalized() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
