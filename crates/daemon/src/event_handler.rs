@@ -48,6 +48,15 @@ pub(crate) fn defer_snapback_while_settling(
     settling && recently_maximized
 }
 
+/// Preserve an applied width rule only on a newly created standalone column.
+fn protect_admitted_rule_width(workspace: &mut Workspace, hwnd: u64) {
+    if let Some((row, column, _)) = workspace.find_window_location_rc(hwnd) {
+        if workspace.columns_for_row(row)[column].len() == 1 {
+            workspace.set_manual_width_for_window(hwnd, true);
+        }
+    }
+}
+
 fn is_transient_console_host(title: &str, class_name: &str, executable: &str) -> bool {
     let title_lower = title.to_ascii_lowercase();
     class_name == "ConsoleWindowClass"
@@ -1362,14 +1371,15 @@ impl AppState {
 
             // Automatic re-admission preserves the hidden window's width; explicit
             // readmission instead reapplies the rule's viewport fraction.
-            let rule_width_px = if kind == AdmissionKind::ExplicitReadmit {
-                rule_column_width.map(|f| ((f * f64::from(viewport_width)).round() as i32).max(100))
+            let remembered_width = if kind == AdmissionKind::ExplicitReadmit {
+                None
             } else {
-                self.take_remembered_column_width(hwnd).or_else(|| {
-                    rule_column_width
-                        .map(|f| ((f * f64::from(viewport_width)).round() as i32).max(100))
-                })
+                self.take_remembered_column_width(hwnd)
             };
+            let rule_width_applied = remembered_width.is_none() && rule_column_width.is_some();
+            let rule_width_px = remembered_width.or_else(|| {
+                rule_column_width.map(|f| ((f * f64::from(viewport_width)).round() as i32).max(100))
+            });
             let take_workspace_focus = if recreated_slot.is_some() {
                 self.config.behavior.focus_new_windows && !opens_in_background
             } else {
@@ -1409,6 +1419,11 @@ impl AppState {
                             recreated_slot.as_ref(),
                             viewport_width,
                         );
+                        // A width rule only applies when admission created a column.
+                        // Joining an existing stack must not change its width policy.
+                        if result.is_some() && rule_width_applied && recreated_slot.is_none() {
+                            protect_admitted_rule_width(workspace, hwnd);
+                        }
                         if result.is_some()
                             && recreated_slot.is_none()
                             && (rule_maximized || native_maximized_at_admission)

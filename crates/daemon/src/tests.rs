@@ -23245,6 +23245,60 @@ fn test_created_event_applies_rule_column_width_fraction() {
 }
 
 #[test]
+fn rule_column_width_overrides_automatic_sizing_until_reset() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        column_width: Some(0.5),
+        ..Default::default()
+    }];
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state
+        .injected_window_info
+        .insert(0, make_test_window_info(0));
+    state.handle_window_event(WindowEvent::Created(0, 0));
+    let viewport = state.viewport_width_for(1);
+    state.prepare_layout_geometry();
+    let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    assert_eq!(ws.columns()[0].width(), viewport / 2);
+    assert!(ws.manual_width_for_window(0));
+    ws.insert_window(1, None).unwrap();
+    ws.auto_size_columns(viewport, Some([1.0, 0.5, 1.0 / 3.0]));
+    assert_eq!(ws.columns()[0].width(), viewport / 2);
+    ws.reset_automatic_column_widths(viewport, [1.0, 0.5, 1.0 / 3.0]);
+    assert!(!ws.manual_width_for_window(0));
+}
+
+#[test]
+fn rule_width_does_not_change_an_existing_stack_policy() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.behavior.new_window_placement = crate::config::NewWindowPlacement::InColumn;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        column_width: Some(0.5),
+        ..Default::default()
+    }];
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(1, Some(600))
+        .unwrap();
+    state.prepare_layout_geometry();
+    let initial_width = state.workspaces[&1][0].columns()[0].width();
+    state
+        .injected_window_info
+        .insert(0, make_test_window_info(0));
+    state.handle_window_event(WindowEvent::Created(0, 0));
+    let ws = &state.workspaces[&1][0];
+    assert_eq!(ws.column_count(), 1);
+    assert_eq!(ws.columns()[0].width(), initial_width);
+    assert!(!ws.manual_width_for_window(0));
+}
+
+#[test]
 fn test_created_event_focus_new_windows_false_preserves_focus() {
     let mut config = test_config();
     config.behavior.focus_new_windows = false;

@@ -178,6 +178,11 @@ row and reapply automatic widths. With automatic sizing disabled, the command
 keeps its usual equalization behavior. Floating and minimized-only windows do
 not count as active columns.
 
+A `window_rules` `column_width` applied to a new standalone column also takes
+priority over automatic sizing until the row is reset. When a window joins an
+existing stack, the stack keeps its current width and width policy. Automatic
+re-admission still prefers a remembered width over the initial rule width.
+
 By default, resizing a tiled window with the mouse snaps to width and height presets. Set `mouse_resize = "free"` under `[layout]`, or choose Free under Settings → Layout → Mouse resize, to keep the dragged size instead.
 
 By default, partially visible tiled columns can overlap another monitor. Set `offscreen_mode = "park"` under `[layout]`, or choose Park off-screen under Settings → Layout → Off-screen columns, to move columns that would overlap another monitor outside the virtual screen. Oversized columns retain the default behavior.
