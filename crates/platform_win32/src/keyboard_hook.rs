@@ -9,10 +9,13 @@ use crate::{
     fn_mod_bit, recover_poisoned_mutex, HotkeyEvent, HotkeyId, Modifiers, Win32Error,
     WM_QUIT_LLHOOK_THREAD,
 };
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc,
+    mpsc, Mutex, MutexGuard,
 };
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,11 +42,149 @@ pub struct HotkeyBind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardHookEvent {
     /// A configured hotkey matched.
-    Hotkey(HotkeyEvent),
+    Hotkey(HotkeyEvent, Option<u64>),
     /// A Settings recorder captured a chord.
     Recorded { modifiers: Modifiers, vk: u32 },
 }
 
+/// How long a new hook thread has to report its install result.
+pub(crate) const HOOK_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long dropping a handle waits for its hook thread to stop.
+const HOOK_STOP_TIMEOUT: Duration = Duration::from_millis(300);
+
+thread_local! {
+    static HOOK_THREAD_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Make the calling hook thread's callbacks act for the owner `generation`.
+pub(crate) fn bind_hook_thread(generation: u64) {
+    HOOK_THREAD_GENERATION.set(generation);
+}
+
+/// Which instance of a low-level hook may touch that hook's process-global state.
+///
+/// A handle retires its generation before it waits for the hook thread, so a
+/// replacement can claim at once and a predecessor that is still hung can no
+/// longer reach the state: its callbacks fail `commit` and `run_if_current`.
+/// `commit` holds the lock across the check and the Rust-only commit, so
+/// neither `retire` nor `claim` can interleave with it. Never hold that lock
+/// across an OS call; `run_if_current` checks immediately before one instead.
+pub(crate) struct HookOwner {
+    current: Mutex<u64>,
+}
+
+impl HookOwner {
+    pub(crate) const fn new() -> Self {
+        Self {
+            current: Mutex::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.current.lock().unwrap_or_else(recover_poisoned_mutex)
+    }
+
+    /// Become the owner and publish its state, or return `None` if another
+    /// owner is installed. `publish` runs before any callback can commit.
+    pub(crate) fn claim(&self, publish: impl FnOnce()) -> Option<u64> {
+        let mut current = self.lock();
+        if *current != 0 {
+            return None;
+        }
+        publish();
+        let generation = crate::user_press::next_observer_generation();
+        *current = generation;
+        Some(generation)
+    }
+
+    /// Give up `generation` and clear its state. A generation that is no
+    /// longer current leaves its replacement's state alone.
+    pub(crate) fn retire(&self, generation: u64, clear: impl FnOnce()) {
+        let mut current = self.lock();
+        if *current == generation {
+            *current = 0;
+            clear();
+        }
+    }
+
+    /// Run a Rust-only commit if the calling hook thread still owns the state.
+    /// `commit` must not call back into this owner or block: `retire` waits for it.
+    pub(crate) fn commit<R>(&self, commit: impl FnOnce() -> R) -> Option<R> {
+        self.commit_for(HOOK_THREAD_GENERATION.get(), commit)
+    }
+
+    /// `commit` for a caller that is not the hook thread but knows its generation.
+    pub(crate) fn commit_for<R>(&self, generation: u64, commit: impl FnOnce() -> R) -> Option<R> {
+        let current = self.lock();
+        (generation != 0 && *current == generation).then(commit)
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.commit(|| ()).is_some()
+    }
+
+    /// Run an OS effect if the calling hook thread still owns the state. The
+    /// check is not held across the effect, which cannot be revoked once made.
+    pub(crate) fn run_if_current(&self, effect: impl FnOnce()) -> bool {
+        let current = self.is_current();
+        if current {
+            effect();
+        }
+        current
+    }
+}
+
+/// Where a new hook thread reports its install result.
+pub(crate) struct HookStartup(mpsc::SyncSender<Result<u32, Win32Error>>);
+
+impl HookStartup {
+    /// Returns `false` when the installer already gave up. The thread must then
+    /// undo its install and exit without publishing anything.
+    pub(crate) fn report(self, result: Result<u32, Win32Error>) -> bool {
+        self.0.send(result).is_ok()
+    }
+}
+
+/// Start a hook thread and wait a bounded time for it to report its thread id.
+/// The report is a rendezvous, so a thread that reports after this returns an
+/// error is told so and cancels itself.
+pub(crate) fn start_hook_thread(
+    name: &str,
+    timeout: Duration,
+    spawn: impl FnOnce(HookStartup) -> Result<JoinHandle<()>, Win32Error>,
+) -> Result<(u32, JoinHandle<()>), Win32Error> {
+    let (tx, rx) = mpsc::sync_channel(0);
+    let thread = spawn(HookStartup(tx))?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(thread_id)) => Ok((thread_id, thread)),
+        Ok(Err(error)) => Err(error),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(Win32Error::HookInstallFailed(format!(
+            "{name} thread did not start within {timeout:?}"
+        ))),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Win32Error::HookInstallFailed(format!(
+            "{name} thread exited before it started"
+        ))),
+    }
+}
+
+/// Ask a hook thread to unhook, then wait up to `HOOK_STOP_TIMEOUT` for it to
+/// finish. The thread is never joined: that would also wait for its
+/// thread-local destructors, which are not bounded. A thread still running
+/// afterwards is left behind; its owner is retired.
+pub(crate) fn stop_hook_thread(thread_id: u32, thread: Option<JoinHandle<()>>) {
+    unsafe {
+        let _ = PostThreadMessageW(thread_id, WM_QUIT_LLHOOK_THREAD, WPARAM(0), LPARAM(0));
+    }
+    let Some(thread) = thread else {
+        return;
+    };
+    let deadline = Instant::now() + HOOK_STOP_TIMEOUT;
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+static KEYBOARD_OWNER: HookOwner = HookOwner::new();
 static HOOK_SENDER: std::sync::Mutex<Option<mpsc::Sender<KeyboardHookEvent>>> =
     std::sync::Mutex::new(None);
 static HOOK_BINDS: std::sync::Mutex<Vec<HotkeyBind>> = std::sync::Mutex::new(Vec::new());
@@ -220,9 +361,11 @@ fn focus_lock_mask(vk: u32, held: bool, mut live: Modifiers) -> Option<u16> {
     menu_mask(live)
 }
 
-pub(crate) fn mask_focus_lock(vk: u32) {
+/// Read the live modifier state and return the key that masks the focus lock
+/// `vk`, if one is needed. Only queries; the caller injects it.
+pub(crate) fn pending_focus_lock_mask(vk: u32) -> Option<u16> {
     if vk != VK_MENU as u32 && vk != VK_LWIN as u32 {
-        return;
+        return None;
     }
     let held = focus_lock_held(vk);
     let down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
@@ -233,7 +376,11 @@ pub(crate) fn mask_focus_lock(vk: u32) {
         win: down(VK_LWIN) || down(VK_RWIN),
         fn_mods: 0,
     };
-    if let Some(mask) = focus_lock_mask(vk, held, live) {
+    focus_lock_mask(vk, held, live)
+}
+
+pub(crate) fn mask_focus_lock(vk: u32) {
+    if let Some(mask) = pending_focus_lock_mask(vk) {
         unsafe { send_menu_mask(mask) };
     }
 }
@@ -432,43 +579,8 @@ pub struct KeyboardHookHandle {
 
 impl Drop for KeyboardHookHandle {
     fn drop(&mut self) {
-        crate::user_press::set_keyboard_observer_installed(self.generation, false);
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT_LLHOOK_THREAD, WPARAM(0), LPARAM(0));
-        }
-        if let Some(thread) = self.thread.take() {
-            for _ in 0..30 {
-                if thread.is_finished() {
-                    let _ = thread.join();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        HOOK_RECORDING.store(false, Ordering::SeqCst);
-        let mut sender = HOOK_SENDER.lock().unwrap_or_else(recover_poisoned_mutex);
-        *sender = None;
-        drop(sender);
-        let mut binds = HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex);
-        binds.clear();
-        drop(binds);
-        let mut held = HOOK_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
-        held.clear();
-        drop(held);
-        HOOK_OVERVIEW_HELD
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex)
-            .clear();
-        let mut mask = HOOK_FN_MOD_MASK
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex);
-        *mask = 0;
-        drop(mask);
-        reset_focus_lock_state();
-        let mut pending = HOOK_RECORDED_PENDING
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex);
-        *pending = None;
+        retire_keyboard_owner(self.generation);
+        stop_hook_thread(self.thread_id, self.thread.take());
         tracing::debug!("Keyboard hook stopped");
     }
 }
@@ -480,26 +592,61 @@ pub(crate) fn reset_focus_lock_state() {
         .unwrap_or_else(recover_poisoned_mutex) = 0;
 }
 
-fn reset_held_keys() -> Result<(), Win32Error> {
-    {
-        let mut held = HOOK_HELD
-            .lock()
-            .map_err(|_| Win32Error::HookInstallFailed("Hook held mutex poisoned".to_string()))?;
-        held.clear();
-    }
+fn reset_held_keys() {
+    HOOK_HELD
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex)
+        .clear();
     reset_focus_lock_state();
-    {
-        let mut pending = HOOK_RECORDED_PENDING.lock().map_err(|_| {
-            Win32Error::HookInstallFailed("Recorded-pending mutex poisoned".to_string())
-        })?;
-        *pending = None;
-    }
+    *HOOK_RECORDED_PENDING
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex) = None;
     HOOK_OVERVIEW_HELD
         .lock()
         .unwrap_or_else(recover_poisoned_mutex)
         .clear();
     HOOK_RECORDING.store(false, Ordering::SeqCst);
-    Ok(())
+}
+
+/// Become the keyboard hook's owner with a fresh state, or `None` if a hook is
+/// already installed.
+fn claim_keyboard_owner(
+    binds: Vec<HotkeyBind>,
+    sender: mpsc::Sender<KeyboardHookEvent>,
+) -> Option<u64> {
+    let fn_mod_mask = binds
+        .iter()
+        .fold(0u16, |mask, b| mask | b.modifiers.fn_mods);
+    KEYBOARD_OWNER.claim(|| {
+        *HOOK_SENDER.lock().unwrap_or_else(recover_poisoned_mutex) = Some(sender);
+        *HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex) = binds;
+        *HOOK_FN_MOD_MASK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = fn_mod_mask;
+        reset_held_keys();
+    })
+}
+
+fn clear_keyboard_state() {
+    *HOOK_SENDER.lock().unwrap_or_else(recover_poisoned_mutex) = None;
+    HOOK_BINDS
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex)
+        .clear();
+    *HOOK_FN_MOD_MASK
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex) = 0;
+    reset_held_keys();
+}
+
+/// Give up the keyboard hook's ownership and its observer together. The
+/// observer is published and cleared only under the owner lock, so a hook that
+/// retires while its install is still starting can never leave one published.
+fn retire_keyboard_owner(generation: u64) {
+    KEYBOARD_OWNER.retire(generation, || {
+        crate::user_press::set_keyboard_observer_installed(generation, false);
+        clear_keyboard_state();
+    });
 }
 
 /// Install the keyboard hook for the given binds. Spawns a dedicated thread
@@ -508,43 +655,58 @@ fn reset_held_keys() -> Result<(), Win32Error> {
 pub fn install_keyboard_hook(
     binds: Vec<HotkeyBind>,
 ) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
+    install_keyboard_hook_with(binds, HOOK_STARTUP_TIMEOUT, spawn_keyboard_hook_thread)
+}
+
+fn install_keyboard_hook_with(
+    binds: Vec<HotkeyBind>,
+    startup_timeout: Duration,
+    spawn: impl FnOnce(u64, HookStartup) -> Result<JoinHandle<()>, Win32Error>,
+) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
     let count = binds.len();
     let (tx, rx) = mpsc::channel();
-
+    let generation = claim_keyboard_owner(binds, tx).ok_or_else(|| {
+        Win32Error::HookInstallFailed(
+            "Keyboard hook already installed - drop existing handle first".to_string(),
+        )
+    })?;
+    let (thread_id, thread) = start_hook_thread("Keyboard hook", startup_timeout, |startup| {
+        spawn(generation, startup)
+    })
+    .inspect_err(|_| retire_keyboard_owner(generation))?;
+    // The pump may already have exited and retired this owner; publishing then
+    // would leave an observer for a hook that no longer exists.
+    if KEYBOARD_OWNER
+        .commit_for(generation, || {
+            crate::user_press::set_keyboard_observer_installed(generation, true)
+        })
+        .is_none()
     {
-        let mut sender = HOOK_SENDER
-            .lock()
-            .map_err(|_| Win32Error::HookInstallFailed("Hook sender mutex poisoned".to_string()))?;
-        if sender.is_some() {
-            return Err(Win32Error::HookInstallFailed(
-                "Keyboard hook already installed - drop existing handle first".to_string(),
-            ));
-        }
-        *sender = Some(tx);
+        return Err(Win32Error::HookInstallFailed(
+            "Keyboard hook thread stopped during startup".to_string(),
+        ));
     }
-    let fn_mod_mask = binds
-        .iter()
-        .fold(0u16, |mask, b| mask | b.modifiers.fn_mods);
-    {
-        let mut b = HOOK_BINDS
-            .lock()
-            .map_err(|_| Win32Error::HookInstallFailed("Hook binds mutex poisoned".to_string()))?;
-        *b = binds;
-    }
-    {
-        let mut mask = HOOK_FN_MOD_MASK.lock().map_err(|_| {
-            Win32Error::HookInstallFailed("Hook fn-mod mask mutex poisoned".to_string())
-        })?;
-        *mask = fn_mod_mask;
-    }
-    reset_held_keys()?;
 
-    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<u32, Win32Error>>();
+    tracing::info!("Keyboard hook installed ({} hotkeys)", count);
 
-    let generation = crate::user_press::next_observer_generation();
-    let thread = std::thread::Builder::new()
+    Ok((
+        KeyboardHookHandle {
+            thread_id,
+            generation,
+            thread: Some(thread),
+        },
+        rx,
+    ))
+}
+
+fn spawn_keyboard_hook_thread(
+    generation: u64,
+    startup: HookStartup,
+) -> Result<JoinHandle<()>, Win32Error> {
+    std::thread::Builder::new()
         .name("hotkey-hook".into())
         .spawn(move || unsafe {
+            bind_hook_thread(generation);
             let thread_id = GetCurrentThreadId();
 
             // Ensure the message queue exists before signalling init.
@@ -555,7 +717,7 @@ pub fn install_keyboard_hook(
             {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = init_tx.send(Err(Win32Error::HookInstallFailed(format!(
+                    startup.report(Err(Win32Error::HookInstallFailed(format!(
                         "SetWindowsHookExW for keyboard hook failed: {}",
                         e
                     ))));
@@ -563,8 +725,10 @@ pub fn install_keyboard_hook(
                 }
             };
 
-            crate::user_press::set_keyboard_observer_installed(generation, true);
-            let _ = init_tx.send(Ok(thread_id));
+            if !startup.report(Ok(thread_id)) {
+                let _ = UnhookWindowsHookEx(hook);
+                return;
+            }
 
             // Message pump — required for WH_KEYBOARD_LL callbacks.
             loop {
@@ -578,27 +742,12 @@ pub fn install_keyboard_hook(
                 let _ = DispatchMessageW(&msg);
             }
 
-            crate::user_press::set_keyboard_observer_installed(generation, false);
+            retire_keyboard_owner(generation);
             let _ = UnhookWindowsHookEx(hook);
         })
         .map_err(|e| {
             Win32Error::HookInstallFailed(format!("Failed to spawn hotkey hook thread: {}", e))
-        })?;
-
-    let thread_id = init_rx.recv().map_err(|_| {
-        Win32Error::HookInstallFailed("Keyboard hook thread initialization failed".to_string())
-    })??;
-
-    tracing::info!("Keyboard hook installed ({} hotkeys)", count);
-
-    Ok((
-        KeyboardHookHandle {
-            thread_id,
-            generation,
-            thread: Some(thread),
-        },
-        rx,
-    ))
+        })
 }
 
 /// Low-level keyboard hook callback. Wrapped in `catch_unwind` so a panic can't
@@ -630,68 +779,191 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
         WM_KEYUP | WM_SYSKEYUP => KeyMsg::Up,
         _ => KeyMsg::Other,
     };
-    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-    let vk = kb.vkCode;
-    let recording = HOOK_RECORDING.load(Ordering::SeqCst);
-    if crate::overview::input_target().is_none() {
-        clear_overview_press_ownership();
-    }
-
-    if msg == KeyMsg::Up {
-        let fn_held = *HOOK_FN_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
-        let recording_fn_held = *HOOK_RECORDING_FN_HELD
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex);
-        let pending_recorded_vk = *HOOK_RECORDED_PENDING
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex);
-        let action = decide(
-            msg,
-            vk,
-            Modifiers::default(),
-            recording,
-            &[],
-            0,
-            fn_held,
-            recording_fn_held,
-            false,
-            false,
-            pending_recorded_vk,
-        );
-        if pending_recorded_vk == Some(vk) {
-            let mut pending = HOOK_RECORDED_PENDING
-                .lock()
-                .unwrap_or_else(recover_poisoned_mutex);
-            *pending = None;
-        }
-        if let Some(bit) = fn_mod_bit(vk) {
-            let mut held = HOOK_FN_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
-            *held &= !bit;
-            drop(held);
-            let mut recording_held = HOOK_RECORDING_FN_HELD
-                .lock()
-                .unwrap_or_else(recover_poisoned_mutex);
-            *recording_held &= !bit;
-        }
-        let mut held = HOOK_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
-        held.release(vk as i32, kb.flags.contains(LLKHF_INJECTED));
-        drop(held);
-        return apply_action(action, ncode, wparam, lparam);
-    }
-
-    if msg != KeyMsg::Down {
+    let foreground = (msg == KeyMsg::Down)
+        .then(crate::get_foreground_window)
+        .flatten();
+    if !KEYBOARD_OWNER.is_current() {
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
-
-    let held = Modifiers {
-        ctrl: GetAsyncKeyState(VK_LCONTROL) < 0 || GetAsyncKeyState(VK_RCONTROL) < 0,
-        alt: GetAsyncKeyState(VK_LMENU) < 0,
-        shift: GetAsyncKeyState(VK_LSHIFT) < 0 || GetAsyncKeyState(VK_RSHIFT) < 0,
-        win: GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0,
-        fn_mods: 0,
+    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    // Only decides whether stale overview press ownership is dropped. Routing
+    // looks the overview up again once matching is done.
+    let overview_open_at_match = crate::overview::input_target().is_some();
+    let (held, alt_gr) = if msg == KeyMsg::Down {
+        (
+            Modifiers {
+                ctrl: GetAsyncKeyState(VK_LCONTROL) < 0 || GetAsyncKeyState(VK_RCONTROL) < 0,
+                alt: GetAsyncKeyState(VK_LMENU) < 0,
+                shift: GetAsyncKeyState(VK_LSHIFT) < 0 || GetAsyncKeyState(VK_RSHIFT) < 0,
+                win: GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0,
+                fn_mods: 0,
+            },
+            GetAsyncKeyState(VK_RMENU) < 0,
+        )
+    } else {
+        (Modifiers::default(), false)
     };
-    let action = decide_key_down(kb, recording, held, GetAsyncKeyState(VK_RMENU) < 0);
-    apply_action(action, ncode, wparam, lparam)
+    let mut overview_target = None;
+    let routed =
+        decide_key_if_owner(msg, kb, held, alt_gr, overview_open_at_match).and_then(|matched| {
+            route_key_if_owner(
+                msg,
+                kb.vkCode,
+                wparam.0 as u32 == WM_KEYDOWN,
+                matched,
+                || {
+                    overview_target = crate::overview::input_target();
+                    overview_target.is_some()
+                },
+            )
+        });
+    match routed {
+        Some(action) => {
+            // Logging can block on I/O, so never under the owner lock `retire` waits for.
+            if matches!(action, Action::SwallowHotkey { emit: false, .. }) {
+                tracing::debug!(
+                    vk = format_args!("{:#x}", kb.vkCode),
+                    source = if kb.flags.contains(LLKHF_INJECTED) {
+                        "injected"
+                    } else {
+                        "physical"
+                    },
+                    "Hotkey dropped as repeat"
+                );
+            }
+            apply_action(action, foreground, overview_target, ncode, wparam, lparam)
+        }
+        None => CallNextHookEx(None, ncode, wparam, lparam),
+    }
+}
+
+/// Match one key event and commit its held-key state, but only while this hook
+/// thread still owns that state. `overview_open` is the overview as it was when
+/// matching began. `None` means the hook was replaced and the key must pass
+/// untouched.
+fn decide_key_if_owner(
+    msg: KeyMsg,
+    kb: &KBDLLHOOKSTRUCT,
+    held: Modifiers,
+    alt_gr: bool,
+    overview_open: bool,
+) -> Option<Action> {
+    KEYBOARD_OWNER.commit(|| decide_key(msg, kb, held, alt_gr, overview_open))
+}
+
+fn decide_key(
+    msg: KeyMsg,
+    kb: &KBDLLHOOKSTRUCT,
+    held: Modifiers,
+    alt_gr: bool,
+    overview_open: bool,
+) -> Action {
+    let recording = HOOK_RECORDING.load(Ordering::SeqCst);
+    if !overview_open {
+        clear_overview_press_ownership();
+    }
+    match msg {
+        KeyMsg::Up => decide_key_up(kb, recording),
+        KeyMsg::Down => decide_key_down(kb, recording, held, alt_gr),
+        KeyMsg::Other => Action::Pass,
+    }
+}
+
+/// Route a matched `action` through the overview as it is now, not as it was
+/// when matching began: a hotkey whose overview closed meanwhile must still
+/// emit, and one whose overview opened meanwhile must route to it. The lookup
+/// is an OS call, so it runs before the owner lock, and the owner is checked
+/// again under that lock before overview press ownership changes.
+fn route_key_if_owner(
+    msg: KeyMsg,
+    vk: u32,
+    native_key_down: bool,
+    action: Action,
+    overview_open: impl FnOnce() -> bool,
+) -> Option<Action> {
+    if msg == KeyMsg::Other {
+        return Some(action);
+    }
+    let overview_open = overview_open();
+    KEYBOARD_OWNER.commit(|| route_key(msg, vk, native_key_down, action, overview_open))
+}
+
+fn route_key(
+    msg: KeyMsg,
+    vk: u32,
+    native_key_down: bool,
+    action: Action,
+    overview_open: bool,
+) -> Action {
+    let overview_active = overview_open && !HOOK_RECORDING.load(Ordering::SeqCst);
+    let overview_action = if let Action::SwallowHotkey { event, .. } = action {
+        HOOK_BINDS
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .iter()
+            .find(|bind| bind.id == event.id)
+            .and_then(|bind| bind.overview_action)
+    } else {
+        None
+    };
+    let action = route_overview_action(
+        native_key_down,
+        vk,
+        action,
+        overview_active,
+        overview_action,
+    );
+    retain_overview_press(
+        msg,
+        vk,
+        action,
+        overview_active,
+        &mut HOOK_OVERVIEW_HELD
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex),
+    )
+}
+
+fn decide_key_up(kb: &KBDLLHOOKSTRUCT, recording: bool) -> Action {
+    let vk = kb.vkCode;
+    let fn_held = *HOOK_FN_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
+    let recording_fn_held = *HOOK_RECORDING_FN_HELD
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex);
+    let pending_recorded_vk = *HOOK_RECORDED_PENDING
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex);
+    let action = decide(
+        KeyMsg::Up,
+        vk,
+        Modifiers::default(),
+        recording,
+        &[],
+        0,
+        fn_held,
+        recording_fn_held,
+        false,
+        false,
+        pending_recorded_vk,
+    );
+    if pending_recorded_vk == Some(vk) {
+        let mut pending = HOOK_RECORDED_PENDING
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        *pending = None;
+    }
+    if let Some(bit) = fn_mod_bit(vk) {
+        let mut held = HOOK_FN_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
+        *held &= !bit;
+        drop(held);
+        let mut recording_held = HOOK_RECORDING_FN_HELD
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        *recording_held &= !bit;
+    }
+    let mut held = HOOK_HELD.lock().unwrap_or_else(recover_poisoned_mutex);
+    held.release(vk as i32, kb.flags.contains(LLKHF_INJECTED));
+    action
 }
 
 fn decide_key_down(
@@ -761,95 +1033,110 @@ fn decide_key_down(
         pending_recorded_vk,
     );
     drop(binds);
-    if matches!(action, Action::SwallowHotkey { emit: false, .. }) {
-        tracing::debug!(
-            vk = format_args!("{vk:#x}"),
-            source = if injected { "injected" } else { "physical" },
-            "Hotkey dropped as repeat"
-        );
-    }
     action
 }
 
-unsafe fn apply_action(action: Action, ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let msg = match wparam.0 as u32 {
-        WM_KEYDOWN | WM_SYSKEYDOWN => KeyMsg::Down,
-        WM_KEYUP | WM_SYSKEYUP => KeyMsg::Up,
-        _ => KeyMsg::Other,
-    };
-    let vk = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
-    let target = crate::overview::input_target();
-    let overview_active = target.is_some() && !HOOK_RECORDING.load(Ordering::SeqCst);
-    let overview_action = if let Action::SwallowHotkey { event, .. } = action {
-        HOOK_BINDS
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex)
-            .iter()
-            .find(|bind| bind.id == event.id)
-            .and_then(|bind| bind.overview_action)
+/// Commit the Rust-only effects of `action` (events to the receiver, recorder
+/// state), but only while this hook thread still owns that state. `false`
+/// means the hook was replaced: the key must pass and nothing may be sent.
+fn commit_action_if_owner(action: Action, foreground: Option<u64>) -> bool {
+    KEYBOARD_OWNER
+        .commit(|| match action {
+            Action::SwallowHotkey {
+                event, emit: true, ..
+            } => send_event(KeyboardHookEvent::Hotkey(event, foreground)),
+            Action::SwallowRecorded { modifiers, vk, .. } => {
+                send_event(KeyboardHookEvent::Recorded { modifiers, vk });
+                // One-shot capture closes the swallow window before JS posts its stop event.
+                set_recording(false);
+                *HOOK_RECORDED_PENDING
+                    .lock()
+                    .unwrap_or_else(recover_poisoned_mutex) = Some(vk);
+            }
+            Action::PassRecorded { modifiers, vk } => {
+                send_event(KeyboardHookEvent::Recorded { modifiers, vk });
+                set_recording(false);
+            }
+            _ => {}
+        })
+        .is_some()
+}
+
+/// What a hook callback returns for a key once its action is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Chain,
+    Swallow,
+}
+
+/// Commit `action` and run its OS effects through `post_overview` and
+/// `send_mask`, but only while this hook thread still owns the hook. A replaced
+/// hook chains the key and sends nothing.
+fn resolve_action(
+    action: Action,
+    foreground: Option<u64>,
+    post_overview: impl FnOnce(crate::overview::OverviewInput),
+    send_mask: impl FnOnce(u16),
+) -> Verdict {
+    if commit_action_if_owner(action, foreground) {
+        perform_action(action, post_overview, send_mask)
     } else {
-        None
-    };
-    let action = route_overview_action(
-        wparam.0 as u32 == WM_KEYDOWN,
-        vk,
-        action,
-        overview_active,
-        overview_action,
-    );
-    let action = retain_overview_press(
-        msg,
-        vk,
-        action,
-        overview_active,
-        &mut HOOK_OVERVIEW_HELD
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex),
-    );
+        Verdict::Chain
+    }
+}
+
+/// The OS effects of an already committed `action`. Each is checked against the
+/// owner just before it runs. A key whose overview post was skipped chains: an
+/// effect that never happened must not be swallowed.
+fn perform_action(
+    action: Action,
+    post_overview: impl FnOnce(crate::overview::OverviewInput),
+    send_mask: impl FnOnce(u16),
+) -> Verdict {
     match action {
         Action::SwallowOverview { input, mask } => {
-            if let Some(target) = target {
+            if !KEYBOARD_OWNER.run_if_current(|| post_overview(input)) {
+                return Verdict::Chain;
+            }
+            send_mask_if_current(mask, send_mask);
+            Verdict::Swallow
+        }
+        Action::Pass | Action::RecordingControl | Action::PassRecorded { .. } => Verdict::Chain,
+        Action::Swallow => Verdict::Swallow,
+        Action::SwallowHotkey { mask, .. } | Action::SwallowRecorded { mask, .. } => {
+            send_mask_if_current(mask, send_mask);
+            Verdict::Swallow
+        }
+    }
+}
+
+fn send_mask_if_current(mask: Option<u16>, send_mask: impl FnOnce(u16)) {
+    if let Some(vk) = mask {
+        KEYBOARD_OWNER.run_if_current(|| send_mask(vk));
+    }
+}
+
+unsafe fn apply_action(
+    action: Action,
+    foreground: Option<u64>,
+    overview_target: Option<crate::overview::OverviewInputTarget>,
+    ncode: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let verdict = resolve_action(
+        action,
+        foreground,
+        |input| {
+            if let Some(target) = overview_target {
                 crate::overview::post_input(target, input);
             }
-            if let Some(vk) = mask {
-                send_menu_mask(vk);
-            }
-            LRESULT(1)
-        }
-        Action::Pass | Action::RecordingControl => CallNextHookEx(None, ncode, wparam, lparam),
-        Action::Swallow => LRESULT(1),
-        Action::SwallowHotkey { event, emit, mask } => {
-            if emit {
-                send_event(KeyboardHookEvent::Hotkey(event));
-            }
-            if let Some(vk) = mask {
-                send_menu_mask(vk);
-            }
-            LRESULT(1)
-        }
-        Action::SwallowRecorded {
-            modifiers,
-            vk,
-            mask,
-        } => {
-            send_event(KeyboardHookEvent::Recorded { modifiers, vk });
-            // One-shot capture closes the swallow window before JS posts its stop event.
-            set_recording(false);
-            let mut pending = HOOK_RECORDED_PENDING
-                .lock()
-                .unwrap_or_else(recover_poisoned_mutex);
-            *pending = Some(vk);
-            drop(pending);
-            if let Some(vk) = mask {
-                send_menu_mask(vk);
-            }
-            LRESULT(1)
-        }
-        Action::PassRecorded { modifiers, vk } => {
-            send_event(KeyboardHookEvent::Recorded { modifiers, vk });
-            set_recording(false);
-            CallNextHookEx(None, ncode, wparam, lparam)
-        }
+        },
+        |vk| send_menu_mask(vk),
+    );
+    match verdict {
+        Verdict::Chain => CallNextHookEx(None, ncode, wparam, lparam),
+        Verdict::Swallow => LRESULT(1),
     }
 }
 
@@ -863,7 +1150,7 @@ fn send_event(event: KeyboardHookEvent) {
 /// Tap a key after swallowing a bind: Ctrl masks bare Win so Start stays closed,
 /// and the unassigned VK 0xE8 masks bare Alt so the app's menu bar stays inactive.
 /// Alt uses an unused key rather than Ctrl because Ctrl+Alt acts as AltGr on some layouts.
-unsafe fn send_menu_mask(vk: u16) {
+pub(crate) unsafe fn send_menu_mask(vk: u16) {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -883,15 +1170,744 @@ unsafe fn send_menu_mask(vk: u16) {
 #[cfg(test)]
 pub(crate) static HOOK_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Bounds every blocking wait in the ownership tests.
+#[cfg(test)]
+pub(crate) const HOOK_TEST_WAIT: Duration = Duration::from_secs(5);
+
+/// Stand-in for a hook thread: binds its owner generation like the real ones,
+/// reports a started hook (thread id 0, which `stop_hook_thread` cannot post
+/// to), then runs `callbacks`. No OS hook is installed.
+#[cfg(test)]
+pub(crate) fn fake_hook_thread(
+    generation: u64,
+    startup: HookStartup,
+    callbacks: impl FnOnce() + Send + 'static,
+) -> Result<JoinHandle<()>, Win32Error> {
+    Ok(std::thread::spawn(move || {
+        bind_hook_thread(generation);
+        if startup.report(Ok(0)) {
+            callbacks();
+        }
+    }))
+}
+
+/// Makes the calling test thread act as the hook thread of `generation`.
+#[cfg(test)]
+pub(crate) struct BoundThread;
+
+#[cfg(test)]
+impl BoundThread {
+    pub(crate) fn new(generation: u64) -> Self {
+        bind_hook_thread(generation);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for BoundThread {
+    fn drop(&mut self) {
+        bind_hook_thread(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_WAIT: Duration = HOOK_TEST_WAIT;
+
+    fn ctrl_alt() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        }
+    }
+
+    fn install_idle_hook(
+        binds: Vec<HotkeyBind>,
+    ) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
+        install_keyboard_hook_with(binds, TEST_WAIT, |generation, startup| {
+            fake_hook_thread(generation, startup, || {})
+        })
+    }
+
+    /// Owns the keyboard hook state on the calling thread, as a hook thread does.
+    struct OwnedHook {
+        generation: u64,
+        _bound: BoundThread,
+    }
+
+    impl OwnedHook {
+        fn claim() -> Self {
+            let (sender, _receiver) = mpsc::channel();
+            let generation =
+                claim_keyboard_owner(Vec::new(), sender).expect("keyboard hook slot is free");
+            Self {
+                generation,
+                _bound: BoundThread::new(generation),
+            }
+        }
+    }
+
+    impl Drop for OwnedHook {
+        fn drop(&mut self) {
+            retire_keyboard_owner(self.generation);
+        }
+    }
+
+    /// A replacement hook installed while its predecessor's thread is still
+    /// hung inside a callback that has not yet reached its owner check.
+    struct ReplacedOwner<T> {
+        replacement: KeyboardHookHandle,
+        events: mpsc::Receiver<KeyboardHookEvent>,
+        resume: mpsc::Sender<()>,
+        stale: mpsc::Receiver<T>,
+    }
+
+    impl<T> ReplacedOwner<T> {
+        /// Let the hung predecessor run `stale_callback` now and return its result.
+        fn resume_predecessor(&self) -> T {
+            self.resume.send(()).unwrap();
+            self.stale.recv_timeout(TEST_WAIT).unwrap()
+        }
+    }
+
+    /// Drop a hook whose thread never stops, which gives up on the thread after
+    /// the bounded stop wait, then install a replacement.
+    fn replace_hung_owner<T: Send + 'static>(
+        replacement_binds: Vec<HotkeyBind>,
+        stale_callback: impl FnOnce() -> T + Send + 'static,
+    ) -> ReplacedOwner<T> {
+        let (resume, resume_rx) = mpsc::channel();
+        let (finished_tx, stale) = mpsc::channel();
+        let (hung, _events) =
+            install_keyboard_hook_with(Vec::new(), TEST_WAIT, |generation, startup| {
+                fake_hook_thread(generation, startup, move || {
+                    let _ = resume_rx.recv_timeout(TEST_WAIT);
+                    let _ = finished_tx.send(stale_callback());
+                })
+            })
+            .unwrap();
+        drop(hung);
+        let (replacement, events) = install_idle_hook(replacement_binds).unwrap();
+        ReplacedOwner {
+            replacement,
+            events,
+            resume,
+            stale,
+        }
+    }
+
+    fn self_injected_key(vk: u32) -> KBDLLHOOKSTRUCT {
+        let mut key = test_key(vk, false);
+        key.dwExtraInfo = crate::user_press::SELF_INJECTED_INPUT_TAG;
+        key
+    }
+
+    #[test]
+    fn hook_owner_admits_only_the_threads_of_its_current_generation() {
+        fn on_hook_thread<R: Send>(generation: u64, f: impl FnOnce() -> R + Send) -> R {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        bind_hook_thread(generation);
+                        f()
+                    })
+                    .join()
+                    .unwrap()
+            })
+        }
+
+        let owner = HookOwner::new();
+        let probe = |generation| {
+            on_hook_thread(generation, || {
+                let effect_ran = AtomicBool::new(false);
+                (
+                    owner.commit(|| ()).is_some(),
+                    owner.run_if_current(|| effect_ran.store(true, Ordering::SeqCst)),
+                    effect_ran.load(Ordering::SeqCst),
+                )
+            })
+        };
+        let first = owner.claim(|| ()).unwrap();
+        assert_eq!(probe(first), (true, true, true));
+        assert_eq!(
+            probe(0),
+            (false, false, false),
+            "unbound threads own nothing"
+        );
+        assert_eq!(probe(first + 1000), (false, false, false));
+
+        let mut cleared = false;
+        owner.retire(first, || cleared = true);
+        assert!(cleared);
+        assert_eq!(
+            probe(first),
+            (false, false, false),
+            "a retired owner is inert"
+        );
+
+        let second = owner.claim(|| ()).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(
+            probe(first),
+            (false, false, false),
+            "a replacement does not revive its predecessor"
+        );
+        assert_eq!(probe(second), (true, true, true));
+    }
+
+    #[test]
+    fn timed_out_keyboard_owner_cannot_mark_replacement_press_as_repeat() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let modifiers = ctrl_alt();
+        let replacement_bind = bind(modifiers, 0x48);
+        let replaced = replace_hung_owner(vec![replacement_bind], move || {
+            decide_key_if_owner(
+                KeyMsg::Down,
+                &self_injected_key(0x48),
+                modifiers,
+                false,
+                false,
+            )
+        });
+
+        let stale = replaced.resume_predecessor();
+        let _bound = BoundThread::new(replaced.replacement.generation);
+        let first_press = decide_key_if_owner(
+            KeyMsg::Down,
+            &self_injected_key(0x48),
+            modifiers,
+            false,
+            false,
+        );
+
+        assert_eq!(
+            stale, None,
+            "a replaced hook must let the key pass untouched"
+        );
+        assert_eq!(
+            first_press,
+            Some(Action::SwallowHotkey {
+                event: HotkeyEvent {
+                    id: replacement_bind.id,
+                },
+                emit: true,
+                mask: None,
+            }),
+            "a stale key-down must not consume the replacement's first press"
+        );
+    }
+
+    fn hotkey_action() -> Action {
+        Action::SwallowHotkey {
+            event: HotkeyEvent { id: 7 },
+            emit: true,
+            mask: Some(VK_MENU_MASK),
+        }
+    }
+
+    fn recorded_action() -> Action {
+        Action::SwallowRecorded {
+            modifiers: Modifiers::default(),
+            vk: 0x48,
+            mask: Some(VK_CONTROL as u16),
+        }
+    }
+
+    fn overview_action() -> Action {
+        Action::SwallowOverview {
+            input: crate::overview::OverviewInput::Key(0x0D),
+            mask: Some(VK_CONTROL as u16),
+        }
+    }
+
+    /// The verdict for `action` and how many OS effects (overview post, mask)
+    /// it ran, without making any live call.
+    fn resolve_counting_effects(action: Action) -> (Verdict, usize) {
+        let effects = std::sync::atomic::AtomicUsize::new(0);
+        let verdict = resolve_action(
+            action,
+            Some(123),
+            |_| {
+                effects.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {
+                effects.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        (verdict, effects.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn timed_out_keyboard_owner_cannot_send_swallow_or_end_replacement_recording() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let replaced = replace_hung_owner(Vec::new(), || {
+            [
+                hotkey_action(),
+                recorded_action(),
+                overview_action(),
+                Action::Swallow,
+            ]
+            .map(resolve_counting_effects)
+        });
+        set_recording(true);
+
+        let stale = replaced.resume_predecessor();
+        let replacement_recording = HOOK_RECORDING.load(Ordering::SeqCst);
+        let replacement_pending = *HOOK_RECORDED_PENDING.lock().unwrap();
+        let stale_events = replaced.events.try_recv();
+        let _bound = BoundThread::new(replaced.replacement.generation);
+        let replacement = [hotkey_action(), overview_action()].map(resolve_counting_effects);
+
+        assert_eq!(
+            stale,
+            [(Verdict::Chain, 0); 4],
+            "a replaced hook chains every key and runs no effect"
+        );
+        assert!(
+            stale_events.is_err(),
+            "a replaced hook must not send events"
+        );
+        assert!(
+            replacement_recording && replacement_pending.is_none(),
+            "a stale recorded chord must not end the replacement's recording"
+        );
+        assert_eq!(
+            replacement,
+            [(Verdict::Swallow, 1), (Verdict::Swallow, 2)],
+            "the replacement swallows and masks its own keys"
+        );
+        assert!(matches!(
+            replaced.events.try_recv(),
+            Ok(KeyboardHookEvent::Hotkey(HotkeyEvent { id: 7 }, Some(123)))
+        ));
+    }
+
+    #[test]
+    fn hook_retired_after_its_commit_chains_overview_input_and_sends_no_mask() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+
+        // Retired between the commit and the overview post: the input never
+        // reached the overview, so the key must not be swallowed.
+        let owner = OwnedHook::claim();
+        assert!(commit_action_if_owner(overview_action(), None));
+        retire_keyboard_owner(owner.generation);
+        let effects = std::sync::atomic::AtomicUsize::new(0);
+        let skipped_post = perform_action(
+            overview_action(),
+            |_| {
+                effects.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {
+                effects.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let skipped_effects = effects.load(Ordering::SeqCst);
+
+        // Retired while posting: the post happened and is not revocable, but
+        // the mask that follows it is not sent.
+        let owner = OwnedHook::claim();
+        assert!(commit_action_if_owner(overview_action(), None));
+        let masks = std::sync::atomic::AtomicUsize::new(0);
+        let retired_in_post = perform_action(
+            overview_action(),
+            |_| retire_keyboard_owner(owner.generation),
+            |_| {
+                masks.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!((skipped_post, skipped_effects), (Verdict::Chain, 0));
+        assert_eq!(retired_in_post, Verdict::Swallow);
+        assert_eq!(masks.load(Ordering::SeqCst), 0);
+    }
+
+    fn overview_mapped_bind(modifiers: Modifiers) -> (HotkeyBind, crate::overview::OverviewAction) {
+        let navigate =
+            crate::overview::OverviewAction::Navigate(crate::overview::OverviewDirection::Right);
+        let mapped = HotkeyBind {
+            overview_action: Some(navigate),
+            ..bind(modifiers, 0x48)
+        };
+        (mapped, navigate)
+    }
+
+    #[test]
+    fn overview_routing_follows_the_overview_at_routing_time_not_at_match_time() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let _owner = OwnedHook::claim();
+        let modifiers = ctrl_alt();
+        let (mapped, navigate) = overview_mapped_bind(modifiers);
+        for (open_at_match, open_at_routing, expected) in [
+            // The overview closed after matching began: the hotkey still runs.
+            (
+                true,
+                false,
+                Action::SwallowHotkey {
+                    event: HotkeyEvent { id: mapped.id },
+                    emit: true,
+                    mask: None,
+                },
+            ),
+            // The overview opened after matching began: the key goes to it.
+            (
+                false,
+                true,
+                Action::SwallowOverview {
+                    input: crate::overview::OverviewInput::Action(navigate),
+                    mask: None,
+                },
+            ),
+        ] {
+            reset_held_keys();
+            *HOOK_BINDS.lock().unwrap() = vec![mapped];
+            HOOK_OVERVIEW_HELD.lock().unwrap().push(0x50);
+
+            let matched = decide_key_if_owner(
+                KeyMsg::Down,
+                &self_injected_key(0x48),
+                modifiers,
+                false,
+                open_at_match,
+            )
+            .unwrap();
+            let ownership_kept = HOOK_OVERVIEW_HELD.lock().unwrap().contains(&0x50);
+            let routed = route_key_if_owner(KeyMsg::Down, 0x48, true, matched, || open_at_routing);
+
+            assert_eq!(
+                ownership_kept, open_at_match,
+                "stale overview press ownership is dropped only when no overview was open at match time"
+            );
+            assert_eq!(
+                routed,
+                Some(expected),
+                "open_at_match={open_at_match}, open_at_routing={open_at_routing}"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_lookup_runs_outside_the_owner_lock_and_routing_revalidates_ownership() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let owner = OwnedHook::claim();
+        let modifiers = ctrl_alt();
+        let (mapped, _) = overview_mapped_bind(modifiers);
+        *HOOK_BINDS.lock().unwrap() = vec![mapped];
+        let matched = decide_key_if_owner(
+            KeyMsg::Down,
+            &self_injected_key(0x48),
+            modifiers,
+            false,
+            true,
+        )
+        .unwrap();
+
+        let lookup_was_unlocked = std::cell::Cell::new(false);
+        let routed = route_key_if_owner(KeyMsg::Down, 0x48, true, matched, || {
+            let unlocked = KEYBOARD_OWNER.current.try_lock().is_ok();
+            lookup_was_unlocked.set(unlocked);
+            if unlocked {
+                // The hook is replaced while the lookup is in flight.
+                retire_keyboard_owner(owner.generation);
+            }
+            true
+        });
+
+        assert!(
+            lookup_was_unlocked.get(),
+            "the overview lookup is an OS call and must not run under the owner lock"
+        );
+        assert_eq!(
+            routed, None,
+            "a hook replaced during the lookup must not route"
+        );
+        assert!(
+            HOOK_OVERVIEW_HELD.lock().unwrap().is_empty(),
+            "a replaced hook must not claim overview press ownership"
+        );
+    }
+
+    #[test]
+    fn early_pump_exit_never_leaves_a_phantom_keyboard_observer() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        // The press count is available only with both observers published.
+        let mouse_generation = crate::user_press::next_observer_generation();
+        crate::user_press::set_mouse_observer_installed(mouse_generation, true);
+
+        // The hook thread has already given up when the installer goes to
+        // publish: the install fails and nothing is published.
+        let early = install_keyboard_hook_with(Vec::new(), TEST_WAIT, |generation, startup| {
+            Ok(std::thread::spawn(move || {
+                bind_hook_thread(generation);
+                retire_keyboard_owner(generation);
+                let _ = startup.report(Ok(0));
+            }))
+        });
+        let early_failed = early.is_err();
+        let after_early_exit = crate::user_press_count();
+
+        // The pump exits after the installer published: the observer goes too.
+        let (exit, exit_rx) = mpsc::channel();
+        let (exited_tx, exited) = mpsc::channel();
+        let late = install_keyboard_hook_with(Vec::new(), TEST_WAIT, |generation, startup| {
+            Ok(std::thread::spawn(move || {
+                bind_hook_thread(generation);
+                if startup.report(Ok(0)) {
+                    let _ = exit_rx.recv_timeout(TEST_WAIT);
+                    retire_keyboard_owner(generation);
+                    let _ = exited_tx.send(());
+                }
+            }))
+        });
+        let late_installed = late.is_ok();
+        let while_running = crate::user_press_count();
+        exit.send(()).unwrap();
+        exited.recv_timeout(TEST_WAIT).unwrap();
+        let after_late_exit = crate::user_press_count();
+        drop(late);
+        crate::user_press::set_mouse_observer_installed(mouse_generation, false);
+
+        assert!(
+            early_failed,
+            "a hook that stopped during startup must fail the install"
+        );
+        assert_eq!(after_early_exit, None, "no observer for a retired startup");
+        assert!(late_installed && while_running.is_some());
+        assert_eq!(after_late_exit, None, "the observer ends with the pump");
+    }
+
+    #[test]
+    fn stopping_a_hook_thread_does_not_wait_for_its_exit_destructors() {
+        struct StallOnExit {
+            release: mpsc::Receiver<()>,
+            finished: std::sync::Arc<AtomicBool>,
+        }
+
+        impl Drop for StallOnExit {
+            fn drop(&mut self) {
+                let _ = self.release.recv_timeout(TEST_WAIT);
+                self.finished.store(true, Ordering::SeqCst);
+            }
+        }
+
+        thread_local! {
+            static STALL: std::cell::RefCell<Option<StallOnExit>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let (release, release_rx) = mpsc::channel();
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let finished = finished.clone();
+            move || {
+                STALL.with(|stall| {
+                    *stall.borrow_mut() = Some(StallOnExit {
+                        release: release_rx,
+                        finished,
+                    });
+                });
+            }
+        });
+
+        stop_hook_thread(0, Some(thread));
+        let waited_for_destructor = finished.load(Ordering::SeqCst);
+        release.send(()).unwrap();
+
+        assert!(
+            !waited_for_destructor,
+            "joining the thread would block teardown on its destructors"
+        );
+    }
+
+    #[test]
+    fn repeat_press_decision_logs_nothing_under_the_owner_lock() {
+        struct EventCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+        impl tracing::Subscriber for EventCounter {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let _owner = OwnedHook::claim();
+        let modifiers = ctrl_alt();
+        *HOOK_BINDS.lock().unwrap() = vec![bind(modifiers, 0x48)];
+        let events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let press = || {
+            decide_key_if_owner(
+                KeyMsg::Down,
+                &self_injected_key(0x48),
+                modifiers,
+                false,
+                false,
+            )
+        };
+
+        let (first, repeat) =
+            tracing::subscriber::with_default(EventCounter(events.clone()), || (press(), press()));
+
+        assert!(matches!(
+            first,
+            Some(Action::SwallowHotkey { emit: true, .. })
+        ));
+        assert!(matches!(
+            repeat,
+            Some(Action::SwallowHotkey { emit: false, .. })
+        ));
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            0,
+            "a slow log sink under the owner lock would stall retirement"
+        );
+    }
+
+    #[test]
+    fn keyboard_hook_rejects_a_second_install_and_reinstalls_after_drop() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let modifiers = ctrl_alt();
+        let (first, _first_events) = install_idle_hook(vec![bind(modifiers, 0x48)]).unwrap();
+
+        let second = install_keyboard_hook_with(Vec::new(), TEST_WAIT, |_, _| {
+            panic!("a rejected install must not start a thread")
+        });
+        assert!(matches!(second, Err(Win32Error::HookInstallFailed(_))));
+        {
+            let _bound = BoundThread::new(first.generation);
+            assert!(
+                KEYBOARD_OWNER.is_current(),
+                "a rejected install must not displace the installed hook"
+            );
+        }
+        drop(first);
+
+        let replacement_bind = bind(modifiers, 0x49);
+        let (replacement, _events) = install_idle_hook(vec![replacement_bind]).unwrap();
+        let _bound = BoundThread::new(replacement.generation);
+        let decide = |vk| {
+            decide_key_if_owner(
+                KeyMsg::Down,
+                &self_injected_key(vk),
+                modifiers,
+                false,
+                false,
+            )
+        };
+        assert_eq!(decide(0x48), Some(Action::Pass), "the old binds are gone");
+        assert_eq!(
+            decide(0x49),
+            Some(Action::SwallowHotkey {
+                event: HotkeyEvent {
+                    id: replacement_bind.id,
+                },
+                emit: true,
+                mask: None,
+            })
+        );
+    }
+
+    #[test]
+    fn late_keyboard_startup_is_cancelled_and_publishes_no_observer() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        // The press count is available only with both observers published, so a
+        // late keyboard publication would turn this `None` into `Some`.
+        let mouse_generation = crate::user_press::next_observer_generation();
+        crate::user_press::set_mouse_observer_installed(mouse_generation, true);
+        let (go, go_rx) = mpsc::channel();
+        let (reported, reported_rx) = mpsc::channel();
+
+        let late = install_keyboard_hook_with(
+            vec![bind(ctrl_alt(), 0x48)],
+            Duration::from_millis(50),
+            |generation, startup| {
+                Ok(std::thread::spawn(move || {
+                    bind_hook_thread(generation);
+                    let _ = go_rx.recv_timeout(TEST_WAIT);
+                    let _ = reported.send(startup.report(Ok(0)));
+                }))
+            },
+        );
+        let late_install_failed = matches!(late, Err(Win32Error::HookInstallFailed(_)));
+        go.send(()).unwrap();
+        let late_report_accepted = reported_rx.recv_timeout(TEST_WAIT).unwrap();
+        let observed = crate::user_press_count();
+        let sender_left_behind = HOOK_SENDER.lock().unwrap().is_some();
+        let replacement = install_idle_hook(Vec::new());
+        crate::user_press::set_mouse_observer_installed(mouse_generation, false);
+
+        assert!(
+            late_install_failed,
+            "an unresponsive hook thread must time out"
+        );
+        assert!(!late_report_accepted, "a late report must be refused");
+        assert_eq!(
+            observed, None,
+            "a cancelled startup must not publish an observer"
+        );
+        assert!(
+            !sender_left_behind,
+            "a cancelled startup must release the hook state"
+        );
+        assert!(
+            replacement.is_ok(),
+            "a cancelled startup must not block a reinstall"
+        );
+    }
+
+    #[test]
+    fn failed_keyboard_install_releases_ownership_and_state() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        type Spawn = Box<dyn FnOnce(u64, HookStartup) -> Result<JoinHandle<()>, Win32Error>>;
+        let failures: [Spawn; 2] = [
+            Box::new(|_, _| Err(Win32Error::HookInstallFailed("spawn failed".into()))),
+            Box::new(|generation, startup| {
+                Ok(std::thread::spawn(move || {
+                    bind_hook_thread(generation);
+                    let _ =
+                        startup.report(Err(Win32Error::HookInstallFailed("hook refused".into())));
+                }))
+            }),
+        ];
+        for spawn in failures {
+            let result = install_keyboard_hook_with(vec![bind(ctrl_alt(), 0x48)], TEST_WAIT, spawn);
+            assert!(matches!(result, Err(Win32Error::HookInstallFailed(_))));
+            assert!(HOOK_SENDER.lock().unwrap().is_none());
+            assert!(HOOK_BINDS.lock().unwrap().is_empty());
+        }
+        assert!(
+            install_idle_hook(Vec::new()).is_ok(),
+            "a failed install must not leave the hook looking installed"
+        );
+    }
 
     #[test]
     fn keyboard_hook_counts_only_new_non_modifier_presses() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
-        reset_held_keys().unwrap();
+        reset_held_keys();
+        let _owner = OwnedHook::claim();
         let keyboard_generation = crate::user_press::next_observer_generation();
         let mouse_generation = crate::user_press::next_observer_generation();
         crate::user_press::set_keyboard_observer_installed(keyboard_generation, true);
@@ -936,7 +1952,7 @@ mod tests {
                 "message={message}, vk={vk}, flags={flags:?}, extra_info={extra_info}"
             );
         }
-        reset_held_keys().unwrap();
+        reset_held_keys();
         crate::user_press::set_keyboard_observer_installed(keyboard_generation, false);
         crate::user_press::set_mouse_observer_installed(mouse_generation, false);
     }
@@ -963,20 +1979,16 @@ mod tests {
     }
 
     fn release_key(kb: &KBDLLHOOKSTRUCT) {
-        unsafe {
-            keyboard_ll_hook_inner(
-                0,
-                WPARAM(WM_KEYUP as usize),
-                LPARAM(kb as *const _ as isize),
-            );
-        }
+        let action = decide_key_if_owner(KeyMsg::Up, kb, Modifiers::default(), false, false);
+        assert!(action.is_some(), "the test thread must own the hook");
     }
 
     #[test]
     fn physical_hold_does_not_block_injected_chord() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
-        reset_held_keys().unwrap();
+        reset_held_keys();
+        let _owner = OwnedHook::claim();
         let modifiers = Modifiers {
             ctrl: true,
             alt: true,
@@ -1018,14 +2030,15 @@ mod tests {
             Action::SwallowHotkey { emit: false, .. }
         ));
         HOOK_BINDS.lock().unwrap().clear();
-        reset_held_keys().unwrap();
+        reset_held_keys();
     }
 
     #[test]
     fn physical_repeat_fires_only_after_its_own_release() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
-        reset_held_keys().unwrap();
+        reset_held_keys();
+        let _owner = OwnedHook::claim();
         let modifiers = Modifiers {
             ctrl: true,
             alt: true,
@@ -1055,7 +2068,7 @@ mod tests {
             Action::SwallowHotkey { emit: true, .. }
         ));
         HOOK_BINDS.lock().unwrap().clear();
-        reset_held_keys().unwrap();
+        reset_held_keys();
     }
 
     fn win_ctrl() -> Modifiers {
@@ -1090,7 +2103,7 @@ mod tests {
         assert!(owned.is_empty());
 
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
-        reset_held_keys().unwrap();
+        reset_held_keys();
         HOOK_HELD.lock().unwrap().physical.extend([0x48, 0x49]);
         HOOK_OVERVIEW_HELD.lock().unwrap().push(0x48);
         clear_overview_press_ownership();
@@ -1149,7 +2162,7 @@ mod tests {
             );
             HOOK_HELD.lock().unwrap().release(0x48, false);
         }
-        reset_held_keys().unwrap();
+        reset_held_keys();
     }
 
     #[test]
@@ -1265,7 +2278,7 @@ mod tests {
     #[test]
     fn hook_install_reset_clears_every_held_key_tracker() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
-        reset_held_keys().unwrap();
+        reset_held_keys();
         HOOK_HELD.lock().unwrap().press(0x48, false);
         HOOK_HELD.lock().unwrap().press(0x49, true);
         HOOK_OVERVIEW_HELD.lock().unwrap().push(0x48);
@@ -1273,7 +2286,7 @@ mod tests {
         *HOOK_RECORDING_FN_HELD.lock().unwrap() = 2;
         *HOOK_RECORDED_PENDING.lock().unwrap() = Some(0x49);
         HOOK_RECORDING.store(true, Ordering::SeqCst);
-        reset_held_keys().unwrap();
+        reset_held_keys();
         assert!(HOOK_HELD.lock().unwrap().physical.is_empty());
         assert!(HOOK_HELD.lock().unwrap().injected.is_empty());
         assert!(HOOK_OVERVIEW_HELD.lock().unwrap().is_empty());

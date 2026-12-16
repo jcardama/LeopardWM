@@ -615,6 +615,7 @@ unsafe fn init_layered_transparent(hwnd: HWND) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("thumbnail::init_layered_backing", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         None,
@@ -657,6 +658,52 @@ const _UNUSED_IMPORTS: (SET_WINDOW_POS_FLAGS, i32) = (SWP_NOZORDER, CW_USEDEFAUL
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layered_backing_attempts_are_recorded_for_own_window() {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED,
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create layered fixture")
+        };
+        let _ops = crate::window_ops::isolate_current_thread();
+        unsafe {
+            init_layered_transparent(hwnd);
+            init_layered_transparent(hwnd);
+            init_layered_transparent(HWND::default());
+        }
+        let snapshot = crate::window_ops::snapshot();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        assert_eq!(snapshot.foreign, Default::default());
+        assert_eq!(snapshot.invalid_hwnd_calls, 1);
+        assert_eq!(
+            snapshot.self_ops,
+            crate::window_ops::WindowOpCounters {
+                raw_api_calls: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(snapshot.sites.len(), 1);
+        let site = &snapshot.sites[0];
+        assert_eq!(site.site, "thumbnail::init_layered_backing");
+        assert_eq!(site.api, "UpdateLayeredWindow");
+        assert!(!site.foreign);
+        assert_eq!(site.counters, snapshot.self_ops);
+    }
 
     #[test]
     fn test_screen_to_host_client_zero_origin() {

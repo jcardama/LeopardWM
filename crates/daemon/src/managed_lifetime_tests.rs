@@ -1306,6 +1306,57 @@ fn reapply_ignore_drops_managed_lifetime_record() {
     assert_eq!(state.managed_lifetime_tokens.get(&20), Some(&kept));
 }
 
+#[test]
+fn reapply_ignore_removes_cached_snapshot_of_retired_window() {
+    if crate::tests::run_in_placement_test_process(
+        "managed_lifetime_tests::reapply_ignore_removes_cached_snapshot_of_retired_window",
+    ) {
+        return;
+    }
+    use crate::tests::display_change_regression::{ConsoleWindow, FixtureDesktop};
+    use leopardwm_platform_win32::snapshot::{snapshot_capture, snapshot_get, snapshot_remove};
+
+    let _desktop = FixtureDesktop::enter();
+    let window = ConsoleWindow::spawn();
+    let wid = window.window_id;
+    let lifetime = leopardwm_platform_win32::stamp_managed_lifetime_token(wid).unwrap();
+    let mut state = state();
+    inject(
+        &mut state,
+        wid,
+        "Managed",
+        "ManagedClass",
+        std::process::id(),
+    );
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, None)
+        .unwrap();
+    state.managed_lifetime_tokens.insert(wid, lifetime);
+    assert!(snapshot_capture(wid, lifetime));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while snapshot_get(wid).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        snapshot_get(wid).is_some(),
+        "owned fixture snapshot did not complete"
+    );
+    let previous_rules = state.compiled_rules.clone();
+    ignore_managed_class(&mut state);
+    state.reapply_window_rules(&previous_rules, state.config.behavior.fixed_size_windows);
+    let unchanged_token = leopardwm_platform_win32::read_managed_lifetime_token(wid).unwrap();
+    let cached = snapshot_get(wid);
+    snapshot_remove(wid);
+    assert_eq!(unchanged_token, Some(lifetime));
+    assert!(!state.managed_lifetime_tokens.contains_key(&wid));
+    assert!(
+        cached.is_none(),
+        "retired window retained its cached snapshot"
+    );
+}
+
 fn assert_no_focus_event_for(rx: &mut tokio::sync::broadcast::Receiver<IpcEvent>, other: u64) {
     while let Ok(event) = rx.try_recv() {
         if let IpcEvent::FocusedWindowChanged { hwnd, .. } = event {

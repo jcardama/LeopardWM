@@ -693,6 +693,8 @@ impl AppState {
             self.focused_workspace()
                 .and_then(|ws| ws.focused_visible_window())
         });
+        #[cfg(test)]
+        self.foreground_sync_targets.push(focused_hwnd);
 
         if let Some(hwnd) = focused_hwnd {
             self.show_border(hwnd);
@@ -722,6 +724,8 @@ impl AppState {
             let monitor = self.focused_monitor as i64;
             self.broadcast_focused_window_if_changed(monitor, Some(hwnd));
         } else {
+            // The placeholder can now belong to an empty workspace instead.
+            self.overview_focus_pending = false;
             self.release_parked_foreground_for_empty_selection();
             // No focused window on the active workspace — clear stale state
             // so border/focus don't target a window that's no longer here.
@@ -757,14 +761,55 @@ impl AppState {
         suppress: bool,
     ) {
         self.pending_suppress_landing_focus_resync = false;
-        if !self
+        let sync = self.landing_will_sync_focus(suppress);
+        if self.overview_focus_pending {
+            self.finish_overview_focus(sync);
+        } else if sync {
+            self.sync_foreground_window();
+        }
+    }
+
+    pub(crate) fn foreground_placeholder(
+        &self,
+    ) -> Option<&leopardwm_platform_win32::focus_placeholder::FocusPlaceholder> {
+        let placeholder = self.focus_placeholder.as_ref()?;
+        #[cfg(test)]
+        let foreground = self.injected_foreground_hwnd.flatten();
+        #[cfg(not(test))]
+        let foreground = leopardwm_platform_win32::get_foreground_window();
+        (foreground == Some(placeholder.window_id())).then_some(placeholder)
+    }
+
+    // Overview already synced logical focus. Only the native transfer was
+    // deferred, and a newer foreground can win before its WinEvent arrives.
+    pub(crate) fn finish_overview_focus(&mut self, activate: bool) {
+        if !std::mem::take(&mut self.overview_focus_pending) {
+            return;
+        }
+        let Some(placeholder) = self.foreground_placeholder() else {
+            return;
+        };
+        let target = self.previous_focused_hwnd.filter(|&id| {
+            activate
+                && self
+                    .focused_workspace()
+                    .and_then(|ws| ws.focused_visible_window())
+                    == Some(id)
+        });
+        // Exercise cancellation on our own placeholder, never activate a test HWND.
+        if !cfg!(test) || target.is_none() {
+            placeholder.finish_reveal(target);
+        }
+        #[cfg(test)]
+        self.foreground_sync_targets.push(target);
+    }
+
+    pub(crate) fn landing_will_sync_focus(&self, suppress: bool) -> bool {
+        !self
             .drag_state
             .as_ref()
             .is_some_and(|drag| drag.removed_from_source)
             && should_sync_foreground_on_animation_landing(self.paused, suppress)
-        {
-            self.sync_foreground_window();
-        }
     }
 }
 

@@ -300,6 +300,165 @@ pub fn set_session_end_handler(
     Ok(())
 }
 
+#[cfg(test)]
+use power_setting_test_api::{register_power_setting, unregister_power_setting};
+#[cfg(not(test))]
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification as register_power_setting,
+    UnregisterPowerSettingNotification as unregister_power_setting,
+};
+
+struct PowerSettingRegistrations {
+    handles: [Option<windows::Win32::System::Power::HPOWERNOTIFY>; 2],
+}
+
+impl PowerSettingRegistrations {
+    unsafe fn register(hwnd: HWND) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
+
+        const GUID_ACDC_POWER_SOURCE: windows::core::GUID =
+            windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+        const GUID_POWER_SAVING_STATUS: windows::core::GUID =
+            windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+
+        let recipient = windows::Win32::Foundation::HANDLE(hwnd.0);
+        let register = |guid: &windows::core::GUID, name: &str| match register_power_setting(
+            recipient,
+            guid,
+            REGISTER_NOTIFICATION_FLAGS(0),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!("Failed to register {} notification: {}", name, error);
+                None
+            }
+        };
+        Self {
+            handles: [
+                register(&GUID_ACDC_POWER_SOURCE, "GUID_ACDC_POWER_SOURCE"),
+                register(&GUID_POWER_SAVING_STATUS, "GUID_POWER_SAVING_STATUS"),
+            ],
+        }
+    }
+}
+
+impl Drop for PowerSettingRegistrations {
+    fn drop(&mut self) {
+        for handle in self.handles.iter_mut().filter_map(Option::take) {
+            let _ = unsafe { unregister_power_setting(handle) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod power_setting_test_api {
+    use std::cell::RefCell;
+    use windows::core::{Error, GUID, HRESULT};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
+
+    const SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+    const SAVER: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+
+    struct Fixture {
+        success: [bool; 2],
+        handles: [isize; 2],
+        requested: Vec<GUID>,
+        unregistered: Vec<isize>,
+    }
+
+    thread_local! {
+        static FIXTURE: RefCell<Option<Fixture>> = const { RefCell::new(None) };
+    }
+
+    pub(super) unsafe fn register_power_setting(
+        recipient: HANDLE,
+        guid: *const GUID,
+        flags: REGISTER_NOTIFICATION_FLAGS,
+    ) -> windows::core::Result<HPOWERNOTIFY> {
+        FIXTURE.with_borrow_mut(|fixture| {
+            let Some(fixture) = fixture.as_mut() else {
+                return RegisterPowerSettingNotification(recipient, guid, flags);
+            };
+            let guid = *guid;
+            fixture.requested.push(guid);
+            let index = if guid == SOURCE {
+                0
+            } else {
+                assert_eq!(guid, SAVER);
+                1
+            };
+            if fixture.success[index] {
+                Ok(HPOWERNOTIFY(fixture.handles[index]))
+            } else {
+                Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))
+            }
+        })
+    }
+
+    pub(super) unsafe fn unregister_power_setting(
+        handle: HPOWERNOTIFY,
+    ) -> windows::core::Result<()> {
+        FIXTURE.with_borrow_mut(|fixture| {
+            if let Some(fixture) = fixture.as_mut() {
+                fixture.unregistered.push(handle.0);
+                Ok(())
+            } else {
+                UnregisterPowerSettingNotification(handle)
+            }
+        })
+    }
+
+    #[test]
+    fn power_notification_registrations_release_each_success_once() {
+        for (cycle, success) in [
+            [true, false],
+            [false, true],
+            [true, true],
+            [false, false],
+            [true, true],
+            [true, false],
+            [false, true],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let handles = [cycle as isize * 2 + 1, cycle as isize * 2 + 2];
+            FIXTURE.with_borrow_mut(|fixture| {
+                *fixture = Some(Fixture {
+                    success,
+                    handles,
+                    requested: Vec::new(),
+                    unregistered: Vec::new(),
+                });
+            });
+
+            let registrations =
+                unsafe { super::PowerSettingRegistrations::register(super::HWND::default()) };
+            FIXTURE.with_borrow(|fixture| {
+                assert!(fixture.as_ref().unwrap().unregistered.is_empty());
+            });
+            drop(registrations);
+
+            let fixture = FIXTURE.with_borrow_mut(|fixture| fixture.take().unwrap());
+            assert_eq!(fixture.requested.len(), 2, "cycle {cycle}");
+            assert!(fixture.requested.contains(&SOURCE), "cycle {cycle}");
+            assert!(fixture.requested.contains(&SAVER), "cycle {cycle}");
+            let expected: Vec<_> = handles
+                .into_iter()
+                .zip(success)
+                .filter_map(|(handle, succeeded)| succeeded.then_some(handle))
+                .collect();
+            let mut actual = fixture.unregistered;
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "cycle {cycle}: {success:?}");
+        }
+    }
+}
+
 /// Create the hidden system-event window and start its message loop.
 ///
 /// The window receives display, work-area, power, and interactive session-end
@@ -379,40 +538,7 @@ pub fn register_system_events() -> Result<SystemEventHandle, Win32Error> {
                 }
             };
 
-            {
-                use windows::Win32::System::Power::RegisterPowerSettingNotification;
-                use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
-
-                // GUID_ACDC_POWER_SOURCE — fires on AC/battery/UPS transitions
-                const GUID_ACDC_POWER_SOURCE: windows::core::GUID =
-                    windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
-                // GUID_POWER_SAVING_STATUS — fires when power saver toggles
-                const GUID_POWER_SAVING_STATUS: windows::core::GUID =
-                    windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
-
-                let handle = windows::Win32::Foundation::HANDLE(hwnd.0);
-                if let Err(e) = RegisterPowerSettingNotification(
-                    handle,
-                    &GUID_ACDC_POWER_SOURCE,
-                    REGISTER_NOTIFICATION_FLAGS(0),
-                ) {
-                    tracing::warn!(
-                        "Failed to register GUID_ACDC_POWER_SOURCE notification: {}",
-                        e
-                    );
-                }
-                if let Err(e) = RegisterPowerSettingNotification(
-                    handle,
-                    &GUID_POWER_SAVING_STATUS,
-                    REGISTER_NOTIFICATION_FLAGS(0),
-                ) {
-                    tracing::warn!(
-                        "Failed to register GUID_POWER_SAVING_STATUS notification: {}",
-                        e
-                    );
-                }
-                tracing::debug!("Registered power setting notifications");
-            }
+            let power_registrations = PowerSettingRegistrations::register(hwnd);
 
             // Send initialization result (hwnd as isize for Send safety)
             let hwnd_raw = hwnd.0 as isize;
@@ -440,6 +566,7 @@ pub fn register_system_events() -> Result<SystemEventHandle, Win32Error> {
                     registration,
                 );
             }
+            drop(power_registrations);
             let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(windows::core::PCWSTR(class_name.as_ptr()), None);
         }

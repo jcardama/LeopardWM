@@ -392,6 +392,7 @@ const WM_OVERVIEW_START_ANIM: u32 = WM_USER + 6;
 
 const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
 const WM_OVERVIEW_REPLAY_INPUT: u32 = WM_USER + 8;
+const WM_OVERVIEW_SNAPSHOT_READY: u32 = WM_USER + 9;
 
 const ANIM_TIMER_ID: usize = 1;
 
@@ -561,6 +562,10 @@ struct OverviewState {
     model: OverviewModel,
     visible: bool,
     cycle: u64,
+    snapshot_repaint_pending: Option<u64>,
+    alpha_render_generation: u64,
+    alpha_snapshot_generation: u64,
+    accent_render_generation: u64,
     window_rect: Rect,
     hovered: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
@@ -640,6 +645,16 @@ struct HoverCache {
     h: i32,
 }
 
+struct AccentFrame {
+    model: OverviewModel,
+    selected: Option<(usize, usize)>,
+    rect: Rect,
+    mode: BackdropMode,
+    thumb_wids: HashSet<u64>,
+    cycle: u64,
+    generation: u64,
+}
+
 /// A hover cache built from the show-time chrome render plus the state
 /// snapshot it reflects. [`adopt_pending_hover_cache`] installs it at
 /// open-settle only when the snapshot still matches the live state — a
@@ -679,6 +694,10 @@ static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
         model: OverviewModel::default(),
         visible: false,
         cycle: 0,
+        snapshot_repaint_pending: None,
+        alpha_render_generation: 0,
+        alpha_snapshot_generation: 0,
+        accent_render_generation: 0,
         window_rect: Rect::new(0, 0, 0, 0),
         hovered: None,
         selected: None,
@@ -709,6 +728,37 @@ fn send_event(event: OverviewEvent) {
     let tx = state().event_tx.clone();
     if let Some(tx) = tx {
         let _ = tx.send(event);
+    }
+}
+
+pub(crate) fn snapshot_completed() {
+    post_snapshot_repaint(true);
+}
+
+fn post_snapshot_repaint(snapshot_only: bool) {
+    let Some(target) = INPUT_SESSION.target() else {
+        return;
+    };
+    let mut s = state();
+    if INPUT_SESSION.target() != Some(target) {
+        return;
+    }
+    let Some(cycle) = s.queue_snapshot_repaint(snapshot_only) else {
+        return;
+    };
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    crate::window_ops::record_post_message("overview::snapshot_ready", hwnd);
+    if unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_OVERVIEW_SNAPSHOT_READY,
+            WPARAM(0),
+            LPARAM(cycle as isize),
+        )
+    }
+    .is_err()
+    {
+        s.snapshot_repaint_pending = None;
     }
 }
 
@@ -780,7 +830,8 @@ unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>
     else {
         return false;
     };
-    let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
+    let set_window_composition_attribute: SetWindowCompositionAttributeFn =
+        std::mem::transmute(proc_addr);
     let mut policy = AccentPolicy {
         accent_state,
         accent_flags: 0,
@@ -792,7 +843,8 @@ unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>
         pv_data: std::ptr::addr_of_mut!(policy).cast(),
         cb_data: std::mem::size_of::<AccentPolicy>(),
     };
-    set_attr(hwnd, &mut data).as_bool()
+    crate::window_ops::record_set_window_composition_attribute("overview::backdrop_accent", hwnd);
+    set_window_composition_attribute(hwnd, &mut data).as_bool()
 }
 
 /// Try acrylic, then blur, and use the layered fallback if both fail.
@@ -1047,6 +1099,7 @@ unsafe fn update_mask_window(hwnd: HWND, rect: Rect, caps: &[CornerCap]) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("overview::mask_paint", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(hdc_screen),
@@ -1495,6 +1548,10 @@ impl OverviewOverlay {
             s.visible = false;
             s.anim = None;
         }
+        self.finish_instant_hide();
+    }
+
+    fn finish_instant_hide(&self) {
         sync_mask();
         crate::window_ops::record_show_window("overview::hide", self.hwnd);
         unsafe {
@@ -1515,18 +1572,30 @@ impl OverviewOverlay {
     /// other rows and chrome fade out while thumbnails return to their
     /// would-be window rects. The daemon may focus/switch underneath the glide.
     ///
-    /// Falls back to [`Self::hide`] when there is nothing to animate
+    /// Hides immediately when there is nothing to animate
     /// (`anim_ms == 0` or no live thumbnails); no-op if already closing.
     pub fn hide_animated(&self, target_workspace: Option<usize>) {
-        release_input();
-        let start = {
-            let mut s = state();
-            if !s.visible {
-                return;
+        self.close_with_handoff(target_workspace, |_| {});
+    }
+
+    /// Keep Windows from activating the previous window when Overview hides
+    /// before the selection has scrolled on screen. Never take foreground
+    /// back from a window the user has switched to in the meantime.
+    pub fn hide_for_reveal(
+        &self,
+        workspace: usize,
+        placeholder: &crate::focus_placeholder::FocusPlaceholder,
+    ) {
+        self.close_with_handoff(Some(workspace), |rect| {
+            if let Err(error) = placeholder.release_foreground(self.hwnd.0 as u64, rect) {
+                tracing::warn!("Overview foreground handoff failed: {error}");
             }
-            start_close(&mut s, target_workspace, false)
-        };
-        match start {
+        });
+    }
+
+    fn close_with_handoff(&self, target_workspace: Option<usize>, handoff: impl FnOnce(Rect)) {
+        release_input();
+        match begin_daemon_close(&STATE, target_workspace, handoff) {
             CloseStart::Started => {
                 // Rebuild faded copies from the full frame retained at open-settle.
                 // Ticks skip step blits until the copies exist, avoiding a timer race.
@@ -1545,7 +1614,7 @@ impl OverviewOverlay {
                 }
             }
             CloseStart::AlreadyClosing => {}
-            CloseStart::NotAnimatable => self.hide(),
+            CloseStart::NotAnimatable => self.finish_instant_hide(),
         }
     }
 }
@@ -1585,6 +1654,7 @@ fn apply_model_update(s: &mut OverviewState, model: OverviewModel) -> bool {
     if s.model == model {
         return false;
     }
+    s.invalidate_accent_frame();
     let prev_wid = s.selection_window_id();
     let hover_wid = s
         .hovered
@@ -1627,6 +1697,33 @@ enum CloseStart {
     /// Nothing to animate (`anim_ms == 0` or no registered gliders):
     /// the caller closes instantly instead.
     NotAnimatable,
+}
+
+fn begin_daemon_close(
+    shared: &Mutex<OverviewState>,
+    target_workspace: Option<usize>,
+    handoff: impl FnOnce(Rect),
+) -> CloseStart {
+    let (start, rect) = {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.visible {
+            return CloseStart::AlreadyClosing;
+        }
+        let start = start_close(&mut s, target_workspace, false);
+        match start {
+            CloseStart::AlreadyClosing => return start,
+            CloseStart::NotAnimatable => {
+                s.visible = false;
+                s.anim = None;
+            }
+            CloseStart::Started => {}
+        }
+        (start, s.window_rect)
+    };
+    // The handoff can synchronously re-enter user_close via WM_KILLFOCUS.
+    // It must see a committed close and be able to acquire the state lock.
+    handoff(rect);
+    start
 }
 
 /// Install a Closing [`AnimState`] toward `target_workspace`'s row
@@ -2079,6 +2176,84 @@ enum OverviewInputResult {
 }
 
 impl OverviewState {
+    fn supersede_accent_frame(&mut self) {
+        self.accent_render_generation = self.accent_render_generation.wrapping_add(1);
+    }
+
+    fn invalidate_accent_frame(&mut self) {
+        self.needs_full_render = true;
+        self.supersede_accent_frame();
+    }
+
+    fn begin_accent_frame(&mut self) -> AccentFrame {
+        self.supersede_accent_frame();
+        AccentFrame {
+            model: self.model.clone(),
+            selected: self.selected,
+            rect: self.window_rect,
+            mode: self.backdrop,
+            thumb_wids: self.thumbnails.keys().copied().collect(),
+            cycle: self.cycle,
+            generation: self.accent_render_generation,
+        }
+    }
+
+    fn accept_accent_frame(&mut self, frame: &AccentFrame) -> bool {
+        let current = self.visible
+            && self.cycle == frame.cycle
+            && self.accent_render_generation == frame.generation
+            && self.model == frame.model
+            && self.selected == frame.selected
+            && self.window_rect == frame.rect
+            && self.backdrop == frame.mode
+            && self.thumbnails.len() == frame.thumb_wids.len()
+            && self
+                .thumbnails
+                .keys()
+                .all(|wid| frame.thumb_wids.contains(wid))
+            && !(self.anim.is_some() && !self.chrome_steps.is_empty());
+        if !current && self.visible {
+            self.needs_full_render = true;
+        }
+        current
+    }
+
+    fn queue_snapshot_repaint(&mut self, snapshot_only: bool) -> Option<u64> {
+        if is_closing_state(self)
+            || (snapshot_only
+                && !self
+                    .model
+                    .rows
+                    .iter()
+                    .any(|row| row.cards.iter().any(|card| card.snapshot)))
+            || self.snapshot_repaint_pending == Some(self.cycle)
+        {
+            return None;
+        }
+        self.snapshot_repaint_pending = Some(self.cycle);
+        Some(self.cycle)
+    }
+
+    fn take_snapshot_repaint(&mut self, cycle: u64) -> bool {
+        if self.snapshot_repaint_pending != Some(cycle) {
+            return false;
+        }
+        self.snapshot_repaint_pending = None;
+        self.cycle == cycle && !is_closing_state(self)
+    }
+
+    fn alpha_render_superseded(
+        &self,
+        cycle: u64,
+        generation: u64,
+        snapshot_generation: u64,
+        rendered_snapshot: bool,
+    ) -> bool {
+        self.visible
+            && (self.cycle != cycle || self.alpha_render_generation != generation)
+            && (rendered_snapshot || self.alpha_snapshot_generation != snapshot_generation)
+    }
+
     fn is_current_cycle(&self, cycle: u64) -> bool {
         self.cycle == cycle
     }
@@ -2121,8 +2296,12 @@ impl OverviewState {
         let previous_selection = self.selected;
         let model_changed = apply_model_update(self, model);
         self.selected = locate_card(&self.model, wid).or(self.selected);
+        let selection_changed = self.selected != previous_selection;
+        if selection_changed && !model_changed {
+            self.invalidate_accent_frame();
+        }
         self.pending_move = false;
-        Some(model_changed || self.selected != previous_selection)
+        Some(model_changed || selection_changed)
     }
 
     fn handle_input(&mut self, vk: u16) -> OverviewInputResult {
@@ -2395,6 +2574,12 @@ unsafe extern "system" fn overview_wnd_proc(
             paint_frame(hwnd);
             LRESULT(0)
         }
+        WM_OVERVIEW_SNAPSHOT_READY => {
+            if state().take_snapshot_repaint(lparam.0 as u64) {
+                render_overlay(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_OVERVIEW_REPLAY_INPUT => {
             let generation = lparam.0 as u32;
             if !is_input_session_current(generation) {
@@ -2483,23 +2668,51 @@ fn render_overlay(hwnd: HWND) {
         // Model/selection changed: the cached working frame is stale —
         // the next WM_PAINT must re-render (and rebuild the cache)
         // instead of re-blitting it.
-        state().needs_full_render = true;
+        {
+            let mut s = state();
+            s.invalidate_accent_frame();
+        }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         return;
     }
-    let (model, hovered, selected, rect) = {
-        let s = state();
+    let (model, hovered, selected, rect, cycle, generation, snapshot_generation, rendered_snapshot) = {
+        let mut s = state();
         if !s.visible {
             return;
         }
-        (s.model.clone(), s.hovered, s.selected, s.window_rect)
+        s.alpha_render_generation = s.alpha_render_generation.wrapping_add(1);
+        let rendered_snapshot = s
+            .model
+            .rows
+            .iter()
+            .any(|row| row.cards.iter().any(|card| card.snapshot));
+        if rendered_snapshot {
+            s.alpha_snapshot_generation = s.alpha_snapshot_generation.wrapping_add(1);
+        }
+        (
+            s.model.clone(),
+            s.hovered,
+            s.selected,
+            s.window_rect,
+            s.cycle,
+            s.alpha_render_generation,
+            s.alpha_snapshot_generation,
+            rendered_snapshot,
+        )
     };
     if rect.width <= 0 || rect.height <= 0 {
         return;
     }
     unsafe { render_and_update(hwnd, rect, &model, hovered, selected) }
+    let needs_redraw = {
+        let s = state();
+        s.alpha_render_superseded(cycle, generation, snapshot_generation, rendered_snapshot)
+    };
+    if needs_redraw {
+        post_snapshot_repaint(false);
+    }
 }
 
 /// A frame rendered into a premultiplied 32bpp top-down DIB, selected
@@ -3021,69 +3234,75 @@ unsafe fn paint_frame(hwnd: HWND) {
         let _ = EndPaint(hwnd, &ps);
         return;
     }
-    let (model, selected, rect, mode, visible, thumb_wids) = {
-        let s = state();
-        (
-            s.model.clone(),
-            s.selected,
-            s.window_rect,
-            s.backdrop,
-            s.visible,
-            s.thumbnails.keys().copied().collect::<HashSet<u64>>(),
-        )
+    let (frame, visible) = {
+        let mut s = state();
+        (s.begin_accent_frame(), s.visible)
     };
-    if visible && mode != BackdropMode::AlphaDim && rect.width > 0 && rect.height > 0 {
+    let mut repaint = false;
+    if visible
+        && frame.mode != BackdropMode::AlphaDim
+        && frame.rect.width > 0
+        && frame.rect.height > 0
+    {
         // The cache base must be hover-free: the live hover is re-applied
         // as a card repaint inside install_hover_cache_and_blit.
         let input = FrameInput {
-            model: &model,
+            model: &frame.model,
             hovered: None,
-            selected,
-            mode,
-            thumb_wids: &thumb_wids,
+            selected: frame.selected,
+            mode: frame.mode,
+            thumb_wids: &frame.thumb_wids,
         };
-        if let Some(cache) = build_hover_cache(rect.width, rect.height, &input) {
-            install_hover_cache_and_blit(hdc, cache);
+        if let Some(cache) = build_hover_cache(frame.rect.width, frame.rect.height, &input) {
+            repaint = install_hover_cache_and_blit(hdc, cache, &frame);
         }
     }
     let _ = EndPaint(hwnd, &ps);
+    if repaint {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 /// Install a freshly-built hover cache, re-apply the live hover state
 /// (the cache base is hover-free), and blit the working frame — all
 /// under one state lock so a concurrent hide can't free it mid-blit.
-unsafe fn install_hover_cache_and_blit(hdc: HDC, mut cache: HoverCache) {
-    let stale = {
-        let mut guard = state();
-        let s = &mut *guard;
-        if s.visible {
-            if let Some(card) = s
-                .hovered
-                .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
-            {
-                let covered = body_is_covered(card, &s.thumbnails);
-                repaint_card_in_cache(&mut cache, card, true, covered, s.model.accent_bgr);
-            }
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                cache.w,
-                cache.h,
-                Some(HDC(cache.work_dc as *mut c_void)),
-                0,
-                0,
-                SRCCOPY,
-            );
-            s.needs_full_render = false;
-            s.hover_cache.replace(cache)
-        } else {
-            // Hidden while rendering: don't resurrect 28MB of cache.
-            Some(cache)
-        }
-    };
+unsafe fn install_hover_cache_and_blit(hdc: HDC, cache: HoverCache, frame: &AccentFrame) -> bool {
+    let (stale, repaint) = install_hover_cache_locked(&mut state(), hdc, cache, frame);
     if let Some(old) = stale {
         free_hover_cache(old);
+    }
+    repaint
+}
+
+unsafe fn install_hover_cache_locked(
+    s: &mut OverviewState,
+    hdc: HDC,
+    mut cache: HoverCache,
+    frame: &AccentFrame,
+) -> (Option<HoverCache>, bool) {
+    if s.accept_accent_frame(frame) {
+        if let Some(card) = s
+            .hovered
+            .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
+        {
+            let covered = body_is_covered(card, &s.thumbnails);
+            repaint_card_in_cache(&mut cache, card, true, covered, s.model.accent_bgr);
+        }
+        let _ = BitBlt(
+            hdc,
+            0,
+            0,
+            cache.w,
+            cache.h,
+            Some(HDC(cache.work_dc as *mut c_void)),
+            0,
+            0,
+            SRCCOPY,
+        );
+        s.needs_full_render = false;
+        (s.hover_cache.replace(cache), false)
+    } else {
+        (Some(cache), s.visible)
     }
 }
 
@@ -3166,6 +3385,7 @@ fn adopt_pending_hover_cache() -> bool {
             return false;
         };
         if pending_matches_state(&p, &s) {
+            s.supersede_accent_frame();
             s.needs_full_render = false;
             (s.hover_cache.replace(p.cache), true)
         } else {
@@ -3326,6 +3546,7 @@ unsafe fn render_and_update(
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("overview::frame_paint", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(dib.hdc_screen),
@@ -4139,6 +4360,51 @@ mod tests {
     }
 
     #[test]
+    fn alpha_snapshot_repaints_after_an_older_render_finishes_last() {
+        let mut model = glide_model(0);
+        model.rows[0].cards[0].snapshot = true;
+        let mut s = overlay_state(model);
+        s.backdrop = BackdropMode::AlphaDim;
+        s.alpha_render_generation = 2;
+        s.alpha_snapshot_generation = 1;
+        assert!(!s.alpha_render_superseded(0, 2, 1, true));
+        assert!(s.alpha_render_superseded(0, 1, 1, true));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        assert!(s.take_snapshot_repaint(0));
+        s.visible = false;
+        assert!(!s.alpha_render_superseded(0, 1, 1, true));
+        s.visible = true;
+        s.cycle = 1;
+        s.model.rows[0].cards[0].snapshot = false;
+        assert!(s.alpha_render_superseded(0, 2, 1, true));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        assert_eq!(s.queue_snapshot_repaint(false), Some(1));
+        assert!(s.take_snapshot_repaint(1));
+        assert!(!s.alpha_render_superseded(1, 1, 1, false));
+        assert!(s.alpha_render_superseded(1, 1, 0, false));
+    }
+
+    #[test]
+    fn snapshot_repaints_coalesce_and_do_not_cross_cycles() {
+        let mut model = glide_model(0);
+        model.rows[0].cards[0].snapshot = true;
+        let mut s = overlay_state(model);
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        assert!(s.take_snapshot_repaint(0));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        s.visible = false;
+        assert!(!s.take_snapshot_repaint(0));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        s.cycle = 1;
+        s.visible = true;
+        assert_eq!(s.queue_snapshot_repaint(true), Some(1));
+        assert!(!s.take_snapshot_repaint(0));
+        assert!(s.take_snapshot_repaint(1));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(1));
+    }
+
+    #[test]
     fn directional_navigation_uses_arrow_selection_rules() {
         let mut model = glide_model(0);
         model.rows[0].cards[0].rect = Rect::new(0, 0, 100, 100);
@@ -4267,6 +4533,140 @@ mod tests {
         let mut s = overlay_state(model);
         s.selected = Some((0, 0));
         s
+    }
+
+    #[test]
+    fn model_and_move_publication_dirty_cache_and_reject_old_frame() {
+        unsafe fn build(frame: &AccentFrame, w: i32, h: i32) -> HoverCache {
+            let input = FrameInput {
+                model: &frame.model,
+                hovered: None,
+                selected: frame.selected,
+                mode: frame.mode,
+                thumb_wids: &frame.thumb_wids,
+            };
+            build_hover_cache(w, h, &input).unwrap()
+        }
+
+        unsafe fn sentinel(target: HDC, source: HDC) -> COLORREF {
+            let source_pixel = GetPixel(source, 0, 0);
+            assert_ne!(source_pixel, COLORREF(u32::MAX));
+            let rop = if source_pixel == COLORREF(0) {
+                WHITENESS
+            } else {
+                BLACKNESS
+            };
+            assert!(PatBlt(target, 0, 0, 16, 16, rop).as_bool());
+            let pixel = GetPixel(target, 0, 0);
+            assert_ne!(pixel, source_pixel);
+            pixel
+        }
+
+        unsafe {
+            for (model_update, selection_change) in [(true, false), (false, false), (false, true)] {
+                let mut s = three_card_state();
+                s.window_rect = Rect::new(0, 0, 640, 480);
+                let old_frame = s.begin_accent_frame();
+                let existing = build(&old_frame, 640, 480);
+                let old_dc = existing.work_dc;
+                s.hover_cache = Some(existing);
+                s.needs_full_render = false;
+                let old_generation = s.accent_render_generation;
+                let stale = build(&old_frame, 640, 480);
+                let target = build(&old_frame, 16, 16);
+                let target_dc = HDC(target.work_dc as *mut c_void);
+                let before = sentinel(target_dc, HDC(stale.work_dc as *mut c_void));
+
+                if model_update {
+                    let mut model = s.model.clone();
+                    model.rows[0].cards[0].title = "Updated title".into();
+                    assert!(apply_model_update(&mut s, model));
+                } else {
+                    assert!(matches!(
+                        s.handle_input(OVERVIEW_MOVE_UP),
+                        OverviewInputResult::Event(_)
+                    ));
+                    let mut model = s.model.clone();
+                    if !selection_change {
+                        model.rows[0].cards[0].title = "Updated title".into();
+                    }
+                    assert_eq!(
+                        s.complete_window_move(model, if selection_change { 8 } else { 7 }, 1),
+                        Some(true)
+                    );
+                }
+                assert!(
+                    s.needs_full_render,
+                    "publication must dirty the settled cache before render_overlay"
+                );
+                assert_ne!(s.accent_render_generation, old_generation);
+                let (discard, repaint) =
+                    install_hover_cache_locked(&mut s, target_dc, stale, &old_frame);
+                assert!(
+                    repaint,
+                    "a rejected visible frame must request another paint"
+                );
+                assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, old_dc);
+                assert!(s.needs_full_render);
+                assert_eq!(GetPixel(target_dc, 0, 0), before);
+                free_hover_cache(discard.unwrap());
+
+                let current = s.begin_accent_frame();
+                let replacement = build(&current, 640, 480);
+                let replacement_dc = replacement.work_dc;
+                let expected = GetPixel(HDC(replacement_dc as *mut c_void), 0, 0);
+                assert_ne!(expected, before);
+                let (discard, repaint) =
+                    install_hover_cache_locked(&mut s, target_dc, replacement, &current);
+                assert!(!repaint);
+                assert!(!s.needs_full_render);
+                assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, replacement_dc);
+                assert_eq!(GetPixel(target_dc, 0, 0), expected);
+                free_hover_cache(discard.unwrap());
+
+                for (visible, newer_frame, reopen) in [
+                    (true, true, false),
+                    (false, false, false),
+                    (true, false, true),
+                ] {
+                    s.visible = true;
+                    let late_frame = s.begin_accent_frame();
+                    let late = build(&late_frame, 640, 480);
+                    let before = sentinel(target_dc, HDC(late.work_dc as *mut c_void));
+                    if newer_frame {
+                        s.begin_accent_frame();
+                    }
+                    if reopen {
+                        s.cycle += 1;
+                    }
+                    s.visible = visible;
+                    let (discard, repaint) =
+                        install_hover_cache_locked(&mut s, target_dc, late, &late_frame);
+                    assert_eq!(repaint, visible);
+                    assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, replacement_dc);
+                    assert_eq!(GetPixel(target_dc, 0, 0), before);
+                    free_hover_cache(discard.unwrap());
+                }
+                free_hover_cache(s.hover_cache.take().unwrap());
+                free_hover_cache(target);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_model_and_move_leave_accent_cache_valid() {
+        let mut s = three_card_state();
+        s.needs_full_render = false;
+        let generation = s.accent_render_generation;
+        let model = s.model.clone();
+        assert!(!apply_model_update(&mut s, model.clone()));
+        assert!(matches!(
+            s.handle_input(OVERVIEW_MOVE_UP),
+            OverviewInputResult::Event(_)
+        ));
+        assert_eq!(s.complete_window_move(model, 7, 1), Some(false));
+        assert!(!s.needs_full_render);
+        assert_eq!(s.accent_render_generation, generation);
     }
 
     #[test]
@@ -4623,6 +5023,10 @@ mod tests {
             model,
             visible: true,
             cycle: 0,
+            snapshot_repaint_pending: None,
+            alpha_render_generation: 0,
+            alpha_snapshot_generation: 0,
+            accent_render_generation: 0,
             window_rect: Rect::new(0, 0, 1920, 1080),
             hovered: None,
             selected: None,
@@ -4714,6 +5118,34 @@ mod tests {
             CloseStart::NotAnimatable
         ));
         assert!(s.anim.is_none());
+    }
+
+    #[test]
+    fn reveal_handoff_cannot_start_a_second_close_on_focus_loss() {
+        for (ms, live) in [(0, true), (150, false), (150, true)] {
+            let mut s = overlay_state(glide_model(ms));
+            if live {
+                s.thumbnails.insert(7, ThumbnailHandle::fake());
+            }
+            let shared = Mutex::new(s);
+            let mut transferred = false;
+            let start = begin_daemon_close(&shared, Some(0), |_| {
+                // WM_KILLFOCUS can run synchronously during the handoff.
+                let mut s = shared
+                    .try_lock()
+                    .expect("handoff must not hold the state lock");
+                if s.visible {
+                    assert!(matches!(
+                        start_close(&mut s, None, true),
+                        CloseStart::AlreadyClosing
+                    ));
+                }
+                transferred = true;
+            });
+            assert!(transferred);
+            assert_eq!(matches!(start, CloseStart::Started), ms > 0 && live);
+            begin_daemon_close(&shared, Some(0), |_| panic!("duplicate handoff"));
+        }
     }
 
     #[test]

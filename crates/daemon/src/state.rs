@@ -503,6 +503,8 @@ pub(crate) struct AppState {
     pub(crate) border_frame: Option<leopardwm_platform_win32::border::BorderFrame>,
     pub(crate) focus_placeholder:
         Option<leopardwm_platform_win32::focus_placeholder::FocusPlaceholder>,
+    /// Only an Overview reveal borrows the placeholder until animation landing.
+    pub(crate) overview_focus_pending: bool,
     #[cfg(test)]
     pub(crate) border_hide_count: AtomicUsize,
     #[cfg(test)]
@@ -790,6 +792,10 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) injected_foreground_hwnd: Option<Option<u64>>,
     #[cfg(test)]
+    pub(crate) layout_apply_count: usize,
+    #[cfg(test)]
+    pub(crate) foreground_sync_targets: Vec<Option<u64>>,
+    #[cfg(test)]
     pub(crate) foreground_release_requests: Vec<(u64, Rect)>,
     #[cfg(test)]
     pub(crate) injected_foreground_is_valid: Option<bool>,
@@ -799,6 +805,8 @@ pub(crate) struct AppState {
     pub(crate) injected_lifetime_tokens: HashMap<u64, u64>,
     #[cfg(test)]
     pub(crate) injected_managed_tokens: HashMap<u64, u64>,
+    #[cfg(test)]
+    pub(crate) injected_managed_gone_after_reads: std::cell::Cell<Option<(u64, usize)>>,
     #[cfg(test)]
     pub(crate) injected_live_hwnds: HashSet<u64>,
     #[cfg(test)]
@@ -1139,6 +1147,7 @@ impl AppState {
                 leopardwm_platform_win32::border::BorderFrame::new().ok()
             },
             focus_placeholder: None,
+            overview_focus_pending: false,
             #[cfg(test)]
             border_hide_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1269,6 +1278,10 @@ impl AppState {
             #[cfg(test)]
             injected_foreground_hwnd: None,
             #[cfg(test)]
+            layout_apply_count: 0,
+            #[cfg(test)]
+            foreground_sync_targets: Vec::new(),
+            #[cfg(test)]
             foreground_release_requests: Vec::new(),
             #[cfg(test)]
             injected_foreground_is_valid: None,
@@ -1278,6 +1291,8 @@ impl AppState {
             injected_lifetime_tokens: HashMap::new(),
             #[cfg(test)]
             injected_managed_tokens: HashMap::new(),
+            #[cfg(test)]
+            injected_managed_gone_after_reads: std::cell::Cell::new(None),
             #[cfg(test)]
             injected_live_hwnds: HashSet::new(),
             #[cfg(test)]

@@ -1,5 +1,9 @@
 //! Low-level mouse hook for focus-follows-mouse.
 
+use crate::keyboard_hook::{
+    bind_hook_thread, start_hook_thread, stop_hook_thread, HookOwner, HookStartup,
+    HOOK_STARTUP_TIMEOUT,
+};
 use crate::{
     is_shell_desktop_window, normalize_to_root_window, recover_poisoned_mutex,
     should_emit_window_event, MonitorId, Win32Error, WindowEvent, WM_QUIT_LLHOOK_THREAD,
@@ -9,6 +13,8 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     mpsc,
 };
+use std::thread::JoinHandle;
+use std::time::Duration;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -17,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WM_MOUSEMOVE, WM_USER,
 };
 
+static MOUSE_OWNER: HookOwner = HookOwner::new();
 static MOUSE_EVENT_SENDER: std::sync::Mutex<Option<mpsc::Sender<WindowEvent>>> =
     std::sync::Mutex::new(None);
 static FOCUS_LOCK_MODIFIER: AtomicU32 = AtomicU32::new(0);
@@ -54,6 +61,8 @@ struct MouseTracker {
     desktop_monitor: Option<MonitorId>,
     last_raw_monitor: Option<MonitorId>,
     over_focusable: bool,
+    rejected: bool,
+    probe_window: Option<WindowId>,
 }
 
 impl MouseTracker {
@@ -74,6 +83,7 @@ impl MouseTracker {
         focus_locked: bool,
     ) -> Option<WindowEvent> {
         self.last_raw_monitor = candidate_monitor;
+        self.rejected = !candidate_managed && !candidate_desktop && candidate_window.is_some();
 
         if candidate_managed {
             self.desktop_monitor = None;
@@ -123,7 +133,23 @@ static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(Mou
     desktop_monitor: None,
     last_raw_monitor: None,
     over_focusable: false,
+    rejected: false,
+    probe_window: None,
 });
+
+/// Retry a rejected hover after the window's eligibility may have changed.
+/// The next mouse movement performs the normal eligibility checks.
+pub fn retry_rejected_hover(window: WindowId) {
+    let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+    if tracker.rejected && tracker.window == Some(window) {
+        tracker.window = None;
+        tracker.last_raw_monitor = None;
+        tracker.rejected = false;
+    }
+    if tracker.probe_window == Some(window) {
+        tracker.probe_window = None;
+    }
+}
 
 /// Handle for the low-level mouse hook.
 ///
@@ -131,35 +157,33 @@ static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(Mou
 /// unhook and exit.
 pub struct MouseHookHandle {
     thread_id: u32,
-    thread: Option<std::thread::JoinHandle<()>>,
+    generation: u64,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for MouseHookHandle {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(
-                self.thread_id,
-                WM_QUIT_LLHOOK_THREAD,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(0),
-            );
-        }
-        if let Some(thread) = self.thread.take() {
-            for _ in 0..30 {
-                if thread.is_finished() {
-                    let _ = thread.join();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
+        MOUSE_OWNER.retire(self.generation, clear_mouse_state);
+        stop_hook_thread(self.thread_id, self.thread.take());
         tracing::debug!("Mouse hook uninstalled");
-
-        let mut sender = MOUSE_EVENT_SENDER
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex);
-        *sender = None;
     }
+}
+
+/// Become the mouse hook's owner with a fresh tracker, or `None` if a hook is
+/// already installed.
+fn claim_mouse_owner(event_sender: mpsc::Sender<WindowEvent>) -> Option<u64> {
+    MOUSE_OWNER.claim(|| {
+        *MOUSE_EVENT_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = Some(event_sender);
+        *MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex) = MouseTracker::default();
+    })
+}
+
+fn clear_mouse_state() {
+    *MOUSE_EVENT_SENDER
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex) = None;
 }
 
 /// Install a low-level mouse hook for focus-follows-mouse functionality.
@@ -172,26 +196,42 @@ impl Drop for MouseHookHandle {
 pub fn install_mouse_hook(
     event_sender: mpsc::Sender<WindowEvent>,
 ) -> Result<MouseHookHandle, Win32Error> {
-    {
-        let mut sender = MOUSE_EVENT_SENDER.lock().map_err(|_| {
-            Win32Error::HookInstallFailed("Mouse sender mutex poisoned".to_string())
-        })?;
-        if sender.is_some() {
-            return Err(Win32Error::HookInstallFailed(
-                "Mouse sender already initialized - drop existing MouseHookHandle first"
-                    .to_string(),
-            ));
-        }
-        *sender = Some(event_sender);
-    }
-    *MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex) = MouseTracker::default();
+    install_mouse_hook_with(event_sender, HOOK_STARTUP_TIMEOUT, spawn_mouse_hook_thread)
+}
 
-    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<u32, Win32Error>>();
+fn install_mouse_hook_with(
+    event_sender: mpsc::Sender<WindowEvent>,
+    startup_timeout: Duration,
+    spawn: impl FnOnce(u64, HookStartup) -> Result<JoinHandle<()>, Win32Error>,
+) -> Result<MouseHookHandle, Win32Error> {
+    let generation = claim_mouse_owner(event_sender).ok_or_else(|| {
+        Win32Error::HookInstallFailed(
+            "Mouse sender already initialized - drop existing MouseHookHandle first".to_string(),
+        )
+    })?;
+    let (thread_id, thread) = start_hook_thread("Mouse hook", startup_timeout, |startup| {
+        spawn(generation, startup)
+    })
+    .inspect_err(|_| MOUSE_OWNER.retire(generation, clear_mouse_state))?;
 
-    let thread = std::thread::Builder::new()
+    tracing::info!("Low-level mouse hook installed for focus-follows-mouse");
+
+    Ok(MouseHookHandle {
+        thread_id,
+        generation,
+        thread: Some(thread),
+    })
+}
+
+fn spawn_mouse_hook_thread(
+    generation: u64,
+    startup: HookStartup,
+) -> Result<JoinHandle<()>, Win32Error> {
+    std::thread::Builder::new()
         .name("mouse-hook".into())
         .spawn(move || {
             unsafe {
+                bind_hook_thread(generation);
                 let thread_id = GetCurrentThreadId();
 
                 // PeekMessageW forces the queue to exist before the hook installs.
@@ -201,7 +241,7 @@ pub fn install_mouse_hook(
                 let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_hook_proc), None, 0) {
                     Ok(h) => h,
                     Err(e) => {
-                        let _ = init_tx.send(Err(Win32Error::HookInstallFailed(format!(
+                        startup.report(Err(Win32Error::HookInstallFailed(format!(
                             "SetWindowsHookExW failed: {}",
                             e
                         ))));
@@ -209,7 +249,10 @@ pub fn install_mouse_hook(
                     }
                 };
 
-                let _ = init_tx.send(Ok(thread_id));
+                if !startup.report(Ok(thread_id)) {
+                    let _ = UnhookWindowsHookEx(hook);
+                    return;
+                }
 
                 // Message pump — required for WH_MOUSE_LL callbacks
                 loop {
@@ -221,7 +264,10 @@ pub fn install_mouse_hook(
                         break;
                     }
                     if msg.message == WM_FOCUS_LOCK_MASK {
-                        crate::keyboard_hook::mask_focus_lock(msg.wParam.0 as u32);
+                        inject_focus_lock_mask(
+                            || crate::keyboard_hook::pending_focus_lock_mask(msg.wParam.0 as u32),
+                            |mask| crate::keyboard_hook::send_menu_mask(mask),
+                        );
                         continue;
                     }
                     let _ = DispatchMessageW(&msg);
@@ -232,18 +278,91 @@ pub fn install_mouse_hook(
         })
         .map_err(|e| {
             Win32Error::HookInstallFailed(format!("Failed to spawn mouse hook thread: {}", e))
-        })?;
+        })
+}
 
-    let thread_id = init_rx.recv().map_err(|_| {
-        Win32Error::HookInstallFailed("Mouse hook thread initialization failed".to_string())
-    })??;
+/// Inject the focus-lock mask a hover queued for this hook. `query` reads live
+/// modifier state, which can take long enough for the hook to be replaced, so
+/// ownership is checked after it, immediately before `inject`.
+fn inject_focus_lock_mask(query: impl FnOnce() -> Option<u16>, inject: impl FnOnce(u16)) -> bool {
+    query().is_some_and(|mask| MOUSE_OWNER.run_if_current(|| inject(mask)))
+}
 
-    tracing::info!("Low-level mouse hook installed for focus-follows-mouse");
+/// Advance the tracker for one hover and hand the resulting event to the
+/// receiver, but only while this hook thread still owns the tracker. Returns
+/// whether the delivered event needs a focus-lock mask; `None` when no event
+/// was delivered, including when the hook was replaced.
+fn track_hover(
+    candidate_window: Option<WindowId>,
+    candidate_managed: bool,
+    candidate_desktop: bool,
+    candidate_monitor: Option<MonitorId>,
+    focus_lock_vk: u32,
+    focus_locked: bool,
+) -> Option<bool> {
+    MOUSE_OWNER
+        .commit(|| {
+            let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+            let invalidated = candidate_window.is_some()
+                && tracker.probe_window != candidate_window
+                && !candidate_managed
+                && !candidate_desktop;
+            tracker.probe_window = None;
+            let event = tracker.transition(
+                candidate_window,
+                candidate_managed,
+                candidate_desktop,
+                candidate_monitor,
+                focus_locked,
+            );
+            if invalidated {
+                tracker.window = None;
+                tracker.last_raw_monitor = None;
+                tracker.rejected = false;
+            }
+            drop(tracker);
+            let event = event?;
+            let sender_guard = MOUSE_EVENT_SENDER
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            let sender = sender_guard.as_ref()?;
+            let needs_mask = focus_locked
+                && matches!(focus_lock_vk, 0x12 | 0x5b)
+                && matches!(
+                    event,
+                    WindowEvent::MouseEnterWindow(..) | WindowEvent::MouseEnterEmptyMonitor(..)
+                );
+            let _ = sender.send(event);
+            Some(needs_mask)
+        })
+        .flatten()
+}
 
-    Ok(MouseHookHandle {
-        thread_id,
-        thread: Some(thread),
-    })
+fn process_hover(
+    candidate_window: Option<WindowId>,
+    candidate_monitor: Option<MonitorId>,
+    probe: impl FnOnce() -> (bool, bool, u32, bool),
+) -> Option<bool> {
+    let changed = MOUSE_OWNER.commit(|| {
+        let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+        if tracker.is_unchanged(candidate_window, candidate_monitor) {
+            return false;
+        }
+        tracker.probe_window = candidate_window;
+        true
+    });
+    if changed != Some(true) {
+        return None;
+    }
+    let (managed, desktop, focus_lock_vk, focus_locked) = probe();
+    track_hover(
+        candidate_window,
+        managed,
+        desktop,
+        candidate_monitor,
+        focus_lock_vk,
+        focus_locked,
+    )
 }
 
 unsafe extern "system" fn mouse_ll_hook_proc(
@@ -251,82 +370,52 @@ unsafe extern "system" fn mouse_ll_hook_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    // ncode < 0: the hook must not process the event, just chain.
-    if ncode < 0 {
+    // ncode < 0: the hook must not process the event, just chain. A replaced
+    // hook only chains.
+    if ncode < 0 || wparam.0 as u32 != WM_MOUSEMOVE || !MOUSE_OWNER.is_current() {
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
-    if wparam.0 as u32 == WM_MOUSEMOVE {
-        let mouse_struct = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        let point = mouse_struct.pt;
+    let mouse_struct = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+    let point = mouse_struct.pt;
 
-        let raw_hwnd = WindowFromPoint(point);
-        let candidate_hwnd = if raw_hwnd.is_invalid() {
+    let raw_hwnd = WindowFromPoint(point);
+    let candidate_hwnd = if raw_hwnd.is_invalid() {
+        None
+    } else {
+        let normalized = normalize_to_root_window(raw_hwnd);
+        if normalized.is_invalid() {
             None
         } else {
-            let normalized = normalize_to_root_window(raw_hwnd);
-            if normalized.is_invalid() {
-                None
-            } else {
-                Some(normalized)
-            }
-        };
-        let candidate_window_id = candidate_hwnd.map(|hwnd| hwnd.0 as WindowId);
-        let hmon = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
-        let candidate_monitor = (!hmon.is_invalid()).then_some(hmon.0 as MonitorId);
-
-        // Short-circuit before expensive Win32 queries (WM_GETTEXT, DWM, class
-        // name) when neither the root window nor the monitor under the cursor
-        // has changed. Keeps WH_MOUSE_LL fast under 125-1000Hz mouse movement.
-        {
-            let tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
-            if tracker.is_unchanged(candidate_window_id, candidate_monitor) {
-                return CallNextHookEx(None, ncode, wparam, lparam);
-            }
+            Some(normalized)
         }
+    };
+    let candidate_window_id = candidate_hwnd.map(|hwnd| hwnd.0 as WindowId);
+    let hmon = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+    let candidate_monitor = (!hmon.is_invalid()).then_some(hmon.0 as MonitorId);
 
-        let candidate_managed = candidate_hwnd.is_some_and(should_emit_window_event);
-        let candidate_desktop =
-            !candidate_managed && candidate_window_id.is_none_or(is_shell_desktop_window);
-
-        let focus_lock_vk = configured_focus_lock_vk();
-        let focus_locked = crate::keyboard_hook::focus_lock_held(focus_lock_vk);
-
-        let event = {
-            let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
-            tracker.transition(
-                candidate_window_id,
-                candidate_managed,
-                candidate_desktop,
-                candidate_monitor,
-                focus_locked,
-            )
-        };
-
-        if let Some(event) = event {
-            let sender_guard = MOUSE_EVENT_SENDER
-                .lock()
-                .unwrap_or_else(recover_poisoned_mutex);
-            if let Some(sender) = sender_guard.as_ref() {
-                if focus_locked
-                    && matches!(focus_lock_vk, 0x12 | 0x5b)
-                    && matches!(
-                        event,
-                        WindowEvent::MouseEnterWindow(..) | WindowEvent::MouseEnterEmptyMonitor(..)
-                    )
-                {
-                    if let Err(error) = PostThreadMessageW(
-                        GetCurrentThreadId(),
-                        WM_FOCUS_LOCK_MASK,
-                        windows::Win32::Foundation::WPARAM(focus_lock_vk as usize),
-                        windows::Win32::Foundation::LPARAM(0),
-                    ) {
-                        tracing::warn!("Failed to queue focus-lock mask: {}", error);
-                    }
-                }
-                let _ = sender.send(event);
+    // Short-circuit before expensive Win32 queries (WM_GETTEXT, DWM, class
+    // name) when neither the root window nor the monitor under the cursor
+    // has changed. Keeps WH_MOUSE_LL fast under 125-1000Hz mouse movement.
+    let mut focus_lock_vk = 0;
+    let needs_mask = process_hover(candidate_window_id, candidate_monitor, || {
+        let managed = candidate_hwnd.is_some_and(should_emit_window_event);
+        let desktop = !managed && candidate_window_id.is_none_or(is_shell_desktop_window);
+        focus_lock_vk = configured_focus_lock_vk();
+        let locked = crate::keyboard_hook::focus_lock_held(focus_lock_vk);
+        (managed, desktop, focus_lock_vk, locked)
+    });
+    if needs_mask == Some(true) {
+        MOUSE_OWNER.run_if_current(|| {
+            if let Err(error) = PostThreadMessageW(
+                GetCurrentThreadId(),
+                WM_FOCUS_LOCK_MASK,
+                windows::Win32::Foundation::WPARAM(focus_lock_vk as usize),
+                windows::Win32::Foundation::LPARAM(0),
+            ) {
+                tracing::warn!("Failed to queue focus-lock mask: {}", error);
             }
-        }
+        });
     }
 
     CallNextHookEx(None, ncode, wparam, lparam)
@@ -335,6 +424,221 @@ unsafe extern "system" fn mouse_ll_hook_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyboard_hook::{fake_hook_thread, BoundThread, HOOK_TEST_WAIT};
+
+    /// Serializes the tests that install or claim the process-global mouse hook.
+    static MOUSE_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn install_idle_hook(sender: mpsc::Sender<WindowEvent>) -> Result<MouseHookHandle, Win32Error> {
+        install_mouse_hook_with(sender, HOOK_TEST_WAIT, |generation, startup| {
+            fake_hook_thread(generation, startup, || {})
+        })
+    }
+
+    fn first_hover() -> Option<bool> {
+        track_hover(Some(100), true, false, Some(1), 0, false)
+    }
+
+    #[test]
+    fn timed_out_mouse_owner_cannot_suppress_replacement_hover() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let (resume, resume_rx) = mpsc::channel();
+        let (finished_tx, finished) = mpsc::channel();
+        let hung =
+            install_mouse_hook_with(mpsc::channel().0, HOOK_TEST_WAIT, |generation, startup| {
+                fake_hook_thread(generation, startup, move || {
+                    let _ = resume_rx.recv_timeout(HOOK_TEST_WAIT);
+                    let _ = finished_tx.send(first_hover());
+                })
+            })
+            .unwrap();
+        drop(hung);
+        let (replacement_sender, replacement_events) = mpsc::channel();
+        let replacement = install_idle_hook(replacement_sender).unwrap();
+
+        resume.send(()).unwrap();
+        let stale = finished.recv_timeout(HOOK_TEST_WAIT).unwrap();
+        let stale_events = replacement_events.try_recv();
+        let _bound = BoundThread::new(replacement.generation);
+        let first = first_hover();
+
+        assert_eq!(stale, None, "a replaced hook must not advance the tracker");
+        assert!(
+            stale_events.is_err(),
+            "a replaced hook must not send events"
+        );
+        assert_eq!(first, Some(false));
+        assert!(
+            matches!(
+                replacement_events.try_recv(),
+                Ok(WindowEvent::MouseEnterWindow(100, false))
+            ),
+            "a stale hover must not consume the replacement's first transition"
+        );
+    }
+
+    #[test]
+    fn focus_lock_mask_is_dropped_when_the_hook_is_replaced_during_the_modifier_query() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let hook = install_idle_hook(mpsc::channel().0).unwrap();
+        let _bound = BoundThread::new(hook.generation);
+
+        let mut injected = None;
+        let sent = inject_focus_lock_mask(|| Some(0xE8), |mask| injected = Some(mask));
+        assert_eq!((sent, injected), (true, Some(0xE8)), "the owner injects");
+
+        let mut injected = None;
+        let sent = inject_focus_lock_mask(
+            || {
+                MOUSE_OWNER.retire(hook.generation, clear_mouse_state);
+                Some(0xE8)
+            },
+            |mask| injected = Some(mask),
+        );
+        assert_eq!(
+            (sent, injected),
+            (false, None),
+            "a mask queried before the hook was replaced must not be injected"
+        );
+    }
+
+    #[test]
+    fn mouse_hook_rejects_a_second_install_and_failed_installs_release_ownership() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let (first_sender, first_events) = mpsc::channel();
+        let first = install_idle_hook(first_sender).unwrap();
+
+        let second = install_mouse_hook_with(mpsc::channel().0, HOOK_TEST_WAIT, |_, _| {
+            panic!("a rejected install must not start a thread")
+        });
+        assert!(matches!(second, Err(Win32Error::HookInstallFailed(_))));
+        {
+            let _bound = BoundThread::new(first.generation);
+            assert_eq!(first_hover(), Some(false));
+        }
+        assert!(
+            matches!(
+                first_events.try_recv(),
+                Ok(WindowEvent::MouseEnterWindow(100, false))
+            ),
+            "a rejected install must not displace the installed hook"
+        );
+        drop(first);
+
+        type Spawn = Box<dyn FnOnce(u64, HookStartup) -> Result<JoinHandle<()>, Win32Error>>;
+        let failures: [Spawn; 2] = [
+            Box::new(|_, _| Err(Win32Error::HookInstallFailed("spawn failed".into()))),
+            Box::new(|generation, startup| {
+                Ok(std::thread::spawn(move || {
+                    bind_hook_thread(generation);
+                    let _ =
+                        startup.report(Err(Win32Error::HookInstallFailed("hook refused".into())));
+                }))
+            }),
+        ];
+        for spawn in failures {
+            let result = install_mouse_hook_with(mpsc::channel().0, HOOK_TEST_WAIT, spawn);
+            assert!(matches!(result, Err(Win32Error::HookInstallFailed(_))));
+            assert!(MOUSE_EVENT_SENDER.lock().unwrap().is_none());
+        }
+        assert!(
+            install_idle_hook(mpsc::channel().0).is_ok(),
+            "a failed install must not leave the hook looking installed"
+        );
+    }
+
+    #[test]
+    fn rejected_hover_retries_only_after_matching_notification_and_movement() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let (sender, events) = mpsc::channel();
+        let hook = install_idle_hook(sender).unwrap();
+        let _bound = BoundThread::new(hook.generation);
+        let probes = std::cell::Cell::new(0);
+        let move_mouse = |managed| {
+            process_hover(Some(100), Some(1), || {
+                probes.set(probes.get() + 1);
+                (managed, false, 0, false)
+            });
+        };
+
+        move_mouse(false);
+        move_mouse(true);
+        assert_eq!(probes.get(), 1, "unchanged rejected hovers do not poll");
+        retry_rejected_hover(100);
+        move_mouse(false);
+        assert_eq!(probes.get(), 2, "a notification allows one retry");
+        move_mouse(true);
+        retry_rejected_hover(200);
+        move_mouse(true);
+        assert_eq!(probes.get(), 2, "unrelated notifications do not retry");
+        retry_rejected_hover(100);
+        assert!(events.try_recv().is_err(), "notification does not focus");
+        move_mouse(true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        retry_rejected_hover(100);
+        move_mouse(true);
+        assert_eq!(probes.get(), 3, "accepted hovers do not repeat");
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn notification_during_negative_probe_preserves_leave_and_retries() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let (sender, events) = mpsc::channel();
+        let hook = install_idle_hook(sender).unwrap();
+        let _bound = BoundThread::new(hook.generation);
+        process_hover(Some(100), Some(1), || (true, false, 0, false));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(100, false))
+        ));
+
+        process_hover(Some(200), Some(1), || {
+            retry_rejected_hover(200);
+            (false, false, 0, false)
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseLeftManaged)
+        ));
+        process_hover(Some(200), Some(1), || (true, false, 0, false));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(200, false))
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn invalidated_rejected_hover_allows_same_monitor_desktop_enter() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        for in_flight in [false, true] {
+            let (sender, events) = mpsc::channel();
+            let hook = install_idle_hook(sender).unwrap();
+            let _bound = BoundThread::new(hook.generation);
+            process_hover(Some(100), Some(1), || {
+                if in_flight {
+                    retry_rejected_hover(100);
+                }
+                (false, false, 0, false)
+            });
+            if !in_flight {
+                retry_rejected_hover(100);
+            }
+            assert!(events.try_recv().is_err());
+            for _ in 0..2 {
+                process_hover(None, Some(1), || (false, true, 0, false));
+            }
+            assert!(matches!(
+                events.try_recv(),
+                Ok(WindowEvent::MouseEnterEmptyMonitor(1, false))
+            ));
+            assert!(events.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn tracker_emits_empty_monitor_on_cross_monitor_desktop_move() {

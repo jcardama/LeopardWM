@@ -2,6 +2,31 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.5
+
+### Fixes
+
+- **Selecting an off-screen window in Overview with Enter or a click keeps the horizontal scroll moving toward that window instead of returning to the previous column.** If you switch apps during the scroll, Overview leaves focus there. Pausing tiling releases its temporary focus. (#256)
+- **With focus follows mouse on, when hovering moves focus to a different window on the active workspace or to another monitor, including an empty one, during a workspace slide, the previously focused sticky window no longer reclaims focus when the slide ends.**
+- **Switching to a new window's rule-assigned workspace no longer shifts a lone right-aligned column when the new window fits beside it.**
+- **Window-operation diagnostics now count LeopardWM's own layered-window paints and overview backdrop accent calls.**
+- **Workspace subscribers are now notified when a workspace switch commits but applying its layout fails.**
+- **Moving a fullscreen tiled window up or down across a workspace edge while following it no longer exits fullscreen in a separate layout before the workspace switch.**
+- **Following a window to another workspace now slides the remaining windows out from their current animated positions.**
+- **Moving a dragged tiled window to another workspace during its floating preview now moves that window instead of a neighbor.** Workspace moves are ignored while another monitor has focus. Commands to move the window up or down are ignored throughout the preview.
+- **Focusing or moving a window left or right between monitors now selects the monitor in that direction, including in stacked layouts.**
+- **Pressing or releasing Shift during a tiled drag now updates the preview and drop behavior.**
+- **Focus follows mouse now retries a previously ineligible window after it becomes eligible, without requiring the pointer to leave it.**
+- **CLI row focus, window moves between workspaces or monitors, and scratchpad commands now request foreground permission for the daemon when they may change focus.** Windows may still deny the request.
+- **Disabled resize shortcuts stay disabled after upgrading or saving Settings.**
+- **Window and column hotkeys and gestures no longer act on a previously selected window after focus moves elsewhere.**
+- **Overview and workspace operations no longer wait directly for snapshot capture.** (#240)
+- **Extreme gap values no longer overflow layout calculations.** Thanks to @bberka for the report. (#247)
+- **Power source and power saver notifications are now unregistered when the system-event window is recreated on reload.** (#244)
+- **Window rule column widths now account for gaps the same way as width presets.** (#253)
+- **NaN and infinite width and height presets are ignored, so stacked windows no longer collapse.** (#246)
+- **The first hotkey press after a config reload, and the first hover after turning focus follows mouse back on, are no longer missed when the previous input hook stops slowly.** (#242)
+
 ## 0.4.4
 
 ### Features

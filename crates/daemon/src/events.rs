@@ -49,12 +49,12 @@ pub(crate) enum DaemonEvent {
         responder: oneshot::Sender<SubscribeStartup>,
     },
     WindowEvent(WindowEvent),
-    Hotkey(HotkeyEvent),
+    Hotkey(HotkeyEvent, Option<u64>),
     RecordedHotkey {
         modifiers: Modifiers,
         vk: u32,
     },
-    Gesture(GestureEvent),
+    Gesture(GestureEvent, Option<u64>),
     Tray(tray::TrayEvent),
     Settings(settings::SettingsEvent),
     /// An animation frame was applied by the worker thread.

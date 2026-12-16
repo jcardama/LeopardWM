@@ -722,7 +722,7 @@ impl AppState {
         self.display_change_apply_retry = None;
         self.paused = true;
         self.demote_all_floating_topmost("apply timeout");
-        self.release_ghost_sources_on_pause();
+        self.release_animation_resources_on_pause();
         leopardwm_platform_win32::disarm_drag_float();
         self.resume_deferred_apply_worker_recovery();
         let msg = layout_apply_timeout_message(timeout);
@@ -767,6 +767,10 @@ impl AppState {
         force: bool,
         refresh_focus_border: bool,
     ) -> Result<LayoutApplyOutcome> {
+        #[cfg(test)]
+        {
+            self.layout_apply_count += 1;
+        }
         self.reap_finished_pending_apply_workers_with_recovery();
         self.repin_sticky_floating_windows();
 

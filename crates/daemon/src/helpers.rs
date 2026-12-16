@@ -89,7 +89,8 @@ impl ScaledLayoutParams {
         // active tab — same spacing as between adjacent columns and
         // within a Vertical column. Reusing `layout.gap` keeps the
         // visual rhythm consistent across the workspace.
-        let strip_with_gap = appearance.tab_strip_height as i32 + layout.gap.max(0);
+        let strip_height = appearance.tab_strip_height.min(i32::MAX as u32) as i32;
+        let strip_with_gap = strip_height.saturating_add(layout.gap.max(0));
         let tab_strip_reserve_px = scale_px(strip_with_gap, scale_factor);
 
         let base = viewport_width
@@ -753,6 +754,7 @@ impl AppState {
                     .is_some_and(|drag| drag.is_tiled && drag.hwnd == *hwnd)
                 || crate::managed_lifetime::is_stashed_scratchpad(self.scratchpad, *hwnd);
             if !still_managed {
+                leopardwm_platform_win32::snapshot::snapshot_remove(*hwnd);
                 leopardwm_platform_win32::forget_stale_frame_refresh(*hwnd);
             }
             still_managed
@@ -1009,7 +1011,7 @@ impl AppState {
         } else {
             // Floats come down before pausing touches any window.
             self.demote_all_floating_topmost("paused");
-            self.release_ghost_sources_on_pause();
+            self.release_animation_resources_on_pause();
         }
         self.paused = !was_paused;
         info!(

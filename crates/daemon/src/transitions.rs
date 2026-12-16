@@ -448,10 +448,10 @@ impl AppState {
         self.abort_active_crossfade();
     }
 
-    /// Release every ghost source as tiling pauses. Paused layout application
-    /// is a no-op and animation frames stop, so a source left waiting for a
-    /// confirmed landing would stay cloaked until tiling resumes.
-    pub(crate) fn release_ghost_sources_on_pause(&mut self) {
+    /// Pausing can stop the animation before its normal landing releases
+    /// the Overview placeholder and any cloaked ghost sources.
+    pub(crate) fn release_animation_resources_on_pause(&mut self) {
+        self.finish_overview_focus(false);
         self.abort_active_ghost_transition();
         let pending: Vec<u64> = self
             .ghost_sources_pending_safe_landing
@@ -618,16 +618,24 @@ impl AppState {
         }
     }
 
-    pub(crate) fn apply_transition_interpolation(
+    pub(crate) fn interpolate_existing_placements(
         transition: &LayoutTransition,
-        placements: &mut Vec<leopardwm_core_layout::WindowPlacement>,
+        placements: &mut [leopardwm_core_layout::WindowPlacement],
     ) {
         let t = transition.eased_progress();
-        for p in placements.iter_mut() {
+        for p in placements {
             if let Some(start) = transition.start_rects.get(&p.window_id) {
                 p.rect = interpolate_rect(*start, p.rect, t);
             }
         }
+    }
+
+    pub(crate) fn apply_transition_interpolation(
+        transition: &LayoutTransition,
+        placements: &mut Vec<leopardwm_core_layout::WindowPlacement>,
+    ) {
+        Self::interpolate_existing_placements(transition, placements);
+        let t = transition.eased_progress();
         for (wid, target) in &transition.exit_rects {
             if let Some(start) = transition.start_rects.get(wid) {
                 placements.push(leopardwm_core_layout::WindowPlacement {

@@ -192,16 +192,19 @@ static TEST_PROCESS_DESKTOP: extern "C" fn() = {
     isolate_test_process
 };
 
-#[test]
-fn test_process_uses_private_desktop() {
+pub(super) fn on_private_desktop() -> bool {
     if DESKTOP_FALLBACK.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     let expected = std::env::var(DESKTOP_ENV).expect("test desktop marker missing");
     let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
     let actual = String::from_utf16(&user_object_name(desktop).unwrap()).unwrap();
-    assert_ne!(actual, "Default");
-    assert_eq!(actual, expected);
+    !actual.eq_ignore_ascii_case("Default") && actual == expected
+}
+
+#[test]
+fn test_process_uses_private_desktop() {
+    assert!(DESKTOP_FALLBACK.load(Ordering::Relaxed) || on_private_desktop());
 }
 
 #[test]

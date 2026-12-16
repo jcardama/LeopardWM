@@ -9,9 +9,18 @@ pub enum PresetCycle {
     Wrap,
 }
 
-fn cycle_preset(presets: &[f64], current: f64, cycle: PresetCycle) -> Option<f64> {
-    let mut sorted = presets.to_vec();
+fn sorted_finite_presets(presets: &[f64]) -> Vec<f64> {
+    let mut sorted: Vec<_> = presets
+        .iter()
+        .copied()
+        .filter(|preset| preset.is_finite())
+        .collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted
+}
+
+fn cycle_preset(presets: &[f64], current: f64, cycle: PresetCycle) -> Option<f64> {
+    let sorted = sorted_finite_presets(presets);
     const TOLERANCE: f64 = 0.005;
     let target = match cycle {
         PresetCycle::Down => sorted
@@ -274,9 +283,7 @@ impl Workspace {
         let foc = self.rows[fr].focused_column;
         let restored = self.restore_maximized_column_in_row(fr, Some(foc));
         let fraction = fraction.clamp(0.1, 1.0);
-        let base = self.width_base(viewport_width);
-        let gap = self.gap.max(0);
-        let new_width = (base as f64 * fraction - gap as f64).floor() as i32;
+        let new_width = self.column_width_for_fraction(fraction, viewport_width);
 
         let row = &mut self.rows[fr];
         if let Some(column) = row.columns.get_mut(row.focused_column) {
@@ -417,17 +424,21 @@ impl Workspace {
             .iter()
             .map(|c| self.is_column_active(c))
             .collect();
-        let active_count = active_flags.iter().filter(|&&a| a).count() as i32;
+        let active_count = active_flags.iter().filter(|&&a| a).count() as i64;
         if active_count == 0 {
             return;
         }
 
-        let outer_left = self.outer_gap_left.max(0);
-        let outer_right = self.outer_gap_right.max(0);
-        let gap = self.gap.max(0);
-        let total_gaps = gap * (active_count - 1) + outer_left + outer_right;
-        let per_column =
-            ((viewport_width - total_gaps).max(MIN_COLUMN_WIDTH * active_count)) / active_count;
+        let outer_left = i64::from(self.outer_gap_left.max(0));
+        let outer_right = i64::from(self.outer_gap_right.max(0));
+        let gap = i64::from(self.gap.max(0));
+        let total_gaps = gap
+            .saturating_mul(active_count - 1)
+            .saturating_add(outer_left)
+            .saturating_add(outer_right);
+        let per_column = (i64::from(viewport_width).saturating_sub(total_gaps) / active_count)
+            .clamp(i64::from(MIN_COLUMN_WIDTH), i64::from(i32::MAX))
+            as i32;
 
         for (col, &is_active) in self.rows[fr].columns.iter_mut().zip(active_flags.iter()) {
             if is_active {
@@ -557,6 +568,12 @@ impl Workspace {
             .max(0)
     }
 
+    /// Convert a width fraction using this workspace's gaps, before column minimums.
+    pub fn column_width_for_fraction(&self, fraction: f64, viewport_width: i32) -> i32 {
+        let base = self.width_base(viewport_width);
+        (base as f64 * fraction - self.gap.max(0) as f64).floor() as i32
+    }
+
     /// Cycle the focused column width through presets, wrapping to the smallest.
     pub fn cycle_width(&mut self, presets: &[f64], viewport_width: i32) -> bool {
         self.cycle_width_impl(presets, viewport_width, PresetCycle::Wrap)
@@ -593,10 +610,10 @@ impl Workspace {
         }
         let prev_width = column.width();
         let current_frac =
-            self.effective_column_width(column).saturating_add(gap) as f64 / base as f64;
+            (i64::from(self.effective_column_width(column)) + i64::from(gap)) as f64 / base as f64;
 
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
-            let new_width = (base as f64 * frac - gap as f64).floor() as i32;
+            let new_width = self.column_width_for_fraction(frac, viewport_width);
             self.rows[fr].columns[foc].set_width(new_width);
             self.rows[fr].columns[foc].manual_width = true;
             restored || self.rows[fr].columns[foc].width() != prev_width
@@ -716,7 +733,7 @@ impl Workspace {
     }
 
     fn cycle_height_impl(&mut self, presets: &[f64], cycle: PresetCycle) -> bool {
-        if presets.is_empty() {
+        if !presets.iter().any(|preset| preset.is_finite()) {
             return false;
         }
         let fr = self.focused_row;
@@ -797,12 +814,11 @@ impl Workspace {
             return None;
         }
 
-        let current_frac = (current_width + gap) as f64 / base as f64;
+        let current_frac = (i64::from(current_width) + i64::from(gap)) as f64 / base as f64;
         let min_width = self.column_effective_min_width(column);
-        let min_frac = (min_width + gap) as f64 / base as f64;
+        let min_frac = (i64::from(min_width) + i64::from(gap)) as f64 / base as f64;
 
-        let mut sorted = presets.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let sorted = sorted_finite_presets(presets);
 
         let nearest = sorted
             .iter()
@@ -852,8 +868,7 @@ impl Workspace {
 
         let current_weight = current_height as f64 / available_height as f64;
 
-        let mut sorted = presets.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let sorted = sorted_finite_presets(presets);
 
         sorted
             .iter()

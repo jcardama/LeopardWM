@@ -123,6 +123,81 @@ mod tests {
     }
 
     #[test]
+    fn gap_overflow_equalize_inner_gaps() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        for id in 1..=3 {
+            ws.insert_window(id, Some(400)).unwrap();
+        }
+        ws.set_gap(1_100_000_000);
+        ws.equalize_column_widths(1920);
+        assert!(ws
+            .columns()
+            .iter()
+            .all(|column| column.width() == MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn gap_overflow_equalize_outer_gaps() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        for id in 1..=3 {
+            ws.insert_window(id, Some(400)).unwrap();
+        }
+        ws.set_outer_gaps(1_500_000_000, 1_500_000_000, 0, 0);
+        ws.equalize_column_widths(1920);
+        assert!(ws
+            .columns()
+            .iter()
+            .all(|column| column.width() == MIN_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn gap_overflow_full_strip_inner_gap_screen_x() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window(2, Some(400)).unwrap();
+        ws.set_gap(i32::MAX);
+        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600));
+        assert_eq!(placements.last().unwrap().rect.x, i32::MAX);
+    }
+
+    #[test]
+    fn gap_overflow_full_strip_left_gap_screen_x() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.set_outer_gaps(i32::MAX, 0, 0, 0);
+        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600));
+        assert_eq!(placements[0].rect.x, i32::MAX);
+    }
+
+    #[test]
+    fn gap_overflow_top_gap_saturates_row_origin() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.set_outer_gaps(0, 0, i32::MAX, 0);
+        let placements = ws.compute_placements(Rect::new(120, 40, 1000, 600));
+        assert_eq!(placements[0].rect.y, i32::MAX);
+        assert_eq!(placements[0].rect.height, 0);
+    }
+
+    #[test]
+    fn gap_overflow_tab_reserve_saturates_second_row_origin() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window_in_row(1, 1, Some(400)).unwrap();
+        ws.insert_window_in_row_column(2, 1, 0).unwrap();
+        assert!(ws.toggle_focused_column_tabbed_mode());
+        ws.set_tab_strip_reserve_px(32);
+        ws.set_row_gap(i32::MAX);
+        let placements = ws.compute_placements(Rect::new(120, 40, 1000, 600));
+        let active = placements
+            .iter()
+            .find(|placement| placement.visibility == Visibility::Visible)
+            .unwrap();
+        assert_eq!(active.rect.y, i32::MAX);
+        assert_eq!(active.rect.height, 0);
+    }
+
+    #[test]
     fn offscreen_column_keeps_its_strip_position_in_layout_geometry() {
         let mut ws = Workspace::with_gaps(0, 0);
         for (id, width) in [(1, 900), (2, 400), (3, 400)] {
@@ -5734,6 +5809,96 @@ mod tests {
             placements[0].rect.height + placements[1].rect.height,
             viewport.height
         );
+    }
+
+    #[test]
+    fn nonfinite_cycle_presets_skip_invalid_values_and_keep_gap_math() {
+        let presets = [f64::NAN, 0.25, f64::INFINITY, 0.75, f64::NEG_INFINITY];
+        let mut ws = Workspace::with_gaps(10, 20);
+        ws.insert_window(1, Some(475)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.set_focus(0, 0).unwrap();
+
+        assert!(ws.cycle_width_up(&presets, 1000));
+        assert_eq!(ws.columns()[0].width(), 717);
+        assert!(ws.cycle_width(&presets, 1000));
+        assert_eq!(ws.columns()[0].width(), 232);
+        assert!(ws.cycle_width_up(&presets, 1000));
+        assert!(ws.cycle_width_down(&presets, 1000));
+        assert_eq!(ws.columns()[0].width(), 232);
+
+        assert!(ws.cycle_height_up(&presets));
+        assert_eq!(ws.columns()[0].height_weights(), &[0.75, 0.25]);
+        assert!(ws.cycle_height(&presets));
+        assert_eq!(ws.columns()[0].height_weights(), &[0.25, 0.75]);
+        assert!(ws.cycle_height_up(&presets));
+        assert!(ws.cycle_height_down(&presets));
+        assert_eq!(ws.columns()[0].height_weights(), &[0.25, 0.75]);
+
+        for presets in [
+            &[f64::NAN][..],
+            &[f64::INFINITY][..],
+            &[f64::NEG_INFINITY][..],
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY][..],
+        ] {
+            assert!(!ws.cycle_width_up(presets, 1000));
+            assert!(!ws.cycle_width_down(presets, 1000));
+            assert!(!ws.cycle_width(presets, 1000));
+            assert!(!ws.cycle_height_up(presets));
+            assert!(!ws.cycle_height_down(presets));
+            assert!(!ws.cycle_height(presets));
+            assert_eq!(ws.columns()[0].width(), 232);
+            assert_eq!(ws.columns()[0].height_weights(), &[0.25, 0.75]);
+        }
+    }
+
+    #[test]
+    fn nonfinite_snap_presets_keep_finite_choices_and_ignore_invalid_lists() {
+        let mut ws = Workspace::with_gaps(10, 20);
+        ws.insert_window(1, Some(475)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        let presets = [f64::NAN, 0.25, f64::INFINITY, 0.75, f64::NEG_INFINITY];
+        ws.snap_column_width_to_preset(0, 700, &presets, 1000);
+        ws.snap_window_height_to_preset(0, 0, 700, &presets, 1010);
+        assert_eq!(ws.columns()[0].width(), 717);
+        assert_eq!(ws.columns()[0].height_weights(), &[0.75, 0.25]);
+
+        for presets in [
+            &[f64::NAN][..],
+            &[f64::INFINITY][..],
+            &[f64::NEG_INFINITY][..],
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY][..],
+        ] {
+            ws.snap_column_width_to_preset(0, 300, presets, 1000);
+            ws.snap_window_height_to_preset(0, 0, 300, presets, 1010);
+            assert_eq!(ws.columns()[0].width(), 717);
+            assert_eq!(ws.columns()[0].height_weights(), &[0.75, 0.25]);
+        }
+    }
+
+    #[test]
+    fn nonfinite_wrapped_height_does_not_collapse_stacked_placement() {
+        let mut ws = Workspace::with_gaps(10, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.set_focus(0, 0).unwrap();
+        ws.cycle_height(&[f64::NAN, 0.5]);
+
+        let placements = ws.compute_placements(Rect::new(0, 0, 500, 600));
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].rect.height, 295);
+        assert_eq!(placements[1].rect.height, 295);
+    }
+
+    #[test]
+    fn nonfinite_single_height_weight_is_a_noop() {
+        let mut column = Column::new(1, 400);
+        column.add_window(2);
+        column.set_height_weight(0, 0.75);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            column.set_height_weight(0, invalid);
+            assert_eq!(column.height_weights(), &[0.75, 0.25]);
+        }
     }
 
     #[test]

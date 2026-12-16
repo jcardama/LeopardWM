@@ -6776,6 +6776,695 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
     state
 }
 
+fn detached_workspace_move_fixture(hwnd: u64, neighbor: u64, floating: bool) -> AppState {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = true;
+    for id in [hwnd, neighbor] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(hwnd, Some(400)).unwrap();
+    if floating {
+        ws.add_floating(neighbor, Rect::new(100, 100, 300, 300))
+            .unwrap();
+    } else {
+        ws.insert_window(neighbor, Some(400)).unwrap();
+    }
+    ws.focus_window(hwnd).unwrap();
+    state.previous_focused_hwnd = Some(hwnd);
+    state.injected_live_hwnds.insert(hwnd);
+    state.record_managed_lifetime(hwnd, None);
+    seed_drag_session(&mut state, hwnd);
+    state.toggle_drag_drop(hwnd);
+    if floating {
+        state.previous_focused_hwnd = Some(neighbor);
+    }
+    state
+}
+
+#[test]
+fn detached_float_preview_workspace_moves_target_dragged_window() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    let mut ordinary =
+        detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+    ordinary.cancel_drag_for_workspace_switch();
+    ordinary.previous_focused_hwnd = Some(dragged.window_id);
+    assert_eq!(
+        ordinary.handle_command(IpcCommand::MoveToWorkspaceNext),
+        IpcResponse::Ok
+    );
+    assert!(ordinary.workspaces[&1][1].contains_window(dragged.window_id));
+    assert!(ordinary.workspaces[&1][0].contains_window(neighbor.window_id));
+    let other = display_change_regression::PlacementOwner::spawn_at(Rect::new(900, 100, 300, 300));
+    other.resume();
+    let mut selected = detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+    selected
+        .focused_workspace_mut()
+        .unwrap()
+        .add_floating(other.window_id, Rect::new(900, 100, 300, 300))
+        .unwrap();
+    selected.config.behavior.follow_window_to_workspace = false;
+    assert_eq!(
+        selected.handle_command(IpcCommand::MoveToWorkspaceNext),
+        IpcResponse::Ok
+    );
+    assert_eq!(selected.previous_focused_hwnd, Some(neighbor.window_id));
+    for follow in [false, true] {
+        for floating in [false, true] {
+            for (cmd, destination, dragged_was_focused) in [
+                (IpcCommand::MoveToWorkspace { index: 2 }, 1, false),
+                (IpcCommand::MoveToWorkspaceNext, 1, false),
+                (IpcCommand::MoveToWorkspacePrev, 8, false),
+                (IpcCommand::MoveToWorkspaceNext, 1, true),
+            ] {
+                let mut state = detached_workspace_move_fixture(
+                    dragged.window_id,
+                    neighbor.window_id,
+                    floating,
+                );
+                if dragged_was_focused {
+                    state.previous_focused_hwnd = Some(dragged.window_id);
+                }
+                state.config.behavior.follow_window_to_workspace = follow;
+                assert_eq!(state.handle_command(cmd), IpcResponse::Ok);
+                let source = &state.workspaces[&1][0];
+                let target = &state.workspaces[&1][destination];
+                assert!(!source.contains_window(dragged.window_id));
+                assert!(source.contains_window(neighbor.window_id));
+                assert!(target.contains_window(dragged.window_id));
+                assert!(!target.is_floating(dragged.window_id));
+                assert!(!target.contains_window(neighbor.window_id));
+                assert_eq!(
+                    state.active_workspace_idx(1),
+                    if follow { destination } else { 0 }
+                );
+                assert_eq!(target.focused_window(), Some(dragged.window_id));
+                if follow {
+                    assert_eq!(state.previous_focused_hwnd, Some(dragged.window_id));
+                } else {
+                    assert_eq!(state.previous_focused_hwnd, Some(neighbor.window_id));
+                    if floating {
+                        assert_eq!(state.focused_floating_window(), Some(neighbor.window_id));
+                    } else {
+                        assert_eq!(source.focused_window(), Some(neighbor.window_id));
+                    }
+                }
+                assert!(state.drag_state.is_none());
+                assert!(state
+                    .workspaces
+                    .values()
+                    .flatten()
+                    .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+            }
+        }
+    }
+}
+
+#[test]
+fn detached_float_preview_invalid_and_vertical_moves_leave_drag_intact() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for floating in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, floating);
+        state.config.behavior.workspace_edge_wrap = config::WorkspaceEdgeWrap::Wrap;
+        for cmd in [
+            IpcCommand::MoveToWorkspace { index: 0 },
+            IpcCommand::MoveToWorkspace { index: 10 },
+            IpcCommand::MoveToWorkspace { index: 1 },
+            IpcCommand::MoveWindowUp,
+            IpcCommand::MoveWindowDown,
+        ] {
+            let invalid = matches!(cmd, IpcCommand::MoveToWorkspace { index: 0 | 10 });
+            let before = state.snapshot_layout();
+            let response = state.handle_command(cmd);
+            assert_eq!(matches!(response, IpcResponse::Error { .. }), invalid);
+            assert_eq!(state.snapshot_layout(), before);
+            assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+            assert_eq!(state.active_workspace_idx(1), 0);
+            assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        }
+    }
+}
+
+#[test]
+fn detached_float_preview_ignores_moves_until_focus_returns_to_source() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    let peer = display_change_regression::PlacementOwner::spawn_at(Rect::new(1100, 100, 300, 300));
+    let other = display_change_regression::PlacementOwner::spawn_at(Rect::new(1100, 500, 300, 300));
+    for owner in [&dragged, &neighbor, &peer, &other] {
+        owner.resume();
+    }
+    let id = other.window_id;
+    for follow in [false, true] {
+        for floating in [false, true] {
+            let mut state =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+            state.reconcile_monitors(two_monitors());
+            state.config.behavior.follow_window_to_workspace = follow;
+            state.config.behavior.workspace_edge_wrap = config::WorkspaceEdgeWrap::Wrap;
+            for hwnd in [peer.window_id, id] {
+                state
+                    .injected_window_info
+                    .insert(hwnd, make_test_window_info(hwnd));
+            }
+            let ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+            ws.insert_window(peer.window_id, Some(400)).unwrap();
+            ws.insert_window_in_column(id, 0).unwrap();
+            ws.focus_window(id).unwrap();
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusMonitorRight),
+                IpcResponse::Ok
+            );
+            if floating {
+                assert_eq!(state.handle_command(IpcCommand::Float), IpcResponse::Ok);
+                assert_eq!(state.focused_floating_window(), Some(id));
+            }
+            let before = state.snapshot_layout();
+            for cmd in [
+                IpcCommand::MoveToWorkspaceNext,
+                IpcCommand::MoveToWorkspacePrev,
+                IpcCommand::MoveToWorkspace { index: 2 },
+                IpcCommand::MoveWindowDown,
+                IpcCommand::MoveWindowUp,
+            ] {
+                assert_eq!(state.handle_command(cmd), IpcResponse::Ok);
+                assert_eq!(state.find_window_workspace(id), Some((2, 0)));
+                assert_eq!(state.focused_monitor, 2);
+                assert_eq!(state.active_workspace_idx(2), 0);
+                if !floating {
+                    assert_eq!(
+                        state.workspaces[&2][0].columns()[0].windows(),
+                        &[peer.window_id, id]
+                    );
+                }
+                assert_eq!(state.snapshot_layout(), before);
+                assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+            }
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusMonitorLeft),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert!(state.workspaces[&1][1].contains_window(dragged.window_id));
+            assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+            assert_eq!(state.active_workspace_idx(1), usize::from(follow));
+            assert!(state.drag_state.is_none());
+        }
+    }
+}
+
+#[test]
+fn detached_float_preview_failed_restore_never_moves_neighbor() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for invalid_handle in [false, true] {
+        let hwnd = if invalid_handle { 0 } else { dragged.window_id };
+        let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, true);
+        if !invalid_handle {
+            state.drag_state.as_mut().unwrap().source_row = usize::MAX;
+        }
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        assert!(state.drag_state.is_none());
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(!state.workspaces[&1]
+            .iter()
+            .skip(1)
+            .any(|ws| ws.contains_window(neighbor.window_id) || ws.contains_window(hwnd)));
+        assert!(state
+            .workspaces
+            .values()
+            .flatten()
+            .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+    }
+}
+
+#[test]
+fn detached_workspace_move_checks_managed_lifetime() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for identity in ["different", "missing", "unrecorded", "transient", "gone"] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+        state.move_origins.insert(
+            dragged.window_id,
+            crate::state::MoveOrigin {
+                monitor: 1,
+                ws_idx: 0,
+                row: 0,
+                column: 0,
+                sibling: None,
+            },
+        );
+        state.move_origins.insert(
+            neighbor.window_id,
+            crate::state::MoveOrigin {
+                monitor: 1,
+                ws_idx: 0,
+                row: 0,
+                column: 0,
+                sibling: Some(dragged.window_id),
+            },
+        );
+        match identity {
+            "different" => {
+                *state
+                    .injected_managed_tokens
+                    .get_mut(&dragged.window_id)
+                    .unwrap() += 1
+            }
+            "missing" => {
+                state.injected_managed_tokens.remove(&dragged.window_id);
+            }
+            "unrecorded" => {
+                state.managed_lifetime_tokens.remove(&dragged.window_id);
+            }
+            "transient" => {
+                state.injected_identity_read_error =
+                    Some(crate::temporary_ignore::IdentityReadError::Transient(
+                        "identity api failed".into(),
+                    ))
+            }
+            "gone" => {
+                state.injected_identity_read_error =
+                    Some(crate::temporary_ignore::IdentityReadError::Gone)
+            }
+            _ => unreachable!(),
+        }
+        state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+        let before = state.snapshot_layout();
+        assert!(handle_input_command(
+            &mut state,
+            IpcCommand::MoveToWorkspaceNext,
+            Some(neighbor.window_id),
+        )
+        .is_none());
+        assert_eq!(state.snapshot_layout(), before);
+        assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+        assert!(state.foreground_release_requests.is_empty());
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        let replaced = matches!(identity, "different" | "missing");
+        assert_eq!(state.drag_state.is_none(), replaced, "{identity}");
+        assert_eq!(
+            state.move_origins.contains_key(&dragged.window_id),
+            !replaced
+        );
+        assert_eq!(
+            state.move_origins[&neighbor.window_id].sibling,
+            (!replaced).then_some(dragged.window_id)
+        );
+        if !replaced {
+            assert_eq!(state.snapshot_layout(), before);
+            assert!(state.foreground_release_requests.is_empty());
+        }
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(state.workspaces[&1]
+            .iter()
+            .all(|ws| !ws.contains_window(dragged.window_id)));
+        assert!(state.workspaces[&1]
+            .iter()
+            .skip(1)
+            .all(|ws| !ws.contains_window(neighbor.window_id)));
+    }
+}
+
+#[test]
+fn detached_workspace_move_rejects_source_gone_after_preflight() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for gone in [false, true] {
+        for last_window in [false, true] {
+            let hwnd = dragged.window_id;
+            let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, false);
+            if last_window {
+                state
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .remove_window(neighbor.window_id)
+                    .unwrap();
+            }
+            state.config.behavior.follow_window_to_workspace = true;
+            state.snap_disabled_hwnds.insert(hwnd);
+            if gone {
+                state.injected_managed_gone_after_reads.set(Some((hwnd, 2)));
+            }
+            let neighbor_before = if gone && !last_window {
+                let before = state.last_placed_layout_rects[&neighbor.window_id];
+                state
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .set_column_width(0, 600)
+                    .unwrap();
+                assert_ne!(state.snapshot_layout()[&neighbor.window_id], before);
+                Some(before)
+            } else {
+                None
+            };
+
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert_eq!(state.injected_managed_gone_after_reads.get(), None);
+            assert!(state.drag_state.is_none());
+            assert!(state
+                .workspaces
+                .values()
+                .flatten()
+                .all(|ws| !ws.contains_window(DRAG_PLACEHOLDER_HWND)));
+            if gone {
+                assert!(state
+                    .workspaces
+                    .values()
+                    .flatten()
+                    .all(|ws| !ws.contains_window(hwnd)));
+                assert!(!state.snap_disabled_hwnds.contains(&hwnd));
+                assert!(!state.managed_lifetime_tokens.contains_key(&hwnd));
+                assert_eq!(state.active_workspace_idx(1), 0);
+                assert_eq!(
+                    state.workspaces[&1][0].focused_window(),
+                    (!last_window).then_some(neighbor.window_id)
+                );
+                assert_eq!(state.pending_last_window_departure.is_some(), last_window);
+                if let Some(before) = neighbor_before {
+                    let placed = state.last_placed_layout_rects[&neighbor.window_id];
+                    assert_ne!(placed, before);
+                    assert_eq!(placed, state.snapshot_layout()[&neighbor.window_id]);
+                }
+            } else {
+                assert_eq!(state.active_workspace_idx(1), 1);
+                assert!(state.workspaces[&1][1].contains_window(hwnd));
+            }
+            assert_eq!(
+                state.workspaces[&1][0].contains_window(neighbor.window_id),
+                !last_window
+            );
+            assert!(state.workspaces[&1]
+                .iter()
+                .skip(1)
+                .all(|ws| !ws.contains_window(neighbor.window_id)));
+        }
+    }
+}
+
+#[test]
+fn detached_drag_cancellation_cleans_replaced_lifetime() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for missing in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+        let origin = crate::state::MoveOrigin {
+            monitor: 1,
+            ws_idx: 0,
+            row: 0,
+            column: 0,
+            sibling: None,
+        };
+        state.move_origins.insert(dragged.window_id, origin);
+        state.move_origins.insert(
+            neighbor.window_id,
+            crate::state::MoveOrigin {
+                sibling: Some(dragged.window_id),
+                ..origin
+            },
+        );
+        if missing {
+            state.injected_managed_tokens.remove(&dragged.window_id);
+        } else {
+            *state
+                .injected_managed_tokens
+                .get_mut(&dragged.window_id)
+                .unwrap() += 1;
+        }
+
+        assert!(!state.cancel_drag_for_workspace_switch());
+        assert!(state.drag_state.is_none());
+        assert!(!state.move_origins.contains_key(&dragged.window_id));
+        assert_eq!(state.move_origins[&neighbor.window_id].sibling, None);
+        assert!(!state
+            .managed_lifetime_tokens
+            .contains_key(&dragged.window_id));
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(!state.workspaces[&1][0].contains_window(dragged.window_id));
+    }
+}
+
+#[test]
+fn moved_float_preview_release_rejects_replaced_lifetime() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,
+    };
+
+    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    let hwnd = dragged.window_id;
+    let native = HWND(hwnd as *mut _);
+
+    for missing in [false, true] {
+        let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, false);
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let start = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        state.drag_state.as_mut().unwrap().start_visible_rect = Some(start);
+        move_float_drag_fixture(hwnd, start.x + 100, start.y);
+        let released = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        assert_ne!(released, start);
+        unsafe {
+            let style = GetWindowLongW(native, GWL_STYLE);
+            SetWindowLongW(native, GWL_STYLE, style | WS_MAXIMIZEBOX.0 as i32);
+        }
+        assert!(leopardwm_platform_win32::remove_maximizebox(hwnd).unwrap());
+        assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+            Duration::from_secs(5)
+        ));
+        state.snap_disabled_hwnds.insert(hwnd);
+        if missing {
+            state.injected_managed_tokens.remove(&hwnd);
+        } else {
+            *state.injected_managed_tokens.get_mut(&hwnd).unwrap() += 1;
+        }
+
+        state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
+
+        assert!(state.drag_state.is_none());
+        assert!(!state.managed_lifetime_tokens.contains_key(&hwnd));
+        assert!(!state.snap_disabled_hwnds.contains(&hwnd));
+        assert!(state.workspaces[&1][0].contains_window(neighbor.window_id));
+        assert!(state
+            .workspaces
+            .values()
+            .flatten()
+            .all(|ws| { !ws.contains_window(hwnd) && !ws.contains_window(DRAG_PLACEHOLDER_HWND) }));
+        assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+            Duration::from_secs(5)
+        ));
+        assert_eq!(
+            unsafe { GetWindowLongW(native, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
+        assert_eq!(
+            leopardwm_platform_win32::get_window_visible_rect(hwnd),
+            Some(released)
+        );
+    }
+}
+
+#[test]
+fn detached_move_recovers_source_focus_after_minimize_event() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    let survivor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(1000, 100, 300, 300));
+    dragged.resume();
+    neighbor.resume();
+    survivor.resume();
+    for floating in [false, true] {
+        let mut state =
+            detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+        state.previous_focused_hwnd = Some(neighbor.window_id);
+        state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+        state.config.behavior.follow_window_to_workspace = false;
+        if floating {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .add_floating(survivor.window_id, Rect::new(1000, 100, 300, 300))
+                .unwrap();
+        }
+        state.handle_window_event(WindowEvent::Minimized(neighbor.window_id, 0));
+        assert_eq!(state.previous_focused_hwnd, None);
+        if !floating {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .append_window_no_focus(survivor.window_id, Some(300))
+                .unwrap();
+        }
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveToWorkspaceNext),
+            IpcResponse::Ok
+        );
+        assert!(state.workspaces[&1][1].contains_window(dragged.window_id));
+        assert_eq!(state.previous_focused_hwnd, Some(survivor.window_id));
+        assert!(state.foreground_release_requests.is_empty());
+    }
+}
+
+#[test]
+fn detached_workspace_move_releases_foreground_without_source_focus() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for floating in [false, true] {
+        for empty in [false, true] {
+            let mut state =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, floating);
+            let source = state.focused_workspace_mut().unwrap();
+            if empty {
+                if floating {
+                    source.remove_floating(neighbor.window_id);
+                } else {
+                    source.remove_window(neighbor.window_id).unwrap();
+                }
+            } else {
+                assert!(source.mark_minimized(neighbor.window_id));
+            }
+            state.previous_focused_hwnd = Some(dragged.window_id);
+            state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+            state.config.behavior.follow_window_to_workspace = false;
+
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert_eq!(state.active_workspace_idx(1), 0);
+            assert_eq!(state.previous_focused_hwnd, None);
+            assert_eq!(state.selected_workspace_is_genuinely_empty(), empty);
+            assert!(state.workspaces[&1][1].contains_window(dragged.window_id));
+            assert_eq!(
+                state.foreground_release_requests,
+                vec![(dragged.window_id, Rect::new(0, 0, 1920, 1040))]
+            );
+        }
+    }
+
+    let visible =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(900, 100, 300, 300));
+    let float = display_change_regression::PlacementOwner::spawn_at(Rect::new(1200, 100, 300, 300));
+    visible.resume();
+    float.resume();
+    for has_float in [false, true] {
+        for focused_float in [false, true] {
+            if focused_float && !has_float {
+                continue;
+            }
+            let mut state =
+                detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, false);
+            let source = state.focused_workspace_mut().unwrap();
+            source.insert_window(visible.window_id, Some(300)).unwrap();
+            source.focus_window(neighbor.window_id).unwrap();
+            assert!(source.mark_minimized(neighbor.window_id));
+            if has_float {
+                source
+                    .add_floating(float.window_id, Rect::new(1200, 100, 300, 300))
+                    .unwrap();
+            }
+            state.previous_focused_hwnd = Some(if focused_float {
+                float.window_id
+            } else {
+                dragged.window_id
+            });
+            state.injected_foreground_hwnd = Some(Some(dragged.window_id));
+            state.config.behavior.follow_window_to_workspace = false;
+            assert_eq!(
+                state.handle_command(IpcCommand::MoveToWorkspaceNext),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.previous_focused_hwnd,
+                Some(if focused_float {
+                    float.window_id
+                } else {
+                    visible.window_id
+                })
+            );
+            if !focused_float {
+                assert_eq!(
+                    state.focused_workspace().unwrap().focused_window(),
+                    Some(visible.window_id)
+                );
+            }
+            assert!(state.foreground_release_requests.is_empty());
+        }
+    }
+}
+
 #[test]
 fn tiled_float_preview_removes_single_column_and_restores_position() {
     let mut state = tiled_preview_regression_state(false);
@@ -6962,7 +7651,9 @@ fn float_drop_after_peer_closes_preserves_survivor_weights() {
         .remove_window(owners[2].window_id)
         .unwrap();
     let drag = state.drag_state.take().unwrap();
-    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None));
+    assert!(state
+        .finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None)
+        .unwrap());
     let ws = state.focused_workspace().unwrap();
     assert!(ws.is_floating(hwnd));
     let column = ws.column(0).unwrap();
@@ -7329,7 +8020,9 @@ fn tiled_float_drop_preserves_normalized_peer_weights() {
     seed_drag_session(&mut state, dragged.window_id);
     state.toggle_drag_drop(dragged.window_id);
     let drag = state.drag_state.take().unwrap();
-    assert!(state.finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None));
+    assert!(state
+        .finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None)
+        .unwrap());
     let ws = state.focused_workspace().unwrap();
     assert!(ws.is_floating(dragged.window_id));
     let weights = ws.column(0).unwrap().height_weights();
@@ -8523,7 +9216,9 @@ fn float_drag_uses_active_workspace_on_drop_monitor() {
     let drag = state.drag_state.take().unwrap();
     let dropped = Rect::new(2100, 100, 960, 600);
 
-    assert!(state.finalize_float_drag(&drag, dropped, Some((3000, 650))));
+    assert!(state
+        .finalize_float_drag(&drag, dropped, Some((3000, 650)))
+        .unwrap());
 
     assert!(!state.workspaces[&1][0].contains_window(hwnd));
     assert!(!state.workspaces[&2][0].contains_window(hwnd));
@@ -8567,7 +9262,9 @@ fn float_drag_uses_cursor_monitor_and_contains_cursor() {
         seed_drag_session(&mut state, hwnd);
         let drag = state.drag_state.take().unwrap();
 
-        assert!(state.finalize_float_drag(&drag, Rect::new(1100, 100, 1700, 900), cursor));
+        assert!(state
+            .finalize_float_drag(&drag, Rect::new(1100, 100, 1700, 900), cursor)
+            .unwrap());
 
         let target = &state.workspaces[&target_monitor][0];
         let floated = target.floating_windows().iter().find(|w| w.id == hwnd);
@@ -12730,10 +13427,10 @@ fn test_gesture_hook_reconciles_desired_and_actual_state() {
 fn test_gesture_forwarder_cancels_with_full_daemon_channel() {
     let (event_tx, mut event_rx) = mpsc::channel(1);
     event_tx
-        .try_send(DaemonEvent::Gesture(GestureEvent::ScrollUp))
+        .try_send(DaemonEvent::Gesture(GestureEvent::ScrollUp, None))
         .unwrap();
     let (gesture_tx, gesture_rx) = std::sync::mpsc::channel();
-    gesture_tx.send(GestureEvent::ScrollDown).unwrap();
+    gesture_tx.send((GestureEvent::ScrollDown, None)).unwrap();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     use tracing_subscriber::layer::SubscriberExt;
     struct BackpressureObserver(std::sync::mpsc::Sender<()>);
@@ -12766,7 +13463,7 @@ fn test_gesture_forwarder_cancels_with_full_daemon_channel() {
     );
     assert!(matches!(
         event_rx.try_recv(),
-        Ok(DaemonEvent::Gesture(GestureEvent::ScrollUp))
+        Ok(DaemonEvent::Gesture(GestureEvent::ScrollUp, None))
     ));
     assert!(event_rx.try_recv().is_err());
 }
@@ -12896,6 +13593,98 @@ fn test_cmd_query_focused_empty() {
             assert_eq!(window_index, 0);
         }
         _ => panic!("Expected FocusedWindow, got {:?}", resp),
+    }
+}
+
+pub(crate) fn parse_hotkey_test_config(content: &str) -> config::Config {
+    static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "leopardwm-hotkey-config-{}-{}.toml",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, content.as_bytes()).unwrap();
+    drop(file);
+    let result = config::Config::load_from_path(&path);
+    std::fs::remove_file(path).unwrap();
+    result.unwrap()
+}
+
+#[test]
+fn test_cmd_query_hotkeys_migrates_disabled_resize_actions() {
+    for (disabled, expected, up_disabled, down_disabled) in [
+        (r#"["resize_grow"]"#, vec!["cycle_width_up"], true, false),
+        (
+            r#"["resize_shrink"]"#,
+            vec!["cycle_width_down"],
+            false,
+            true,
+        ),
+        (
+            r#"["unrelated-A", "RESIZE-GROW", "other", "cycle_width_up", "resize-grow", "CYCLE-WIDTH-DOWN", "resize_shrink", "unrelated-A"]"#,
+            vec![
+                "unrelated-A",
+                "cycle_width_up",
+                "other",
+                "cycle_width_down",
+                "unrelated-A",
+            ],
+            true,
+            true,
+        ),
+    ] {
+        let config = parse_hotkey_test_config(&format!("[hotkeys]\ndisabled = {disabled}\n"));
+        assert_eq!(config.hotkeys.disabled, expected);
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let IpcResponse::HotkeyList { hotkeys, .. } =
+            state.handle_command(IpcCommand::QueryHotkeys)
+        else {
+            panic!("Expected HotkeyList");
+        };
+        for (id, chord, disabled) in [
+            ("cycle_width_up", "Ctrl+Alt+=", up_disabled),
+            ("cycle_width_down", "Ctrl+Alt+-", down_disabled),
+        ] {
+            let action = hotkeys.iter().find(|entry| entry.action_id == id).unwrap();
+            assert_eq!(action.enabled, !disabled, "{id}");
+            assert_eq!(
+                action.bindings,
+                if disabled { vec![] } else { vec![chord] },
+                "{id}"
+            );
+        }
+        let focus = hotkeys
+            .iter()
+            .find(|entry| entry.action_id == "focus_left")
+            .unwrap();
+        assert_eq!(focus.bindings, vec!["Ctrl+Alt+H"]);
+    }
+
+    let config = parse_hotkey_test_config(
+        r#"[hotkeys]
+ disabled = ["resize_grow", "resize_shrink"]
+ "Ctrl+Alt+F24" = "cycle_width_up"
+ "Ctrl+Alt+-" = "focus_next"
+ "#,
+    );
+    let mut state = AppState::new_with_config(config, test_monitors());
+    let IpcResponse::HotkeyList { hotkeys, .. } = state.handle_command(IpcCommand::QueryHotkeys)
+    else {
+        panic!("Expected HotkeyList");
+    };
+    for (id, bindings) in [
+        ("cycle_width_up", vec!["Ctrl+Alt+F24"]),
+        ("cycle_width_down", vec![]),
+        ("focus_next", vec!["Ctrl+Alt+-"]),
+    ] {
+        let action = hotkeys.iter().find(|entry| entry.action_id == id).unwrap();
+        assert_eq!(action.enabled, !bindings.is_empty(), "{id}");
+        assert_eq!(action.bindings, bindings, "{id}");
     }
 }
 
@@ -14547,6 +15336,120 @@ fn horizontal_crossing_is_independent_of_vertical_workspace_wrap() {
             IpcResponse::Ok
         );
         assert!(state.workspaces[&1][destination].contains_window(0));
+    }
+}
+
+#[test]
+fn direct_horizontal_monitor_commands_choose_by_geometry() {
+    let layouts = [
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(0, 1080, 1920, 1080)),
+                (3, Rect::new(1920, 0, 1920, 1080)),
+            ],
+            vec![(1, true, Some(3)), (3, false, Some(1)), (2, false, None)],
+        ),
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(0, 1080, 1920, 1080)),
+            ],
+            vec![
+                (1, false, None),
+                (1, true, None),
+                (2, false, None),
+                (2, true, None),
+            ],
+        ),
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(1920, 1080, 1920, 1080)),
+            ],
+            vec![(1, true, Some(2)), (2, false, Some(1))],
+        ),
+        (
+            vec![
+                (1, Rect::new(1000, 0, 400, 1080)),
+                (2, Rect::new(0, 0, 3000, 1080)),
+            ],
+            vec![(1, true, Some(2)), (2, false, Some(1))],
+        ),
+        (
+            vec![
+                (1, Rect::new(0, 0, 1920, 1080)),
+                (2, Rect::new(1920, 0, 1920, 1080)),
+            ],
+            vec![(1, true, Some(2)), (2, false, Some(1))],
+        ),
+    ];
+
+    for (rects, cases) in layouts {
+        for reverse in [false, true] {
+            let mut monitors: Vec<_> = rects
+                .iter()
+                .map(|&(id, rect)| MonitorInfo {
+                    monitor_path: None,
+                    id,
+                    rect,
+                    work_area: rect,
+                    is_primary: id == 1,
+                    device_name: format!("DISPLAY{id}"),
+                    scale_factor: 1.0,
+                })
+                .collect();
+            if reverse {
+                monitors.reverse();
+            }
+            for &(source, right, target) in &cases {
+                for floating in [false, true] {
+                    for moving in [false, true] {
+                        let mut state = AppState::new_with_config(test_config(), monitors.clone());
+                        state.paused = true;
+                        state.config.appearance.active_border = false;
+                        state.config.behavior.mouse_follows_focus = false;
+                        state.injected_foreground_hwnd = Some(None);
+                        state.focused_monitor = source;
+                        let ws = state.focused_workspace_mut().unwrap();
+                        if floating {
+                            ws.add_floating(0, Rect::new(100, 100, 300, 300)).unwrap();
+                        } else {
+                            ws.insert_window(0, None).unwrap();
+                        }
+                        state.previous_focused_hwnd = Some(0);
+                        let command = match (moving, right) {
+                            (false, false) => IpcCommand::FocusMonitorLeft,
+                            (false, true) => IpcCommand::FocusMonitorRight,
+                            (true, false) => IpcCommand::MoveWindowToMonitorLeft,
+                            (true, true) => IpcCommand::MoveWindowToMonitorRight,
+                        };
+                        let context = format!(
+                            "rects={rects:?}, source={source}, right={right}, target={target:?}, reverse={reverse}, floating={floating}, moving={moving}"
+                        );
+                        assert_eq!(state.handle_command(command), IpcResponse::Ok, "{context}");
+                        assert_eq!(state.focused_monitor, target.unwrap_or(source), "{context}");
+                        if target.is_none() {
+                            assert_eq!(state.previous_focused_hwnd, Some(0), "{context}");
+                        }
+                        let window_monitor = if moving {
+                            target.unwrap_or(source)
+                        } else {
+                            source
+                        };
+                        for &(id, _) in &rects {
+                            let ws = &state.workspaces[&id][0];
+                            assert_eq!(ws.contains_window(0), id == window_monitor, "{context}");
+                            assert_eq!(
+                                ws.is_floating(0),
+                                floating && id == window_monitor,
+                                "{context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -16216,7 +17119,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                         };
                         let rect = Rect::new(3840, 0, 500, 500);
                         if mode == "float_drop" {
-                            assert!(state.finalize_float_drag(&drag, rect, None));
+                            assert!(state.finalize_float_drag(&drag, rect, None).unwrap());
                         } else if mode == "drag_column" {
                             state.execute_cross_monitor_drag(100, &drag, 3, 0, &rect);
                         } else if mode == "drag_placeholder" {
@@ -18007,6 +18910,642 @@ macro_rules! test_event_loop_ctx {
     };
 }
 
+#[derive(Clone, Copy, Debug)]
+enum InputSource {
+    Hotkey,
+    Gesture,
+    Ipc,
+}
+
+async fn dispatch_test_input(
+    ctx: &mut EventLoopCtx<'_>,
+    source: InputSource,
+    cmd: IpcCommand,
+    gesture_command: &str,
+    captured: Option<u64>,
+) {
+    match source {
+        InputSource::Ipc => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle_ipc_command(ctx, cmd, tx).await;
+            assert_eq!(rx.await.unwrap(), IpcResponse::Ok);
+        }
+        InputSource::Gesture => {
+            ctx.state.lock().await.config.gestures.scroll_up = gesture_command.into();
+            handle_gesture_event(ctx, GestureEvent::ScrollUp, captured).await;
+        }
+        InputSource::Hotkey => {
+            ctx.hotkey_state.mapping.insert(42, cmd);
+            handle_hotkey_event(
+                ctx,
+                leopardwm_platform_win32::HotkeyEvent { id: 42 },
+                captured,
+            )
+            .await;
+        }
+    }
+}
+
+async fn input_width_case(
+    source: InputSource,
+    (captured, current, previous): (Option<u64>, Option<u64>, Option<u64>),
+    floating: bool,
+) -> bool {
+    let mut config = test_config();
+    config.gestures.enabled = true;
+    config.gestures.scroll_up = "cycle_width_up".into();
+    let mut app = AppState::new_with_config(config, test_monitors());
+    let ws = app.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(800)).unwrap();
+    ws.insert_window(200, Some(800)).unwrap();
+    ws.focus_window(100).unwrap();
+    if floating {
+        ws.add_floating(300, Rect::new(100, 100, 400, 300)).unwrap();
+    }
+    app.previous_focused_hwnd = previous;
+    app.injected_foreground_hwnd = Some(current);
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    let before = {
+        let app = state.lock().await;
+        let ws = app.focused_workspace().unwrap();
+        if floating {
+            ws.floating_windows()[0].rect.width
+        } else {
+            ws.columns()[ws.focused_column_index()].width()
+        }
+    };
+    dispatch_test_input(
+        &mut ctx,
+        source,
+        IpcCommand::CycleWidthUp,
+        "cycle_width_up",
+        captured,
+    )
+    .await;
+    let app = state.lock().await;
+    let ws = app.focused_workspace().unwrap();
+    let after = if floating {
+        ws.floating_windows()[0].rect.width
+    } else {
+        ws.columns()[ws.focused_column_index()].width()
+    };
+    before != after
+}
+
+async fn input_width_handoffs(source: InputSource) {
+    let mut changes = Vec::new();
+    for foregrounds in [
+        (Some(100), Some(999), None),
+        (Some(999), Some(100), Some(100)),
+        (Some(999), Some(999), None),
+        (Some(100), Some(200), Some(200)),
+        (Some(200), Some(200), Some(200)),
+        (None, Some(100), Some(100)),
+        (Some(100), None, Some(100)),
+    ] {
+        changes.push((
+            foregrounds,
+            input_width_case(source, foregrounds, false).await,
+        ));
+    }
+    assert!(
+        changes.iter().all(|(_, changed)| !changed),
+        "{source:?}: {changes:?}"
+    );
+}
+
+#[tokio::test]
+async fn input_hotkey_width_handoffs() {
+    input_width_handoffs(InputSource::Hotkey).await;
+}
+
+#[tokio::test]
+async fn input_gesture_width_handoffs() {
+    input_width_handoffs(InputSource::Gesture).await;
+}
+
+#[tokio::test]
+async fn input_preserves_stable_targets_and_explicit_ipc() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        assert!(input_width_case(source, (Some(100), Some(100), Some(100)), false).await);
+        assert!(input_width_case(source, (Some(300), Some(300), Some(300)), true).await);
+    }
+    assert!(input_width_case(InputSource::Ipc, (None, Some(999), None), false).await);
+}
+
+#[derive(Clone, Copy)]
+enum InputCommandCase {
+    StaleSticky,
+    Resize,
+    Close,
+    PreservedCommands,
+}
+
+async fn input_command_case(source: InputSource, case: InputCommandCase) {
+    let mut config = test_config();
+    config.gestures.enabled = true;
+    let mut app = AppState::new_with_config(config, test_monitors());
+    let target = if matches!(case, InputCommandCase::Close) {
+        0
+    } else {
+        100
+    };
+    let ws = app.focused_workspace_mut().unwrap();
+    ws.insert_window(target, Some(400)).unwrap();
+    ws.insert_window(200, Some(800)).unwrap();
+    ws.focus_window(target).unwrap();
+    let foreground = if matches!(case, InputCommandCase::StaleSticky) {
+        100
+    } else {
+        999
+    };
+    app.previous_focused_hwnd = if matches!(case, InputCommandCase::StaleSticky) {
+        Some(200)
+    } else {
+        None
+    };
+    app.injected_foreground_hwnd = Some(Some(foreground));
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    match case {
+        InputCommandCase::StaleSticky => {
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::ToggleSticky,
+                "toggle_sticky",
+                Some(foreground),
+            )
+            .await;
+            assert!(state.lock().await.sticky_windows.is_empty());
+        }
+        InputCommandCase::Resize => {
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::Resize { delta: 100 },
+                "resize_grow",
+                Some(foreground),
+            )
+            .await;
+            assert_eq!(
+                state.lock().await.focused_workspace().unwrap().columns()[0].width(),
+                400
+            );
+        }
+        InputCommandCase::Close => {
+            use tracing::instrument::WithSubscriber;
+            use tracing_subscriber::layer::SubscriberExt;
+            struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+            impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+                fn on_event(
+                    &self,
+                    event: &tracing::Event<'_>,
+                    _: tracing_subscriber::layer::Context<'_, S>,
+                ) {
+                    if *event.metadata().level() == tracing::Level::WARN {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::CloseWindow,
+                "close_window",
+                Some(foreground),
+            )
+            .with_subscriber(subscriber)
+            .await;
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                0,
+                "invalid close target must not reach dispatch"
+            );
+        }
+        InputCommandCase::PreservedCommands => {
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::FocusRight,
+                "focus_right",
+                Some(foreground),
+            )
+            .await;
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .focused_workspace()
+                    .unwrap()
+                    .focused_window(),
+                Some(200)
+            );
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::EqualizeColumnWidths,
+                "equalize_widths",
+                Some(foreground),
+            )
+            .await;
+            let widths: Vec<_> = state
+                .lock()
+                .await
+                .focused_workspace()
+                .unwrap()
+                .columns()
+                .iter()
+                .map(|col| col.width())
+                .collect();
+            assert_eq!(widths[0], widths[1]);
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::SwitchWorkspace { index: 2 },
+                "switch_workspace_2",
+                Some(foreground),
+            )
+            .await;
+            assert_eq!(state.lock().await.active_workspace_idx(1), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn input_hotkey_rejects_stale_sticky_target() {
+    input_command_case(InputSource::Hotkey, InputCommandCase::StaleSticky).await;
+}
+
+#[tokio::test]
+async fn input_gesture_rejects_stale_sticky_target() {
+    input_command_case(InputSource::Gesture, InputCommandCase::StaleSticky).await;
+}
+
+#[tokio::test]
+async fn input_resize_rejects_unmanaged_foreground() {
+    input_command_case(InputSource::Hotkey, InputCommandCase::Resize).await;
+}
+
+#[tokio::test]
+async fn input_hotkey_close_rejects_unmanaged_foreground() {
+    input_command_case(InputSource::Hotkey, InputCommandCase::Close).await;
+}
+
+#[tokio::test]
+async fn input_gesture_close_rejects_unmanaged_foreground() {
+    input_command_case(InputSource::Gesture, InputCommandCase::Close).await;
+}
+
+#[tokio::test]
+async fn input_navigation_workspace_and_equalize_remain_available() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        input_command_case(source, InputCommandCase::PreservedCommands).await;
+    }
+}
+
+#[tokio::test]
+async fn input_nudges_pan_tiled_strip_but_guard_floating_window() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        let mut config = test_config();
+        config.gestures.enabled = true;
+        config.behavior.move_step = 50;
+        let mut app = AppState::new_with_config(config, test_monitors());
+        app.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let ws = app.focused_workspace_mut().unwrap();
+        for hwnd in [100, 200, 400] {
+            ws.insert_window(hwnd, Some(1000)).unwrap();
+        }
+        ws.set_scroll_offset(200.0);
+        app.injected_foreground_hwnd = Some(Some(999));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+        for (cmd, gesture, expected) in [
+            (IpcCommand::NudgeLeft, "nudge_left", 250.0),
+            (IpcCommand::NudgeRight, "nudge_right", 200.0),
+        ] {
+            dispatch_test_input(&mut ctx, source, cmd, gesture, Some(999)).await;
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .focused_workspace()
+                    .unwrap()
+                    .scroll_offset(),
+                expected
+            );
+        }
+        {
+            let mut app = state.lock().await;
+            app.focused_workspace_mut()
+                .unwrap()
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+            app.previous_focused_hwnd = Some(300);
+        }
+        for (cmd, gesture) in [
+            (IpcCommand::NudgeLeft, "nudge_left"),
+            (IpcCommand::NudgeRight, "nudge_right"),
+        ] {
+            dispatch_test_input(&mut ctx, source, cmd, gesture, Some(999)).await;
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .focused_workspace()
+                    .unwrap()
+                    .floating_windows()[0]
+                    .rect
+                    .x,
+                100
+            );
+        }
+        state.lock().await.injected_foreground_hwnd = Some(Some(300));
+        dispatch_test_input(
+            &mut ctx,
+            source,
+            IpcCommand::NudgeLeft,
+            "nudge_left",
+            Some(300),
+        )
+        .await;
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .focused_workspace()
+                .unwrap()
+                .floating_windows()[0]
+                .rect
+                .x,
+            50
+        );
+    }
+}
+
+#[tokio::test]
+async fn detached_workspace_move_input_requires_stable_dragged_foreground() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 400, 400));
+    let neighbor =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(600, 100, 400, 400));
+    dragged.resume();
+    neighbor.resume();
+    for source in [InputSource::Hotkey, InputSource::Gesture, InputSource::Ipc] {
+        for (cmd, binding, destination) in [
+            (
+                IpcCommand::MoveToWorkspace { index: 2 },
+                "move_to_workspace_2",
+                1,
+            ),
+            (IpcCommand::MoveToWorkspacePrev, "move_to_workspace_prev", 8),
+            (IpcCommand::MoveToWorkspaceNext, "move_to_workspace_next", 1),
+        ] {
+            for (captured, current, accepted) in [
+                (Some(dragged.window_id), Some(dragged.window_id), true),
+                (Some(neighbor.window_id), Some(dragged.window_id), false),
+                (Some(dragged.window_id), Some(neighbor.window_id), false),
+                (Some(neighbor.window_id), Some(neighbor.window_id), false),
+                (None, Some(dragged.window_id), false),
+                (Some(dragged.window_id), None, false),
+            ] {
+                let mut app =
+                    detached_workspace_move_fixture(dragged.window_id, neighbor.window_id, true);
+                app.config.gestures.enabled = true;
+                app.injected_foreground_hwnd = Some(current);
+                let cancelled = app.apply_worker_cancelled.clone();
+                let epoch = app.apply_epoch.clone();
+                #[allow(clippy::arc_with_non_send_sync)]
+                let state = Arc::new(Mutex::new(app));
+                let (event_tx, _event_rx) = mpsc::channel(8);
+                let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+                let settings_tx = Arc::new(settings_tx);
+                let worker = animation_worker::AnimationWorkerHandle::spawn(
+                    event_tx.clone(),
+                    cancelled.clone(),
+                )
+                .unwrap();
+                let quit = quit_fallback::QuitFallback::new(
+                    cancelled,
+                    epoch,
+                    || {},
+                    |_| {},
+                    |_| {},
+                    quit_fallback::QuitTiming::default(),
+                );
+                let mut ctx =
+                    test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+                dispatch_test_input(&mut ctx, source, cmd.clone(), binding, captured).await;
+                let app = state.lock().await;
+                let moved = matches!(source, InputSource::Ipc) || accepted;
+                assert_eq!(
+                    app.drag_state.is_none(),
+                    moved,
+                    "{source:?} {cmd:?} {captured:?} {current:?}"
+                );
+                assert!(app.workspaces[&1][0].contains_window(neighbor.window_id));
+                assert_eq!(
+                    app.workspaces[&1]
+                        .get(destination)
+                        .is_some_and(|ws| ws.contains_window(dragged.window_id)),
+                    moved,
+                    "{source:?} {cmd:?} {captured:?} {current:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn input_moves_reject_stale_previous_window() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        for (cmd, action) in [
+            (
+                IpcCommand::MoveWindowToMonitorRight,
+                "move_to_monitor_right",
+            ),
+            (IpcCommand::MoveWindowDown, "move_window_down"),
+        ] {
+            let mut config = test_config();
+            config.gestures.enabled = true;
+            config.behavior.workspace_edge_wrap = config::WorkspaceEdgeWrap::Wrap;
+            config.behavior.follow_window_to_workspace = false;
+            let mut app = AppState::new_with_config(config, two_monitors());
+            app.injected_apply_placements_behavior =
+                Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+            let ws = app.focused_workspace_mut().unwrap();
+            ws.insert_window(0, None).unwrap();
+            ws.insert_window(100, None).unwrap();
+            ws.focus_window(100).unwrap();
+            app.previous_focused_hwnd = Some(0);
+            app.injected_foreground_hwnd = Some(Some(100));
+            let cancelled = app.apply_worker_cancelled.clone();
+            let epoch = app.apply_epoch.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let state = Arc::new(Mutex::new(app));
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+            let settings_tx = Arc::new(settings_tx);
+            let worker =
+                animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                    .unwrap();
+            let quit = quit_fallback::QuitFallback::new(
+                cancelled,
+                epoch,
+                || {},
+                |_| {},
+                |_| {},
+                quit_fallback::QuitTiming::default(),
+            );
+            let mut ctx =
+                test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+            dispatch_test_input(&mut ctx, source, cmd.clone(), action, Some(100)).await;
+            let app = state.lock().await;
+            assert!(
+                app.workspaces[&1][0].contains_window(0),
+                "{source:?} {cmd:?}"
+            );
+            assert!(
+                app.workspaces[&1][0].contains_window(100),
+                "{source:?} {cmd:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn input_toggle_ignore_rejects_handoffs_and_unselected_managed_windows() {
+    for source in [InputSource::Hotkey, InputSource::Gesture] {
+        for (captured, current) in [
+            (Some(100), Some(200)),
+            (Some(200), Some(200)),
+            (None, Some(100)),
+            (Some(100), None),
+        ] {
+            let mut config = test_config();
+            config.gestures.enabled = true;
+            let mut app = AppState::new_with_config(config, test_monitors());
+            let ws = app.focused_workspace_mut().unwrap();
+            ws.insert_window(100, None).unwrap();
+            ws.insert_window(200, None).unwrap();
+            ws.focus_window(100).unwrap();
+            app.injected_foreground_hwnd = Some(current);
+            app.injected_identity_stamp_error = Some("stop before native work".into());
+            let cancelled = app.apply_worker_cancelled.clone();
+            let epoch = app.apply_epoch.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let state = Arc::new(Mutex::new(app));
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+            let settings_tx = Arc::new(settings_tx);
+            let worker =
+                animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                    .unwrap();
+            let quit = quit_fallback::QuitFallback::new(
+                cancelled,
+                epoch,
+                || {},
+                |_| {},
+                |_| {},
+                quit_fallback::QuitTiming::default(),
+            );
+            let mut ctx =
+                test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+            dispatch_test_input(
+                &mut ctx,
+                source,
+                IpcCommand::ToggleIgnore,
+                "toggle_ignore",
+                captured,
+            )
+            .await;
+            let app = state.lock().await;
+            assert!(
+                app.injected_identity_stamp_error.is_some(),
+                "{source:?} {captured:?} {current:?}"
+            );
+            assert!(app.focused_workspace().unwrap().contains_window(200));
+            drop(app);
+            if captured == Some(100) && current == Some(200) {
+                let mut app = state.lock().await;
+                app.injected_foreground_hwnd = Some(Some(100));
+                app.injected_next_foreground_hwnd = Some(Some(200));
+                app.injected_identity_stamp_error = None;
+                app.injected_identity_clear_error = Some("keep token for assertion".into());
+                app.injected_native_restore_error = Some("stop before native work".into());
+                drop(app);
+                dispatch_test_input(
+                    &mut ctx,
+                    source,
+                    IpcCommand::ToggleIgnore,
+                    "toggle_ignore",
+                    Some(100),
+                )
+                .await;
+                let app = state.lock().await;
+                assert!(app.injected_lifetime_tokens.contains_key(&100));
+                assert!(!app.injected_lifetime_tokens.contains_key(&200));
+            }
+        }
+    }
+}
+
 async fn settled_detached_drag_cleanup() -> (bool, bool) {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.focused_workspace_mut()
@@ -18197,6 +19736,60 @@ async fn f11_in_the_foreground_tile_reaches_the_writer_through_the_end_of_event_
         ids(floating_topmost::platform::take_requests()),
         vec![Vec::<u64>::new()]
     );
+}
+
+#[tokio::test]
+async fn title_and_uncloak_notify_without_pending_retry_through_event_loop() {
+    use crate::event_handler::hover_notification_test::NOTIFICATIONS;
+
+    for enabled in [false, true] {
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        app.config.behavior.focus_follows_mouse = enabled;
+        app.config.behavior.focus_new_windows = false;
+        app.reduce_motion = true;
+        app.injected_window_info.insert(0, make_test_window_info(0));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+        for managed in [false, true] {
+            if managed {
+                state
+                    .lock()
+                    .await
+                    .focused_workspace_mut()
+                    .unwrap()
+                    .insert_window(0, None)
+                    .unwrap();
+            }
+            assert!(!state.lock().await.has_pending_uncloak_retry(0));
+            for event in [WindowEvent::TitleChanged(0), WindowEvent::Uncloaked(0, 1)] {
+                NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+                process_window_event(&mut ctx, event).await;
+                let notifications = NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
+                assert_eq!(notifications, if enabled { vec![0] } else { vec![] });
+                let app = state.lock().await;
+                assert_eq!(app.focused_workspace().unwrap().contains_window(0), managed);
+                assert_eq!(app.previous_focused_hwnd, None);
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -22073,6 +23666,93 @@ fn oversized_left_admission_reveals_new_column() {
 }
 
 #[test]
+fn rule_switch_preserves_right_aligned_admission_and_reveals_non_fitting_tile() {
+    use crate::event_handler::{AdmissionKind, AdmitOutcome};
+    use leopardwm_core_layout::{CenterColumns, CenteringMode, ColumnAlignment};
+
+    for explicit_switch in [false, true] {
+        for new_width in [200, 800] {
+            let mut config = test_config();
+            config.animation.scroll_duration_ms = 0;
+            config.behavior.switch_to_rule_workspace = !explicit_switch;
+            config.window_rules = vec![crate::config::WindowRule {
+                match_class: Some("TestWindowClass".to_string()),
+                action: crate::config::WindowAction::Tile,
+                open_on_workspace: Some(2),
+                switch_to_workspace: explicit_switch.then_some(true),
+                ..Default::default()
+            }];
+            let mut monitors = test_monitors();
+            monitors[0].rect = Rect::new(0, 0, 1000, 800);
+            monitors[0].work_area = monitors[0].rect;
+            let mut state = AppState::new_with_config(config, monitors);
+            state.reduce_motion = true;
+            state.injected_apply_placements_behavior = Some(
+                TestApplyPlacementsBehavior::SleepAndSucceed(std::time::Duration::ZERO),
+            );
+            let monitor = state.focused_monitor;
+            let viewport = state.viewport_width_for(monitor);
+            assert_eq!(viewport, 1000);
+            state.ensure_workspace_exists(monitor, 1);
+            let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[1];
+            workspace.set_gap(10);
+            workspace.set_outer_gaps(0, 0, 0, 0);
+            workspace.set_center_columns(CenterColumns::Off);
+            workspace.set_centering_mode(CenteringMode::Center);
+            workspace.set_center_past_edges(true);
+            workspace.set_reduce_motion(true);
+            workspace.set_default_column_width(new_width);
+            workspace.insert_window(1, Some(300)).unwrap();
+            workspace.align_focused_column_animated(ColumnAlignment::Right, viewport);
+            let old_right = workspace.column_x(0) - workspace.scroll_offset().round() as i32 + 300;
+            assert_eq!(old_right, 1000);
+            state
+                .injected_window_info
+                .insert(100, make_test_window_info(100));
+            assert_eq!(
+                state.try_admit_window_at_with_native_ops(
+                    100,
+                    AdmissionKind::Automatic,
+                    Some(1000),
+                    |_| false,
+                    |_| Ok(true),
+                ),
+                AdmitOutcome::Admitted
+            );
+            assert_eq!(state.active_workspace_idx(monitor), 1);
+            let workspace = &state.workspaces[&monitor][1];
+            assert_eq!(workspace.focused_window(), Some(100));
+            assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
+            assert_eq!(workspace.column_for_row(0, 0).unwrap().width(), new_width);
+            assert_eq!(workspace.column_for_row(0, 1).unwrap().windows(), &[1]);
+            assert!(workspace.column_is_fully_visible_for_row(0, 0, viewport));
+            let right = workspace.column_x(1) - workspace.scroll_offset().round() as i32 + 300;
+            if new_width == 200 {
+                assert_eq!(right, old_right, "explicit_switch={explicit_switch}");
+            } else {
+                assert_ne!(right, old_right, "non-fitting tile must be revealed");
+            }
+
+            state.previous_focused_hwnd = Some(1);
+            state.last_prune_at = Some(std::time::Instant::now());
+            state.injected_focus_user_initiated = Some(true);
+            state.handle_window_event(WindowEvent::Focused(100, 1001));
+            assert_eq!(state.previous_focused_hwnd, Some(100));
+            let workspace = &state.workspaces[&monitor][1];
+            assert_eq!(workspace.focused_window(), Some(100));
+            assert!(workspace.column_is_fully_visible_for_row(0, 0, viewport));
+            if new_width == 200 {
+                assert_eq!(
+                    workspace.column_x(1) - workspace.scroll_offset().round() as i32 + 300,
+                    old_right,
+                    "focus settlement moved the old column; explicit_switch={explicit_switch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn right_aligned_admission_keeps_workspace_focus_policy() {
     use crate::event_handler::{AdmissionKind, AdmitOutcome};
     for (background, focus_new) in [(false, false), (true, false), (true, true)] {
@@ -23220,28 +24900,130 @@ fn test_new_window_monitor_removal_uses_surviving_focus() {
 
 #[test]
 fn test_created_event_applies_rule_column_width_fraction() {
+    for (viewport_width, left, right, gap, fraction, expected) in [
+        (1000, 10, 10, 10, 0.5, 485),
+        (1000, 17, 31, 7, 0.333, 312),
+        (1000, 17, 31, 7, 1.0, 952),
+        (5000, 10, 10, 10, 0.05, 239),
+    ] {
+        let mut config = test_config();
+        config.layout.outer_gap_left = left;
+        config.layout.outer_gap_right = right;
+        config.layout.gap = gap;
+        config.window_rules = vec![crate::config::WindowRule {
+            match_class: Some("TestWindowClass".to_string()),
+            column_width: Some(fraction),
+            ..Default::default()
+        }];
+        let mut monitors = test_monitors();
+        monitors[0].rect.width = viewport_width;
+        monitors[0].work_area.width = viewport_width;
+        let mut state = AppState::new_with_config(config, monitors);
+        state
+            .injected_window_info
+            .insert(100, make_test_window_info(100));
+
+        state.handle_window_event(WindowEvent::Created(100, 0));
+
+        let ws = state.focused_workspace_mut().unwrap();
+        assert_eq!(ws.window_count(), 1);
+        let admitted_width = ws.columns()[0].width();
+        ws.cycle_width(&[fraction], viewport_width);
+        let cycled_width = ws.columns()[0].width();
+        assert_eq!(cycled_width, expected, "preset cycling for {fraction}");
+        assert_eq!(
+            admitted_width, expected,
+            "Created rule width must match preset cycling for {fraction}"
+        );
+    }
+}
+
+#[test]
+fn test_explicit_readmission_reapplies_rule_width_instead_of_remembered_width() {
+    let mut config = test_config();
+    config.layout.gap = 10;
+    config.layout.outer_gap_left = 10;
+    config.layout.outer_gap_right = 10;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        column_width: Some(0.5),
+        ..Default::default()
+    }];
+    let mut monitors = test_monitors();
+    monitors[0].rect.width = 1000;
+    monitors[0].work_area.width = 1000;
+    let mut state = AppState::new_with_config(config, monitors);
+    state
+        .injected_window_info
+        .insert(100, make_test_window_info(100));
+    state.handle_window_event(WindowEvent::Created(100, 0));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .resize_focused_column(200);
+    let remembered_width = state.focused_workspace().unwrap().columns()[0].width();
+    state.window_managed_at.insert(
+        100,
+        std::time::Instant::now() - std::time::Duration::from_secs(31),
+    );
+    state.handle_window_event(WindowEvent::Hidden(100, 0));
+    assert_eq!(
+        state
+            .hidden_column_widths
+            .get(&100)
+            .map(|entry| entry.width),
+        Some(remembered_width)
+    );
+    assert_ne!(remembered_width, 485);
+
+    assert_eq!(
+        state.try_admit_window(100, crate::event_handler::AdmissionKind::ExplicitReadmit),
+        crate::event_handler::AdmitOutcome::Admitted
+    );
+    assert_eq!(state.focused_workspace().unwrap().columns()[0].width(), 485);
+}
+
+#[test]
+fn test_automatic_reshow_preserves_remembered_width_over_rule() {
     let mut config = test_config();
     config.window_rules = vec![crate::config::WindowRule {
         match_class: Some("TestWindowClass".to_string()),
         column_width: Some(0.5),
-        ..crate::config::WindowRule::default()
+        ..Default::default()
     }];
     let mut state = AppState::new_with_config(config, test_monitors());
-    let monitor = state.focused_monitor;
-    let viewport_width = state.viewport_width_for(monitor);
     state
         .injected_window_info
         .insert(100, make_test_window_info(100));
+    state.handle_window_event(WindowEvent::Created(100, 0));
+    let rule_width = state.focused_workspace().unwrap().columns()[0].width();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .resize_focused_column(200);
+    let remembered_width = state.focused_workspace().unwrap().columns()[0].width();
+    assert_ne!(remembered_width, rule_width);
+    state.window_managed_at.insert(
+        100,
+        std::time::Instant::now() - std::time::Duration::from_secs(31),
+    );
+    state.handle_window_event(WindowEvent::Hidden(100, 0));
+    assert_eq!(
+        state
+            .hidden_column_widths
+            .get(&100)
+            .map(|entry| entry.width),
+        Some(remembered_width)
+    );
 
     state.handle_window_event(WindowEvent::Created(100, 0));
 
-    let ws = state.focused_workspace().unwrap();
-    assert_eq!(ws.window_count(), 1);
+    assert_eq!(state.focused_workspace().unwrap().window_count(), 1);
     assert_eq!(
-        ws.columns()[0].width(),
-        ((0.5 * f64::from(viewport_width)).round() as i32).max(100),
-        "Created-event rule width uses the viewport fraction"
+        state.focused_workspace().unwrap().columns()[0].width(),
+        remembered_width
     );
+    assert!(!state.hidden_column_widths.contains_key(&100));
 }
 
 #[test]
@@ -23262,11 +25044,12 @@ fn rule_column_width_overrides_automatic_sizing_until_reset() {
     let viewport = state.viewport_width_for(1);
     state.prepare_layout_geometry();
     let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
-    assert_eq!(ws.columns()[0].width(), viewport / 2);
+    let expected = ws.column_width_for_fraction(0.5, viewport);
+    assert_eq!(ws.columns()[0].width(), expected);
     assert!(ws.manual_width_for_window(0));
     ws.insert_window(1, None).unwrap();
     ws.auto_size_columns(viewport, Some([1.0, 0.5, 1.0 / 3.0]));
-    assert_eq!(ws.columns()[0].width(), viewport / 2);
+    assert_eq!(ws.columns()[0].width(), expected);
     ws.reset_automatic_column_widths(viewport, [1.0, 0.5, 1.0 / 3.0]);
     assert!(!ws.manual_width_for_window(0));
 }
@@ -24856,13 +26639,49 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
     ) {
         return;
     }
+    let private_desktop = test_desktop::on_private_desktop();
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let old = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
     let next = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
     old.resume();
     next.resume();
-    let mut border_updates = Vec::new();
-    for (reduce_motion, select_old) in [(true, false), (false, false), (false, true)] {
+    let outside =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(200, 100, 500, 500));
+    outside.resume();
+    let third = display_change_regression::PlacementOwner::spawn_at(Rect::new(300, 100, 500, 500));
+    third.resume();
+    let full_width = test_monitors()[0].work_area.width;
+    #[derive(Clone, Copy, Debug)]
+    enum DuringScroll {
+        Uninterrupted,
+        Destroyed,
+        Managed,
+        Unmanaged,
+        RepeatThenUnmanaged,
+        NavigateThenUnmanaged,
+        UnmanagedThenNavigate,
+        ManagedThenNavigate,
+        Pause,
+        PauseAfterFocusChange,
+    }
+    use DuringScroll::*;
+    for (reduce_motion, select_old, old_width, elapsed, interruption) in [
+        (true, false, 1100, 0, Uninterrupted),
+        (false, false, 1100, 0, Uninterrupted),
+        (false, true, 1100, 0, Uninterrupted),
+        (false, false, full_width, 150, Uninterrupted),
+        (false, false, full_width, 150, Destroyed),
+        (false, false, full_width, 0, RepeatThenUnmanaged),
+        (false, false, full_width, 150, RepeatThenUnmanaged),
+        (false, false, full_width, 150, Unmanaged),
+        (false, false, full_width, 150, NavigateThenUnmanaged),
+        (false, false, full_width, 150, UnmanagedThenNavigate),
+        (false, false, full_width, 0, ManagedThenNavigate),
+        (false, false, full_width, 0, Pause),
+        (false, false, full_width, 150, Pause),
+        (false, false, full_width, 150, PauseAfterFocusChange),
+        (false, false, full_width, 150, Managed),
+    ] {
         let selected = if select_old {
             old.window_id
         } else {
@@ -24880,12 +26699,22 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
         state.paused = false;
         let ws = state.focused_workspace_mut().unwrap();
         ws.set_reduce_motion(reduce_motion);
-        ws.insert_window(old.window_id, Some(1100)).unwrap();
+        ws.insert_window(old.window_id, Some(old_width)).unwrap();
         ws.insert_window(next.window_id, Some(1150)).unwrap();
+        if matches!(interruption, UnmanagedThenNavigate | NavigateThenUnmanaged) {
+            ws.insert_window(third.window_id, Some(full_width)).unwrap();
+        }
         ws.focus_window(old.window_id).unwrap();
         ws.set_scroll_offset(0.0);
         state.previous_focused_hwnd = Some(old.window_id);
         state.overview_open = true;
+        let placeholder =
+            leopardwm_platform_win32::focus_placeholder::FocusPlaceholder::new().unwrap();
+        let placeholder_id = placeholder.window_id();
+        state.focus_placeholder = Some(placeholder);
+        state.injected_foreground_hwnd = Some(Some(placeholder_id));
+        state.injected_press_count = Some(1);
+        state.injected_focus_user_initiated = Some(true);
 
         let shows_before = state.border_show_count.load(Ordering::Relaxed);
         state.activate_overview_window(selected);
@@ -24901,6 +26730,139 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             selected
         );
         assert_eq!(state.is_animating(), !reduce_motion && !select_old);
+        if old_width == full_width {
+            assert_eq!(
+                state.foreground_sync_targets,
+                [Some(placeholder_id), Some(selected)]
+            );
+        } else {
+            assert_eq!(state.foreground_sync_targets, [Some(selected)]);
+        }
+        assert_eq!(
+            state.border_show_count.load(Ordering::Relaxed) - shows_before,
+            1
+        );
+        if old_width == full_width {
+            assert!(leopardwm_platform_win32::is_placement_cloaked(selected));
+            if elapsed > 0 {
+                assert!(state.tick_animations(elapsed));
+                state.apply_layout().unwrap();
+                assert!(!leopardwm_platform_win32::is_placement_cloaked(selected));
+            }
+            let navigate = |state: &mut AppState, target, cloaked| {
+                assert!(matches!(
+                    state.handle_command(IpcCommand::FocusRight),
+                    IpcResponse::Ok
+                ));
+                assert_eq!(state.focused_command_target(), Some(target));
+                assert_eq!(
+                    leopardwm_platform_win32::is_placement_cloaked(target),
+                    cloaked
+                );
+            };
+            match interruption {
+                RepeatThenUnmanaged => navigate(&mut state, selected, elapsed == 0),
+                NavigateThenUnmanaged => navigate(&mut state, third.window_id, true),
+                _ => {}
+            }
+            state.foreground_sync_targets.clear();
+            match interruption {
+                Destroyed => {
+                    state.handle_window_event(WindowEvent::Destroyed(selected));
+                    assert_eq!(state.previous_focused_hwnd, Some(old.window_id));
+                    assert_eq!(
+                        state.foreground_sync_targets.last(),
+                        Some(&Some(old.window_id))
+                    );
+                    continue;
+                }
+                Managed | ManagedThenNavigate => {
+                    state.injected_foreground_hwnd = Some(Some(old.window_id));
+                    state.handle_window_event(WindowEvent::Focused(old.window_id, elapsed as u32));
+                    assert_eq!(state.focused_command_target(), Some(old.window_id));
+                }
+                Unmanaged
+                | RepeatThenUnmanaged
+                | NavigateThenUnmanaged
+                | UnmanagedThenNavigate
+                | PauseAfterFocusChange => {
+                    state.injected_foreground_hwnd = Some(Some(outside.window_id));
+                    // At zero the OS has switched but its notification is still queued.
+                    if elapsed > 0 {
+                        state.handle_window_event(WindowEvent::Focused(
+                            outside.window_id,
+                            elapsed as u32,
+                        ));
+                        assert_eq!(state.previous_focused_hwnd, None);
+                    }
+                }
+                Uninterrupted | Pause => {}
+            }
+            let navigation = match interruption {
+                UnmanagedThenNavigate => Some(third.window_id),
+                ManagedThenNavigate => Some(selected),
+                _ => None,
+            };
+            if let Some(target) = navigation {
+                navigate(&mut state, target, true);
+                state.foreground_sync_targets.clear();
+            }
+            if matches!(interruption, Pause | PauseAfterFocusChange) {
+                if private_desktop {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+                    unsafe {
+                        let _ = ShowWindow(HWND(placeholder_id as *mut _), SW_SHOWNOACTIVATE);
+                    }
+                    assert!(leopardwm_platform_win32::is_window_visible(placeholder_id));
+                }
+                assert!(matches!(
+                    state.handle_command(IpcCommand::TogglePause),
+                    IpcResponse::Ok
+                ));
+                assert!(state.paused);
+                if private_desktop {
+                    assert_eq!(
+                        leopardwm_platform_win32::is_window_visible(placeholder_id),
+                        matches!(interruption, PauseAfterFocusChange),
+                        "placeholder after {interruption:?} at {elapsed} ms"
+                    );
+                }
+                if matches!(interruption, Pause) {
+                    assert_eq!(
+                        state.foreground_sync_targets,
+                        [None],
+                        "pause at {elapsed} ms"
+                    );
+                    state.foreground_sync_targets.clear();
+                }
+            }
+            state.tick_animations(1000);
+            let suppress = state.pending_suppress_landing_focus_resync;
+            state.apply_layout().unwrap();
+            state.finish_sticky_animation_landing(suppress);
+            if let Some(target) = navigation {
+                assert!(!leopardwm_platform_win32::is_placement_cloaked(target));
+                assert_eq!(state.foreground_sync_targets, [Some(target)]);
+                continue;
+            }
+            if !matches!(interruption, Uninterrupted) {
+                assert!(
+                    state.foreground_sync_targets.is_empty(),
+                    "{interruption:?} at {elapsed} ms: {:?}",
+                    state.foreground_sync_targets
+                );
+                if matches!(interruption, Managed) {
+                    assert_eq!(state.previous_focused_hwnd, Some(old.window_id));
+                    assert!(!leopardwm_platform_win32::is_placement_cloaked(
+                        old.window_id
+                    ));
+                }
+                continue;
+            }
+            assert!(!leopardwm_platform_win32::is_placement_cloaked(selected));
+            assert_eq!(state.foreground_sync_targets, [Some(selected)]);
+        }
         let selected_rect = state.compute_window_layout_rect(selected).unwrap();
         if reduce_motion {
             let old_rect = state.compute_window_layout_rect(old.window_id).unwrap();
@@ -24921,11 +26883,7 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             ),
             Some(selected_rect)
         );
-        border_updates.push(state.border_show_count.load(Ordering::Relaxed) - shows_before);
     }
-    // Closing the overview and syncing the selection each update the border;
-    // the layout between them must not update it a third time.
-    assert_eq!(border_updates, [2, 2, 2]);
 }
 
 #[test]
@@ -25026,29 +26984,141 @@ fn tiled_minimized_scratchpad_restores_after_workspace_return() {
 
 #[test]
 fn follow_move_apply_failure_does_not_sync_foreground() {
+    workspace_switch_apply_outcomes(true);
+}
+
+#[test]
+fn explicit_switch_apply_failure_reports_committed_workspace() {
+    workspace_switch_apply_outcomes(false);
+}
+
+fn workspace_switch_apply_outcomes(follow: bool) {
+    use leopardwm_ipc::IpcEvent;
+
+    for fail in [true, false] {
+        let mut config = test_config();
+        config.behavior.follow_window_to_workspace = follow;
+        config.workspaces.names = vec!["source".into(), "destination".into()];
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior = Some(if fail {
+            TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO)
+        } else {
+            TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO)
+        });
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(600)).unwrap();
+        ws.insert_window(101, Some(600)).unwrap();
+        ws.focus_window(100).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.previous_workspace.insert(1, 8);
+        let mut legacy = state.event_broadcaster.subscribe();
+        let mut workspace = state.workspace_event_broadcaster.subscribe();
+
+        for index in [0, 1] {
+            let command = if follow {
+                IpcCommand::MoveToWorkspace { index }
+            } else {
+                IpcCommand::SwitchWorkspace { index }
+            };
+            let response = state.handle_command(command);
+            if index == 0 {
+                assert!(matches!(response, IpcResponse::Error { .. }));
+            } else {
+                assert!(matches!(response, IpcResponse::Ok));
+            }
+        }
+        assert_eq!(state.active_workspace_idx(1), 0);
+        assert_eq!(state.previous_workspace.get(&1), Some(&8));
+        for receiver in [&mut legacy, &mut workspace] {
+            while let Ok(event) = receiver.try_recv() {
+                assert!(!matches!(event, IpcEvent::WorkspaceChanged { .. }));
+            }
+        }
+
+        let command = if follow {
+            IpcCommand::MoveToWorkspace { index: 2 }
+        } else {
+            IpcCommand::SwitchWorkspace { index: 2 }
+        };
+        let response = state.handle_command(command);
+        if fail {
+            match response {
+                IpcResponse::Error { message } => assert_eq!(
+                    message,
+                    "Failed to apply layout: injected apply_placements failure"
+                ),
+                other => panic!("expected placement error, got {other:?}"),
+            }
+            assert_eq!(state.previous_focused_hwnd, Some(100));
+        } else {
+            assert!(matches!(response, IpcResponse::Ok));
+        }
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert_eq!(state.previous_workspace.get(&1), Some(&0));
+        assert_eq!(
+            state
+                .injected_apply_placements_call_count
+                .load(Ordering::SeqCst),
+            1
+        );
+        if follow {
+            assert!(state.workspaces[&1][1].contains_window(100));
+        }
+        for receiver in [&mut legacy, &mut workspace] {
+            let mut changes = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                if fail {
+                    assert!(
+                        !matches!(event, IpcEvent::FocusedWindowChanged { .. }),
+                        "failed switch must not sync foreground"
+                    );
+                }
+                if let IpcEvent::WorkspaceChanged {
+                    monitor,
+                    old_index,
+                    new_index,
+                    name,
+                } = event
+                {
+                    changes.push((monitor, old_index, new_index, name));
+                }
+            }
+            assert_eq!(changes, vec![(1, 0, 1, Some("destination".into()))]);
+        }
+    }
+
+    if !follow {
+        return;
+    }
     let mut config = test_config();
     config.behavior.follow_window_to_workspace = true;
     let mut state = AppState::new_with_config(config, test_monitors());
-    state.paused = false;
-    state.reduce_motion = true;
-    state.injected_apply_placements_behavior =
-        Some(TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO));
-    let ws = state.focused_workspace_mut().unwrap();
-    ws.insert_window(100, Some(600)).unwrap();
-    ws.insert_window(101, Some(600)).unwrap();
-    ws.focus_window(100).unwrap();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(600))
+        .unwrap();
     state.previous_focused_hwnd = Some(100);
-    let mut events = state.event_broadcaster.subscribe();
-
-    assert!(matches!(
-        state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }),
-        IpcResponse::Error { .. }
-    ));
-    while let Ok(event) = events.try_recv() {
-        assert!(
-            !matches!(event, leopardwm_ipc::IpcEvent::FocusedWindowChanged { .. }),
-            "failed follow move must not sync foreground"
-        );
+    state.ensure_workspace_exists(1, 1);
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(100, Some(600))
+        .unwrap();
+    let mut legacy = state.event_broadcaster.subscribe();
+    let mut workspace = state.workspace_event_broadcaster.subscribe();
+    match state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }) {
+        IpcResponse::Error { message } => {
+            assert!(message.starts_with("Failed to add window to target workspace:"));
+        }
+        other => panic!("expected pre-switch move error, got {other:?}"),
+    }
+    assert_eq!(state.active_workspace_idx(1), 0);
+    assert!(!state.previous_workspace.contains_key(&1));
+    for receiver in [&mut legacy, &mut workspace] {
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event, IpcEvent::WorkspaceChanged { .. }));
+        }
     }
 }
 
@@ -26007,6 +28077,69 @@ fn test_follow_window_to_workspace_wrap_slide_direction() {
 }
 
 #[test]
+fn followed_fullscreen_vertical_edge_move_has_no_intermediate_handoff() {
+    use crate::config::WorkspaceEdgeWrap;
+
+    for (source, target, command, mode, direction) in [
+        (0, 8, IpcCommand::MoveWindowUp, WorkspaceEdgeWrap::Wrap, -1),
+        (8, 0, IpcCommand::MoveWindowDown, WorkspaceEdgeWrap::Wrap, 1),
+        (1, 0, IpcCommand::MoveWindowUp, WorkspaceEdgeWrap::Clamp, -1),
+        (
+            7,
+            8,
+            IpcCommand::MoveWindowDown,
+            WorkspaceEdgeWrap::Clamp,
+            1,
+        ),
+    ] {
+        let mut config = test_config();
+        config.behavior.follow_window_to_workspace = true;
+        config.behavior.workspace_edge_wrap = mode;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, source.max(target));
+        state.active_workspace.insert(monitor, source);
+        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[source];
+        workspace.insert_window(100, Some(600)).unwrap();
+        workspace.insert_window(101, Some(600)).unwrap();
+        workspace.focus_window(100).unwrap();
+        assert!(workspace.toggle_fullscreen_window(100));
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
+        let applies_before = state.layout_apply_count;
+        state.foreground_sync_targets.clear();
+        state.foreground_release_requests.clear();
+
+        assert_eq!(state.handle_command(command), IpcResponse::Ok);
+        assert_eq!(state.layout_apply_count - applies_before, 1);
+        assert_eq!(state.foreground_sync_targets, [Some(100)]);
+        assert!(state.foreground_release_requests.is_empty());
+        assert_eq!(state.active_workspace_idx(monitor), target);
+        let source_ws = &state.workspaces[&monitor][source];
+        let target_ws = &state.workspaces[&monitor][target];
+        assert!(!source_ws.contains_window(100));
+        assert!(source_ws.contains_window(101));
+        assert_eq!(source_ws.fullscreen_window_id(), None);
+        assert!(target_ws.contains_window(100));
+        assert_eq!(target_ws.fullscreen_window_id(), None);
+        assert_eq!(target_ws.focused_window(), Some(100));
+        assert_eq!(state.previous_focused_hwnd, Some(100));
+        let destination = state
+            .workspace_placements(monitor, target)
+            .into_iter()
+            .find(|placement| placement.window_id == 100)
+            .unwrap()
+            .rect;
+        let slide = state.layout_transition.as_ref().expect("follow slide");
+        assert_eq!(
+            slide.start_rects[&100].y,
+            destination.y + direction * state.monitors[&monitor].work_area.height
+        );
+        assert!(!slide.exit_rects.contains_key(&100));
+    }
+}
+
+#[test]
 fn test_follow_window_to_workspace_carries_pre_move_source_placements() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let mon = state.focused_monitor;
@@ -26053,6 +28186,269 @@ fn test_follow_window_to_workspace_carries_pre_move_source_placements() {
         !transition.exit_rects.contains_key(&100),
         "moved window must not have an exit rect"
     );
+}
+
+#[test]
+fn test_follow_workspace_move_continues_inflight_column_motion() {
+    for (source, target, command, enter_direction) in [
+        (0, 1, IpcCommand::MoveToWorkspaceNext, 1),
+        (1, 0, IpcCommand::MoveToWorkspacePrev, -1),
+    ] {
+        let mut config = test_config();
+        config.animation.easing = leopardwm_core_layout::Easing::EaseOut;
+        config.animation.layout_duration_ms = 400;
+        config.behavior.follow_window_to_workspace = true;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, source);
+        state.active_workspace.insert(monitor, source);
+        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[source];
+        workspace.set_reduce_motion(true);
+        workspace.insert_window(100, Some(600)).unwrap();
+        workspace.insert_window(101, Some(600)).unwrap();
+        workspace.focus_window(100).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
+
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveColumnRight),
+            IpcResponse::Ok
+        );
+        let transition = state.layout_transition.as_mut().expect("column transition");
+        transition.elapsed_ms = 100;
+        let start = transition.start_rects[&101];
+        let target_rect = state
+            .workspace_placements(monitor, source)
+            .into_iter()
+            .find(|placement| placement.window_id == 101)
+            .unwrap()
+            .rect;
+        assert_ne!(start.x, target_rect.x);
+        let current_x = start.x + ((target_rect.x - start.x) as f64 * 0.578125).round() as i32;
+        assert!(current_x > start.x.min(target_rect.x) && current_x < start.x.max(target_rect.x));
+        let current = Rect::new(
+            current_x,
+            target_rect.y,
+            target_rect.width,
+            target_rect.height,
+        );
+
+        assert_eq!(state.handle_command(command), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(monitor), target);
+        let transition = state.layout_transition.as_ref().expect("follow slide");
+        assert_eq!(transition.start_rects[&101], current);
+        assert_eq!(
+            transition.exit_rects[&101],
+            Rect::new(
+                current.x,
+                current.y - enter_direction * state.monitors[&monitor].work_area.height,
+                current.width,
+                current.height,
+            )
+        );
+        assert!(!transition.exit_rects.contains_key(&100));
+        let destination = state
+            .workspace_placements(monitor, target)
+            .into_iter()
+            .find(|placement| placement.window_id == 100)
+            .unwrap()
+            .rect;
+        assert_eq!(
+            transition.start_rects[&100],
+            Rect::new(
+                destination.x,
+                destination.y + enter_direction * state.monitors[&monitor].work_area.height,
+                destination.width,
+                destination.height,
+            )
+        );
+    }
+}
+
+#[test]
+fn test_follow_workspace_move_clears_shrinking_stack_tile_in_both_directions() {
+    for (source, target, command, direction) in [
+        (0, 1, IpcCommand::MoveToWorkspaceNext, 1),
+        (1, 0, IpcCommand::MoveToWorkspacePrev, -1),
+    ] {
+        let mut config = test_config();
+        config.animation.easing = leopardwm_core_layout::Easing::EaseOut;
+        config.animation.layout_duration_ms = 400;
+        config.behavior.follow_window_to_workspace = true;
+        let mut monitors = test_monitors();
+        monitors[0].rect = Rect::new(300, 200, 1920, 1080);
+        monitors[0].work_area = Rect::new(300, 200, 1920, 1040);
+        let mut state = AppState::new_with_config(config, monitors);
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, source);
+        state.active_workspace.insert(monitor, source);
+        let workspace = &mut state.workspaces.get_mut(&monitor).unwrap()[source];
+        workspace.set_reduce_motion(true);
+        workspace.insert_window(100, Some(600)).unwrap();
+        workspace.insert_window(101, Some(600)).unwrap();
+        workspace.focus_window(100).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
+
+        assert_eq!(
+            state.handle_command(IpcCommand::ConsumeFromRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+        assert_eq!(
+            state.focused_workspace().unwrap().focused_window(),
+            Some(100)
+        );
+        let transition = state.layout_transition.as_mut().expect("stack transition");
+        transition.elapsed_ms = 100;
+        let start = transition.start_rects[&101];
+        let settled = state
+            .workspace_placements(monitor, source)
+            .into_iter()
+            .find(|placement| placement.window_id == 101)
+            .unwrap()
+            .rect;
+        assert!(start.height > settled.height);
+        assert!(start.y < settled.y);
+        let current = Rect::new(
+            start.x + ((settled.x - start.x) as f64 * 0.578125).round() as i32,
+            start.y + ((settled.y - start.y) as f64 * 0.578125).round() as i32,
+            start.width + ((settled.width - start.width) as f64 * 0.578125).round() as i32,
+            start.height + ((settled.height - start.height) as f64 * 0.578125).round() as i32,
+        );
+        let work_area = state.monitors[&monitor].work_area;
+        assert!(settled.y - work_area.height + current.height > work_area.y);
+
+        assert_eq!(state.handle_command(command), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(monitor), target);
+        let transition = state.layout_transition.as_ref().expect("follow slide");
+        assert_eq!(transition.start_rects[&101], current);
+        let exit = transition.exit_rects[&101];
+        assert_eq!(exit.x, current.x);
+        assert_eq!(exit.width, current.width);
+        assert_eq!(exit.y, settled.y - direction * work_area.height);
+        assert_eq!(exit.height, settled.height);
+        if direction > 0 {
+            assert!(exit.y + exit.height <= work_area.y);
+        } else {
+            assert!(exit.y >= work_area.y + work_area.height);
+        }
+    }
+}
+
+#[test]
+fn test_follow_workspace_move_interrupts_slide_without_carrying_prior_exits() {
+    for (origin, first, second, direction, reversal) in [
+        (
+            0,
+            IpcCommand::MoveToWorkspaceNext,
+            IpcCommand::MoveToWorkspaceNext,
+            1,
+            false,
+        ),
+        (
+            0,
+            IpcCommand::MoveToWorkspaceNext,
+            IpcCommand::MoveToWorkspacePrev,
+            -1,
+            true,
+        ),
+        (
+            2,
+            IpcCommand::MoveToWorkspacePrev,
+            IpcCommand::MoveToWorkspacePrev,
+            -1,
+            false,
+        ),
+        (
+            2,
+            IpcCommand::MoveToWorkspacePrev,
+            IpcCommand::MoveToWorkspaceNext,
+            1,
+            true,
+        ),
+    ] {
+        let mut config = test_config();
+        config.behavior.follow_window_to_workspace = true;
+        config.animation.easing = leopardwm_core_layout::Easing::EaseOut;
+        config.animation.workspace_switch_duration_ms = 200;
+        let mut monitors = test_monitors();
+        monitors[0].rect = Rect::new(300, 200, 1920, 1080);
+        monitors[0].work_area = Rect::new(300, 200, 1920, 1040);
+        let mut state = AppState::new_with_config(config, monitors);
+        let monitor = state.focused_monitor;
+        state.ensure_workspace_exists(monitor, 2);
+        state.active_workspace.insert(monitor, origin);
+        let workspaces = state.workspaces.get_mut(&monitor).unwrap();
+        workspaces[origin].insert_window(100, Some(500)).unwrap();
+        workspaces[origin].insert_window(101, Some(500)).unwrap();
+        workspaces[origin].focus_window(100).unwrap();
+        workspaces[1].insert_window(201, Some(500)).unwrap();
+        workspaces[1].insert_window(202, Some(500)).unwrap();
+        state.previous_focused_hwnd = Some(100);
+        state.reduce_motion = false;
+
+        assert_eq!(state.handle_command(first), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(monitor), 1);
+        let transition = state
+            .layout_transition
+            .as_mut()
+            .expect("first follow slide");
+        transition.elapsed_ms = 50;
+        assert!(transition.exit_rects.contains_key(&101));
+        let start = transition.start_rects[&202];
+        let settled = state
+            .workspace_placements(monitor, 1)
+            .into_iter()
+            .find(|placement| placement.window_id == 202)
+            .unwrap()
+            .rect;
+        let current_y = start.y + ((settled.y - start.y) as f64 * 0.578125).round() as i32;
+        assert!(current_y > start.y.min(settled.y) && current_y < start.y.max(settled.y));
+        let current = Rect::new(settled.x, current_y, settled.width, settled.height);
+        let work_area = state.monitors[&monitor].work_area;
+
+        assert_eq!(state.handle_command(second), IpcResponse::Ok);
+        let replacement = state
+            .layout_transition
+            .as_ref()
+            .expect("replacement follow slide");
+        assert_eq!(replacement.start_rects[&202], current);
+        let exit = replacement.exit_rects[&202];
+        assert_eq!(
+            exit,
+            Rect::new(
+                current.x,
+                settled.y - direction * work_area.height,
+                current.width,
+                current.height,
+            )
+        );
+        if direction > 0 {
+            assert!(exit.y + exit.height <= work_area.y);
+        } else {
+            assert!(exit.y >= work_area.y + work_area.height);
+        }
+        assert_eq!(replacement.start_rects.contains_key(&101), reversal);
+        assert!(!replacement.exit_rects.contains_key(&101));
+        assert!(!replacement.exit_rects.contains_key(&100));
+        let destination = state.active_workspace_idx(monitor);
+        let moved = state
+            .workspace_placements(monitor, destination)
+            .into_iter()
+            .find(|placement| placement.window_id == 100)
+            .unwrap()
+            .rect;
+        assert_eq!(
+            replacement.start_rects[&100],
+            Rect::new(
+                moved.x,
+                moved.y + direction * work_area.height,
+                moved.width,
+                moved.height,
+            )
+        );
+    }
 }
 
 #[test]
@@ -30371,7 +32767,18 @@ fn test_sticky_cleared_when_window_destroyed() {
 /// Pinned window focused + workspace switch: build the state, run the
 /// switch through the full IPC path, and return it for assertions.
 fn switch_with_focused_sticky() -> AppState {
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    switch_with_focused_sticky_on(test_monitors())
+}
+
+fn switch_with_focused_sticky_on(monitors: Vec<MonitorInfo>) -> AppState {
+    switch_with_focused_sticky_and_outgoing(monitors, None)
+}
+
+fn switch_with_focused_sticky_and_outgoing(
+    monitors: Vec<MonitorInfo>,
+    outgoing_floating: Option<bool>,
+) -> AppState {
+    let mut state = AppState::new_with_config(test_config(), monitors);
     let mon = state.focused_monitor;
     state
         .focused_workspace_mut()
@@ -30380,6 +32787,16 @@ fn switch_with_focused_sticky() -> AppState {
         .unwrap();
     float_focused_window(&mut state, 100);
     state.toggle_sticky();
+    if let Some(floating) = outgoing_floating {
+        let source = state.focused_workspace_mut().unwrap();
+        if floating {
+            source
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+        } else {
+            source.insert_window(300, Some(800)).unwrap();
+        }
+    }
     // Destination workspace has its own tiled window (focus magnet).
     state.ensure_workspace_exists(mon, 1);
     state.workspaces.get_mut(&mon).unwrap()[1]
@@ -30432,6 +32849,192 @@ fn test_sticky_refocus_reasserts_after_landing_clobber() {
         "landing pass re-asserts focus on the pinned window"
     );
     assert_eq!(state.pending_sticky_refocus, None, "one-shot consumed");
+}
+
+#[test]
+fn sticky_slide_hover_window_changes_focus_without_losing_retry_on_rejection() {
+    let mut state = switch_with_focused_sticky();
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(state.apply_focus_follows_mouse(100));
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(!state.apply_focus_follows_mouse(999));
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    state.paused = false;
+    state.handle_window_event(WindowEvent::Focused(200, 0));
+    assert_eq!(state.previous_focused_hwnd, Some(200));
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.previous_focused_hwnd, Some(100));
+
+    for target in [200, 300] {
+        let mut state = switch_with_focused_sticky();
+        if target == 300 {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+        }
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+        assert!(state.apply_focus_follows_mouse(target));
+        assert_eq!(state.pending_sticky_refocus, None);
+        state.paused = false;
+        state.finish_sticky_animation_landing(false);
+        assert_eq!(state.previous_focused_hwnd, Some(target));
+        assert!(state.sticky_windows.contains(&100));
+    }
+}
+
+#[test]
+fn sticky_slide_hover_outgoing_window_keeps_landing_retry() {
+    for floating in [false, true] {
+        let mut state = switch_with_focused_sticky_and_outgoing(test_monitors(), Some(floating));
+        let mon = state.focused_monitor;
+        assert!(state.workspaces[&mon][0].contains_window(300));
+        assert_eq!(state.active_workspace_idx(mon), 1);
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+
+        assert!(state.apply_focus_follows_mouse(300));
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+        state.paused = false;
+        state.finish_sticky_animation_landing(false);
+        assert_eq!(state.previous_focused_hwnd, Some(100));
+        assert_eq!(state.pending_sticky_refocus, None);
+    }
+}
+
+#[test]
+fn sticky_slide_hover_back_after_focus_on_another_monitor() {
+    for target in [100, 200, 300] {
+        let mut state = switch_with_focused_sticky_and_outgoing(two_monitors(), Some(false));
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window(400, Some(800))
+            .unwrap();
+        assert_eq!(state.focused_monitor, 1);
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+
+        state.handle_window_event(WindowEvent::Focused(400, 0));
+        assert_eq!(state.focused_monitor, 2);
+        assert_eq!(state.previous_focused_hwnd, Some(400));
+        assert_eq!(state.pending_sticky_refocus, Some(100));
+
+        assert!(state.apply_focus_follows_mouse(target));
+        assert_eq!(state.focused_monitor, 1);
+        assert_eq!(state.pending_sticky_refocus, (target == 100).then_some(100));
+        state.paused = false;
+        if target == 100 {
+            state.handle_window_event(WindowEvent::Focused(200, 0));
+            assert_eq!(state.previous_focused_hwnd, Some(200));
+        }
+        state.finish_sticky_animation_landing(false);
+        assert_eq!(state.pending_sticky_refocus, None);
+        assert_eq!(
+            state.previous_focused_hwnd,
+            Some(if target == 100 { 100 } else { 200 })
+        );
+    }
+}
+
+#[test]
+fn sticky_slide_hover_monitor_changes_focus_without_losing_retry_on_rejection() {
+    let mut state = switch_with_focused_sticky_on(two_monitors());
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(!state.apply_focus_follows_mouse_monitor(0, None));
+    assert!(!state.apply_focus_follows_mouse_monitor(1, None));
+    state.overview_open = true;
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
+    state.overview_open = false;
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(state.apply_focus_follows_mouse_monitor(2, None));
+    assert_eq!(state.pending_sticky_refocus, None);
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.previous_focused_hwnd, None);
+    assert!(state.sticky_windows.contains(&100));
+
+    let mut state = switch_with_focused_sticky_on(two_monitors());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(300, Some(800))
+        .unwrap();
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(!state.apply_focus_follows_mouse_monitor(2, None));
+    assert_eq!(state.pending_sticky_refocus, Some(100));
+    assert!(state.apply_focus_follows_mouse_monitor(2, Some(300)));
+    assert_eq!(state.pending_sticky_refocus, None);
+    state.paused = false;
+    state.finish_sticky_animation_landing(false);
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.previous_focused_hwnd, Some(300));
+    assert!(state.sticky_windows.contains(&100));
+}
+
+#[tokio::test]
+async fn sticky_slide_rejected_mouse_events_keep_retry_until_a_valid_hover() {
+    let mut app = switch_with_focused_sticky();
+    app.paused = false;
+    app.config.behavior.focus_follows_mouse = false;
+    app.config.behavior.focus_follows_mouse_delay_ms = 20;
+    app.config.behavior.focus_lock_modifier = "none".to_string();
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    let generation = state.lock().await.focus_follows_mouse_generation;
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+    handle_focus_follows_mouse(
+        &mut ctx,
+        events::FocusFollowsMouseRequest {
+            target: events::FocusFollowsMouseTarget::Window(200),
+            generation,
+        },
+    )
+    .await;
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+
+    state.lock().await.config.behavior.focus_follows_mouse = true;
+    handle_focus_follows_mouse(
+        &mut ctx,
+        events::FocusFollowsMouseRequest {
+            target: events::FocusFollowsMouseTarget::Window(200),
+            generation: generation.wrapping_sub(1),
+        },
+    )
+    .await;
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
+    assert!(ctx.focus_follows_mouse_timer.is_none());
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, false)).await;
+    assert!(ctx.focus_follows_mouse_timer.is_some());
+    assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
+    let Some(DaemonEvent::FocusFollowsMouse(request)) =
+        tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected a focus request");
+    };
+    handle_focus_follows_mouse(&mut ctx, request).await;
+    let mut app = state.lock().await;
+    assert_eq!(app.pending_sticky_refocus, None);
+    app.finish_sticky_animation_landing(false);
+    assert_eq!(app.previous_focused_hwnd, Some(200));
 }
 
 fn switch_with_focused_sticky_tab() -> AppState {

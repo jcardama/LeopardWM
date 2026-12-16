@@ -1,4 +1,4 @@
-//! Transparent foreground target used when an empty workspace needs to release focus.
+//! Transparent foreground target for empty workspaces and off-screen Overview selections.
 
 use crate::Win32Error;
 use leopardwm_core_layout::{Rect, WindowId};
@@ -10,9 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowThreadProcessId, IsWindow,
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos, UnregisterClassW, HWND_TOP, LWA_ALPHA, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_CLOSE, WM_DESTROY, WM_QUIT, WM_USER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, UnregisterClassW, HWND_TOP, LWA_ALPHA,
+    MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE, WM_DESTROY, WM_QUIT,
+    WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WINDOW_CLASS: &str = "LeopardWMFocusPlaceholder";
@@ -199,8 +199,13 @@ impl FocusPlaceholder {
         }
     }
 
+    /// The daemon's own foreground target is not an application replacement.
+    pub fn window_id(&self) -> WindowId {
+        self.hwnd as WindowId
+    }
+
     /// Move the placeholder onto the selected monitor and transfer foreground only
-    /// if the parked window remains foreground throughout the handoff.
+    /// if the expected window remains foreground throughout the handoff.
     pub fn release_foreground(
         &self,
         expected: WindowId,
@@ -226,40 +231,65 @@ impl FocusPlaceholder {
             })?;
         }
 
-        let expected_thread = unsafe { GetWindowThreadProcessId(expected_hwnd, None) };
-        if expected_thread == 0 {
+        transfer_foreground(expected_hwnd, hwnd)
+    }
+
+    /// The caller checked that this placeholder owns foreground. Recheck at
+    /// transfer time; on cancellation hide only our own window and let Windows
+    /// choose a visible fallback rather than forcing another app to the front.
+    pub fn finish_reveal(&self, target: Option<WindowId>) {
+        let placeholder = HWND(self.hwnd as *mut c_void);
+        if let Some(id) = target.filter(|&id| !crate::is_placement_cloaked(id)) {
+            match crate::window_id_to_hwnd(id)
+                .and_then(|hwnd| transfer_foreground(placeholder, hwnd))
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => tracing::warn!("Overview foreground transfer failed: {error}"),
+            }
+            if unsafe { GetForegroundWindow() } != placeholder {
+                return;
+            }
+        }
+        crate::window_ops::record_show_window("focus_placeholder::cancel_reveal", placeholder);
+        unsafe {
+            let _ = ShowWindow(placeholder, SW_HIDE);
+        }
+    }
+}
+
+fn transfer_foreground(expected_hwnd: HWND, hwnd: HWND) -> Result<bool, Win32Error> {
+    let current_thread = unsafe { GetCurrentThreadId() };
+    let mut attached = Vec::new();
+    let threads =
+        [expected_hwnd, hwnd].map(|window| unsafe { GetWindowThreadProcessId(window, None) });
+    if threads.contains(&0) {
+        return Err(Win32Error::SetPositionFailed(
+            "Window disappeared during foreground handoff".into(),
+        ));
+    }
+    for thread_id in threads {
+        if thread_id == current_thread || attached.contains(&thread_id) {
+            continue;
+        }
+        if !unsafe { AttachThreadInput(current_thread, thread_id, true) }.as_bool() {
+            detach_input_threads(current_thread, &attached);
             return Err(Win32Error::SetPositionFailed(format!(
-                "GetWindowThreadProcessId returned 0 for window {expected}"
+                "AttachThreadInput attach failed (current_thread={current_thread}, other_thread={thread_id})"
             )));
         }
-        let current_thread = unsafe { GetCurrentThreadId() };
-        let mut attached = Vec::new();
-        for thread_id in [expected_thread, self.thread_id] {
-            if thread_id == current_thread || attached.contains(&thread_id) {
-                continue;
-            }
-            if !unsafe { AttachThreadInput(current_thread, thread_id, true) }.as_bool() {
-                detach_input_threads(current_thread, &attached);
-                return Err(Win32Error::SetPositionFailed(format!(
-                    "AttachThreadInput attach failed (current_thread={current_thread}, other_thread={thread_id})"
-                )));
-            }
-            attached.push(thread_id);
-        }
-
-        let foreground = unsafe { GetForegroundWindow() };
-        let foreground_set = if foreground == expected_hwnd {
-            crate::window_ops::record_set_foreground_window(
-                "focus_placeholder::set_foreground",
-                hwnd,
-            );
-            unsafe { SetForegroundWindow(hwnd).as_bool() }
-        } else {
-            false
-        };
-        detach_input_threads(current_thread, &attached);
-        Ok(foreground_set)
+        attached.push(thread_id);
     }
+
+    let foreground = unsafe { GetForegroundWindow() };
+    let foreground_set = if foreground == expected_hwnd {
+        crate::window_ops::record_set_foreground_window("focus_placeholder::set_foreground", hwnd);
+        unsafe { SetForegroundWindow(hwnd).as_bool() }
+    } else {
+        false
+    };
+    detach_input_threads(current_thread, &attached);
+    Ok(foreground_set)
 }
 
 fn restore_foreground_before_destroy(placeholder: HWND) {

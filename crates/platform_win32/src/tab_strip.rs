@@ -1514,6 +1514,7 @@ fn render_strip_inner(
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
 
+        crate::window_ops::record_update_layered_window("tab_strip::paint", hwnd);
         let rendered = UpdateLayeredWindow(
             hwnd,
             Some(hdc_screen),
@@ -1989,6 +1990,7 @@ pub(crate) unsafe fn render_tooltip_layered(
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
 
+    crate::window_ops::record_update_layered_window("tab_strip::tooltip_paint", popup);
     let _ = UpdateLayeredWindow(
         popup,
         Some(hdc_screen),
