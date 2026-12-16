@@ -841,6 +841,10 @@ pub(crate) struct AppState {
     pub(crate) injected_snap_disable_attempt_count: AtomicUsize,
     #[cfg(test)]
     pub(crate) injected_window_maximized: HashMap<u64, bool>,
+    /// Overrides the resize-border probe for `MoveSizeStart` classification
+    /// tests so a press near a window edge can be scripted without a cursor.
+    #[cfg(test)]
+    pub(crate) injected_cursor_on_resize_border: HashMap<u64, bool>,
     #[cfg(test)]
     pub(crate) injected_press_count: Option<u64>,
     #[cfg(test)]
@@ -1109,9 +1113,7 @@ impl AppState {
         }
 
         if focused_monitor == 0 {
-            if let Some(&first_id) = monitor_map.keys().next() {
-                focused_monitor = first_id;
-            }
+            focused_monitor = monitor_map.keys().next().copied().unwrap_or(0);
         }
 
         let platform_config = PlatformConfig::default();
@@ -1325,6 +1327,8 @@ impl AppState {
             injected_snap_disable_attempt_count: AtomicUsize::new(0),
             #[cfg(test)]
             injected_window_maximized: HashMap::new(),
+            #[cfg(test)]
+            injected_cursor_on_resize_border: HashMap::new(),
             #[cfg(test)]
             injected_press_count: None,
             #[cfg(test)]

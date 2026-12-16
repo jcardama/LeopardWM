@@ -82,6 +82,31 @@ fn apply_modifier_drag_pos(hwnd: u64, x: i32, y: i32) -> bool {
     }
 }
 
+/// Wait (bounded) until an asynchronous move has actually placed the window at
+/// `(x, y)` so the daemon's drop logic reads the release position rather than
+/// the previous frame's rectangle. Runs on the worker thread only, never in the
+/// low-level hook. Returns true once confirmed.
+fn wait_for_modifier_drag_landing(hwnd: u64, x: i32, y: i32) -> bool {
+    let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let mut rect = RECT::default();
+        if !unsafe { IsWindow(Some(raw)) }.as_bool() {
+            return false;
+        }
+        if unsafe { GetWindowRect(raw, &mut rect) }.is_ok()
+            && (rect.left - x).abs() <= 2
+            && (rect.top - y).abs() <= 2
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn ensure_modifier_drag_worker() -> bool {
     let mut guard = MODIFIER_DRAG_SENDER
         .lock()
@@ -150,8 +175,12 @@ fn ensure_modifier_drag_worker() -> bool {
                         MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
                         if let Some((x, y)) = final_pos {
                             if last_pos != Some((hwnd, x, y)) {
+                                // A previous asynchronous move may still be pending;
+                                // wait (bounded) so the release position is confirmed
+                                // before the daemon reads the window rect.
                                 let _ = apply_modifier_drag_pos(hwnd, x, y);
                             }
+                            let _ = wait_for_modifier_drag_landing(hwnd, x, y);
                         }
                         last_pos = None;
                         if let Some(sender) = crate::event_hooks::clone_event_sender() {
@@ -352,6 +381,18 @@ fn finish_modifier_drag_release(release_pt: POINT) -> bool {
     let ended = finish_modifier_drag(Some(release_pt));
     let swallowed = SWALLOW_MODIFIER_PRIMARY_UP.swap(false, Ordering::AcqRel);
     ended || swallowed
+}
+
+/// Retire a drag whose release the hook missed before forwarding a new primary
+/// press. Otherwise the old drag still owns its swallow flag and the app gets
+/// a button-down whose matching button-up would be swallowed.
+fn retire_stale_modifier_drag_before_press(pt: POINT) {
+    if MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0
+        || SWALLOW_MODIFIER_PRIMARY_UP.load(Ordering::Acquire)
+    {
+        let _ = finish_modifier_drag(Some(pt));
+        SWALLOW_MODIFIER_PRIMARY_UP.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) fn capture_move_size_start(hwnd: u64) -> Option<crate::event_hooks::MoveStartCapture> {
@@ -646,8 +687,13 @@ unsafe extern "system" fn mouse_press_hook_proc(
         } else {
             (WM_LBUTTONDOWN, WM_LBUTTONUP)
         };
-        if message == primary_down && !self_injected && try_start_modifier_drag(mouse.pt) {
-            return LRESULT(1);
+        if message == primary_down && !self_injected {
+            // Retire a drag whose release was missed before forwarding this
+            // press, so the app never receives a button-down without its match.
+            retire_stale_modifier_drag_before_press(mouse.pt);
+            if try_start_modifier_drag(mouse.pt) {
+                return LRESULT(1);
+            }
         }
         if message == primary_up && !self_injected && finish_modifier_drag_release(mouse.pt) {
             return LRESULT(1);
@@ -693,6 +739,30 @@ mod tests {
         assert!(finish_modifier_drag_release(POINT { x: 10, y: 20 }));
         // Subsequent releases are not swallowed once consumed.
         assert!(!finish_modifier_drag_release(POINT { x: 10, y: 20 }));
+    }
+
+    #[test]
+    fn stale_modifier_drag_is_retired_before_next_press() {
+        let _guard = PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        // Missed release: the drag hwnd and swallow flag outlive the button.
+        MODIFIER_DRAG_HWND.store(99, Ordering::SeqCst);
+        SWALLOW_MODIFIER_PRIMARY_UP.store(true, Ordering::SeqCst);
+        retire_stale_modifier_drag_before_press(POINT { x: 5, y: 6 });
+        assert_eq!(MODIFIER_DRAG_HWND.load(Ordering::SeqCst), 0);
+        assert!(!SWALLOW_MODIFIER_PRIMARY_UP.load(Ordering::SeqCst));
+        // A following release is no longer swallowed by the stale drag.
+        assert!(!finish_modifier_drag_release(POINT { x: 5, y: 6 }));
+    }
+
+    #[test]
+    fn modifier_drag_landing_wait_is_false_for_missing_window() {
+        // Waiting on a window that does not exist must bail, not poll to the deadline.
+        let started = std::time::Instant::now();
+        assert!(!wait_for_modifier_drag_landing(0x7FFF_FFFF_FFFF, 10, 20));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "missing window should return immediately"
+        );
     }
 
     #[test]
