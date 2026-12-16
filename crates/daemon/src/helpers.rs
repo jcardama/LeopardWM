@@ -1006,7 +1006,7 @@ impl AppState {
         } else {
             // Floats come down before pausing touches any window.
             self.demote_all_floating_topmost("paused");
-            self.release_ghost_sources_on_pause();
+            self.release_animation_resources_on_pause();
         }
         self.paused = !was_paused;
         info!(

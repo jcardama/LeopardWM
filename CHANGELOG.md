@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **Selecting an off-screen window in Overview with Enter or a click keeps the horizontal scroll moving toward that window instead of returning to the previous column.** (#256)
+- **Selecting an off-screen window in Overview with Enter or a click keeps the horizontal scroll moving toward that window instead of returning to the previous column.** If you switch apps during the scroll, Overview leaves focus there. Pausing tiling releases its temporary focus. (#256)
 - **With focus follows mouse on, when hovering moves focus to a different window on the active workspace or to another monitor, including an empty one, during a workspace slide, the previously focused sticky window no longer reclaims focus when the slide ends.**
 - **Switching to a new window's rule-assigned workspace no longer shifts a lone right-aligned column when the new window fits beside it.**
 - **Window-operation diagnostics now count LeopardWM's own layered-window paints and overview backdrop accent calls.**

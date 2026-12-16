@@ -503,6 +503,8 @@ pub(crate) struct AppState {
     pub(crate) border_frame: Option<leopardwm_platform_win32::border::BorderFrame>,
     pub(crate) focus_placeholder:
         Option<leopardwm_platform_win32::focus_placeholder::FocusPlaceholder>,
+    /// Only an Overview reveal borrows the placeholder until animation landing.
+    pub(crate) overview_focus_pending: bool,
     #[cfg(test)]
     pub(crate) border_hide_count: AtomicUsize,
     #[cfg(test)]
@@ -1145,6 +1147,7 @@ impl AppState {
                 leopardwm_platform_win32::border::BorderFrame::new().ok()
             },
             focus_placeholder: None,
+            overview_focus_pending: false,
             #[cfg(test)]
             border_hide_count: AtomicUsize::new(0),
             #[cfg(test)]

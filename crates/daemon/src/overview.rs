@@ -813,6 +813,8 @@ impl AppState {
                 && leopardwm_platform_win32::is_placement_cloaked(wid)
         });
         if let Some(placeholder) = bridge {
+            self.pending_sticky_refocus = None;
+            self.overview_focus_pending = true;
             #[cfg(test)]
             self.foreground_sync_targets
                 .push(Some(placeholder.window_id()));

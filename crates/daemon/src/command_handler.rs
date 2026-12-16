@@ -966,7 +966,17 @@ impl AppState {
     }
 
     pub(crate) fn handle_command(&mut self, cmd: IpcCommand) -> IpcResponse {
-        self.with_icon_refresh_scope(|state| state.handle_command_inner(cmd))
+        // Only navigation that actually changes the selection supersedes a
+        // pending reveal. A reflow or a repeat at the edge is not a new choice.
+        let before = (self.overview_focus_pending
+            && is_focus_navigation(&cmd)
+            && self.foreground_placeholder().is_none())
+        .then(|| self.focused_command_target());
+        let response = self.with_icon_refresh_scope(|state| state.handle_command_inner(cmd));
+        if before.is_some_and(|target| target != self.focused_command_target()) {
+            self.overview_focus_pending = false;
+        }
+        response
     }
 
     fn handle_command_inner(&mut self, cmd: IpcCommand) -> IpcResponse {

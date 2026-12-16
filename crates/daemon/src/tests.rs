@@ -26442,29 +26442,48 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
     ) {
         return;
     }
+    let private_desktop = test_desktop::on_private_desktop();
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let old = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
     let next = display_change_regression::PlacementOwner::spawn_at(Rect::new(700, 100, 500, 500));
     old.resume();
     next.resume();
+    let outside =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(200, 100, 500, 500));
+    outside.resume();
+    let third = display_change_regression::PlacementOwner::spawn_at(Rect::new(300, 100, 500, 500));
+    third.resume();
     let full_width = test_monitors()[0].work_area.width;
-    for (reduce_motion, select_old, old_width, interruption) in [
-        (
-            false,
-            false,
-            full_width,
-            Some(WindowEvent::Destroyed(next.window_id)),
-        ),
-        (true, false, 1100, None),
-        (false, false, 1100, None),
-        (false, true, 1100, None),
-        (false, false, full_width, None),
-        (
-            false,
-            false,
-            full_width,
-            Some(WindowEvent::Focused(old.window_id, 150)),
-        ),
+    #[derive(Clone, Copy, Debug)]
+    enum DuringScroll {
+        Uninterrupted,
+        Destroyed,
+        Managed,
+        Unmanaged,
+        RepeatThenUnmanaged,
+        NavigateThenUnmanaged,
+        UnmanagedThenNavigate,
+        ManagedThenNavigate,
+        Pause,
+        PauseAfterFocusChange,
+    }
+    use DuringScroll::*;
+    for (reduce_motion, select_old, old_width, elapsed, interruption) in [
+        (true, false, 1100, 0, Uninterrupted),
+        (false, false, 1100, 0, Uninterrupted),
+        (false, true, 1100, 0, Uninterrupted),
+        (false, false, full_width, 150, Uninterrupted),
+        (false, false, full_width, 150, Destroyed),
+        (false, false, full_width, 0, RepeatThenUnmanaged),
+        (false, false, full_width, 150, RepeatThenUnmanaged),
+        (false, false, full_width, 150, Unmanaged),
+        (false, false, full_width, 150, NavigateThenUnmanaged),
+        (false, false, full_width, 150, UnmanagedThenNavigate),
+        (false, false, full_width, 0, ManagedThenNavigate),
+        (false, false, full_width, 0, Pause),
+        (false, false, full_width, 150, Pause),
+        (false, false, full_width, 150, PauseAfterFocusChange),
+        (false, false, full_width, 150, Managed),
     ] {
         let selected = if select_old {
             old.window_id
@@ -26485,6 +26504,9 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
         ws.set_reduce_motion(reduce_motion);
         ws.insert_window(old.window_id, Some(old_width)).unwrap();
         ws.insert_window(next.window_id, Some(1150)).unwrap();
+        if matches!(interruption, UnmanagedThenNavigate | NavigateThenUnmanaged) {
+            ws.insert_window(third.window_id, Some(full_width)).unwrap();
+        }
         ws.focus_window(old.window_id).unwrap();
         ws.set_scroll_offset(0.0);
         state.previous_focused_hwnd = Some(old.window_id);
@@ -26493,6 +26515,7 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             leopardwm_platform_win32::focus_placeholder::FocusPlaceholder::new().unwrap();
         let placeholder_id = placeholder.window_id();
         state.focus_placeholder = Some(placeholder);
+        state.injected_foreground_hwnd = Some(Some(placeholder_id));
         state.injected_press_count = Some(1);
         state.injected_focus_user_initiated = Some(true);
 
@@ -26522,19 +26545,33 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
             state.border_show_count.load(Ordering::Relaxed) - shows_before,
             1
         );
-        let final_target = if interruption.is_some() {
-            old.window_id
-        } else {
-            selected
-        };
         if old_width == full_width {
             assert!(leopardwm_platform_win32::is_placement_cloaked(selected));
-            assert!(state.tick_animations(150));
-            state.apply_layout().unwrap();
-            if let Some(event) = interruption {
-                if matches!(event, WindowEvent::Destroyed(_)) {
-                    state.injected_foreground_hwnd = Some(Some(placeholder_id));
-                    state.handle_window_event(event);
+            if elapsed > 0 {
+                assert!(state.tick_animations(elapsed));
+                state.apply_layout().unwrap();
+                assert!(!leopardwm_platform_win32::is_placement_cloaked(selected));
+            }
+            let navigate = |state: &mut AppState, target, cloaked| {
+                assert!(matches!(
+                    state.handle_command(IpcCommand::FocusRight),
+                    IpcResponse::Ok
+                ));
+                assert_eq!(state.focused_command_target(), Some(target));
+                assert_eq!(
+                    leopardwm_platform_win32::is_placement_cloaked(target),
+                    cloaked
+                );
+            };
+            match interruption {
+                RepeatThenUnmanaged => navigate(&mut state, selected, elapsed == 0),
+                NavigateThenUnmanaged => navigate(&mut state, third.window_id, true),
+                _ => {}
+            }
+            state.foreground_sync_targets.clear();
+            match interruption {
+                Destroyed => {
+                    state.handle_window_event(WindowEvent::Destroyed(selected));
                     assert_eq!(state.previous_focused_hwnd, Some(old.window_id));
                     assert_eq!(
                         state.foreground_sync_targets.last(),
@@ -26542,21 +26579,93 @@ fn overview_activation_updates_only_the_final_focus_border_after_layout() {
                     );
                     continue;
                 }
-                state.handle_window_event(event);
+                Managed | ManagedThenNavigate => {
+                    state.injected_foreground_hwnd = Some(Some(old.window_id));
+                    state.handle_window_event(WindowEvent::Focused(old.window_id, elapsed as u32));
+                    assert_eq!(state.focused_command_target(), Some(old.window_id));
+                }
+                Unmanaged
+                | RepeatThenUnmanaged
+                | NavigateThenUnmanaged
+                | UnmanagedThenNavigate
+                | PauseAfterFocusChange => {
+                    state.injected_foreground_hwnd = Some(Some(outside.window_id));
+                    // At zero the OS has switched but its notification is still queued.
+                    if elapsed > 0 {
+                        state.handle_window_event(WindowEvent::Focused(
+                            outside.window_id,
+                            elapsed as u32,
+                        ));
+                        assert_eq!(state.previous_focused_hwnd, None);
+                    }
+                }
+                Uninterrupted | Pause => {}
+            }
+            let navigation = match interruption {
+                UnmanagedThenNavigate => Some(third.window_id),
+                ManagedThenNavigate => Some(selected),
+                _ => None,
+            };
+            if let Some(target) = navigation {
+                navigate(&mut state, target, true);
+                state.foreground_sync_targets.clear();
+            }
+            if matches!(interruption, Pause | PauseAfterFocusChange) {
+                if private_desktop {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+                    unsafe {
+                        let _ = ShowWindow(HWND(placeholder_id as *mut _), SW_SHOWNOACTIVATE);
+                    }
+                    assert!(leopardwm_platform_win32::is_window_visible(placeholder_id));
+                }
+                assert!(matches!(
+                    state.handle_command(IpcCommand::TogglePause),
+                    IpcResponse::Ok
+                ));
+                assert!(state.paused);
+                if private_desktop {
+                    assert_eq!(
+                        leopardwm_platform_win32::is_window_visible(placeholder_id),
+                        matches!(interruption, PauseAfterFocusChange),
+                        "placeholder after {interruption:?} at {elapsed} ms"
+                    );
+                }
+                if matches!(interruption, Pause) {
+                    assert_eq!(
+                        state.foreground_sync_targets,
+                        [None],
+                        "pause at {elapsed} ms"
+                    );
+                    state.foreground_sync_targets.clear();
+                }
             }
             state.tick_animations(1000);
             let suppress = state.pending_suppress_landing_focus_resync;
             state.apply_layout().unwrap();
             state.finish_sticky_animation_landing(suppress);
-            assert!(!leopardwm_platform_win32::is_placement_cloaked(
-                final_target
-            ));
-            assert_eq!(
-                state.foreground_sync_targets,
-                [Some(placeholder_id), Some(selected), Some(final_target)]
-            );
+            if let Some(target) = navigation {
+                assert!(!leopardwm_platform_win32::is_placement_cloaked(target));
+                assert_eq!(state.foreground_sync_targets, [Some(target)]);
+                continue;
+            }
+            if !matches!(interruption, Uninterrupted) {
+                assert!(
+                    state.foreground_sync_targets.is_empty(),
+                    "{interruption:?} at {elapsed} ms: {:?}",
+                    state.foreground_sync_targets
+                );
+                if matches!(interruption, Managed) {
+                    assert_eq!(state.previous_focused_hwnd, Some(old.window_id));
+                    assert!(!leopardwm_platform_win32::is_placement_cloaked(
+                        old.window_id
+                    ));
+                }
+                continue;
+            }
+            assert!(!leopardwm_platform_win32::is_placement_cloaked(selected));
+            assert_eq!(state.foreground_sync_targets, [Some(selected)]);
         }
-        let selected = final_target;
         let selected_rect = state.compute_window_layout_rect(selected).unwrap();
         if reduce_motion {
             let old_rect = state.compute_window_layout_rect(old.window_id).unwrap();
