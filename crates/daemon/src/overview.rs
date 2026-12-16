@@ -923,12 +923,7 @@ impl AppState {
             if entries.is_empty() {
                 self.hide_overview();
             } else if let Some(overlay) = &self.overview_overlay {
-                overlay.update_models(
-                    entries
-                        .into_iter()
-                        .map(|(m, _, model)| (m, model))
-                        .collect(),
-                );
+                overlay.update_models(entries);
             }
             return;
         }
