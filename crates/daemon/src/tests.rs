@@ -10270,6 +10270,36 @@ fn test_matching_move_size_end_completes_resize_and_ignores_mismatch() {
 }
 
 #[test]
+fn modifier_drag_start_near_resize_border_is_classified_as_move() {
+    // A modifier-drag (Win+LMB) pressed near the window edge must start a move
+    // drag, not a resize session, even though the cursor is on the border.
+    let mut state = two_managed_windows();
+    state.injected_cursor_on_resize_border.insert(100, true);
+    let capture = leopardwm_platform_win32::MoveStartCapture {
+        rect: Rect::new(100, 100, 400, 300),
+        generation: 1,
+        modifier_drag: true,
+    };
+    state.handle_window_event(WindowEvent::MoveSizeStart(100, Some(capture)));
+    assert_eq!(state.resize_hwnd, None, "must not enter resize tracking");
+    let drag = state.drag_state.as_ref().expect("must start a move drag");
+    assert_eq!(drag.hwnd, 100);
+    assert!(drag.is_tiled);
+
+    // Without the modifier flag the same border position is a resize.
+    let mut state = two_managed_windows();
+    state.injected_cursor_on_resize_border.insert(100, true);
+    let capture = leopardwm_platform_win32::MoveStartCapture {
+        rect: Rect::new(100, 100, 400, 300),
+        generation: 1,
+        modifier_drag: false,
+    };
+    state.handle_window_event(WindowEvent::MoveSizeStart(100, Some(capture)));
+    assert_eq!(state.resize_hwnd, Some(100));
+    assert!(state.drag_state.is_none());
+}
+
+#[test]
 fn test_resize_narrowing_clamps_scroll_reveals_column_and_syncs_taskbar() {
     // Without the post-apply sync, an instant reduce-motion resize correction leaves
     // column 0's taskbar button hidden.
