@@ -136,8 +136,17 @@ fn report_fatal_error(path: &Path, err: &anyhow::Error) {
 
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(RECOVER_WINDOWS_FLAG)) {
+        let _owner = match leopardwm_platform_win32::window_owner_lock::acquire(
+            Duration::from_millis(500),
+        ) {
+            Ok(guard) => guard,
+            Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut) => {
+                std::process::exit(3)
+            }
+            Err(_) => std::process::exit(2),
+        };
         let result = leopardwm_platform_win32::restore_parked_windows_before_exit(
-            Instant::now() + Duration::from_millis(1000),
+            Instant::now() + Duration::from_millis(1300),
         );
         std::process::exit(match result {
             leopardwm_platform_win32::ParkedRestore::Complete => 0,
@@ -192,21 +201,61 @@ fn run(log_paths: &WatchdogLogPaths) -> Result<()> {
 
     let daemon_args: Vec<String> = std::env::args().skip(1).collect();
 
+    supervise(&mut RealSupervisor {
+        daemon_path: &daemon_path,
+        daemon_args: &daemon_args,
+        error_log: &log_paths.daemon_error,
+    })
+}
+
+trait Supervisor {
+    fn spawn_and_wait(&mut self, attempt: Option<usize>) -> Result<ExitStatus>;
+    fn recover(&mut self) -> RecoveryReport;
+    fn console_stop(&mut self) -> bool;
+    fn notify(&mut self, title: &str, body: &str, blocking: bool);
+    fn now(&mut self) -> Instant;
+}
+
+struct RealSupervisor<'a> {
+    daemon_path: &'a Path,
+    daemon_args: &'a [String],
+    error_log: &'a Path,
+}
+
+impl Supervisor for RealSupervisor<'_> {
+    fn spawn_and_wait(&mut self, attempt: Option<usize>) -> Result<ExitStatus> {
+        spawn_daemon(self.daemon_path, self.daemon_args, self.error_log, attempt)
+    }
+
+    fn recover(&mut self) -> RecoveryReport {
+        recover_from_crash()
+    }
+
+    fn console_stop(&mut self) -> bool {
+        CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst)
+    }
+
+    fn notify(&mut self, title: &str, body: &str, blocking: bool) {
+        if blocking {
+            leopardwm_platform_win32::toast::show_toast_blocking(title, body);
+        } else {
+            leopardwm_platform_win32::toast::show_toast(title, body);
+        }
+    }
+
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+}
+
+fn supervise(supervisor: &mut impl Supervisor) -> Result<()> {
     let mut crashes: Vec<Instant> = Vec::new();
     let mut restart_attempt = None;
 
     loop {
-        let status = spawn_daemon(
-            &daemon_path,
-            &daemon_args,
-            &log_paths.daemon_error,
-            restart_attempt,
-        )?;
+        let status = supervisor.spawn_and_wait(restart_attempt)?;
 
-        match exit_action(
-            status.success(),
-            CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst),
-        ) {
+        match exit_action(status.success(), supervisor.console_stop()) {
             ExitAction::StopConsole => {
                 info!(
                     ?status,
@@ -222,22 +271,34 @@ fn run(log_paths: &WatchdogLogPaths) -> Result<()> {
         }
 
         warn!(?status, "Daemon exited abnormally — running recovery");
-        let report = recover_from_crash();
+        let report = supervisor.recover();
+        if supervisor.console_stop() {
+            info!("Console control received during recovery — watchdog stopping without restart");
+            return Ok(());
+        }
+        if report == RecoveryReport::Unconfirmed {
+            supervisor.notify(
+                "LeopardWM disabled",
+                "Recovery did not finish. LeopardWM has stopped without restarting.",
+                true,
+            );
+            anyhow::bail!("window recovery child could not be confirmed stopped");
+        }
         let decision = record_crash_and_decide(
             &mut crashes,
-            Instant::now(),
+            supervisor.now(),
             CRASH_WINDOW,
             MAX_CRASHES_PER_WINDOW,
         );
         let (title, body) = recovery_notice(&decision, report);
         match decision {
             CrashDecision::Restart { attempt } => {
-                leopardwm_platform_win32::toast::show_toast(title, &body);
+                supervisor.notify(title, &body, false);
                 info!(attempt, "Restarting daemon after crash");
                 restart_attempt = Some(attempt);
             }
             CrashDecision::GiveUp { count } => {
-                leopardwm_platform_win32::toast::show_toast_blocking(title, &body);
+                supervisor.notify(title, &body, true);
                 return Err(anyhow::anyhow!(
                     "{} daemon crashes within {}s — watchdog refusing to restart further",
                     count,
@@ -341,6 +402,8 @@ fn spawn_daemon(
 enum RecoveryReport {
     Complete,
     Incomplete,
+    Skipped,
+    Unconfirmed,
 }
 
 fn recovery_notice(decision: &CrashDecision, report: RecoveryReport) -> (&'static str, String) {
@@ -356,7 +419,7 @@ fn recovery_notice(decision: &CrashDecision, report: RecoveryReport) -> (&'stati
     };
     let mut body = body.to_owned();
     if report == RecoveryReport::Incomplete {
-        body.push_str(" A window whose app is not responding may stay hidden.");
+        body.push_str(" Some hidden windows may not have been restored.");
     }
     (title, body)
 }
@@ -401,6 +464,13 @@ fn recover_from_crash() -> RecoveryReport {
                 info!(?status, "Window recovery child completed");
                 return RecoveryReport::Complete;
             }
+            if status.code() == Some(3) {
+                info!(
+                    ?status,
+                    "Window recovery skipped because the desktop is owned"
+                );
+                return RecoveryReport::Skipped;
+            }
             warn!(
                 ?status,
                 "Window recovery child reported incomplete recovery"
@@ -416,15 +486,19 @@ fn recover_from_crash() -> RecoveryReport {
         warn!(error = %log_text::text(err), "Could not terminate window recovery child");
     }
     match wait_for_child(&mut child, Instant::now() + Duration::from_secs(1)) {
-        Ok(Some(status)) => warn!(?status, "Window recovery child exited after termination"),
+        Ok(Some(status)) => {
+            warn!(?status, "Window recovery child exited after termination");
+            RecoveryReport::Incomplete
+        }
         Ok(None) => {
-            error!("Could not confirm window recovery child exited; proceeding with restart")
+            error!("Could not confirm window recovery child exited");
+            RecoveryReport::Unconfirmed
         }
         Err(err) => {
-            error!(error = %log_text::text(err), "Could not confirm window recovery child exited; proceeding with restart")
+            error!(error = %log_text::text(err), "Could not confirm window recovery child exited");
+            RecoveryReport::Unconfirmed
         }
     }
-    RecoveryReport::Incomplete
 }
 
 fn install_kill_on_close_job() -> Result<()> {
@@ -540,60 +614,185 @@ mod tests {
         }
     }
 
-    #[test]
-    fn notices_do_not_promise_restart_or_hidden_window_recovery() {
-        for decision in [
-            CrashDecision::Restart { attempt: 1 },
-            CrashDecision::GiveUp { count: 3 },
-        ] {
-            for report in [RecoveryReport::Complete, RecoveryReport::Incomplete] {
-                let (title, body) = recovery_notice(&decision, report);
-                assert!(!body.contains("was restarted"));
-                assert!(!body.contains("windows are visible"));
-                assert_eq!(
-                    body.contains("may stay hidden"),
-                    report == RecoveryReport::Incomplete
-                );
-                match decision {
-                    CrashDecision::Restart { .. } => {
-                        assert!(title.contains("restarting"));
-                        assert!(body.contains("starting it again"));
-                    }
-                    CrashDecision::GiveUp { .. } => {
-                        assert!(title.contains("disabled"));
-                        assert!(body.contains("collect-logs"));
-                    }
-                }
+    #[derive(Debug, PartialEq, Eq)]
+    enum Effect {
+        Spawn(Option<usize>),
+        RecoveryStarted,
+        RecoveryFinished,
+        Notice(&'static str, String, bool),
+    }
+
+    struct FakeSupervisor {
+        exits: std::collections::VecDeque<bool>,
+        reports: std::collections::VecDeque<RecoveryReport>,
+        stop: bool,
+        stop_during_recovery: bool,
+        effects: Vec<Effect>,
+    }
+
+    impl FakeSupervisor {
+        fn new(exits: &[bool], reports: &[RecoveryReport]) -> Self {
+            Self {
+                exits: exits.iter().copied().collect(),
+                reports: reports.iter().copied().collect(),
+                stop: false,
+                stop_during_recovery: false,
+                effects: Vec::new(),
             }
         }
     }
 
+    impl Supervisor for FakeSupervisor {
+        fn spawn_and_wait(&mut self, attempt: Option<usize>) -> Result<ExitStatus> {
+            use std::os::windows::process::ExitStatusExt;
+            self.effects.push(Effect::Spawn(attempt));
+            Ok(ExitStatus::from_raw(
+                if self.exits.pop_front().expect("unexpected spawn") {
+                    0
+                } else {
+                    1
+                },
+            ))
+        }
+        fn recover(&mut self) -> RecoveryReport {
+            self.effects.push(Effect::RecoveryStarted);
+            let report = self.reports.pop_front().expect("unexpected recovery");
+            self.stop |= self.stop_during_recovery;
+            self.effects.push(Effect::RecoveryFinished);
+            report
+        }
+        fn console_stop(&mut self) -> bool {
+            self.stop
+        }
+        fn notify(&mut self, title: &str, body: &str, blocking: bool) {
+            let title = match title {
+                "LeopardWM is restarting" => "LeopardWM is restarting",
+                "LeopardWM disabled" => "LeopardWM disabled",
+                _ => panic!("unexpected notice title: {title}"),
+            };
+            self.effects
+                .push(Effect::Notice(title, body.to_owned(), blocking));
+        }
+        fn now(&mut self) -> Instant {
+            t(0)
+        }
+    }
+
+    fn restart_notice(incomplete: bool) -> Effect {
+        let mut body =
+            "The daemon stopped unexpectedly. LeopardWM is starting it again.".to_owned();
+        if incomplete {
+            body.push_str(" Some hidden windows may not have been restored.");
+        }
+        Effect::Notice("LeopardWM is restarting", body, false)
+    }
+
     #[test]
-    fn normal_and_console_shutdown_do_not_recover() {
-        for (success, console_ctrl, expected) in [
-            (true, false, ExitAction::StopClean),
-            (true, true, ExitAction::StopConsole),
-            (false, true, ExitAction::StopConsole),
-            (false, false, ExitAction::Recover),
+    fn recovery_finishes_before_restart_and_passes_attempt() {
+        let mut fake = FakeSupervisor::new(&[false, true], &[RecoveryReport::Complete]);
+        assert!(supervise(&mut fake).is_ok());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                restart_notice(false),
+                Effect::Spawn(Some(1))
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_crashes_give_up_with_blocking_notice() {
+        let mut fake = FakeSupervisor::new(&[false, false, false], &[RecoveryReport::Complete; 3]);
+        assert!(supervise(&mut fake).is_err());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                restart_notice(false),
+                Effect::Spawn(Some(1)),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                restart_notice(false),
+                Effect::Spawn(Some(2)),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                Effect::Notice(
+                    "LeopardWM disabled",
+                    "Repeated crashes detected. Run `lwm collect-logs` for details.".into(),
+                    true
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn console_stop_during_recovery_prevents_restart_and_notice() {
+        let mut fake = FakeSupervisor::new(&[false], &[RecoveryReport::Complete]);
+        fake.stop_during_recovery = true;
+        assert!(supervise(&mut fake).is_ok());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished
+            ]
+        );
+    }
+
+    #[test]
+    fn unconfirmed_recovery_stops_with_cause_neutral_blocking_notice() {
+        let mut fake = FakeSupervisor::new(&[false], &[RecoveryReport::Unconfirmed]);
+        assert!(supervise(&mut fake).is_err());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                Effect::Notice(
+                    "LeopardWM disabled",
+                    "Recovery did not finish. LeopardWM has stopped without restarting.".into(),
+                    true
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn skipped_and_incomplete_recovery_restart_with_appropriate_notice() {
+        for (report, incomplete) in [
+            (RecoveryReport::Skipped, false),
+            (RecoveryReport::Incomplete, true),
         ] {
-            assert_eq!(exit_action(success, console_ctrl), expected);
+            let mut fake = FakeSupervisor::new(&[false, true], &[report]);
+            assert!(supervise(&mut fake).is_ok());
+            assert_eq!(
+                fake.effects,
+                vec![
+                    Effect::Spawn(None),
+                    Effect::RecoveryStarted,
+                    Effect::RecoveryFinished,
+                    restart_notice(incomplete),
+                    Effect::Spawn(Some(1))
+                ]
+            );
         }
     }
 
     #[test]
-    fn first_crash_returns_restart() {
-        let mut crashes = Vec::new();
-        let decision = record_crash_and_decide(&mut crashes, t(0), Duration::from_secs(60), 3);
-        assert_eq!(decision, CrashDecision::Restart { attempt: 1 });
-    }
-
-    #[test]
-    fn third_crash_in_window_gives_up() {
-        let mut crashes = Vec::new();
-        record_crash_and_decide(&mut crashes, t(0), Duration::from_secs(60), 3);
-        record_crash_and_decide(&mut crashes, t(10), Duration::from_secs(60), 3);
-        let decision = record_crash_and_decide(&mut crashes, t(20), Duration::from_secs(60), 3);
-        assert_eq!(decision, CrashDecision::GiveUp { count: 3 });
+    fn clean_exit_or_console_stop_before_recovery_does_not_recover() {
+        for (success, stop) in [(true, false), (true, true), (false, true)] {
+            let mut fake = FakeSupervisor::new(&[success], &[]);
+            fake.stop = stop;
+            assert!(supervise(&mut fake).is_ok());
+            assert_eq!(fake.effects, vec![Effect::Spawn(None)]);
+        }
     }
 
     #[test]

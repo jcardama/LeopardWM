@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **After a daemon crash, an app that is not responding no longer delays restoring other hidden windows or restarting LeopardWM.** The unresponsive app's window may stay hidden. Thanks to @bberka for the report. (#250)
+- **After a daemon crash, an unresponsive app no longer stops LeopardWM from restoring other hidden windows or restarting.** Recovery and restart now wait a bounded time, a few seconds at most, instead of indefinitely; an unresponsive app's window may stay hidden. LeopardWM does not start laying out windows while crash recovery is still running. Thanks to @bberka for the report. (#250)
 
 ### Improvements
 

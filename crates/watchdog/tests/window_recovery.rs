@@ -204,6 +204,7 @@ struct Control {
     wake: Condvar,
     barrier: AtomicBool,
     delay_ms: AtomicU64,
+    delay_each_ms: AtomicU64,
     sent_only: AtomicBool,
     sent_entered: AtomicBool,
     watch_late: AtomicBool,
@@ -248,7 +249,10 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 .wait_timeout_while(release, Duration::from_secs(10), |released| !*released)
                 .unwrap_or_else(|e| e.into_inner());
         } else if msg == WM_WINDOWPOSCHANGING {
-            let delay = control.delay_ms.swap(0, Ordering::SeqCst);
+            let delay = control
+                .delay_ms
+                .swap(0, Ordering::SeqCst)
+                .max(control.delay_each_ms.load(Ordering::SeqCst));
             if delay > 0 {
                 control.entered.store(true, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(delay));
@@ -438,6 +442,74 @@ fn wait_until(condition: impl Fn() -> bool) -> bool {
     true
 }
 
+fn acquire_on_desktop(desktop: &Desktop, timeout: Duration) -> bool {
+    let handle = desktop.handle;
+    std::thread::spawn(move || {
+        assert_ne!(unsafe { SetThreadDesktop(handle as *mut c_void) }, 0);
+        match leopardwm_platform_win32::window_owner_lock::acquire(timeout) {
+            Ok(_guard) => true,
+            Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut) => false,
+            Err(error) => panic!("lock acquisition failed: {error}"),
+        }
+    })
+    .join()
+    .unwrap()
+}
+
+#[test]
+fn recovery_skips_desktop_owned_by_another_thread() {
+    let desktop = Desktop::new();
+    let owner = Owner::new(&desktop);
+    let handle = desktop.handle;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        assert_ne!(unsafe { SetThreadDesktop(handle as *mut c_void) }, 0);
+        let _guard =
+            leopardwm_platform_win32::window_owner_lock::acquire(Duration::from_secs(1)).unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (code, _) = desktop.run_child();
+    assert_eq!(code, 3);
+    assert!(owner.parked());
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+#[test]
+fn recovery_acquires_abandoned_desktop_lock() {
+    let desktop = Desktop::new();
+    let owner = Owner::new(&desktop);
+    let handle = desktop.handle;
+    std::thread::spawn(move || {
+        assert_ne!(unsafe { SetThreadDesktop(handle as *mut c_void) }, 0);
+        let guard =
+            leopardwm_platform_win32::window_owner_lock::acquire(Duration::from_secs(1)).unwrap();
+        std::mem::forget(guard);
+    })
+    .join()
+    .unwrap();
+    let (code, _) = desktop.run_child();
+    assert_eq!(code, 0);
+    assert!(!owner.parked());
+}
+
+#[test]
+fn recovery_holds_desktop_lock_until_blocked_move_finishes() {
+    let desktop = Desktop::new();
+    let owner = Owner::new(&desktop);
+    owner.control.hold.store(true, Ordering::SeqCst);
+    let child = desktop.spawn_child();
+    assert!(wait_until(|| owner.control.entered.load(Ordering::SeqCst)));
+    assert!(!acquire_on_desktop(&desktop, Duration::from_millis(100)));
+    owner.control.release();
+    assert_eq!(child.wait(), 0);
+    assert!(!owner.parked());
+    assert!(acquire_on_desktop(&desktop, Duration::from_secs(1)));
+}
+
 #[test]
 fn terminated_child_cannot_land_a_blocked_synchronous_move() {
     let desktop = Desktop::new();
@@ -481,6 +553,8 @@ fn stale_owner_head_does_not_block_sibling() {
     } else {
         (owner.other_ids[0], owner.id)
     };
+    owner.post(HANG);
+    assert!(wait_until(|| owner.control.entered.load(Ordering::SeqCst)));
     canary.control.hold.store(true, Ordering::SeqCst);
     canary
         .control
@@ -506,6 +580,7 @@ fn stale_owner_head_does_not_block_sibling() {
         "owner was reached before the capture barrier"
     );
     assert!(is_parked(survivor));
+    owner.control.release();
     unsafe {
         PostThreadMessageW(
             owner.thread_id,
@@ -538,6 +613,7 @@ fn recovery_handles_owner_states() {
         Hung,
         SlowMoveWithSecondWindow,
         BlockedMove,
+        FairSlowOwner,
     }
     for case in [
         Case::HungWithManyResponsive,
@@ -547,6 +623,7 @@ fn recovery_handles_owner_states() {
         Case::Hung,
         Case::SlowMoveWithSecondWindow,
         Case::BlockedMove,
+        Case::FairSlowOwner,
     ] {
         if matches!(case, Case::StaleHead) {
             stale_owner_head_does_not_block_sibling();
@@ -554,11 +631,19 @@ fn recovery_handles_owner_states() {
         }
         let desktop = Desktop::new();
         let canary = Owner::new(&desktop);
+        let busy = if matches!(case, Case::FairSlowOwner) {
+            let busy = Owner::new(&desktop);
+            busy.post(HANG);
+            assert!(wait_until(|| busy.control.entered.load(Ordering::SeqCst)));
+            Some(busy)
+        } else {
+            None
+        };
         let owner = Owner::with_windows(
             &desktop,
             match case {
                 Case::SlowMoveWithSecondWindow => 2,
-                Case::HungWithManyResponsive => 16,
+                Case::HungWithManyResponsive | Case::FairSlowOwner => 16,
                 _ => 1,
             },
         );
@@ -577,6 +662,7 @@ fn recovery_handles_owner_states() {
             }
             Case::SlowMoveWithSecondWindow => owner.control.delay_ms.store(150, Ordering::SeqCst),
             Case::BlockedMove => owner.control.hold.store(true, Ordering::SeqCst),
+            Case::FairSlowOwner => owner.control.delay_each_ms.store(70, Ordering::SeqCst),
             Case::Responsive | Case::HungWithManyResponsive => {}
             Case::StaleHead => unreachable!(),
         }
@@ -589,6 +675,10 @@ fn recovery_handles_owner_states() {
             );
             std::thread::sleep(Duration::from_millis(150));
             owner.control.release();
+        }
+        if let Some(busy) = &busy {
+            std::thread::sleep(Duration::from_millis(150));
+            busy.control.release();
         }
         let code = child.wait();
         assert!(
@@ -613,7 +703,13 @@ fn recovery_handles_owner_states() {
                 hung.drain();
                 assert!(hung.parked(), "hung owner received a late restore");
             }
-            Case::Responsive | Case::BusyThenResponsive | Case::SlowMoveWithSecondWindow => {
+            Case::Responsive
+            | Case::BusyThenResponsive
+            | Case::SlowMoveWithSecondWindow
+            | Case::FairSlowOwner => {
+                if let Some(busy) = &busy {
+                    assert!(!busy.parked(), "{case:?}: retried owner stayed parked");
+                }
                 assert_eq!(code, 0, "{case:?}: responsive owner was not restored");
                 assert!(!owner.parked(), "{case:?}: owner stayed parked");
                 for &id in &owner.other_ids {

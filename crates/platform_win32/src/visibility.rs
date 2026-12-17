@@ -353,6 +353,7 @@ fn emergency_move_with_identity(
         return;
     }
     let in_flight = RecoveryMove(id);
+    let wait_for_move = matches!(target, RecoveryTarget::Fixed(_));
     let (done_tx, done_rx) = mpsc::channel();
     let helper = std::thread::Builder::new()
         .name("window-recovery-move".into())
@@ -407,7 +408,7 @@ fn emergency_move_with_identity(
             drop(in_flight);
             let _ = done_tx.send(());
         });
-    if helper.is_ok() {
+    if helper.is_ok() && wait_for_move {
         let budget =
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
         let _ = done_rx.recv_timeout(budget);
@@ -498,92 +499,97 @@ pub fn restore_parked_windows_before_exit(deadline: Instant) -> ParkedRestore {
     }
     let mut answered = HashSet::new();
     let mut moving = HashMap::new();
-    while !pending.is_empty() {
-        let ready = {
-            let in_flight = RECOVERY_MOVES
-                .lock()
-                .unwrap_or_else(crate::recover_poisoned_mutex);
-            pending.iter().position(|thread_id| {
-                answered.contains(thread_id)
-                    && moving
-                        .get(thread_id)
-                        .is_none_or(|id| !in_flight.contains(id))
-            })
-        };
-        let thread_id = pending.remove(ready.unwrap_or(0)).unwrap();
-        if Instant::now() >= cutoff {
-            pending.push_front(thread_id);
-            break;
-        }
-        let &(id, identity) = owners[&thread_id].front().unwrap();
-        if let Some(&previous) = moving.get(&thread_id) {
-            if RECOVERY_MOVES
-                .lock()
-                .unwrap_or_else(crate::recover_poisoned_mutex)
-                .contains(&previous)
-            {
+    let mut probes: HashMap<u32, mpsc::Receiver<bool>> = HashMap::new();
+    let mut retry_at = HashMap::new();
+    while !pending.is_empty() && Instant::now() < cutoff {
+        let mut progressed = false;
+        for _ in 0..pending.len() {
+            if Instant::now() >= cutoff {
+                break;
+            }
+            let thread_id = pending.pop_front().unwrap();
+            let &(id, identity) = owners[&thread_id].front().unwrap();
+            if let Some(&previous) = moving.get(&thread_id) {
+                if RECOVERY_MOVES
+                    .lock()
+                    .unwrap_or_else(crate::recover_poisoned_mutex)
+                    .contains(&previous)
+                {
+                    pending.push_back(thread_id);
+                    continue;
+                }
+                moving.remove(&thread_id);
+            }
+            let Some(_hwnd) = window_id_to_hwnd(id)
+                .ok()
+                .filter(|&hwnd| is_current_parked_candidate(hwnd, identity))
+            else {
+                owners.get_mut(&thread_id).unwrap().pop_front();
+                if !owners[&thread_id].is_empty() {
+                    pending.push_back(thread_id);
+                }
+                progressed = true;
+                continue;
+            };
+            if !answered.contains(&thread_id) {
+                if let Some(probe) = probes.get(&thread_id) {
+                    match probe.try_recv() {
+                        Ok(true) => {
+                            answered.insert(thread_id);
+                        }
+                        Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                            retry_at.insert(thread_id, Instant::now() + Duration::from_millis(25));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            pending.push_back(thread_id);
+                            continue;
+                        }
+                    }
+                    probes.remove(&thread_id);
+                    progressed = true;
+                } else if retry_at
+                    .get(&thread_id)
+                    .is_none_or(|&at| Instant::now() >= at)
+                {
+                    let timeout = cutoff
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(50) as u32;
+                    if timeout > 0 {
+                        let (tx, rx) = mpsc::channel();
+                        if std::thread::Builder::new()
+                            .name("window-recovery-probe".into())
+                            .spawn(move || {
+                                let hwnd = HWND(id as usize as *mut c_void);
+                                let _ = tx
+                                    .send(crate::placement::placement_owner_answers(hwnd, timeout));
+                            })
+                            .is_ok()
+                        {
+                            probes.insert(thread_id, rx);
+                        } else {
+                            retry_at.insert(thread_id, Instant::now() + Duration::from_millis(25));
+                        }
+                        progressed = true;
+                    }
+                }
                 pending.push_back(thread_id);
-                std::thread::sleep(
-                    Duration::from_millis(5).min(cutoff.saturating_duration_since(Instant::now())),
-                );
                 continue;
             }
-            moving.remove(&thread_id);
-        }
-        let Some(hwnd) = window_id_to_hwnd(id)
-            .ok()
-            .filter(|&hwnd| is_current_parked_candidate(hwnd, identity))
-        else {
             owners.get_mut(&thread_id).unwrap().pop_front();
+            restore_parked_candidate(id, identity, &work_area, cutoff);
+            moving.insert(thread_id, id);
             if !owners[&thread_id].is_empty() {
                 pending.push_back(thread_id);
             }
-            continue;
-        };
-        if !answered.contains(&thread_id) {
-            let timeout = cutoff
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(50) as u32;
-            if timeout == 0 {
-                pending.push_front(thread_id);
-                break;
-            }
-            if !crate::placement::placement_owner_answers(hwnd, timeout) {
-                if !is_current_parked_candidate(hwnd, identity) {
-                    owners.get_mut(&thread_id).unwrap().pop_front();
-                    if !owners[&thread_id].is_empty() {
-                        pending.push_back(thread_id);
-                    }
-                } else {
-                    pending.push_back(thread_id);
-                    std::thread::sleep(
-                        Duration::from_millis(5)
-                            .min(cutoff.saturating_duration_since(Instant::now())),
-                    );
-                }
-                continue;
-            }
-            answered.insert(thread_id);
+            progressed = true;
         }
-        if Instant::now() >= cutoff {
-            pending.push_front(thread_id);
-            break;
-        }
-        owners.get_mut(&thread_id).unwrap().pop_front();
-        restore_parked_candidate(id, identity, &work_area, cutoff);
-        if RECOVERY_MOVES
-            .lock()
-            .unwrap_or_else(crate::recover_poisoned_mutex)
-            .contains(&id)
-        {
-            moving.insert(thread_id, id);
-        }
-        if !owners[&thread_id].is_empty() {
-            pending.push_back(thread_id);
+        if !progressed {
+            std::thread::sleep(
+                Duration::from_millis(1).min(cutoff.saturating_duration_since(Instant::now())),
+            );
         }
     }
-    incomplete |= !pending.is_empty();
     while Instant::now() < deadline {
         if RECOVERY_MOVES
             .lock()

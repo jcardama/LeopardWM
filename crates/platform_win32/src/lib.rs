@@ -28,6 +28,7 @@ pub mod taskbar;
 pub mod thumbnail;
 pub mod toast;
 pub mod window_ops;
+pub mod window_owner_lock;
 
 pub use tab_strip::{TabAction, TabActionEvent, TabCloseAction};
 

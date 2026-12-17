@@ -4423,6 +4423,36 @@ fn notify_rejected_config() {
     }
 }
 
+fn acquire_window_ownership() -> Result<()> {
+    // The mutex guard is thread-bound, so keep its owner parked until process exit.
+    let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        match leopardwm_platform_win32::window_owner_lock::acquire(std::time::Duration::from_secs(
+            5,
+        )) {
+            Ok(guard) => {
+                if owner_tx.send(Ok(())).is_ok() {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                drop(guard);
+            }
+            Err(err) => {
+                let _ = owner_tx.send(Err(err));
+            }
+        }
+    });
+    match owner_rx.recv()? {
+        Ok(()) => {}
+        Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut) => {
+            anyhow::bail!("window recovery is still running");
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -4438,6 +4468,8 @@ async fn main() -> Result<()> {
         );
         std::process::exit(1);
     }
+
+    acquire_window_ownership()?;
 
     // `logging` keeps the recording guard alive until main returns.
     let (config, config_warnings, _gesture_capture, logging) = bootstrap_config()?;
