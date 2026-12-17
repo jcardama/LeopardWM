@@ -296,18 +296,6 @@ impl Drop for RecoveryMove {
     }
 }
 
-fn emergency_marked_move(
-    id: WindowId,
-    restored: Rect,
-    origin: Option<(i32, i32)>,
-    deadline: Instant,
-) {
-    let Some(identity) = window_id_to_hwnd(id).ok().and_then(capture_window_identity) else {
-        return;
-    };
-    emergency_marked_move_with_identity(id, restored, origin, deadline, identity);
-}
-
 fn emergency_marked_move_with_identity(
     id: WindowId,
     restored: Rect,
@@ -632,6 +620,9 @@ fn emergency_sentinel_pass(
         let Ok(hwnd) = window_id_to_hwnd(id) else {
             continue;
         };
+        let Some(identity) = capture_window_identity(hwnd) else {
+            continue;
+        };
         unsafe {
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -665,11 +656,12 @@ fn emergency_sentinel_pass(
                 continue;
             }
             if crate::placement::is_marked_placement_owner(id) {
-                emergency_marked_move(
+                emergency_marked_move_with_identity(
                     id,
                     restored,
                     owner_wait.then_some((current.x, current.y)),
                     deadline,
+                    identity,
                 );
                 continue;
             }
@@ -687,6 +679,9 @@ fn emergency_sentinel_pass(
                 hwnd,
                 flags,
             );
+            if !window_identity_matches(hwnd, identity) {
+                continue;
+            }
             if SetWindowPos(
                 hwnd,
                 None,
@@ -1895,7 +1890,15 @@ mod tests {
                         identity,
                     );
                 } else {
-                    emergency_marked_move(id, restored, Some((current.x, current.y)), deadline);
+                    let hwnd = window_id_to_hwnd(id).unwrap();
+                    let identity = capture_window_identity(hwnd).unwrap();
+                    emergency_marked_move_with_identity(
+                        id,
+                        restored,
+                        Some((current.x, current.y)),
+                        deadline,
+                        identity,
+                    );
                 }
             });
             while !caller.is_finished() || RECOVERY_MOVES.lock().unwrap().contains(&id) {
@@ -1925,6 +1928,139 @@ mod tests {
                 assert_eq!(
                     crate::placement::owner_wait_target(id, &actual),
                     Some(restored)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emergency_sentinel_pass_rejects_lifetime_changed_during_owner_probe() {
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "private desktop is required"
+        );
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassW, MSG, PM_REMOVE, SWP_NOMOVE, WINDOWPOS, WM_NULL, WM_WINDOWPOSCHANGING,
+            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        thread_local! {
+            static REJECT_MOVE: Cell<bool> = const { Cell::new(false) };
+            static RESTAMP: Cell<bool> = const { Cell::new(false) };
+            static RESTAMPED: Cell<bool> = const { Cell::new(false) };
+        }
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGING && REJECT_MOVE.get() {
+                let position = &mut *(lparam.0 as *mut WINDOWPOS);
+                position.flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            if message == WM_NULL && RESTAMP.replace(false) {
+                RESTAMPED.set(
+                    crate::window_identity::stamp_managed_lifetime_token(hwnd.0 as usize as u64)
+                        .is_ok(),
+                );
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: w!("LeopardWMSentinelLifetimeTest"),
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        });
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let id = self.0 .0 as usize as WindowId;
+                crate::placement::cancel_window_placement_moves(&[id]);
+                crate::placement::clear_suspected_oversize(id);
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let _dpi = RecoveryDpiContext::enter().unwrap();
+        for changed_lifetime in [false, true] {
+            let window = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("LeopardWMSentinelLifetimeTest"),
+                    None,
+                    WS_POPUP,
+                    100,
+                    100,
+                    160,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            let id = window.0 .0 as usize as WindowId;
+            move_window_offscreen(id).unwrap();
+            assert!(parked_rect(window.0).is_some());
+            let placement =
+                WindowPlacement::new(id, Rect::new(300, 300, 160, 120), Visibility::Visible, 0, 0);
+            REJECT_MOVE.set(true);
+            let mut cache = crate::placement::PlacementCache::new();
+            crate::placement::apply_animation_placements(
+                &[placement],
+                &PlatformConfig::default(),
+                &mut cache,
+                &HashSet::new(),
+            )
+            .unwrap();
+            REJECT_MOVE.set(false);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!crate::placement::pending_async_position(id));
+            assert!(crate::placement::is_marked_placement_owner(id));
+            assert!(parked_rect(window.0).is_some());
+            crate::window_identity::stamp_managed_lifetime_token(id).unwrap();
+            RESTAMPED.set(false);
+            RESTAMP.set(changed_lifetime);
+            let work_area = Rect::new(200, 220, 800, 600);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let caller = std::thread::spawn(move || {
+                emergency_sentinel_pass(&[id], &work_area, None, deadline);
+            });
+            while !caller.is_finished() || RECOVERY_MOVES.lock().unwrap().contains(&id) {
+                assert!(Instant::now() < deadline, "recovery helper did not finish");
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            caller.join().unwrap();
+            if changed_lifetime {
+                assert!(RESTAMPED.get(), "owner probe must change the lifetime");
+                assert!(
+                    parked_rect(window.0).is_some(),
+                    "a changed lifetime must remain parked"
+                );
+            } else {
+                assert!(
+                    parked_rect(window.0).is_none(),
+                    "the same window must be restored"
                 );
             }
         }
