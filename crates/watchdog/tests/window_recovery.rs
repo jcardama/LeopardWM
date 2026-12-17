@@ -431,10 +431,9 @@ fn terminated_child_cannot_land_a_blocked_synchronous_move() {
     blocked.control.hold.store(true, Ordering::SeqCst);
     let child = desktop.spawn_child();
     assert!(
-        wait_until(|| blocked.control.entered.load(Ordering::SeqCst)),
-        "fixture did not enter positioning"
+        wait_until(|| blocked.control.entered.load(Ordering::SeqCst) && !canary.parked()),
+        "fixture did not enter positioning or private desktop canary was not restored"
     );
-    assert!(!canary.parked(), "private desktop canary was not restored");
     child.terminate();
     blocked.control.watch_late.store(true, Ordering::SeqCst);
     blocked.post(PLACE_NEWER);
