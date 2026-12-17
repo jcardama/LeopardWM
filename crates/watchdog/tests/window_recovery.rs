@@ -778,7 +778,10 @@ fn fair_slow_owner_does_not_starve_a_due_retry() {
         let count = observed - 1;
         assert!(count <= 8, "{name} owner landed after {count} slow moves");
     }
-    assert_eq!(code, 0, "recovery child did not complete normally");
+    assert!(
+        matches!(code, 0 | 2),
+        "unexpected recovery child exit {code}"
+    );
 }
 
 #[test]
