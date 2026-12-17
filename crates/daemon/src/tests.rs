@@ -10,6 +10,35 @@ pub(crate) static SETTINGS_CONFIG_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
 #[test]
+fn window_ownership_gate_times_out_and_holds_lock_after_success() {
+    assert!(
+        test_desktop::on_private_desktop(),
+        "private desktop required"
+    );
+    if run_in_placement_test_process(
+        "tests::window_ownership_gate_times_out_and_holds_lock_after_success",
+    ) {
+        return;
+    }
+    let timeout = Duration::from_millis(100);
+    let contender = leopardwm_platform_win32::window_owner_lock::acquire(timeout).unwrap();
+    let error = acquire_window_ownership(timeout).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("window recovery is still running"),
+        "{error:#}"
+    );
+    drop(contender);
+
+    acquire_window_ownership(timeout).unwrap();
+    assert!(matches!(
+        leopardwm_platform_win32::window_owner_lock::acquire(timeout),
+        Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut)
+    ));
+}
+
+#[test]
 fn crash_report_preserves_existing_file_in_temp_root() {
     let dir = std::env::temp_dir();
     let name = format!(

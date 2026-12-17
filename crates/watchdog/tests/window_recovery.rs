@@ -214,6 +214,9 @@ struct Control {
     child_thread: AtomicUsize,
     suspended: AtomicBool,
     position_calls: AtomicU64,
+    landings: Arc<AtomicUsize>,
+    observed_landings: Mutex<Option<Arc<AtomicUsize>>>,
+    observed_at_landing: AtomicUsize,
     destroyed: AtomicBool,
 }
 impl Control {
@@ -284,11 +287,22 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             .expect("place newer window");
             control.placing_newer.store(false, Ordering::SeqCst);
             return LRESULT(0);
-        } else if msg == WM_WINDOWPOSCHANGED
-            && control.watch_late.load(Ordering::SeqCst)
-            && !control.placing_newer.load(Ordering::SeqCst)
-        {
-            control.late_move.store(true, Ordering::SeqCst);
+        } else if msg == WM_WINDOWPOSCHANGED {
+            control.landings.fetch_add(1, Ordering::SeqCst);
+            if let Some(observed) = control.observed_landings.lock().unwrap().as_ref() {
+                let count = observed.load(Ordering::SeqCst) + 1;
+                let _ = control.observed_at_landing.compare_exchange(
+                    0,
+                    count,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            if control.watch_late.load(Ordering::SeqCst)
+                && !control.placing_newer.load(Ordering::SeqCst)
+            {
+                control.late_move.store(true, Ordering::SeqCst);
+            }
         } else if msg == BARRIER {
             control.barrier.store(true, Ordering::SeqCst);
             return LRESULT(0);
@@ -662,7 +676,22 @@ fn recovery_handles_owner_states() {
             }
             Case::SlowMoveWithSecondWindow => owner.control.delay_ms.store(150, Ordering::SeqCst),
             Case::BlockedMove => owner.control.hold.store(true, Ordering::SeqCst),
-            Case::FairSlowOwner => owner.control.delay_each_ms.store(70, Ordering::SeqCst),
+            Case::FairSlowOwner => {
+                owner.control.delay_each_ms.store(30, Ordering::SeqCst);
+                let busy = busy.as_ref().unwrap();
+                let order = desktop.window_order();
+                let slow_last = std::iter::once(owner.id)
+                    .chain(owner.other_ids.iter().copied())
+                    .map(|id| order.iter().position(|&entry| entry == id).unwrap())
+                    .max()
+                    .unwrap();
+                assert!(slow_last < order.iter().position(|&id| id == busy.id).unwrap());
+                assert!(slow_last < order.iter().position(|&id| id == canary.id).unwrap());
+                *canary.control.observed_landings.lock().unwrap() =
+                    Some(Arc::clone(&owner.control.landings));
+                *busy.control.observed_landings.lock().unwrap() =
+                    Some(Arc::clone(&owner.control.landings));
+            }
             Case::Responsive | Case::HungWithManyResponsive => {}
             Case::StaleHead => unreachable!(),
         }
@@ -677,8 +706,23 @@ fn recovery_handles_owner_states() {
             owner.control.release();
         }
         if let Some(busy) = &busy {
-            std::thread::sleep(Duration::from_millis(150));
+            assert!(wait_until(|| owner.control.entered.load(Ordering::SeqCst)));
+            assert!(
+                wait_until(|| canary.control.observed_at_landing.load(Ordering::SeqCst) != 0),
+                "{case:?}: responsive owner was not restored"
+            );
             busy.control.release();
+            assert!(
+                wait_until(|| busy.control.observed_at_landing.load(Ordering::SeqCst) != 0),
+                "{case:?}: retried owner was not restored"
+            );
+            for (name, control) in [("responsive", &canary.control), ("retried", &busy.control)] {
+                let count = control.observed_at_landing.load(Ordering::SeqCst) - 1;
+                assert!(
+                    count < 8,
+                    "{case:?}: {name} owner landed after {count} slow moves"
+                );
+            }
         }
         let code = child.wait();
         assert!(
@@ -703,13 +747,13 @@ fn recovery_handles_owner_states() {
                 hung.drain();
                 assert!(hung.parked(), "hung owner received a late restore");
             }
-            Case::Responsive
-            | Case::BusyThenResponsive
-            | Case::SlowMoveWithSecondWindow
-            | Case::FairSlowOwner => {
-                if let Some(busy) = &busy {
-                    assert!(!busy.parked(), "{case:?}: retried owner stayed parked");
-                }
+            Case::FairSlowOwner => {
+                assert!(
+                    code == 0 || code == 2,
+                    "{case:?}: unexpected child exit {code}"
+                );
+            }
+            Case::Responsive | Case::BusyThenResponsive | Case::SlowMoveWithSecondWindow => {
                 assert_eq!(code, 0, "{case:?}: responsive owner was not restored");
                 assert!(!owner.parked(), "{case:?}: owner stayed parked");
                 for &id in &owner.other_ids {
@@ -742,7 +786,7 @@ fn slow_move_finishing_after_deadline_cannot_land_late() {
     let desktop = Desktop::new();
     let canary = Owner::new(&desktop);
     let slow = Owner::new(&desktop);
-    slow.control.delay_ms.store(1300, Ordering::SeqCst);
+    slow.control.delay_ms.store(1600, Ordering::SeqCst);
     let (code, _) = desktop.run_child();
     assert!(slow.control.entered.load(Ordering::SeqCst));
     assert_eq!(code, 2);

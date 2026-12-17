@@ -4423,13 +4423,11 @@ fn notify_rejected_config() {
     }
 }
 
-fn acquire_window_ownership() -> Result<()> {
+fn acquire_window_ownership(timeout: std::time::Duration) -> Result<()> {
     // The mutex guard is thread-bound, so keep its owner parked until process exit.
     let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        match leopardwm_platform_win32::window_owner_lock::acquire(std::time::Duration::from_secs(
-            5,
-        )) {
+        match leopardwm_platform_win32::window_owner_lock::acquire(timeout) {
             Ok(guard) => {
                 if owner_tx.send(Ok(())).is_ok() {
                     loop {
@@ -4469,7 +4467,7 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    acquire_window_ownership()?;
+    acquire_window_ownership(std::time::Duration::from_secs(5))?;
 
     // `logging` keeps the recording guard alive until main returns.
     let (config, config_warnings, _gesture_capture, logging) = bootstrap_config()?;

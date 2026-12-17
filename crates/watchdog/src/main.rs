@@ -253,6 +253,10 @@ fn supervise(supervisor: &mut impl Supervisor) -> Result<()> {
     let mut restart_attempt = None;
 
     loop {
+        if restart_attempt.is_some() && supervisor.console_stop() {
+            info!("Console control received before restart — watchdog stopping without restart");
+            return Ok(());
+        }
         let status = supervisor.spawn_and_wait(restart_attempt)?;
 
         match exit_action(status.success(), supervisor.console_stop()) {
@@ -274,6 +278,10 @@ fn supervise(supervisor: &mut impl Supervisor) -> Result<()> {
         let report = supervisor.recover();
         if supervisor.console_stop() {
             info!("Console control received during recovery — watchdog stopping without restart");
+            return Ok(());
+        }
+        if report == RecoveryReport::Skipped {
+            info!("Desktop already owned — watchdog stopping without restart");
             return Ok(());
         }
         if report == RecoveryReport::Unconfirmed {
@@ -441,6 +449,13 @@ fn wait_for_child(
     }
 }
 
+fn classify_post_kill_wait(result: &io::Result<Option<ExitStatus>>) -> RecoveryReport {
+    match result {
+        Ok(Some(_)) => RecoveryReport::Incomplete,
+        Ok(None) | Err(_) => RecoveryReport::Unconfirmed,
+    }
+}
+
 fn recover_from_crash() -> RecoveryReport {
     info!("Running emergency topmost demotion and parked-window recovery");
     leopardwm_platform_win32::floating_topmost::demote_marked_async();
@@ -485,20 +500,15 @@ fn recover_from_crash() -> RecoveryReport {
     if let Err(err) = child.kill() {
         warn!(error = %log_text::text(err), "Could not terminate window recovery child");
     }
-    match wait_for_child(&mut child, Instant::now() + Duration::from_secs(1)) {
-        Ok(Some(status)) => {
-            warn!(?status, "Window recovery child exited after termination");
-            RecoveryReport::Incomplete
-        }
-        Ok(None) => {
-            error!("Could not confirm window recovery child exited");
-            RecoveryReport::Unconfirmed
-        }
+    let result = wait_for_child(&mut child, Instant::now() + Duration::from_secs(1));
+    match &result {
+        Ok(Some(status)) => warn!(?status, "Window recovery child exited after termination"),
+        Ok(None) => error!("Could not confirm window recovery child exited"),
         Err(err) => {
-            error!(error = %log_text::text(err), "Could not confirm window recovery child exited");
-            RecoveryReport::Unconfirmed
+            error!(error = %log_text::text(err), "Could not confirm window recovery child exited")
         }
     }
+    classify_post_kill_wait(&result)
 }
 
 fn install_kill_on_close_job() -> Result<()> {
@@ -627,6 +637,7 @@ mod tests {
         reports: std::collections::VecDeque<RecoveryReport>,
         stop: bool,
         stop_during_recovery: bool,
+        stop_during_notice: bool,
         effects: Vec<Effect>,
     }
 
@@ -637,6 +648,7 @@ mod tests {
                 reports: reports.iter().copied().collect(),
                 stop: false,
                 stop_during_recovery: false,
+                stop_during_notice: false,
                 effects: Vec::new(),
             }
         }
@@ -672,6 +684,7 @@ mod tests {
             };
             self.effects
                 .push(Effect::Notice(title, body.to_owned(), blocking));
+            self.stop |= self.stop_during_notice;
         }
         fn now(&mut self) -> Instant {
             t(0)
@@ -746,6 +759,23 @@ mod tests {
     }
 
     #[test]
+    fn post_kill_wait_classification_requires_confirmed_exit() {
+        use std::os::windows::process::ExitStatusExt;
+        assert_eq!(
+            classify_post_kill_wait(&Ok(Some(ExitStatus::from_raw(1)))),
+            RecoveryReport::Incomplete
+        );
+        assert_eq!(
+            classify_post_kill_wait(&Ok(None)),
+            RecoveryReport::Unconfirmed
+        );
+        assert_eq!(
+            classify_post_kill_wait(&Err(io::Error::other("wait failed"))),
+            RecoveryReport::Unconfirmed
+        );
+    }
+
+    #[test]
     fn unconfirmed_recovery_stops_with_cause_neutral_blocking_notice() {
         let mut fake = FakeSupervisor::new(&[false], &[RecoveryReport::Unconfirmed]);
         assert!(supervise(&mut fake).is_err());
@@ -765,24 +795,49 @@ mod tests {
     }
 
     #[test]
-    fn skipped_and_incomplete_recovery_restart_with_appropriate_notice() {
-        for (report, incomplete) in [
-            (RecoveryReport::Skipped, false),
-            (RecoveryReport::Incomplete, true),
-        ] {
-            let mut fake = FakeSupervisor::new(&[false, true], &[report]);
-            assert!(supervise(&mut fake).is_ok());
-            assert_eq!(
-                fake.effects,
-                vec![
-                    Effect::Spawn(None),
-                    Effect::RecoveryStarted,
-                    Effect::RecoveryFinished,
-                    restart_notice(incomplete),
-                    Effect::Spawn(Some(1))
-                ]
-            );
-        }
+    fn skipped_recovery_stops_without_restart_or_notice() {
+        let mut fake = FakeSupervisor::new(&[false, true], &[RecoveryReport::Skipped]);
+        assert!(supervise(&mut fake).is_ok());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished
+            ]
+        );
+    }
+
+    #[test]
+    fn console_stop_during_restart_notice_prevents_spawn() {
+        let mut fake = FakeSupervisor::new(&[false, true], &[RecoveryReport::Complete]);
+        fake.stop_during_notice = true;
+        assert!(supervise(&mut fake).is_ok());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                restart_notice(false)
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_recovery_restart_warns_hidden_windows_may_remain() {
+        let mut fake = FakeSupervisor::new(&[false, true], &[RecoveryReport::Incomplete]);
+        assert!(supervise(&mut fake).is_ok());
+        assert_eq!(
+            fake.effects,
+            vec![
+                Effect::Spawn(None),
+                Effect::RecoveryStarted,
+                Effect::RecoveryFinished,
+                restart_notice(true),
+                Effect::Spawn(Some(1))
+            ]
+        );
     }
 
     #[test]
