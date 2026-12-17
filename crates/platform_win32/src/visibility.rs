@@ -4,7 +4,6 @@ use crate::enumeration::{collect_all_top_level_window_ids, get_primary_monitor};
 use crate::placement::apply_placements;
 use crate::types::{PlatformConfig, Win32Error};
 use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
-use crate::window_style::reset_window_border_color;
 use crate::MOVE_OFFSCREEN_SENTINEL_COORD;
 use crate::{combine_operation_failures, is_benign_side_effect_error, window_id_to_hwnd};
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
@@ -1045,22 +1044,19 @@ where
 /// Returns the number of restored windows or queued restores. If any window restore
 /// fails, this returns an aggregated error after attempting all windows.
 pub fn restore_windows_moved_offscreen(window_ids: &[WindowId]) -> Result<usize, Win32Error> {
-    restore_offscreen_windows(window_ids, None)
+    restore_offscreen_windows(window_ids, false)
 }
 
-/// Restore unmarked windows, uncloak managed state, then restore marked windows.
+/// Restore unmarked windows, uncloak, then restore marked windows.
 /// Counts and aggregated errors follow `restore_windows_moved_offscreen`.
-pub fn restore_windows_moved_offscreen_and_uncloak_managed(
+pub fn restore_windows_moved_offscreen_and_uncloak(
     window_ids: &[WindowId],
-    managed_window_ids: &[WindowId],
 ) -> Result<usize, Win32Error> {
-    restore_offscreen_windows(window_ids, Some(managed_window_ids))
+    restore_offscreen_windows(window_ids, true)
 }
 
-fn restore_offscreen_windows(
-    window_ids: &[WindowId],
-    mut managed_window_ids: Option<&[WindowId]>,
-) -> Result<usize, Win32Error> {
+fn restore_offscreen_windows(window_ids: &[WindowId], uncloak: bool) -> Result<usize, Win32Error> {
+    let mut pending_uncloak = uncloak;
     crate::placement::stop_placement_mover();
     if window_ids.is_empty() {
         return Ok(0);
@@ -1074,16 +1070,15 @@ fn restore_offscreen_windows(
         &primary.work_area,
         work_areas.as_deref(),
         |window_id, work_area, work_areas| {
-            if crate::placement::is_marked_placement_owner(window_id) {
-                if let Some(managed_window_ids) = managed_window_ids.take() {
-                    uncloak_managed_window_state(managed_window_ids);
-                }
+            if crate::placement::is_marked_placement_owner(window_id) && pending_uncloak {
+                pending_uncloak = false;
+                crate::dwm_uncloak_all();
             }
             restore_window_if_offscreen_to_work_area(window_id, work_area, work_areas)
         },
     );
-    if let Some(managed_window_ids) = managed_window_ids {
-        uncloak_managed_window_state(managed_window_ids);
+    if pending_uncloak {
+        crate::dwm_uncloak_all();
     }
 
     if !failures.is_empty() {
@@ -1096,23 +1091,12 @@ fn restore_offscreen_windows(
     Ok(restored_count)
 }
 
-fn uncloak_managed_window_state(window_ids: &[WindowId]) {
-    crate::dwm_uncloak_all();
-
-    for &wid in window_ids {
-        if wid == 0 {
-            continue;
-        }
-        let _ = reset_window_border_color(wid);
-    }
-}
-
-/// Uncloak managed windows, reset border colors, and recover sentinel or queued
+/// Uncloak managed windows and recover sentinel or queued
 /// off-screen placements to the primary monitor, best-effort.
 ///
 /// Restore errors are logged rather than returned.
 pub fn uncloak_all_managed_windows(window_ids: &[WindowId]) {
-    uncloak_managed_window_state(window_ids);
+    crate::dwm_uncloak_all();
     if let Err(e) = restore_windows_moved_offscreen(window_ids) {
         tracing::warn!(
             "MoveOffScreen shutdown recovery had one or more failures: {}",

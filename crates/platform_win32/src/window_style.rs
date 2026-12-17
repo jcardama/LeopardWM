@@ -1,4 +1,4 @@
-//! Window style tweaks: DWM border color and WS_MAXIMIZEBOX (snap layout) management.
+//! Window style tweaks and WS_MAXIMIZEBOX (snap layout) management.
 
 use crate::types::Win32Error;
 use crate::window_id_to_hwnd;
@@ -13,70 +13,10 @@ use std::time::Duration;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{GetLastError, SetLastError, HWND, RECT, WIN32_ERROR};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_NCRENDERING_ENABLED,
+    DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_ENABLED,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-
-/// Set the DWM border color for a window (Windows 11+).
-///
-/// Returns Ok(true) if the border was set, Ok(false) if the API is unsupported.
-pub fn set_window_border_color(hwnd: WindowId, color: u32) -> Result<bool, Win32Error> {
-    let window_id = hwnd;
-    let hwnd = window_id_to_hwnd(window_id)?;
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return Err(Win32Error::WindowNotFound(window_id));
-        }
-
-        const DWMWA_BORDER_COLOR: u32 = 34;
-        let colorref = color;
-        let attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_BORDER_COLOR as i32);
-        crate::window_ops::record_dwm_set_window_attribute(
-            "window_style::set_border_color",
-            hwnd,
-            attr,
-        );
-        let result = DwmSetWindowAttribute(
-            hwnd,
-            attr,
-            &colorref as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        match result {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                if !IsWindow(Some(hwnd)).as_bool() {
-                    return Err(Win32Error::WindowNotFound(window_id));
-                }
-
-                if is_border_color_unsupported_hresult(e.code()) {
-                    return Ok(false);
-                }
-
-                Err(Win32Error::SetPositionFailed(format!(
-                    "DwmSetWindowAttribute(DWMWA_BORDER_COLOR) failed for {:?}: {}",
-                    hwnd, e
-                )))
-            }
-        }
-    }
-}
-
-/// Reset the DWM border color for a window to the default.
-///
-/// Returns Ok(true) if the border was reset, Ok(false) if the API is unsupported.
-pub fn reset_window_border_color(hwnd: WindowId) -> Result<bool, Win32Error> {
-    // DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
-    set_window_border_color(hwnd, 0xFFFFFFFF)
-}
-
-fn is_border_color_unsupported_hresult(code: windows::core::HRESULT) -> bool {
-    const E_INVALIDARG_HRESULT: i32 = 0x8007_0057u32 as i32;
-    const E_NOTIMPL_HRESULT: i32 = 0x8000_4001u32 as i32;
-    code.0 == E_INVALIDARG_HRESULT || code.0 == E_NOTIMPL_HRESULT
-}
 
 struct FrameRefresh {
     identity: WindowIdentity,
@@ -1161,43 +1101,6 @@ mod tests {
             true
         }));
         assert_eq!(reads.get(), 0);
-    }
-
-    #[test]
-    fn test_is_border_color_unsupported_hresult_mapping() {
-        assert!(is_border_color_unsupported_hresult(windows::core::HRESULT(
-            0x8007_0057u32 as i32
-        )));
-        assert!(is_border_color_unsupported_hresult(windows::core::HRESULT(
-            0x8000_4001u32 as i32
-        )));
-        assert!(!is_border_color_unsupported_hresult(
-            windows::core::HRESULT(0x8000_4005u32 as i32)
-        ));
-    }
-
-    #[test]
-    fn test_set_window_border_color_zero_fails() {
-        let result = set_window_border_color(0, 0x4285F4);
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), Win32Error::WindowNotFound(0)));
-    }
-
-    #[test]
-    fn test_set_window_border_color_invalid_hwnd_fails() {
-        let result = set_window_border_color(u64::MAX, 0x4285F4);
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            Win32Error::WindowNotFound(u64::MAX)
-        ));
-    }
-
-    #[test]
-    fn test_reset_window_border_color_zero_fails() {
-        let result = reset_window_border_color(0);
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), Win32Error::WindowNotFound(0)));
     }
 
     #[test]
