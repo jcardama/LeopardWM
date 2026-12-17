@@ -918,7 +918,7 @@ fn recover_maximizebox(
     identity: WindowIdentity,
     deadline: Option<std::time::Instant>,
     async_unmarked: bool,
-) {
+) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SET_WINDOW_POS_FLAGS,
         SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -926,10 +926,11 @@ fn recover_maximizebox(
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
         const MAXIMIZEBOX: i32 = 0x0001_0000;
-        if style & MAXIMIZEBOX != 0
-            || !crate::placement::can_recover_placement_owner(window_id, hwnd, deadline)
-        {
-            return;
+        if style & MAXIMIZEBOX != 0 {
+            return true;
+        }
+        if !crate::placement::can_recover_placement_owner(window_id, hwnd, deadline) {
+            return false;
         }
         crate::window_ops::record_set_window_long(
             "window_style::recover_maximizebox",
@@ -963,22 +964,38 @@ fn recover_maximizebox(
             result.is_ok() && !dispatch.contains(SWP_ASYNCWINDOWPOS),
         );
     }
+    true
+}
+
+#[derive(Default)]
+pub(crate) struct EmergencyMaximizeboxOutcome {
+    pub skipped: Vec<WindowId>,
+    pub probe_failed: Vec<WindowId>,
 }
 
 // SetWindowLongW can block on a hung owner; call only inside the exit controller's budget.
-pub(crate) fn emergency_restore_maximizebox(window_ids: &[WindowId], deadline: std::time::Instant) {
+pub(crate) fn emergency_restore_maximizebox(
+    window_ids: &[WindowId],
+    deadline: std::time::Instant,
+) -> EmergencyMaximizeboxOutcome {
+    let mut outcome = EmergencyMaximizeboxOutcome::default();
     let entries = {
         let Ok(in_flight) = IN_FLIGHT_STYLE_REQUEST.try_lock() else {
-            return;
+            outcome.skipped = window_ids.to_vec();
+            return outcome;
         };
         let pending = PENDING_RESTORES.get().map(|pending| pending.try_lock());
         let pending = match pending {
             Some(Ok(guard)) => Some(guard),
-            Some(Err(_)) => return,
+            Some(Err(_)) => {
+                outcome.skipped = window_ids.to_vec();
+                return outcome;
+            }
             None => None,
         };
         let Ok(tracking) = SNAP_DISABLED_HWNDS.try_lock() else {
-            return;
+            outcome.skipped = window_ids.to_vec();
+            return outcome;
         };
         let mut entries: Vec<_> = tracking
             .as_ref()
@@ -992,7 +1009,16 @@ pub(crate) fn emergency_restore_maximizebox(window_ids: &[WindowId], deadline: s
             }
         }
         entries.retain(|entry| {
-            !snap_entry_is_in_flight(*entry, *in_flight) && window_ids.contains(&entry.0)
+            if !window_ids.contains(&entry.0) {
+                return false;
+            }
+            if snap_entry_is_in_flight(*entry, *in_flight) {
+                if !outcome.skipped.contains(&entry.0) {
+                    outcome.skipped.push(entry.0);
+                }
+                return false;
+            }
+            true
         });
         entries
     };
@@ -1008,8 +1034,13 @@ pub(crate) fn emergency_restore_maximizebox(window_ids: &[WindowId], deadline: s
         if !window_identity_matches(hwnd, identity) {
             continue;
         }
-        recover_maximizebox(id, hwnd, identity, Some(deadline), true);
+        if !recover_maximizebox(id, hwnd, identity, Some(deadline), true)
+            && !outcome.probe_failed.contains(&id)
+        {
+            outcome.probe_failed.push(id);
+        }
     }
+    outcome
 }
 
 /// Emergency restore of `WS_MAXIMIZEBOX` for tracked and pending-restore windows.
@@ -1257,6 +1288,157 @@ mod tests {
         crate::stamp_managed_lifetime_token(id).unwrap();
         mark_frame_refresh(id, hwnd, capture_window_identity(hwnd).unwrap());
         frame_refresh(id, hwnd).unwrap()
+    }
+
+    #[test]
+    fn emergency_recovery_retries_a_transiently_skipped_style_request() {
+        use leopardwm_core_layout::{Rect, Visibility, WindowPlacement};
+        use std::cell::Cell;
+        use std::collections::HashSet;
+        use std::time::Instant;
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongW,
+            PeekMessageW, RegisterClassW, GWL_STYLE, MSG, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE,
+            WINDOWPOS, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZEBOX, WS_POPUP,
+        };
+
+        assert!(crate::test_desktop::on_private_desktop());
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _tracking = lock_snap_tracking_fixture();
+        thread_local! { static REJECT_MOVE: Cell<bool> = const { Cell::new(false) }; }
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGING && REJECT_MOVE.get() {
+                let position = &mut *(lparam.0 as *mut WINDOWPOS);
+                position.flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            assert_ne!(
+                unsafe {
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(proc),
+                        lpszClassName: w!("LeopardWMEmergencyStyleRetryTest"),
+                        ..Default::default()
+                    })
+                },
+                0
+            );
+        });
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let id = self.0 .0 as usize as WindowId;
+                crate::placement::cancel_window_placement_moves(&[id]);
+                crate::placement::clear_suspected_oversize(id);
+                forget_maximizebox(id);
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        struct InFlightGuard;
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                *lock_in_flight_style_request() = None;
+            }
+        }
+        let make_window = || {
+            OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("LeopardWMEmergencyStyleRetryTest"),
+                    None,
+                    WS_POPUP | WS_MAXIMIZEBOX,
+                    100,
+                    100,
+                    160,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        };
+        let skipped = make_window();
+        let sentinel = make_window();
+        for window in [&skipped, &sentinel] {
+            let id = window.0 .0 as usize as WindowId;
+            let placement =
+                WindowPlacement::new(id, Rect::new(300, 300, 160, 120), Visibility::Visible, 0, 0);
+            for _ in 0..3 {
+                REJECT_MOVE.set(true);
+                let mut cache = crate::placement::PlacementCache::new();
+                crate::placement::apply_animation_placements(
+                    std::slice::from_ref(&placement),
+                    &crate::PlatformConfig::default(),
+                    &mut cache,
+                    &HashSet::new(),
+                )
+                .unwrap();
+                REJECT_MOVE.set(false);
+                while crate::placement::pending_async_position(id) {
+                    std::thread::yield_now();
+                }
+                if crate::placement::is_marked_placement_owner(id) {
+                    break;
+                }
+            }
+            assert!(crate::placement::is_marked_placement_owner(id));
+            assert!(remove_maximizebox(id).unwrap());
+            pump_until_window_style_idle();
+            assert!(wait_for_window_style_requests(Duration::from_secs(3)));
+            assert_eq!(
+                unsafe { GetWindowLongW(window.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+                0
+            );
+        }
+        let skipped_id = skipped.0 .0 as usize as WindowId;
+        let sentinel_id = sentinel.0 .0 as usize as WindowId;
+        let _in_flight = InFlightGuard;
+        *lock_in_flight_style_request() =
+            Some((skipped_id, capture_window_identity(skipped.0).unwrap()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let recovery = std::thread::spawn(move || {
+            crate::visibility::emergency_restore_windows(&[skipped_id, sentinel_id], deadline);
+        });
+        let pump = || unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        };
+        while unsafe { GetWindowLongW(sentinel.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32 == 0 {
+            pump();
+            assert!(Instant::now() < deadline, "sentinel style was not restored");
+            std::thread::yield_now();
+        }
+        *lock_in_flight_style_request() = None;
+        while !recovery.is_finished() {
+            pump();
+            assert!(
+                Instant::now() < deadline,
+                "recovery did not finish before its deadline"
+            );
+            std::thread::yield_now();
+        }
+        recovery.join().unwrap();
+        assert_ne!(
+            unsafe { GetWindowLongW(skipped.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
+        assert!(Instant::now() < deadline);
     }
 
     #[test]
@@ -2244,7 +2426,7 @@ mod tests {
                                 emergency_restore_maximizebox(
                                     &[id],
                                     std::time::Instant::now() + Duration::from_secs(5),
-                                )
+                                );
                             }
                             _ => unreachable!(),
                         }

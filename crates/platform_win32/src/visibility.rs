@@ -742,6 +742,35 @@ fn emergency_primary_work_area() -> Option<Rect> {
     }
 }
 
+fn record_maximizebox_outcome(
+    outcome: crate::window_style::EmergencyMaximizeboxOutcome,
+    pending: &HashSet<WindowId>,
+    skipped: &mut HashSet<WindowId>,
+    probed: &mut Vec<(WindowId, Instant, Duration)>,
+    previous_backoff: Option<Duration>,
+) {
+    for id in outcome.skipped {
+        if !pending.contains(&id) {
+            probed.retain(|entry| entry.0 != id);
+            skipped.insert(id);
+        }
+    }
+    for id in outcome.probe_failed {
+        if pending.contains(&id) || skipped.contains(&id) {
+            continue;
+        }
+        let old = probed
+            .iter()
+            .position(|entry| entry.0 == id)
+            .map(|index| probed.remove(index).2);
+        let backoff = old
+            .or(previous_backoff)
+            .map(|delay| (delay * 2).min(Duration::from_millis(1000)))
+            .unwrap_or(Duration::from_millis(150));
+        probed.push((id, Instant::now() + backoff, backoff));
+    }
+}
+
 /// Best-effort tray Quit recovery. The caller must independently enforce `deadline`:
 /// shell, DWM, tracing, and style calls can block.
 pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::Instant) {
@@ -781,8 +810,16 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
         marked.iter().copied().partition(|id| !moves.contains(id))
     };
     let mut pending_maximizebox: HashSet<_> = pending.into_iter().collect();
+    let mut retry_skipped = HashSet::new();
+    let mut retry_probed = Vec::new();
     if !immediate.is_empty() {
-        crate::window_style::emergency_restore_maximizebox(&immediate, deadline);
+        record_maximizebox_outcome(
+            crate::window_style::emergency_restore_maximizebox(&immediate, deadline),
+            &pending_maximizebox,
+            &mut retry_skipped,
+            &mut retry_probed,
+            None,
+        );
     }
     pending_maximizebox.extend(emergency_sentinel_pass(
         &marked,
@@ -796,6 +833,8 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
                 .lock()
                 .unwrap_or_else(crate::recover_poisoned_mutex);
             pending_maximizebox.extend(marked.iter().copied().filter(|id| moves.contains(id)));
+            retry_skipped.retain(|id| !pending_maximizebox.contains(id));
+            retry_probed.retain(|entry| !pending_maximizebox.contains(&entry.0));
             let mut ready = Vec::new();
             pending_maximizebox.retain(|id| {
                 if moves.contains(id) {
@@ -805,12 +844,50 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
                     false
                 }
             });
+            retry_skipped.retain(|id| {
+                if moves.contains(id) {
+                    true
+                } else {
+                    ready.push(*id);
+                    false
+                }
+            });
             (ready, marked.iter().any(|id| moves.contains(id)))
         };
-        if !ready.is_empty() {
-            crate::window_style::emergency_restore_maximizebox(&ready, deadline);
+        let ran_work = if ready.is_empty() {
+            false
+        } else {
+            let outcome = crate::window_style::emergency_restore_maximizebox(&ready, deadline);
+            let ran_work = outcome.skipped.len() < ready.len();
+            record_maximizebox_outcome(
+                outcome,
+                &pending_maximizebox,
+                &mut retry_skipped,
+                &mut retry_probed,
+                None,
+            );
+            ran_work
+        };
+        if !ran_work && moving {
+            let now = Instant::now();
+            if let Some(index) = retry_probed
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.1 <= now)
+                .min_by_key(|(_, entry)| (entry.2, entry.1))
+                .map(|(index, _)| index)
+            {
+                let (id, _, backoff) = retry_probed.remove(index);
+                record_maximizebox_outcome(
+                    crate::window_style::emergency_restore_maximizebox(&[id], deadline),
+                    &pending_maximizebox,
+                    &mut retry_skipped,
+                    &mut retry_probed,
+                    Some(backoff),
+                );
+            }
         }
-        if !moving {
+        if !moving && retry_skipped.is_empty() {
             break;
         }
         std::thread::sleep(
