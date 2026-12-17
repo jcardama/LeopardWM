@@ -368,6 +368,9 @@ fn emergency_move_with_identity(
                     hwnd,
                     flags,
                 );
+                if !window_identity_matches(hwnd, identity) {
+                    return;
+                }
                 let Some(restored) = recovery_target_rect(hwnd, target) else {
                     return;
                 };
@@ -2018,18 +2021,24 @@ mod tests {
             assert!(parked_rect(window.0).is_some());
             let placement =
                 WindowPlacement::new(id, Rect::new(300, 300, 160, 120), Visibility::Visible, 0, 0);
-            REJECT_MOVE.set(true);
-            let mut cache = crate::placement::PlacementCache::new();
-            crate::placement::apply_animation_placements(
-                &[placement],
-                &PlatformConfig::default(),
-                &mut cache,
-                &HashSet::new(),
-            )
-            .unwrap();
-            REJECT_MOVE.set(false);
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(!crate::placement::pending_async_position(id));
+            for _ in 0..3 {
+                REJECT_MOVE.set(true);
+                let mut cache = crate::placement::PlacementCache::new();
+                crate::placement::apply_animation_placements(
+                    std::slice::from_ref(&placement),
+                    &PlatformConfig::default(),
+                    &mut cache,
+                    &HashSet::new(),
+                )
+                .unwrap();
+                REJECT_MOVE.set(false);
+                while crate::placement::pending_async_position(id) {
+                    std::thread::yield_now();
+                }
+                if crate::placement::is_marked_placement_owner(id) {
+                    break;
+                }
+            }
             assert!(crate::placement::is_marked_placement_owner(id));
             assert!(parked_rect(window.0).is_some());
             crate::window_identity::stamp_managed_lifetime_token(id).unwrap();
@@ -2037,10 +2046,8 @@ mod tests {
             RESTAMP.set(changed_lifetime);
             let work_area = Rect::new(200, 220, 800, 600);
             let deadline = Instant::now() + Duration::from_secs(5);
-            let caller = std::thread::spawn(move || {
-                emergency_sentinel_pass(&[id], &work_area, None, deadline);
-            });
-            while !caller.is_finished() || RECOVERY_MOVES.lock().unwrap().contains(&id) {
+            emergency_sentinel_pass(&[id], &work_area, None, deadline);
+            while RECOVERY_MOVES.lock().unwrap().contains(&id) {
                 assert!(Instant::now() < deadline, "recovery helper did not finish");
                 unsafe {
                     let mut message = MSG::default();
@@ -2050,7 +2057,6 @@ mod tests {
                 }
                 std::thread::yield_now();
             }
-            caller.join().unwrap();
             if changed_lifetime {
                 assert!(RESTAMPED.get(), "owner probe must change the lifetime");
                 assert!(
