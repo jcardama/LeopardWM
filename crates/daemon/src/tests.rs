@@ -1601,6 +1601,8 @@ fn test_outer_animation_pump_preserves_newer_frame_and_resumes_after_sync_supers
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }],
         &[],
     );
@@ -1792,6 +1794,8 @@ fn test_interrupted_recovery_settles_ghosts_scroll_nudge_and_focus_after_retry()
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
                 }],
             },
         },
@@ -2232,6 +2236,8 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         })
         .collect();
     state.consume_physical_landings(request_id, invalidation_id, &landings, &[]);
@@ -2290,6 +2296,8 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
                         failed: false,
                         unreadable: false,
                         measurement_deferred: false,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
                     },
                     leopardwm_platform_win32::PlacementLanding {
                         window_id: PEER,
@@ -2300,6 +2308,8 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
                         failed: false,
                         unreadable: false,
                         measurement_deferred: false,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
                     },
                 ],
             },
@@ -2387,6 +2397,8 @@ fn test_filtered_empty_apply_releases_only_safe_pending_ghost_sources() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }],
         &[],
     );
@@ -2536,6 +2548,8 @@ fn test_apply_layout_preserves_full_partial_native_width_without_parking_follow_
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
                 }],
             },
         },
@@ -2590,6 +2604,8 @@ fn test_primary_feedback_survives_ordinary_contained_landing() {
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
                 }],
             },
         },
@@ -2635,6 +2651,8 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }],
         &[],
     );
@@ -2658,6 +2676,8 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
                 }],
             },
         },
@@ -2704,6 +2724,8 @@ fn test_landing_origin_drift() {
             failed,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }
     };
 
@@ -2834,6 +2856,8 @@ fn test_animation_projection_runs_once_and_preserves_full_partial_geometry() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }],
     };
     assert!(matches!(
@@ -21715,6 +21739,8 @@ fn floating_mismatched_landing_state(owner: &OffscreenResizeOwner, readable: boo
             failed: false,
             unreadable: !readable,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }],
         &[],
     );
@@ -22409,6 +22435,8 @@ fn consume_visible_recheck_landing(
             failed,
             unreadable: !readable && !measurement_deferred,
             measurement_deferred,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         }],
         &[],
     );

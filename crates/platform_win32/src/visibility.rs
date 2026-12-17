@@ -1081,6 +1081,8 @@ mod tests {
                             failed: true,
                             unreadable: false,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
                         },
                         crate::placement::PlacementLanding {
                             window_id: 20,
@@ -1091,6 +1093,8 @@ mod tests {
                             failed: false,
                             unreadable: true,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
                         },
                     ],
                     ..Default::default()
@@ -1121,6 +1125,8 @@ mod tests {
                         failed: false,
                         unreadable: false,
                         measurement_deferred: false,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
                     }],
                     ..Default::default()
                 })
@@ -1177,6 +1183,8 @@ mod tests {
                             failed: true,
                             unreadable: false,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
                         },
                         crate::placement::PlacementLanding {
                             window_id: 50,
@@ -1187,6 +1195,8 @@ mod tests {
                             failed: false,
                             unreadable: true,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
                         },
                     ],
                     ..Default::default()

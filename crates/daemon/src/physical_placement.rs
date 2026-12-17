@@ -397,6 +397,28 @@ pub(crate) fn landing_origin_drift(landing: &PlacementLanding) -> Option<(i32, i
     }
 }
 
+fn derived_landed_frame_insets(
+    actual_outer: Option<Rect>,
+    actual_visible: Option<Rect>,
+) -> Option<(i64, i64, i64, i64)> {
+    let outer = actual_outer?;
+    let visible = actual_visible?;
+    Some((
+        i64::from(visible.x) - i64::from(outer.x),
+        i64::from(visible.y) - i64::from(outer.y),
+        i64::from(outer.x) + i64::from(outer.width)
+            - i64::from(visible.x)
+            - i64::from(visible.width),
+        i64::from(outer.y) + i64::from(outer.height)
+            - i64::from(visible.y)
+            - i64::from(visible.height),
+    ))
+}
+
+fn optional_debug<T: std::fmt::Debug>(value: Option<T>) -> String {
+    value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value:?}"))
+}
+
 pub(crate) fn drift_warning(
     kind: PhysicalKind,
     confirmed: bool,
@@ -864,8 +886,12 @@ impl AppState {
                 landing,
             ) {
                 warn!(
-                    "Window {} landed {}px,{}px away from its requested origin: requested {:?}, actual visible {:?}",
-                    window_id, dx, dy, landing.requested_rect, actual
+                    "Window {} landed {}px,{}px away from its requested origin: requested {:?}, actual visible {:?}, submitted outer {}, actual outer {}, used frame insets {}, derived landed insets {}",
+                    window_id, dx, dy, landing.requested_rect, actual,
+                    optional_debug(landing.submitted_outer_rect),
+                    optional_debug(landing.actual_outer_rect),
+                    optional_debug(landing.used_frame_insets),
+                    optional_debug(derived_landed_frame_insets(landing.actual_outer_rect, landing.actual_visible_rect))
                 );
             }
         }
@@ -1430,6 +1456,8 @@ mod tests {
                 failed: false,
                 unreadable: false,
                 measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
             }],
             &[],
         );
@@ -1635,6 +1663,8 @@ mod tests {
                 failed: true,
                 unreadable: false,
                 measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
             }],
             &[],
         );
@@ -1679,6 +1709,150 @@ mod tests {
         captured
     }
 
+    fn landing_warnings(
+        landing: PlacementLanding,
+        kind: PhysicalKind,
+        skipped: bool,
+    ) -> Vec<String> {
+        let mut state = AppState::new_with_config(
+            crate::config::Config::default(),
+            vec![monitor(1, 0, 0, 1920, 1600)],
+        );
+        state.workspaces.get_mut(&1).unwrap()[0]
+            .insert_window(landing.window_id, Some(900))
+            .unwrap();
+        state.apply_physical_projection(vec![placement(
+            landing.window_id,
+            landing.requested_rect,
+            Visibility::Visible,
+        )]);
+        let (request_id, invalidation_id) = state.physical_request_ids();
+        state
+            .inflight_origins
+            .get_mut(&request_id)
+            .unwrap()
+            .get_mut(&landing.window_id)
+            .unwrap()
+            .kind = kind;
+        let skipped_ids = if skipped {
+            vec![landing.window_id]
+        } else {
+            vec![]
+        };
+        warnings_while(|| {
+            state.consume_physical_landings(request_id, invalidation_id, &[landing], &skipped_ids)
+        })
+    }
+
+    fn drifting_landing() -> PlacementLanding {
+        PlacementLanding {
+            window_id: 100,
+            requested_rect: Rect::new(100, 38, 900, 1396),
+            requested_visibility: Visibility::Visible,
+            actual_visible_rect: Some(Rect::new(100, 29, 900, 1405)),
+            submitted_outer_rect: Some(Rect::new(92, 38, 916, 1404)),
+            actual_outer_rect: Some(Rect::new(0, 40, 1100, 1400)),
+            used_frame_insets: Some((8, 0, 8, 8)),
+            failed: false,
+            unreadable: false,
+            measurement_deferred: false,
+        }
+    }
+
+    #[test]
+    fn origin_drift_warning_includes_attempt_geometry_and_signed_derived_insets() {
+        let warnings = landing_warnings(drifting_landing(), PhysicalKind::Unchanged, false);
+        assert_eq!(warnings.len(), 1);
+        let message = &warnings[0];
+        for expected in [
+            "Window 100 landed 0px,-9px away from its requested origin:",
+            "requested Rect { x: 100, y: 38, width: 900, height: 1396 }",
+            "actual visible Rect { x: 100, y: 29, width: 900, height: 1405 }",
+            "submitted outer Rect { x: 92, y: 38, width: 916, height: 1404 }",
+            "actual outer Rect { x: 0, y: 40, width: 1100, height: 1400 }",
+            "used frame insets (8, 0, 8, 8)",
+            "derived landed insets (100, -11, 100, 6)",
+        ] {
+            assert!(
+                message.contains(expected),
+                "missing {expected:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_drift_warning_preserves_extreme_and_nonpositive_outer_geometry() {
+        let mut landing = drifting_landing();
+        landing.actual_outer_rect = Some(Rect {
+            x: i32::MIN,
+            y: 40,
+            width: -1,
+            height: 0,
+        });
+        let warnings = landing_warnings(landing, PhysicalKind::Unchanged, false);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("derived landed insets (2147483748, -11, -2147484649, -1394)"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn origin_drift_warning_distinguishes_missing_geometry_from_zero() {
+        let mut landing = drifting_landing();
+        landing.submitted_outer_rect = None;
+        landing.actual_outer_rect = None;
+        landing.used_frame_insets = None;
+        let warnings = landing_warnings(landing.clone(), PhysicalKind::Unchanged, false);
+        assert_eq!(warnings.len(), 1);
+        for expected in [
+            "submitted outer unavailable",
+            "actual outer unavailable",
+            "used frame insets unavailable",
+            "derived landed insets unavailable",
+        ] {
+            assert!(warnings[0].contains(expected), "{}", warnings[0]);
+        }
+        landing.used_frame_insets = Some((0, 0, 0, 0));
+        let warnings = landing_warnings(landing, PhysicalKind::Unchanged, false);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("used frame insets (0, 0, 0, 0)"));
+    }
+
+    #[test]
+    fn origin_drift_warning_excludes_unconfirmed_and_nonvisible_landings() {
+        for case in 0..7 {
+            let mut landing = drifting_landing();
+            let mut kind = PhysicalKind::Unchanged;
+            let mut skipped = false;
+            match case {
+                0 => landing.actual_visible_rect = Some(Rect::new(102, 36, 900, 1396)),
+                1 => {
+                    landing.actual_visible_rect = None;
+                    landing.measurement_deferred = true;
+                    landing.unreadable = true;
+                }
+                2 => {
+                    kind = PhysicalKind::Parked;
+                    landing.actual_outer_rect = Some(Rect::new(3000, 0, 900, 1400));
+                }
+                3 => skipped = true,
+                4 => landing.requested_visibility = Visibility::OffScreenLeft,
+                5 => landing.failed = true,
+                6 => landing.unreadable = true,
+                _ => unreachable!(),
+            }
+            let warnings = landing_warnings(landing, kind, skipped);
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| warning.contains("away from its requested origin")),
+                "case {case}: {warnings:?}"
+            );
+        }
+    }
+
     #[test]
     fn deferred_landing_stays_unconfirmed_without_a_blocked_warning() {
         for (deferred, failed, expect_blocked_warning) in [
@@ -1712,6 +1886,8 @@ mod tests {
                         failed,
                         unreadable: true,
                         measurement_deferred: deferred,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
                     }],
                     &[],
                 );
@@ -1754,6 +1930,8 @@ mod tests {
                 failed: false,
                 unreadable: false,
                 measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
             }],
             &[],
         );
@@ -1797,6 +1975,8 @@ mod tests {
                 failed: false,
                 unreadable: false,
                 measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
             }],
             &[],
         );
@@ -1833,6 +2013,8 @@ mod tests {
                 failed: false,
                 unreadable: false,
                 measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
             }],
             &[],
         );
@@ -2134,6 +2316,8 @@ mod tests {
                 failed: false,
                 unreadable: false,
                 measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
             }],
             &[],
         );

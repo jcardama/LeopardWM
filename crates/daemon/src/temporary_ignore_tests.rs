@@ -152,6 +152,8 @@ fn record_peer_placements(state: &mut AppState) {
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
                 }],
             },
         },

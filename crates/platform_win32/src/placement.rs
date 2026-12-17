@@ -611,6 +611,8 @@ pub struct PlacementLanding {
     pub requested_visibility: Visibility,
     pub actual_visible_rect: Option<Rect>,
     pub actual_outer_rect: Option<Rect>,
+    pub submitted_outer_rect: Option<Rect>,
+    pub used_frame_insets: Option<(i32, i32, i32, i32)>,
     pub failed: bool,
     pub unreadable: bool,
     /// Left unmeasured on purpose because earlier async frames may still be
@@ -1110,12 +1112,27 @@ fn apply_placements_inner(
         ));
     }
 
+    let submitted_geometry: HashMap<_, _> = if async_flag == SET_WINDOW_POS_FLAGS(0) {
+        entries
+            .iter()
+            .filter(|entry| entry.visibility == Visibility::Visible)
+            .map(|entry| {
+                (
+                    entry.window_id,
+                    (Rect::new(entry.x, entry.y, entry.w, entry.h), entry.insets),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let landings = if async_flag == SET_WINDOW_POS_FLAGS(0) {
         let mut queued_recoveries = lock_queued_recoveries();
         let submissions = queued_recoveries.get_or_insert_with(HashMap::new);
         collect_placement_landings_with_recoveries(
             placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &submitted_geometry,
                 window_ids: &failed_window_ids,
                 recovery_window_ids: &failed_recovery_window_ids,
             },
@@ -1153,20 +1170,10 @@ fn apply_placements_inner(
         offscreen_count,
     );
 
-    let submitted_outer_rects = if async_flag == SET_WINDOW_POS_FLAGS(0) {
-        entries
-            .iter()
-            .filter(|entry| entry.visibility == Visibility::Visible)
-            .map(|entry| {
-                (
-                    entry.window_id,
-                    Rect::new(entry.x, entry.y, entry.w, entry.h),
-                )
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let submitted_outer_rects = submitted_geometry
+        .into_iter()
+        .map(|(window_id, (rect, _))| (window_id, rect))
+        .collect();
     Ok(ApplyPlacementsResult {
         width_violations: detection.width_violations,
         height_violations: detection.height_violations,
@@ -1177,14 +1184,17 @@ fn apply_placements_inner(
 }
 
 #[derive(Clone, Copy)]
-struct LandingFailures<'a> {
+struct LandingAttempt<'a> {
+    submitted_geometry: &'a SubmittedGeometry,
     window_ids: &'a HashSet<u64>,
     recovery_window_ids: &'a HashSet<WindowId>,
 }
 
+type SubmittedGeometry = HashMap<WindowId, (Rect, (i32, i32, i32, i32))>;
+
 fn collect_placement_landings_with_recoveries(
     placements: &[WindowPlacement],
-    failures: LandingFailures<'_>,
+    failures: LandingAttempt<'_>,
     pending_window_ids: &HashSet<WindowId>,
     unmeasured_window_ids: &HashSet<WindowId>,
     recoveries: &mut HashMap<WindowId, AsyncPositionSubmission>,
@@ -1229,6 +1239,14 @@ fn collect_placement_landings_with_recoveries(
                 measurement_deferred: unmeasured,
                 actual_visible_rect,
                 actual_outer_rect,
+                submitted_outer_rect: failures
+                    .submitted_geometry
+                    .get(&placement.window_id)
+                    .map(|(rect, _)| *rect),
+                used_frame_insets: failures
+                    .submitted_geometry
+                    .get(&placement.window_id)
+                    .map(|(_, insets)| *insets),
             }
         })
         .collect()
@@ -3783,6 +3801,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn landing_carries_only_its_attempts_submitted_geometry() {
+        let placements: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|window_id| WindowPlacement {
+                window_id,
+                rect: Rect::new(0, 0, 100, 100),
+                visibility: Visibility::Visible,
+                column_index: 0,
+                row_index: 0,
+            })
+            .collect();
+        let first = (Rect::new(-8, 0, 116, 108), (8, 0, 8, 8));
+        let retry = (Rect::new(-4, -2, 108, 106), (4, 2, 4, 4));
+        for geometry in [first, retry] {
+            let landings = collect_placement_landings_with_recoveries(
+                &placements,
+                LandingAttempt {
+                    submitted_geometry: &HashMap::from([(1, geometry)]),
+                    window_ids: &HashSet::new(),
+                    recovery_window_ids: &HashSet::new(),
+                },
+                &HashSet::new(),
+                &HashSet::new(),
+                &mut HashMap::new(),
+                |_| None,
+                |_| (None, None),
+            );
+            assert_eq!(landings[0].submitted_outer_rect, Some(geometry.0));
+            assert_eq!(landings[0].used_frame_insets, Some(geometry.1));
+            assert_eq!(landings[1].submitted_outer_rect, None);
+            assert_eq!(landings[1].used_frame_insets, None);
+        }
+    }
+
+    #[test]
     fn queued_recovery_remains_unmeasured_until_drained_or_expired() {
         use std::time::{Duration, Instant};
 
@@ -3816,7 +3869,8 @@ pub(crate) mod tests {
 
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &HashSet::from([window_id]),
                 recovery_window_ids: &HashSet::new(),
             },
@@ -3835,7 +3889,8 @@ pub(crate) mod tests {
 
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &HashSet::new(),
                 recovery_window_ids: &HashSet::new(),
             },
@@ -3866,7 +3921,8 @@ pub(crate) mod tests {
         );
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &HashSet::new(),
                 recovery_window_ids: &HashSet::new(),
             },
@@ -3903,7 +3959,8 @@ pub(crate) mod tests {
         }];
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &failed_window_ids,
                 recovery_window_ids: &failed_recovery_window_ids,
             },
@@ -8260,6 +8317,8 @@ pub(crate) mod tests {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
         };
         let submitted_outer_rects = HashMap::from([(0, submitted)]);
         let mut cache = PlacementCache::new();
