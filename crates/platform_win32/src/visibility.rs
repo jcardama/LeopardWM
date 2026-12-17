@@ -8,7 +8,7 @@ use crate::window_style::reset_window_border_color;
 use crate::MOVE_OFFSCREEN_SENTINEL_COORD;
 use crate::{combine_operation_failures, is_benign_side_effect_error, window_id_to_hwnd};
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -328,7 +328,7 @@ fn emergency_marked_move_with_identity(
     let helper = std::thread::Builder::new()
         .name("window-recovery-move".into())
         .spawn(move || {
-            let _in_flight = in_flight;
+            let in_flight = in_flight;
             let Ok(_dpi) = RecoveryDpiContext::enter() else {
                 return;
             };
@@ -372,12 +372,137 @@ fn emergency_marked_move_with_identity(
                     }
                 }
             }
+            drop(in_flight);
             let _ = done_tx.send(());
         });
     if helper.is_ok() {
         let budget =
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
         let _ = done_rx.recv_timeout(budget);
+    }
+}
+
+fn parked_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let rect = Rect::new(
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    );
+    is_move_offscreen_sentinel_rect(&rect).then_some(rect)
+}
+
+fn restore_parked_candidate(
+    id: WindowId,
+    identity: WindowIdentity,
+    work_area: &Rect,
+    deadline: Instant,
+) {
+    let Ok(hwnd) = window_id_to_hwnd(id) else {
+        return;
+    };
+    let Some(current) = parked_rect(hwnd) else {
+        return;
+    };
+    if !window_identity_matches(hwnd, identity) {
+        return;
+    }
+    let restored = compute_restore_rect_from_offscreen(&current, work_area);
+    emergency_marked_move_with_identity(id, restored, None, deadline, identity);
+}
+
+/// The outcome of a disposable-process parked-window recovery pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkedRestore {
+    Complete,
+    Incomplete,
+}
+
+/// Restore parked windows before terminating the calling process.
+///
+/// The caller must exit immediately afterwards, including on an incomplete
+/// result. This operation never uses `SWP_ASYNCWINDOWPOS`.
+pub fn restore_parked_windows_before_exit(deadline: Instant) -> ParkedRestore {
+    let Ok(_dpi) = RecoveryDpiContext::enter() else {
+        return ParkedRestore::Incomplete;
+    };
+    let Some(work_area) = emergency_primary_work_area() else {
+        return ParkedRestore::Incomplete;
+    };
+    let collection = collect_all_top_level_window_ids();
+    let mut incomplete = collection.error.is_some();
+    let mut candidates = Vec::new();
+    for id in collection.window_ids {
+        let Ok(hwnd) = window_id_to_hwnd(id) else {
+            continue;
+        };
+        if parked_rect(hwnd).is_some() {
+            if let Some(identity) = capture_window_identity(hwnd) {
+                candidates.push((id, identity));
+            } else {
+                incomplete = true;
+            }
+        }
+    }
+    let cutoff = deadline
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or(deadline);
+    let mut owners = HashMap::new();
+    for &(id, identity) in &candidates {
+        if Instant::now() >= cutoff {
+            incomplete = true;
+            break;
+        }
+        let Ok(hwnd) = window_id_to_hwnd(id) else {
+            continue;
+        };
+        if !*owners
+            .entry(identity.thread_id)
+            .or_insert_with(|| crate::placement::placement_owner_answers(hwnd, 50))
+        {
+            incomplete = true;
+            continue;
+        }
+        if Instant::now() >= cutoff {
+            incomplete = true;
+            break;
+        }
+        restore_parked_candidate(id, identity, &work_area, cutoff);
+        if RECOVERY_MOVES
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex)
+            .contains(&id)
+        {
+            owners.insert(identity.thread_id, false);
+        }
+    }
+    while Instant::now() < deadline {
+        if RECOVERY_MOVES
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex)
+            .is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    incomplete |= candidates.iter().any(|&(id, identity)| {
+        window_id_to_hwnd(id).ok().is_some_and(|hwnd| {
+            window_identity_matches(hwnd, identity) && parked_rect(hwnd).is_some()
+        })
+    });
+    incomplete |= !RECOVERY_MOVES
+        .lock()
+        .unwrap_or_else(crate::recover_poisoned_mutex)
+        .is_empty();
+    if incomplete {
+        ParkedRestore::Incomplete
+    } else {
+        ParkedRestore::Complete
     }
 }
 
@@ -1509,6 +1634,80 @@ mod tests {
                 assert_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
             }
         }
+    }
+
+    #[test]
+    fn parked_candidate_skips_changed_position_identity_and_null_handle() {
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "private desktop is required"
+        );
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        fn finish_move(id: WindowId, deadline: Instant) {
+            while RECOVERY_MOVES.lock().unwrap().contains(&id) {
+                assert!(Instant::now() < deadline, "recovery helper did not finish");
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::yield_now();
+            }
+        }
+        let window = OwnedWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                100,
+                100,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let id = window.0 .0 as usize as WindowId;
+        move_window_offscreen(id).unwrap();
+        let identity = capture_window_identity(window.0).unwrap();
+        let target = Rect::new(200, 200, 160, 120);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        position_window(id, Rect::new(333, 333, 160, 120)).unwrap();
+        restore_parked_candidate(id, identity, &target, deadline);
+        finish_move(id, deadline);
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(window.0, &mut rect) }.unwrap();
+        assert_eq!((rect.left, rect.top), (333, 333));
+
+        move_window_offscreen(id).unwrap();
+        let mismatched = WindowIdentity {
+            thread_id: identity.thread_id.wrapping_add(1),
+            ..identity
+        };
+        restore_parked_candidate(id, mismatched, &target, deadline);
+        emergency_marked_move_with_identity(id, target, None, deadline, mismatched);
+        finish_move(id, deadline);
+        assert!(parked_rect(window.0).is_some());
+        restore_parked_candidate(0, identity, &target, deadline);
+        assert!(!RECOVERY_MOVES.lock().unwrap().contains(&0));
     }
 
     #[test]

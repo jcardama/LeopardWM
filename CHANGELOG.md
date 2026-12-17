@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## 0.4.6
 
+### Fixes
+
+- **After a daemon crash, an app that is not responding no longer delays restoring other hidden windows or restarting LeopardWM.** The unresponsive app's window may stay hidden. Thanks to @bberka for the report. (#250)
+
 ### Improvements
 
 - **Origin drift warnings in diagnostic logs and `lwm record` now include submitted and landed outer window bounds and used and derived frame insets.**

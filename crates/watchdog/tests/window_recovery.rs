@@ -1,0 +1,443 @@
+#![cfg(windows)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetPropW,
+    GetWindowRect, PeekMessageW, PostMessageW, PostThreadMessageW, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, GWLP_WNDPROC, MSG, PEEK_MESSAGE_REMOVE_TYPE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_APP, WM_QUIT, WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
+};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CreateDesktopW(
+        name: *const u16,
+        device: *const u16,
+        mode: *const c_void,
+        flags: u32,
+        access: u32,
+        attributes: *const c_void,
+    ) -> *mut c_void;
+    fn CloseDesktop(desktop: *mut c_void) -> i32;
+    fn GetThreadDesktop(thread: u32) -> *mut c_void;
+    fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+    fn GetProcessWindowStation() -> *mut c_void;
+    fn GetUserObjectInformationW(
+        object: *mut c_void,
+        index: i32,
+        info: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
+fn object_name(object: *mut c_void) -> String {
+    assert!(!object.is_null());
+    let mut needed = 0;
+    unsafe {
+        GetUserObjectInformationW(object, 2, std::ptr::null_mut(), 0, &mut needed);
+    }
+    assert!(needed > 0);
+    let mut value = vec![0u16; (needed as usize).div_ceil(2)];
+    assert_ne!(
+        unsafe {
+            GetUserObjectInformationW(object, 2, value.as_mut_ptr().cast(), needed, &mut needed)
+        },
+        0
+    );
+    value.truncate(value.iter().position(|&ch| ch == 0).unwrap());
+    String::from_utf16(&value).unwrap()
+}
+
+struct Desktop {
+    handle: usize,
+    name: String,
+    path: String,
+}
+impl Desktop {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "LeopardWM-recovery-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateDesktopW(
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0x1000_0000,
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !handle.is_null(),
+            "CreateDesktopW failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let path = format!(
+            "{}\\{}",
+            object_name(unsafe { GetProcessWindowStation() }),
+            name
+        );
+        Self {
+            handle: handle as usize,
+            name,
+            path,
+        }
+    }
+    fn run_child(&self) -> (u32, Duration) {
+        let exe = env!("CARGO_BIN_EXE_leopardwm-watchdog");
+        let executable: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
+        let mut command: Vec<u16> = format!("\"{exe}\" --leopardwm-recover-windows")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut desktop: Vec<u16> = self.path.encode_utf16().chain(Some(0)).collect();
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        let start = Instant::now();
+        unsafe {
+            CreateProcessW(
+                PCWSTR(executable.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut process,
+            )
+            .expect("launch private recovery child");
+            let wait = WaitForSingleObject(process.hProcess, 5000);
+            if wait != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(process.hProcess, 99);
+                let _ = WaitForSingleObject(process.hProcess, 5000);
+            }
+            let mut code = 0;
+            GetExitCodeProcess(process.hProcess, &mut code).unwrap();
+            CloseHandle(process.hThread).unwrap();
+            CloseHandle(process.hProcess).unwrap();
+            assert_eq!(wait, WAIT_OBJECT_0, "recovery child exceeded test cap");
+            (code, start.elapsed())
+        }
+    }
+}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        assert_ne!(unsafe { CloseDesktop(self.handle as *mut c_void) }, 0);
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    hold: AtomicBool,
+    entered: AtomicBool,
+    released: Mutex<bool>,
+    wake: Condvar,
+    barrier: AtomicBool,
+    delay_ms: AtomicU64,
+    sent_only: AtomicBool,
+    sent_entered: AtomicBool,
+}
+impl Control {
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+}
+const HANG: u32 = WM_APP + 92;
+const BARRIER: u32 = WM_APP + 93;
+const SENT_ONLY: u32 = WM_APP + 94;
+unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetPropW(hwnd, w!("LeopardWMRecoveryTestControl")).0;
+    if !ptr.is_null() {
+        let control = &*(ptr as *const Control);
+        if msg == HANG || msg == WM_WINDOWPOSCHANGING && control.hold.swap(false, Ordering::SeqCst)
+        {
+            control.entered.store(true, Ordering::SeqCst);
+            let release = control.released.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = control
+                .wake
+                .wait_timeout_while(release, Duration::from_secs(10), |released| !*released)
+                .unwrap_or_else(|e| e.into_inner());
+        } else if msg == WM_WINDOWPOSCHANGING {
+            let delay = control.delay_ms.swap(0, Ordering::SeqCst);
+            if delay > 0 {
+                control.entered.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        } else if msg == SENT_ONLY {
+            control.sent_entered.store(true, Ordering::SeqCst);
+            while control.sent_only.load(Ordering::SeqCst) {
+                let mut message = MSG::default();
+                let _ = PeekMessageW(
+                    &mut message,
+                    None,
+                    0,
+                    0,
+                    PEEK_MESSAGE_REMOVE_TYPE(0x0040_0000),
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else if msg == BARRIER {
+            control.barrier.store(true, Ordering::SeqCst);
+            return LRESULT(0);
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+struct Owner {
+    id: u64,
+    thread_id: u32,
+    control: Arc<Control>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Owner {
+    fn new(desktop: &Desktop) -> Self {
+        let handle = desktop.handle;
+        let name = desktop.name.clone();
+        let control = Arc::new(Control::default());
+        let own_control = Arc::clone(&control);
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            assert_ne!(
+                SetThreadDesktop(handle as *mut c_void),
+                0,
+                "SetThreadDesktop failed"
+            );
+            assert_eq!(object_name(GetThreadDesktop(GetCurrentThreadId())), name);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                100,
+                100,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd.0 as usize as u64;
+            leopardwm_platform_win32::move_window_offscreen(id).unwrap();
+            SetPropW(
+                hwnd,
+                w!("LeopardWMRecoveryTestControl"),
+                Some(HANDLE(Arc::as_ptr(&own_control) as *mut c_void)),
+            )
+            .unwrap();
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, owner_proc as *const () as isize);
+            tx.send((id, GetCurrentThreadId())).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let (id, thread_id) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let owner = Self {
+            id,
+            thread_id,
+            control,
+            thread: Some(thread),
+        };
+        assert!(owner.parked(), "fixture window was not parked");
+        owner
+    }
+    fn hwnd(&self) -> HWND {
+        HWND(self.id as usize as *mut c_void)
+    }
+    fn position(&self) -> (i32, i32) {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.hwnd(), &mut rect) }.unwrap();
+        (rect.left, rect.top)
+    }
+    fn parked(&self) -> bool {
+        let (x, y) = self.position();
+        leopardwm_platform_win32::is_move_offscreen_sentinel_position(x, y)
+    }
+    fn place_newer(&self) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                None,
+                333,
+                333,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .unwrap();
+    }
+    fn post(&self, message: u32) {
+        unsafe { PostMessageW(Some(self.hwnd()), message, WPARAM(0), LPARAM(0)) }.unwrap();
+    }
+    fn drain(&self) {
+        self.control.barrier.store(false, Ordering::SeqCst);
+        unsafe { PostMessageW(Some(self.hwnd()), BARRIER, WPARAM(0), LPARAM(0)) }.unwrap();
+        assert!(wait_until(|| self.control.barrier.load(Ordering::SeqCst)));
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.control.release();
+        self.control.sent_only.store(false, Ordering::SeqCst);
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+fn wait_until(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn blocked_position_cannot_land_after_recovery_child_exits() {
+    let desktop = Desktop::new();
+    let canary = Owner::new(&desktop);
+    let blocked = Owner::new(&desktop);
+    blocked.control.hold.store(true, Ordering::SeqCst);
+    let (code, elapsed) = desktop.run_child();
+    assert!(
+        blocked.control.entered.load(Ordering::SeqCst),
+        "fixture did not enter positioning"
+    );
+    assert_eq!(code, 2);
+    assert!(elapsed < Duration::from_secs(4));
+    assert!(
+        !leopardwm_platform_win32::is_move_offscreen_sentinel_position(
+            canary.position().0,
+            canary.position().1
+        ),
+        "private desktop canary was not restored"
+    );
+    blocked.control.release();
+    blocked.drain();
+    let after_release = blocked.position();
+    assert!(
+        leopardwm_platform_win32::is_move_offscreen_sentinel_position(
+            after_release.0,
+            after_release.1
+        ),
+        "blocked recovery move landed after child exited: {after_release:?}"
+    );
+    blocked.place_newer();
+    blocked.drain();
+    assert_eq!(blocked.position(), (333, 333));
+}
+
+#[test]
+fn already_hung_owner_is_skipped_while_canary_is_restored() {
+    let desktop = Desktop::new();
+    let canary = Owner::new(&desktop);
+    let hung = Owner::new(&desktop);
+    hung.post(HANG);
+    assert!(wait_until(|| hung.control.entered.load(Ordering::SeqCst)));
+    let (code, elapsed) = desktop.run_child();
+    assert_eq!(code, 2);
+    assert!(elapsed < Duration::from_secs(4));
+    assert!(!canary.parked(), "private desktop canary was not restored");
+    assert!(hung.parked());
+    hung.control.release();
+    hung.drain();
+    assert!(
+        hung.parked(),
+        "a recovery move arrived after the owner resumed"
+    );
+    hung.place_newer();
+    hung.drain();
+    assert_eq!(hung.position(), (333, 333));
+}
+
+#[test]
+fn slow_responsive_move_finishes_before_deadline() {
+    let desktop = Desktop::new();
+    let canary = Owner::new(&desktop);
+    let slow = Owner::new(&desktop);
+    slow.control.delay_ms.store(150, Ordering::SeqCst);
+    let (code, _) = desktop.run_child();
+    assert!(slow.control.entered.load(Ordering::SeqCst));
+    assert_eq!(code, 0);
+    assert!(!canary.parked(), "private desktop canary was not restored");
+    assert!(!slow.parked());
+}
+
+#[test]
+fn slow_move_finishing_after_deadline_cannot_land_late() {
+    let desktop = Desktop::new();
+    let canary = Owner::new(&desktop);
+    let slow = Owner::new(&desktop);
+    slow.control.delay_ms.store(1300, Ordering::SeqCst);
+    let (code, _) = desktop.run_child();
+    assert!(slow.control.entered.load(Ordering::SeqCst));
+    assert_eq!(code, 2);
+    assert!(!canary.parked(), "private desktop canary was not restored");
+    slow.drain();
+    let after_release = slow.position();
+    assert!(
+        slow.parked(),
+        "slow recovery move landed after child exited: {after_release:?}"
+    );
+    slow.place_newer();
+    slow.drain();
+    assert_eq!(slow.position(), (333, 333));
+}
+
+#[test]
+fn sent_only_pump_cannot_receive_a_stale_posted_restore() {
+    let desktop = Desktop::new();
+    let canary = Owner::new(&desktop);
+    let owner = Owner::new(&desktop);
+    owner.control.sent_only.store(true, Ordering::SeqCst);
+    owner.post(SENT_ONLY);
+    assert!(wait_until(|| owner
+        .control
+        .sent_entered
+        .load(Ordering::SeqCst)));
+    let (code, _) = desktop.run_child();
+    assert_eq!(code, 0);
+    assert!(!canary.parked(), "private desktop canary was not restored");
+    assert!(
+        !owner.parked(),
+        "restore must finish without the owner draining posted messages"
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    owner.place_newer();
+    owner.control.sent_only.store(false, Ordering::SeqCst);
+    owner.drain();
+    assert_eq!(owner.position(), (333, 333));
+}

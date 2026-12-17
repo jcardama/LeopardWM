@@ -32,6 +32,7 @@ const TOAST_APP_NAME: &str = "LeopardWM";
 const DAEMON_BIN_NAME: &str = "leopardwm.exe";
 const DAEMON_ERROR_LOG_NAME: &str = "leopardwm-daemon.err.log";
 const WATCHDOG_ERROR_LOG_NAME: &str = "leopardwm-watchdog.err.log";
+const RECOVER_WINDOWS_FLAG: &str = "--leopardwm-recover-windows";
 
 struct WatchdogLogPaths {
     dir: PathBuf,
@@ -134,6 +135,15 @@ fn report_fatal_error(path: &Path, err: &anyhow::Error) {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(RECOVER_WINDOWS_FLAG)) {
+        let result = leopardwm_platform_win32::restore_parked_windows_before_exit(
+            Instant::now() + Duration::from_millis(1000),
+        );
+        std::process::exit(match result {
+            leopardwm_platform_win32::ParkedRestore::Complete => 0,
+            leopardwm_platform_win32::ParkedRestore::Incomplete => 2,
+        });
+    }
     let log_paths = WatchdogLogPaths::new();
     if let Err(err) = leopardwm_ipc::anchored_fs::AnchoredDir::for_path(&log_paths.dir)
         .context("Failed to create log directory")
@@ -193,46 +203,41 @@ fn run(log_paths: &WatchdogLogPaths) -> Result<()> {
             restart_attempt,
         )?;
 
-        // Restarting during console shutdown would re-tile and re-park windows during cleanup.
-        if CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst) {
-            info!(
-                ?status,
-                "Daemon exited after console control — watchdog stopping without restart"
-            );
-            return Ok(());
-        }
-
-        if status.success() {
-            info!(?status, "Daemon exited cleanly — watchdog stopping");
-            return Ok(());
+        match exit_action(
+            status.success(),
+            CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst),
+        ) {
+            ExitAction::StopConsole => {
+                info!(
+                    ?status,
+                    "Daemon exited after console control — watchdog stopping without restart"
+                );
+                return Ok(());
+            }
+            ExitAction::StopClean => {
+                info!(?status, "Daemon exited cleanly — watchdog stopping");
+                return Ok(());
+            }
+            ExitAction::Recover => {}
         }
 
         warn!(?status, "Daemon exited abnormally — running recovery");
-        recover_from_crash();
-
-        match record_crash_and_decide(
+        let report = recover_from_crash();
+        let decision = record_crash_and_decide(
             &mut crashes,
             Instant::now(),
             CRASH_WINDOW,
             MAX_CRASHES_PER_WINDOW,
-        ) {
+        );
+        let (title, body) = recovery_notice(&decision, report);
+        match decision {
             CrashDecision::Restart { attempt } => {
-                // Fire-and-forget: the toast renders on the shared worker
-                // thread so we don't delay the daemon restart.
-                leopardwm_platform_win32::toast::show_toast(
-                    "LeopardWM recovered",
-                    "The daemon crashed and was restarted automatically. Your windows are visible again.",
-                );
+                leopardwm_platform_win32::toast::show_toast(title, &body);
                 info!(attempt, "Restarting daemon after crash");
                 restart_attempt = Some(attempt);
             }
             CrashDecision::GiveUp { count } => {
-                // Render synchronously so the user actually sees the "disabled"
-                // message before the watchdog process exits.
-                leopardwm_platform_win32::toast::show_toast_blocking(
-                    "LeopardWM disabled",
-                    "Repeated crashes detected. Run `lwm collect-logs` for details.",
-                );
+                leopardwm_platform_win32::toast::show_toast_blocking(title, &body);
                 return Err(anyhow::anyhow!(
                     "{} daemon crashes within {}s — watchdog refusing to restart further",
                     count,
@@ -240,6 +245,23 @@ fn run(log_paths: &WatchdogLogPaths) -> Result<()> {
                 ));
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExitAction {
+    StopConsole,
+    StopClean,
+    Recover,
+}
+
+fn exit_action(success: bool, console_ctrl: bool) -> ExitAction {
+    if console_ctrl {
+        ExitAction::StopConsole
+    } else if success {
+        ExitAction::StopClean
+    } else {
+        ExitAction::Recover
     }
 }
 
@@ -315,12 +337,94 @@ fn spawn_daemon(
     child.wait().context("failed to wait on daemon child")
 }
 
-fn recover_from_crash() {
-    // Maximize-box recovery uses daemon-local state unavailable to the watchdog.
-    // Floats come down first; only a running daemon removes its records.
-    info!("Running emergency topmost demotion and uncloak");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryReport {
+    Complete,
+    Incomplete,
+}
+
+fn recovery_notice(decision: &CrashDecision, report: RecoveryReport) -> (&'static str, String) {
+    let (title, body) = match decision {
+        CrashDecision::Restart { .. } => (
+            "LeopardWM is restarting",
+            "The daemon stopped unexpectedly. LeopardWM is starting it again.",
+        ),
+        CrashDecision::GiveUp { .. } => (
+            "LeopardWM disabled",
+            "Repeated crashes detected. Run `lwm collect-logs` for details.",
+        ),
+    };
+    let mut body = body.to_owned();
+    if report == RecoveryReport::Incomplete {
+        body.push_str(" A window whose app is not responding may stay hidden.");
+    }
+    (title, body)
+}
+
+fn wait_for_child(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn recover_from_crash() -> RecoveryReport {
+    info!("Running emergency topmost demotion and parked-window recovery");
     leopardwm_platform_win32::floating_topmost::demote_marked_async();
-    leopardwm_platform_win32::uncloak_all_visible_windows();
+    let mut child = match std::env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .arg(RECOVER_WINDOWS_FLAG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }) {
+        Ok(child) => child,
+        Err(err) => {
+            error!(error = %log_text::text(err), "Failed to spawn window recovery child");
+            return RecoveryReport::Incomplete;
+        }
+    };
+    match wait_for_child(&mut child, Instant::now() + Duration::from_secs(2)) {
+        Ok(Some(status)) => {
+            if status.success() {
+                info!(?status, "Window recovery child completed");
+                return RecoveryReport::Complete;
+            }
+            warn!(
+                ?status,
+                "Window recovery child reported incomplete recovery"
+            );
+            return RecoveryReport::Incomplete;
+        }
+        Ok(None) => warn!("Window recovery child timed out; terminating it"),
+        Err(err) => {
+            error!(error = %log_text::text(err), "Failed to wait for window recovery child; terminating it")
+        }
+    }
+    if let Err(err) = child.kill() {
+        warn!(error = %log_text::text(err), "Could not terminate window recovery child");
+    }
+    match wait_for_child(&mut child, Instant::now() + Duration::from_secs(1)) {
+        Ok(Some(status)) => warn!(?status, "Window recovery child exited after termination"),
+        Ok(None) => {
+            error!("Could not confirm window recovery child exited; proceeding with restart")
+        }
+        Err(err) => {
+            error!(error = %log_text::text(err), "Could not confirm window recovery child exited; proceeding with restart")
+        }
+    }
+    RecoveryReport::Incomplete
 }
 
 fn install_kill_on_close_job() -> Result<()> {
@@ -433,6 +537,46 @@ mod tests {
                 .expect("restart signal must override inherited environment")
                 .1;
             assert_eq!(value, expected.map(std::ffi::OsStr::new));
+        }
+    }
+
+    #[test]
+    fn notices_do_not_promise_restart_or_hidden_window_recovery() {
+        for decision in [
+            CrashDecision::Restart { attempt: 1 },
+            CrashDecision::GiveUp { count: 3 },
+        ] {
+            for report in [RecoveryReport::Complete, RecoveryReport::Incomplete] {
+                let (title, body) = recovery_notice(&decision, report);
+                assert!(!body.contains("was restarted"));
+                assert!(!body.contains("windows are visible"));
+                assert_eq!(
+                    body.contains("may stay hidden"),
+                    report == RecoveryReport::Incomplete
+                );
+                match decision {
+                    CrashDecision::Restart { .. } => {
+                        assert!(title.contains("restarting"));
+                        assert!(body.contains("starting it again"));
+                    }
+                    CrashDecision::GiveUp { .. } => {
+                        assert!(title.contains("disabled"));
+                        assert!(body.contains("collect-logs"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normal_and_console_shutdown_do_not_recover() {
+        for (success, console_ctrl, expected) in [
+            (true, false, ExitAction::StopClean),
+            (true, true, ExitAction::StopConsole),
+            (false, true, ExitAction::StopConsole),
+            (false, false, ExitAction::Recover),
+        ] {
+            assert_eq!(exit_action(success, console_ctrl), expected);
         }
     }
 
