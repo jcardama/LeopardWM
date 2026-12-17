@@ -8,7 +8,7 @@ use crate::window_style::reset_window_border_color;
 use crate::MOVE_OFFSCREEN_SENTINEL_COORD;
 use crate::{combine_operation_failures, is_benign_side_effect_error, window_id_to_hwnd};
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -315,6 +315,35 @@ fn emergency_marked_move_with_identity(
     deadline: Instant,
     identity: WindowIdentity,
 ) {
+    emergency_move_with_identity(
+        id,
+        RecoveryTarget::Fixed(restored),
+        origin,
+        deadline,
+        identity,
+    );
+}
+
+enum RecoveryTarget {
+    Fixed(Rect),
+    Parked(Rect),
+}
+
+fn recovery_target_rect(hwnd: HWND, target: RecoveryTarget) -> Option<Rect> {
+    match target {
+        RecoveryTarget::Fixed(rect) => Some(rect),
+        RecoveryTarget::Parked(work_area) => parked_rect(hwnd)
+            .map(|current| compute_restore_rect_from_offscreen(&current, &work_area)),
+    }
+}
+
+fn emergency_move_with_identity(
+    id: WindowId,
+    target: RecoveryTarget,
+    origin: Option<(i32, i32)>,
+    deadline: Instant,
+    identity: WindowIdentity,
+) {
     if Instant::now() >= deadline
         || !RECOVERY_MOVES
             .lock()
@@ -344,12 +373,16 @@ fn emergency_marked_move_with_identity(
                     } else {
                         SET_WINDOW_POS_FLAGS(0)
                     };
+                // The recorder can block, so keep it before the parked read-to-move gap.
                 crate::window_ops::record_set_window_pos(
                     "visibility::emergency_marked_move",
                     hwnd,
                     flags,
                 );
-                if unsafe {
+                let Some(restored) = recovery_target_rect(hwnd, target) else {
+                    return;
+                };
+                let result = unsafe {
                     SetWindowPos(
                         hwnd,
                         None,
@@ -359,9 +392,8 @@ fn emergency_marked_move_with_identity(
                         restored.height,
                         flags,
                     )
-                }
-                .is_ok()
-                {
+                };
+                if result.is_ok() {
                     if let Some(mark) = frame_refresh {
                         crate::placement::clear_frame_refresh_at_target(
                             id, hwnd, mark, restored, flags,
@@ -403,14 +435,16 @@ fn restore_parked_candidate(
     let Ok(hwnd) = window_id_to_hwnd(id) else {
         return;
     };
-    let Some(current) = parked_rect(hwnd) else {
-        return;
-    };
-    if !window_identity_matches(hwnd, identity) {
+    if parked_rect(hwnd).is_none() || !window_identity_matches(hwnd, identity) {
         return;
     }
-    let restored = compute_restore_rect_from_offscreen(&current, work_area);
-    emergency_marked_move_with_identity(id, restored, None, deadline, identity);
+    emergency_move_with_identity(
+        id,
+        RecoveryTarget::Parked(*work_area),
+        None,
+        deadline,
+        identity,
+    );
 }
 
 /// The outcome of a disposable-process parked-window recovery pass.
@@ -450,34 +484,56 @@ pub fn restore_parked_windows_before_exit(deadline: Instant) -> ParkedRestore {
         .checked_sub(Duration::from_millis(200))
         .unwrap_or(deadline);
     let mut owners = HashMap::new();
-    for &(id, identity) in &candidates {
-        if Instant::now() >= cutoff {
-            incomplete = true;
-            break;
+    let mut moving = HashMap::new();
+    let mut pending: VecDeque<_> = candidates.iter().copied().collect();
+    while !pending.is_empty() && Instant::now() < cutoff {
+        let round = pending.len();
+        for _ in 0..round {
+            if Instant::now() >= cutoff {
+                break;
+            }
+            let (id, identity) = pending.pop_front().unwrap();
+            let Ok(hwnd) = window_id_to_hwnd(id) else {
+                continue;
+            };
+            if !*owners
+                .entry(identity.thread_id)
+                .or_insert_with(|| crate::placement::placement_owner_answers(hwnd, 50))
+            {
+                incomplete = true;
+                continue;
+            }
+            if let Some(&previous) = moving.get(&identity.thread_id) {
+                if RECOVERY_MOVES
+                    .lock()
+                    .unwrap_or_else(crate::recover_poisoned_mutex)
+                    .contains(&previous)
+                {
+                    pending.push_back((id, identity));
+                    continue;
+                }
+                moving.remove(&identity.thread_id);
+            }
+            if Instant::now() >= cutoff {
+                pending.push_front((id, identity));
+                break;
+            }
+            restore_parked_candidate(id, identity, &work_area, cutoff);
+            if RECOVERY_MOVES
+                .lock()
+                .unwrap_or_else(crate::recover_poisoned_mutex)
+                .contains(&id)
+            {
+                moving.insert(identity.thread_id, id);
+            }
         }
-        let Ok(hwnd) = window_id_to_hwnd(id) else {
-            continue;
-        };
-        if !*owners
-            .entry(identity.thread_id)
-            .or_insert_with(|| crate::placement::placement_owner_answers(hwnd, 50))
-        {
-            incomplete = true;
-            continue;
-        }
-        if Instant::now() >= cutoff {
-            incomplete = true;
-            break;
-        }
-        restore_parked_candidate(id, identity, &work_area, cutoff);
-        if RECOVERY_MOVES
-            .lock()
-            .unwrap_or_else(crate::recover_poisoned_mutex)
-            .contains(&id)
-        {
-            owners.insert(identity.thread_id, false);
+        if !pending.is_empty() && Instant::now() < cutoff {
+            std::thread::sleep(
+                Duration::from_millis(5).min(cutoff.saturating_duration_since(Instant::now())),
+            );
         }
     }
+    incomplete |= !pending.is_empty();
     while Instant::now() < deadline {
         if RECOVERY_MOVES
             .lock()
@@ -1693,6 +1749,8 @@ mod tests {
         position_window(id, Rect::new(333, 333, 160, 120)).unwrap();
         restore_parked_candidate(id, identity, &target, deadline);
         finish_move(id, deadline);
+        emergency_move_with_identity(id, RecoveryTarget::Parked(target), None, deadline, identity);
+        finish_move(id, deadline);
         let mut rect = RECT::default();
         unsafe { GetWindowRect(window.0, &mut rect) }.unwrap();
         assert_eq!((rect.left, rect.top), (333, 333));
@@ -1712,6 +1770,10 @@ mod tests {
 
     #[test]
     fn emergency_marked_move_rejects_changed_lifetime_and_moves_matching_identity() {
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "private desktop is required"
+        );
         let _owner_sweep = crate::placement::tests::OWNER_SWEEP
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
