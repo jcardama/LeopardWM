@@ -828,7 +828,6 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
         deadline,
     ));
     const DISCRETIONARY_RETRY_RESERVE: Duration = Duration::from_millis(120);
-    let mut had_pending_moves = !pending_maximizebox.is_empty();
     while Instant::now() < deadline {
         let (ready, moving) = {
             let moves = RECOVERY_MOVES
@@ -856,7 +855,6 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
             });
             (ready, marked.iter().any(|id| moves.contains(id)))
         };
-        had_pending_moves |= moving;
         let ran_work = if ready.is_empty() {
             false
         } else {
@@ -893,18 +891,22 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
                 );
             }
         }
-        if !moving && retry_skipped.is_empty() {
-            if had_pending_moves {
-                retry_probed.sort_by_key(|entry| (entry.2, entry.1));
-                for (id, _, _) in retry_probed.drain(..) {
-                    if deadline.saturating_duration_since(Instant::now())
-                        < DISCRETIONARY_RETRY_RESERVE
-                    {
-                        break;
+        if !moving && !retry_probed.is_empty() {
+            retry_probed.sort_by_key(|entry| (entry.2, entry.1));
+            for (id, _, _) in retry_probed.drain(..) {
+                if deadline.saturating_duration_since(Instant::now()) < DISCRETIONARY_RETRY_RESERVE
+                {
+                    break;
+                }
+                let outcome = crate::window_style::emergency_restore_maximizebox(&[id], deadline);
+                for skipped_id in outcome.skipped {
+                    if !pending_maximizebox.contains(&skipped_id) {
+                        retry_skipped.insert(skipped_id);
                     }
-                    let _ = crate::window_style::emergency_restore_maximizebox(&[id], deadline);
                 }
             }
+        }
+        if !moving && retry_skipped.is_empty() {
             break;
         }
         std::thread::sleep(

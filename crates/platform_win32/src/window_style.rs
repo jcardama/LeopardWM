@@ -1441,6 +1441,188 @@ mod tests {
         assert!(Instant::now() < deadline);
     }
 
+    fn emergency_retries_busy_style_without_moves(with_skipped: bool) {
+        use leopardwm_core_layout::{Rect, Visibility, WindowPlacement};
+        use std::cell::Cell;
+        use std::collections::HashSet;
+        use std::time::Instant;
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongW,
+            PeekMessageW, RegisterClassW, GWL_STYLE, MSG, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE,
+            WINDOWPOS, WM_NULL, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_POPUP,
+        };
+
+        assert!(crate::test_desktop::on_private_desktop());
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _tracking = lock_snap_tracking_fixture();
+        thread_local! {
+            static REJECT_MOVE: Cell<bool> = const { Cell::new(false) };
+            static DELAY_FIRST_PROBE: Cell<bool> = const { Cell::new(false) };
+            static DELAYED_PROBE: Cell<bool> = const { Cell::new(false) };
+            static BUSY_WINDOW: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_NULL
+                && BUSY_WINDOW.get() == hwnd.0 as usize
+                && DELAY_FIRST_PROBE.replace(false)
+            {
+                DELAYED_PROBE.set(true);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if message == WM_WINDOWPOSCHANGING && REJECT_MOVE.get() {
+                let position = &mut *(lparam.0 as *mut WINDOWPOS);
+                position.flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            assert_ne!(
+                unsafe {
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(proc),
+                        lpszClassName: w!("LeopardWMEmergencyBusyStyleTest"),
+                        ..Default::default()
+                    })
+                },
+                0
+            );
+        });
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let id = self.0 .0 as usize as WindowId;
+                crate::placement::cancel_window_placement_moves(&[id]);
+                crate::placement::clear_suspected_oversize(id);
+                forget_maximizebox(id);
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        struct InFlightGuard;
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                *lock_in_flight_style_request() = None;
+            }
+        }
+        let make_window = || {
+            OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("LeopardWMEmergencyBusyStyleTest"),
+                    None,
+                    WS_POPUP | WS_MAXIMIZEBOX,
+                    100,
+                    100,
+                    160,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        };
+        let busy = make_window();
+        let skipped = with_skipped.then(make_window);
+        for window in std::iter::once(&busy).chain(skipped.iter()) {
+            let id = window.0 .0 as usize as WindowId;
+            let placement =
+                WindowPlacement::new(id, Rect::new(300, 300, 160, 120), Visibility::Visible, 0, 0);
+            for _ in 0..3 {
+                REJECT_MOVE.set(true);
+                let mut cache = crate::placement::PlacementCache::new();
+                crate::placement::apply_animation_placements(
+                    std::slice::from_ref(&placement),
+                    &crate::PlatformConfig::default(),
+                    &mut cache,
+                    &HashSet::new(),
+                )
+                .unwrap();
+                REJECT_MOVE.set(false);
+                while crate::placement::pending_async_position(id) {
+                    std::thread::yield_now();
+                }
+                if crate::placement::is_marked_placement_owner(id) {
+                    break;
+                }
+            }
+            assert!(crate::placement::is_marked_placement_owner(id));
+            assert!(remove_maximizebox(id).unwrap());
+            pump_until_window_style_idle();
+            assert!(wait_for_window_style_requests(Duration::from_secs(3)));
+            assert_eq!(
+                unsafe { GetWindowLongW(window.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+                0
+            );
+        }
+        let busy_id = busy.0 .0 as usize as WindowId;
+        let mut ids = vec![busy_id];
+        let _in_flight = InFlightGuard;
+        if let Some(window) = &skipped {
+            let id = window.0 .0 as usize as WindowId;
+            *lock_in_flight_style_request() =
+                Some((id, capture_window_identity(window.0).unwrap()));
+            ids.push(id);
+        }
+        BUSY_WINDOW.set(busy.0 .0 as usize);
+        DELAYED_PROBE.set(false);
+        DELAY_FIRST_PROBE.set(true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let recovery = std::thread::spawn(move || {
+            crate::visibility::emergency_restore_windows(&ids, deadline);
+        });
+        let pump = || unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        };
+        while unsafe { GetWindowLongW(busy.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32 == 0 {
+            pump();
+            assert!(Instant::now() < deadline, "busy style was not restored");
+            std::thread::yield_now();
+        }
+        assert!(DELAYED_PROBE.get(), "first probe did not delay");
+        *lock_in_flight_style_request() = None;
+        while !recovery.is_finished() {
+            pump();
+            assert!(
+                Instant::now() < deadline,
+                "recovery did not finish before deadline"
+            );
+            std::thread::yield_now();
+        }
+        recovery.join().unwrap();
+        for window in std::iter::once(&busy).chain(skipped.iter()) {
+            assert_ne!(
+                unsafe { GetWindowLongW(window.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+                0
+            );
+        }
+        assert!(Instant::now() < deadline);
+    }
+
+    #[test]
+    fn emergency_retries_busy_style_with_no_moves() {
+        emergency_retries_busy_style_without_moves(false);
+    }
+
+    #[test]
+    fn emergency_retries_busy_style_while_another_style_is_in_flight() {
+        emergency_retries_busy_style_without_moves(true);
+    }
+
     #[test]
     fn forgetting_snap_suppression_retires_recovery_without_style_write() {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX};
