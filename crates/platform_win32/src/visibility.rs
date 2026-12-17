@@ -827,6 +827,8 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
         work_areas.as_deref(),
         deadline,
     ));
+    const DISCRETIONARY_RETRY_RESERVE: Duration = Duration::from_millis(120);
+    let mut had_pending_moves = !pending_maximizebox.is_empty();
     while Instant::now() < deadline {
         let (ready, moving) = {
             let moves = RECOVERY_MOVES
@@ -854,6 +856,7 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
             });
             (ready, marked.iter().any(|id| moves.contains(id)))
         };
+        had_pending_moves |= moving;
         let ran_work = if ready.is_empty() {
             false
         } else {
@@ -873,7 +876,10 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
             if let Some(index) = retry_probed
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| entry.1 <= now)
+                .filter(|(_, entry)| {
+                    deadline.saturating_duration_since(now) >= DISCRETIONARY_RETRY_RESERVE
+                        && entry.1 <= now
+                })
                 .min_by_key(|(_, entry)| (entry.2, entry.1))
                 .map(|(index, _)| index)
             {
@@ -888,6 +894,17 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
             }
         }
         if !moving && retry_skipped.is_empty() {
+            if had_pending_moves {
+                retry_probed.sort_by_key(|entry| (entry.2, entry.1));
+                for (id, _, _) in retry_probed.drain(..) {
+                    if deadline.saturating_duration_since(Instant::now())
+                        < DISCRETIONARY_RETRY_RESERVE
+                    {
+                        break;
+                    }
+                    let _ = crate::window_style::emergency_restore_maximizebox(&[id], deadline);
+                }
+            }
             break;
         }
         std::thread::sleep(
