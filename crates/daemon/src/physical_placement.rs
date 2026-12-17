@@ -890,9 +890,9 @@ impl AppState {
                 landing,
             ) {
                 warn!(
-                    "Window {} landed {}px,{}px away from its requested origin: requested {:?}, actual visible {:?}, submitted outer {}, actual outer {}, used frame insets {}, derived landed insets {}",
+                    "Window {} landed {}px,{}px away from its requested origin: requested {:?}, actual visible{} {:?}, submitted outer {}, actual outer {}, used frame insets {}, derived landed insets {}",
                     window_id, dx, dy, landing.requested_rect,
-                    actual,
+                    if landing.actual_visible_from_dwm { "" } else { " (fallback)" }, actual,
                     optional_debug(landing.submitted_outer_rect),
                     optional_debug(landing.actual_outer_rect),
                     optional_debug(landing.used_frame_insets),
@@ -1817,6 +1817,13 @@ mod tests {
         landing.actual_visible_from_dwm = false;
         let warnings = landing_warnings(landing.clone(), PhysicalKind::Unchanged, false);
         assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(
+                "actual visible (fallback) Rect { x: 0, y: 40, width: 1100, height: 1400 }"
+            ),
+            "{}",
+            warnings[0]
+        );
         assert!(
             warnings[0].contains("derived landed insets unavailable"),
             "{}",

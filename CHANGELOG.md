@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.4.6
+
+### Improvements
+
+- **Origin drift warnings in diagnostic logs and `lwm record` now include submitted and landed outer window bounds and used and derived frame insets.**
+
 ## 0.4.5
 
 ### Fixes

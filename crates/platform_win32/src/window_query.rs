@@ -456,45 +456,35 @@ pub fn cursor_is_over_monitor_desktop(monitor_id: crate::MonitorId) -> bool {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct LandingReadback {
-    pub actual_visible_rect: Option<Rect>,
-    pub actual_outer_rect: Option<Rect>,
-    pub actual_visible_from_dwm: bool,
+fn visible_rect_with_source(
+    dwm: Option<Rect>,
+    fallback: impl FnOnce() -> Option<Rect>,
+) -> Option<(Rect, bool)> {
+    dwm.map(|rect| (rect, true))
+        .or_else(|| fallback().map(|rect| (rect, false)))
 }
 
-pub(crate) fn landing_readback_from_raw(dwm: Option<RECT>, outer: Option<RECT>) -> LandingReadback {
-    let normalized = |r: RECT| {
-        Rect::new(
-            r.left,
-            r.top,
-            r.right.saturating_sub(r.left),
-            r.bottom.saturating_sub(r.top),
-        )
-    };
-    LandingReadback {
-        actual_visible_rect: dwm.or(outer).map(normalized),
-        actual_outer_rect: outer.map(normalized),
-        actual_visible_from_dwm: dwm.is_some(),
-    }
-}
-
-pub(crate) fn get_window_landing_readback(hwnd: WindowId) -> LandingReadback {
-    let hwnd = HWND(hwnd as *mut c_void);
-    unsafe {
-        let mut visible = RECT::default();
-        let dwm = DwmGetWindowAttribute(
-            hwnd,
+pub(crate) fn get_window_visible_rect_with_source(hwnd: WindowId) -> Option<(Rect, bool)> {
+    let hwnd_win = HWND(hwnd as *mut c_void);
+    let mut extended_rect = RECT::default();
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd_win,
             DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut visible as *mut RECT as *mut _,
+            &mut extended_rect as *mut RECT as *mut _,
             std::mem::size_of::<RECT>() as u32,
         )
-        .ok()
-        .map(|_| visible);
-        let mut frame = RECT::default();
-        let outer = GetWindowRect(hwnd, &mut frame).ok().map(|_| frame);
-        landing_readback_from_raw(dwm, outer)
     }
+    .ok()
+    .map(|_| {
+        Rect::new(
+            extended_rect.left,
+            extended_rect.top,
+            extended_rect.right - extended_rect.left,
+            extended_rect.bottom - extended_rect.top,
+        )
+    });
+    visible_rect_with_source(dwm, || get_window_chrome_rect(hwnd))
 }
 
 /// Get the visible (DWM extended frame) rect of a window in screen coordinates.
@@ -503,36 +493,7 @@ pub(crate) fn get_window_landing_readback(hwnd: WindowId) -> LandingReadback {
 /// excluding invisible window borders. Falls back to GetWindowRect if DWM
 /// attributes are unavailable.
 pub fn get_window_visible_rect(hwnd: WindowId) -> Option<Rect> {
-    let hwnd_win = HWND(hwnd as *mut c_void);
-    unsafe {
-        let mut extended_rect = RECT::default();
-        if DwmGetWindowAttribute(
-            hwnd_win,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut extended_rect as *mut RECT as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok()
-        {
-            return Some(Rect::new(
-                extended_rect.left,
-                extended_rect.top,
-                extended_rect.right - extended_rect.left,
-                extended_rect.bottom - extended_rect.top,
-            ));
-        }
-        let mut win_rect = RECT::default();
-        if GetWindowRect(hwnd_win, &mut win_rect).is_ok() {
-            Some(Rect::new(
-                win_rect.left,
-                win_rect.top,
-                win_rect.right - win_rect.left,
-                win_rect.bottom - win_rect.top,
-            ))
-        } else {
-            None
-        }
-    }
+    get_window_visible_rect_with_source(hwnd).map(|(rect, _)| rect)
 }
 
 /// Get the chrome (GetWindowRect) rect of a window in screen coordinates.
@@ -645,34 +606,18 @@ mod tests {
     use crate::window_id_to_hwnd;
 
     #[test]
-    fn landing_readback_distinguishes_dwm_from_outer_fallback() {
-        let visible = RECT {
-            left: 10,
-            top: 20,
-            right: 110,
-            bottom: 220,
-        };
-        let outer = RECT {
-            left: 5,
-            top: 15,
-            right: 115,
-            bottom: 225,
-        };
-        let result = landing_readback_from_raw(Some(visible), Some(outer));
+    fn visible_readback_distinguishes_dwm_from_fallback() {
+        let visible = Rect::new(10, 20, 100, 200);
+        let fallback = Rect::new(5, 15, 110, 210);
         assert_eq!(
-            result.actual_visible_rect,
-            Some(Rect::new(10, 20, 100, 200))
+            visible_rect_with_source(Some(visible), || panic!("fallback must not be read")),
+            Some((visible, true))
         );
-        assert_eq!(result.actual_outer_rect, Some(Rect::new(5, 15, 110, 210)));
-        assert!(result.actual_visible_from_dwm);
-
-        let fallback = landing_readback_from_raw(None, Some(outer));
         assert_eq!(
-            fallback.actual_visible_rect,
-            Some(Rect::new(5, 15, 110, 210))
+            visible_rect_with_source(None, || Some(fallback)),
+            Some((fallback, false))
         );
-        assert_eq!(fallback.actual_visible_rect, fallback.actual_outer_rect);
-        assert!(!fallback.actual_visible_from_dwm);
+        assert_eq!(visible_rect_with_source(None, || None), None);
     }
 
     #[test]

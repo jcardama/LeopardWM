@@ -6,7 +6,6 @@ mod surface_child;
 use crate::types::{PlatformConfig, Win32Error};
 use crate::window_id_to_hwnd;
 use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
-use crate::window_query::LandingReadback;
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
 use leopardwm_ipc::log_text;
 use std::collections::{HashMap, HashSet};
@@ -931,6 +930,7 @@ fn apply_placements_inner(
         &async_deferrals,
         &mut retry_state.queued_endpoints,
         &frame_generations,
+        async_flag == SET_WINDOW_POS_FLAGS(0),
     );
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
         for entry in &entries {
@@ -1164,7 +1164,7 @@ fn apply_placements_inner(
                     unsafe { GetWindowRect(hwnd, &mut rect).ok() }.map(|_| (rect.left, rect.top))
                 })
             },
-            crate::window_query::get_window_landing_readback,
+            landing_readback,
         )
     } else {
         Vec::new()
@@ -1191,6 +1191,23 @@ fn apply_placements_inner(
         landings,
         submitted_outer_rects,
     })
+}
+
+#[derive(Default)]
+struct LandingReadback {
+    actual_visible_rect: Option<Rect>,
+    actual_outer_rect: Option<Rect>,
+    actual_visible_from_dwm: bool,
+}
+
+fn landing_readback(window_id: WindowId) -> LandingReadback {
+    let visible = crate::window_query::get_window_visible_rect_with_source(window_id);
+    let actual_outer_rect = crate::window_query::get_window_chrome_rect(window_id);
+    LandingReadback {
+        actual_visible_rect: visible.map(|(rect, _)| rect),
+        actual_outer_rect,
+        actual_visible_from_dwm: visible.is_some_and(|(_, from_dwm)| from_dwm),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2116,6 +2133,7 @@ fn position_entries(entries: &[DeferEntry], post_animation_landing: bool) -> (u3
         &pending,
         &mut queued_endpoints,
         &mover::generations(),
+        true,
     );
     (applied, failures)
 }
@@ -2126,6 +2144,7 @@ fn position_entries_for_pending(
     pending: &AsyncPositionDeferrals,
     queued_endpoints: &mut HashMap<WindowId, (i32, i32, i32, i32)>,
     frame_generations: &HashMap<WindowId, u64>,
+    track_submissions: bool,
 ) -> (u32, HashSet<u64>, HashSet<WindowId>) {
     position_entries_with_pending(
         entries,
@@ -2133,6 +2152,7 @@ fn position_entries_for_pending(
         pending,
         queued_endpoints,
         frame_generations,
+        track_submissions,
         |entry| unsafe {
             let flags = (if entry.frame_refresh.is_some() {
                 entry.flags
@@ -2168,18 +2188,21 @@ where
         &AsyncPositionDeferrals::default(),
         &mut queued_endpoints,
         &mover::generations(),
+        true,
         queue_endpoint,
         position_batch,
     );
     (applied, failures)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn position_entries_with_pending<Q, P>(
     entries: &[DeferEntry],
     post_animation_landing: bool,
     deferrals: &AsyncPositionDeferrals,
     queued_endpoints: &mut HashMap<WindowId, (i32, i32, i32, i32)>,
     frame_generations: &HashMap<WindowId, u64>,
+    track_submissions: bool,
     mut queue_endpoint: Q,
     position_batch: P,
 ) -> (u32, HashSet<u64>, HashSet<WindowId>)
@@ -2210,7 +2233,9 @@ where
             tracing::warn!(window_id = entry.window_id, %error, "Could not queue animation endpoint");
             failures.insert(entry.window_id);
         } else {
-            submitted_window_ids.insert(entry.window_id);
+            if track_submissions {
+                submitted_window_ids.insert(entry.window_id);
+            }
             queued_endpoints.insert(entry.window_id, endpoint_target);
             record_async_position(entry, origin);
         }
@@ -2241,7 +2266,9 @@ where
             note_synchronous_move(entry.window_id);
         }
     }
-    submitted_window_ids.extend(synchronous_entries.iter().map(|entry| entry.window_id));
+    if track_submissions {
+        submitted_window_ids.extend(synchronous_entries.iter().map(|entry| entry.window_id));
+    }
     let batch_failures = position_batch(&synchronous_entries);
     for (entry, origin) in synchronous_entries.iter().zip(origins) {
         if batch_failures.contains(&entry.window_id) {
@@ -6121,6 +6148,7 @@ pub(crate) mod tests {
                 &AsyncPositionDeferrals::default(),
                 &mut HashMap::new(),
                 &HashMap::new(),
+                true,
                 |_| Ok(()),
                 |entries| {
                     assert_eq!(entries.len(), 1);
@@ -6263,6 +6291,7 @@ pub(crate) mod tests {
                 &deferrals,
                 &mut HashMap::new(),
                 &HashMap::new(),
+                true,
                 |entry| {
                     assert!(endpoint);
                     apply_then_move(entry);
@@ -6586,11 +6615,45 @@ pub(crate) mod tests {
             &AsyncPositionDeferrals::default(),
             &mut HashMap::new(),
             &mover::generations(),
+            true,
             |_| panic!("ordinary positioning must not queue an endpoint"),
             |_| HashSet::new(),
         );
-        mover::forget(marked);
         assert_eq!(submitted, HashSet::from([normal]));
+        let (_, _, untracked) = position_entries_with_pending(
+            &entries,
+            false,
+            &AsyncPositionDeferrals::default(),
+            &mut HashMap::new(),
+            &mover::generations(),
+            false,
+            |_| panic!("ordinary positioning must not queue an endpoint"),
+            |_| HashSet::new(),
+        );
+        assert!(untracked.is_empty());
+        assert_eq!(untracked.capacity(), 0);
+        let deferrals = AsyncPositionDeferrals {
+            pending: HashSet::from([normal]),
+            ..Default::default()
+        };
+        for (track, expected) in [(true, HashSet::from([normal])), (false, HashSet::new())] {
+            let (_, _, submitted) = position_entries_with_pending(
+                &entries,
+                false,
+                &deferrals,
+                &mut HashMap::new(),
+                &mover::generations(),
+                track,
+                |_| Ok(()),
+                |_| HashSet::new(),
+            );
+            assert_eq!(submitted, expected);
+            if !track {
+                assert_eq!(submitted.capacity(), 0);
+            }
+        }
+        clear_async_position(normal);
+        mover::forget(marked);
     }
 
     #[test]
@@ -6604,6 +6667,7 @@ pub(crate) mod tests {
             &AsyncPositionDeferrals::default(),
             &mut queued_endpoints,
             &mover::generations(),
+            true,
             |entry| {
                 queued.push(entry.window_id);
                 if entry.window_id == 10 {
@@ -6626,6 +6690,7 @@ pub(crate) mod tests {
             &AsyncPositionDeferrals::default(),
             &mut queued_endpoints,
             &mover::generations(),
+            true,
             |entry| {
                 queued.push(entry.window_id);
                 Ok(())
@@ -6645,6 +6710,7 @@ pub(crate) mod tests {
             &AsyncPositionDeferrals::default(),
             &mut queued_endpoints,
             &mover::generations(),
+            true,
             |entry| {
                 queued.push(entry.window_id);
                 Ok(())
