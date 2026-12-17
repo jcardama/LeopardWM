@@ -389,41 +389,6 @@ fn wait_until(condition: impl Fn() -> bool) -> bool {
 }
 
 #[test]
-fn blocked_position_cannot_land_after_recovery_child_exits() {
-    let desktop = Desktop::new();
-    let canary = Owner::new(&desktop);
-    let blocked = Owner::new(&desktop);
-    blocked.control.hold.store(true, Ordering::SeqCst);
-    let (code, elapsed) = desktop.run_child();
-    assert!(
-        blocked.control.entered.load(Ordering::SeqCst),
-        "fixture did not enter positioning"
-    );
-    assert_eq!(code, 2);
-    assert!(elapsed < Duration::from_secs(4));
-    assert!(
-        !leopardwm_platform_win32::is_move_offscreen_sentinel_position(
-            canary.position().0,
-            canary.position().1
-        ),
-        "private desktop canary was not restored"
-    );
-    blocked.control.release();
-    blocked.drain();
-    let after_release = blocked.position();
-    assert!(
-        leopardwm_platform_win32::is_move_offscreen_sentinel_position(
-            after_release.0,
-            after_release.1
-        ),
-        "blocked recovery move landed after child exited: {after_release:?}"
-    );
-    blocked.place_newer();
-    blocked.drain();
-    assert_eq!(blocked.position(), (333, 333));
-}
-
-#[test]
 fn terminated_child_cannot_land_a_blocked_synchronous_move() {
     let desktop = Desktop::new();
     let blocked = Owner::new(&desktop);
@@ -447,56 +412,87 @@ fn terminated_child_cannot_land_a_blocked_synchronous_move() {
 }
 
 #[test]
-fn already_hung_owner_is_skipped_while_canary_is_restored() {
-    let desktop = Desktop::new();
-    let canary = Owner::new(&desktop);
-    let hung = Owner::new(&desktop);
-    hung.post(HANG);
-    assert!(wait_until(|| hung.control.entered.load(Ordering::SeqCst)));
-    let (code, elapsed) = desktop.run_child();
-    assert_eq!(code, 2);
-    assert!(elapsed < Duration::from_secs(4));
-    assert!(!canary.parked(), "private desktop canary was not restored");
-    assert!(hung.parked());
-    hung.control.release();
-    hung.drain();
-    assert!(
-        hung.parked(),
-        "a recovery move arrived after the owner resumed"
-    );
-    hung.place_newer();
-    hung.drain();
-    assert_eq!(hung.position(), (333, 333));
-}
-
-#[test]
-fn slow_responsive_move_finishes_before_deadline() {
-    let desktop = Desktop::new();
-    let canary = Owner::new(&desktop);
-    let slow = Owner::new(&desktop);
-    slow.control.delay_ms.store(150, Ordering::SeqCst);
-    let (code, _) = desktop.run_child();
-    assert!(slow.control.entered.load(Ordering::SeqCst));
-    assert_eq!(code, 0);
-    assert!(!canary.parked(), "private desktop canary was not restored");
-    assert!(!slow.parked());
-}
-
-#[test]
-fn slow_responsive_owner_restores_both_parked_windows() {
-    let desktop = Desktop::new();
-    let canary = Owner::new(&desktop);
-    let slow = Owner::with_windows(&desktop, 2);
-    slow.control.delay_ms.store(150, Ordering::SeqCst);
-    let (code, _) = desktop.run_child();
-    assert!(slow.control.entered.load(Ordering::SeqCst));
-    assert!(!canary.parked(), "private desktop canary was not restored");
-    assert_eq!(
-        code, 0,
-        "responsive owner's second window should not be skipped"
-    );
-    assert!(!slow.parked());
-    assert!(!is_parked(slow.other_ids[0]));
+fn recovery_handles_owner_states() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        BusyThenResponsive,
+        Responsive,
+        Hung,
+        SlowMoveWithSecondWindow,
+        BlockedMove,
+    }
+    for case in [
+        Case::BusyThenResponsive,
+        Case::Responsive,
+        Case::Hung,
+        Case::SlowMoveWithSecondWindow,
+        Case::BlockedMove,
+    ] {
+        let desktop = Desktop::new();
+        let canary = Owner::new(&desktop);
+        let owner = Owner::with_windows(
+            &desktop,
+            if matches!(case, Case::SlowMoveWithSecondWindow) {
+                2
+            } else {
+                1
+            },
+        );
+        match case {
+            Case::BusyThenResponsive | Case::Hung => {
+                owner.post(HANG);
+                assert!(wait_until(|| owner.control.entered.load(Ordering::SeqCst)));
+            }
+            Case::SlowMoveWithSecondWindow => owner.control.delay_ms.store(150, Ordering::SeqCst),
+            Case::BlockedMove => owner.control.hold.store(true, Ordering::SeqCst),
+            Case::Responsive => {}
+        }
+        let start = Instant::now();
+        let child = desktop.spawn_child();
+        if matches!(case, Case::BusyThenResponsive) {
+            assert!(
+                wait_until(|| !canary.parked()),
+                "{case:?}: canary was not restored"
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            owner.control.release();
+        }
+        let code = child.wait();
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{case:?}: recovery exceeded cap"
+        );
+        assert!(
+            !canary.parked(),
+            "{case:?}: private desktop canary was not restored"
+        );
+        match case {
+            Case::Responsive | Case::BusyThenResponsive | Case::SlowMoveWithSecondWindow => {
+                assert_eq!(code, 0, "{case:?}: responsive owner was not restored");
+                assert!(!owner.parked(), "{case:?}: owner stayed parked");
+                for &id in &owner.other_ids {
+                    assert!(!is_parked(id), "{case:?}: second window stayed parked");
+                }
+                if matches!(case, Case::SlowMoveWithSecondWindow) {
+                    assert!(owner.control.entered.load(Ordering::SeqCst));
+                }
+            }
+            Case::Hung | Case::BlockedMove => {
+                assert!(owner.control.entered.load(Ordering::SeqCst));
+                assert_eq!(code, 2, "{case:?}: blocked owner should be incomplete");
+                assert!(owner.parked(), "{case:?}: blocked owner moved prematurely");
+                owner.control.release();
+                owner.drain();
+                assert!(
+                    owner.parked(),
+                    "{case:?}: a recovery move landed after child exit"
+                );
+                owner.place_newer();
+                owner.drain();
+                assert_eq!(owner.position(), (333, 333));
+            }
+        }
+    }
 }
 
 #[test]

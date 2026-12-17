@@ -483,54 +483,77 @@ pub fn restore_parked_windows_before_exit(deadline: Instant) -> ParkedRestore {
     let cutoff = deadline
         .checked_sub(Duration::from_millis(200))
         .unwrap_or(deadline);
-    let mut owners = HashMap::new();
+    let mut owners: HashMap<u32, VecDeque<_>> = HashMap::new();
+    let mut pending = VecDeque::new();
+    for &(id, identity) in &candidates {
+        let windows = owners.entry(identity.thread_id).or_insert_with(|| {
+            pending.push_back(identity.thread_id);
+            VecDeque::new()
+        });
+        windows.push_back((id, identity));
+    }
+    let mut answered = HashSet::new();
     let mut moving = HashMap::new();
-    let mut pending: VecDeque<_> = candidates.iter().copied().collect();
-    while !pending.is_empty() && Instant::now() < cutoff {
-        let round = pending.len();
-        for _ in 0..round {
-            if Instant::now() >= cutoff {
-                break;
-            }
-            let (id, identity) = pending.pop_front().unwrap();
-            let Ok(hwnd) = window_id_to_hwnd(id) else {
-                continue;
-            };
-            if !*owners
-                .entry(identity.thread_id)
-                .or_insert_with(|| crate::placement::placement_owner_answers(hwnd, 50))
-            {
-                incomplete = true;
-                continue;
-            }
-            if let Some(&previous) = moving.get(&identity.thread_id) {
-                if RECOVERY_MOVES
-                    .lock()
-                    .unwrap_or_else(crate::recover_poisoned_mutex)
-                    .contains(&previous)
-                {
-                    pending.push_back((id, identity));
-                    continue;
-                }
-                moving.remove(&identity.thread_id);
-            }
-            if Instant::now() >= cutoff {
-                pending.push_front((id, identity));
-                break;
-            }
-            restore_parked_candidate(id, identity, &work_area, cutoff);
+    while let Some(thread_id) = pending.pop_front() {
+        if Instant::now() >= cutoff {
+            pending.push_front(thread_id);
+            break;
+        }
+        let &(id, identity) = owners[&thread_id].front().unwrap();
+        if let Some(&previous) = moving.get(&thread_id) {
             if RECOVERY_MOVES
                 .lock()
                 .unwrap_or_else(crate::recover_poisoned_mutex)
-                .contains(&id)
+                .contains(&previous)
             {
-                moving.insert(identity.thread_id, id);
+                pending.push_back(thread_id);
+                std::thread::sleep(
+                    Duration::from_millis(5).min(cutoff.saturating_duration_since(Instant::now())),
+                );
+                continue;
             }
+            moving.remove(&thread_id);
         }
-        if !pending.is_empty() && Instant::now() < cutoff {
-            std::thread::sleep(
-                Duration::from_millis(5).min(cutoff.saturating_duration_since(Instant::now())),
-            );
+        let Ok(hwnd) = window_id_to_hwnd(id) else {
+            owners.get_mut(&thread_id).unwrap().pop_front();
+            if !owners[&thread_id].is_empty() {
+                pending.push_back(thread_id);
+            }
+            continue;
+        };
+        if !answered.contains(&thread_id) {
+            let timeout = cutoff
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(50) as u32;
+            if timeout == 0 {
+                pending.push_front(thread_id);
+                break;
+            }
+            if !crate::placement::placement_owner_answers(hwnd, timeout) {
+                pending.push_back(thread_id);
+                std::thread::sleep(
+                    Duration::from_millis(5).min(cutoff.saturating_duration_since(Instant::now())),
+                );
+                continue;
+            }
+            answered.insert(thread_id);
+        }
+        if Instant::now() >= cutoff {
+            pending.push_front(thread_id);
+            break;
+        }
+        owners.get_mut(&thread_id).unwrap().pop_front();
+        restore_parked_candidate(id, identity, &work_area, cutoff);
+        if RECOVERY_MOVES
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex)
+            .contains(&id)
+        {
+            moving.insert(thread_id, id);
+        }
+        if !owners[&thread_id].is_empty() {
+            pending.push_back(thread_id);
         }
     }
     incomplete |= !pending.is_empty();
