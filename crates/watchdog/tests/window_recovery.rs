@@ -1,16 +1,17 @@
 #![cfg(windows)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, ResumeThread, SuspendThread,
+    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetPropW,
@@ -31,6 +32,11 @@ unsafe extern "system" {
         attributes: *const c_void,
     ) -> *mut c_void;
     fn CloseDesktop(desktop: *mut c_void) -> i32;
+    fn EnumDesktopWindows(
+        desktop: *mut c_void,
+        callback: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        data: LPARAM,
+    ) -> BOOL;
     fn GetThreadDesktop(thread: u32) -> *mut c_void;
     fn SetThreadDesktop(desktop: *mut c_void) -> i32;
     fn GetProcessWindowStation() -> *mut c_void;
@@ -102,6 +108,9 @@ impl Desktop {
         }
     }
     fn spawn_child(&self) -> RecoveryChild {
+        self.spawn_child_with_flags(PROCESS_CREATION_FLAGS(0))
+    }
+    fn spawn_child_with_flags(&self, flags: PROCESS_CREATION_FLAGS) -> RecoveryChild {
         let exe = env!("CARGO_BIN_EXE_leopardwm-watchdog");
         let executable: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
         let mut command: Vec<u16> = format!("\"{exe}\" --leopardwm-recover-windows")
@@ -122,7 +131,7 @@ impl Desktop {
                 None,
                 None,
                 false,
-                PROCESS_CREATION_FLAGS(0),
+                flags,
                 None,
                 PCWSTR::null(),
                 &startup,
@@ -131,6 +140,23 @@ impl Desktop {
             .expect("launch private recovery child");
         }
         RecoveryChild(process)
+    }
+    fn window_order(&self) -> Vec<u64> {
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+            let ids = &mut *(data.0 as *mut Vec<u64>);
+            ids.push(hwnd.0 as usize as u64);
+            BOOL(1)
+        }
+        let mut ids = Vec::new();
+        assert!(unsafe {
+            EnumDesktopWindows(
+                self.handle as *mut c_void,
+                Some(collect),
+                LPARAM((&mut ids as *mut Vec<u64>) as isize),
+            )
+        }
+        .as_bool());
+        ids
     }
     fn run_child(&self) -> (u32, Duration) {
         let start = Instant::now();
@@ -183,6 +209,11 @@ struct Control {
     watch_late: AtomicBool,
     placing_newer: AtomicBool,
     late_move: AtomicBool,
+    suspend_on_position: AtomicBool,
+    child_thread: AtomicUsize,
+    suspended: AtomicBool,
+    position_calls: AtomicU64,
+    destroyed: AtomicBool,
 }
 impl Control {
     fn release(&self) {
@@ -194,10 +225,20 @@ const HANG: u32 = WM_APP + 92;
 const BARRIER: u32 = WM_APP + 93;
 const SENT_ONLY: u32 = WM_APP + 94;
 const PLACE_NEWER: u32 = WM_APP + 95;
+const DESTROY_FIXTURE: u32 = WM_APP + 96;
 unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetPropW(hwnd, w!("LeopardWMRecoveryTestControl")).0;
     if !ptr.is_null() {
         let control = &*(ptr as *const Control);
+        if msg == WM_WINDOWPOSCHANGING {
+            control.position_calls.fetch_add(1, Ordering::SeqCst);
+            if control.suspend_on_position.swap(false, Ordering::SeqCst) {
+                let thread = HANDLE(control.child_thread.load(Ordering::SeqCst) as *mut c_void);
+                control
+                    .suspended
+                    .store(SuspendThread(thread) != u32::MAX, Ordering::SeqCst);
+            }
+        }
         if msg == HANG || msg == WM_WINDOWPOSCHANGING && control.hold.swap(false, Ordering::SeqCst)
         {
             control.entered.store(true, Ordering::SeqCst);
@@ -307,7 +348,16 @@ impl Owner {
             tx.send((ids, GetCurrentThreadId())).unwrap();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                DispatchMessageW(&msg);
+                if msg.message == DESTROY_FIXTURE {
+                    let index = windows
+                        .iter()
+                        .position(|hwnd| hwnd.0 as usize == msg.wParam.0)
+                        .unwrap();
+                    DestroyWindow(windows.remove(index)).unwrap();
+                    own_control.destroyed.store(true, Ordering::SeqCst);
+                } else {
+                    DispatchMessageW(&msg);
+                }
             }
             for hwnd in windows {
                 let _ = DestroyWindow(hwnd);
@@ -411,10 +461,78 @@ fn terminated_child_cannot_land_a_blocked_synchronous_move() {
     assert_eq!(blocked.position(), (333, 333));
 }
 
+fn stale_owner_head_does_not_block_sibling() {
+    let desktop = Desktop::new();
+    let owner = Owner::with_windows(&desktop, 2);
+    let canary = Owner::new(&desktop);
+    let order = desktop.window_order();
+    let canary_index = order.iter().position(|&id| id == canary.id).unwrap();
+    let a_index = order.iter().position(|&id| id == owner.id).unwrap();
+    let b_index = order
+        .iter()
+        .position(|&id| id == owner.other_ids[0])
+        .unwrap();
+    assert!(
+        canary_index < a_index && canary_index < b_index,
+        "fixture canary must precede the owner windows"
+    );
+    let (stale, survivor) = if a_index < b_index {
+        (owner.id, owner.other_ids[0])
+    } else {
+        (owner.other_ids[0], owner.id)
+    };
+    canary.control.hold.store(true, Ordering::SeqCst);
+    canary
+        .control
+        .suspend_on_position
+        .store(true, Ordering::SeqCst);
+    let child = desktop.spawn_child_with_flags(CREATE_SUSPENDED);
+    canary
+        .control
+        .child_thread
+        .store(child.0.hThread.0 as usize, Ordering::SeqCst);
+    assert_ne!(unsafe { ResumeThread(child.0.hThread) }, u32::MAX);
+    assert!(
+        wait_until(|| canary.control.entered.load(Ordering::SeqCst)),
+        "canary positioning did not start"
+    );
+    assert!(
+        canary.control.suspended.load(Ordering::SeqCst),
+        "could not suspend recovery child"
+    );
+    assert_eq!(
+        owner.control.position_calls.load(Ordering::SeqCst),
+        0,
+        "owner was reached before the capture barrier"
+    );
+    assert!(is_parked(survivor));
+    unsafe {
+        PostThreadMessageW(
+            owner.thread_id,
+            DESTROY_FIXTURE,
+            WPARAM(stale as usize),
+            LPARAM(0),
+        )
+    }
+    .unwrap();
+    assert!(
+        wait_until(|| owner.control.destroyed.load(Ordering::SeqCst)),
+        "fixture window was not destroyed"
+    );
+    canary.control.release();
+    assert_ne!(unsafe { ResumeThread(child.0.hThread) }, u32::MAX);
+    let code = child.wait();
+    assert!(!canary.parked(), "private desktop canary was not restored");
+    assert_eq!(code, 0, "destroyed queue head blocked its live sibling");
+    assert!(!is_parked(survivor), "live sibling stayed parked");
+}
+
 #[test]
 fn recovery_handles_owner_states() {
     #[derive(Clone, Copy, Debug)]
     enum Case {
+        HungWithManyResponsive,
+        StaleHead,
         BusyThenResponsive,
         Responsive,
         Hung,
@@ -422,22 +540,36 @@ fn recovery_handles_owner_states() {
         BlockedMove,
     }
     for case in [
+        Case::HungWithManyResponsive,
+        Case::StaleHead,
         Case::BusyThenResponsive,
         Case::Responsive,
         Case::Hung,
         Case::SlowMoveWithSecondWindow,
         Case::BlockedMove,
     ] {
+        if matches!(case, Case::StaleHead) {
+            stale_owner_head_does_not_block_sibling();
+            continue;
+        }
         let desktop = Desktop::new();
         let canary = Owner::new(&desktop);
         let owner = Owner::with_windows(
             &desktop,
-            if matches!(case, Case::SlowMoveWithSecondWindow) {
-                2
-            } else {
-                1
+            match case {
+                Case::SlowMoveWithSecondWindow => 2,
+                Case::HungWithManyResponsive => 16,
+                _ => 1,
             },
         );
+        let hung = if matches!(case, Case::HungWithManyResponsive) {
+            let hung = Owner::new(&desktop);
+            hung.post(HANG);
+            assert!(wait_until(|| hung.control.entered.load(Ordering::SeqCst)));
+            Some(hung)
+        } else {
+            None
+        };
         match case {
             Case::BusyThenResponsive | Case::Hung => {
                 owner.post(HANG);
@@ -445,7 +577,8 @@ fn recovery_handles_owner_states() {
             }
             Case::SlowMoveWithSecondWindow => owner.control.delay_ms.store(150, Ordering::SeqCst),
             Case::BlockedMove => owner.control.hold.store(true, Ordering::SeqCst),
-            Case::Responsive => {}
+            Case::Responsive | Case::HungWithManyResponsive => {}
+            Case::StaleHead => unreachable!(),
         }
         let start = Instant::now();
         let child = desktop.spawn_child();
@@ -467,6 +600,19 @@ fn recovery_handles_owner_states() {
             "{case:?}: private desktop canary was not restored"
         );
         match case {
+            Case::StaleHead => unreachable!(),
+            Case::HungWithManyResponsive => {
+                assert_eq!(code, 2);
+                assert!(!owner.parked(), "{case:?}: responsive owner stayed parked");
+                for &id in &owner.other_ids {
+                    assert!(!is_parked(id), "{case:?}: responsive sibling stayed parked");
+                }
+                let hung = hung.as_ref().unwrap();
+                assert!(hung.parked());
+                hung.control.release();
+                hung.drain();
+                assert!(hung.parked(), "hung owner received a late restore");
+            }
             Case::Responsive | Case::BusyThenResponsive | Case::SlowMoveWithSecondWindow => {
                 assert_eq!(code, 0, "{case:?}: responsive owner was not restored");
                 assert!(!owner.parked(), "{case:?}: owner stayed parked");
