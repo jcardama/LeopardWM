@@ -9,7 +9,7 @@
 use crate::config::OffscreenMode;
 use crate::state::*;
 use leopardwm_core_layout::{Rect, Visibility, WindowPlacement};
-use leopardwm_platform_win32::{MonitorId, MonitorInfo, PlacementLanding};
+use leopardwm_platform_win32::{MonitorId, MonitorInfo, PlacementLanding, RawRect};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
@@ -398,21 +398,24 @@ pub(crate) fn landing_origin_drift(landing: &PlacementLanding) -> Option<(i32, i
 }
 
 fn derived_landed_frame_insets(
-    actual_outer: Option<Rect>,
-    actual_visible: Option<Rect>,
+    actual_outer: Option<RawRect>,
+    actual_visible: Option<RawRect>,
 ) -> Option<(i64, i64, i64, i64)> {
     let outer = actual_outer?;
     let visible = actual_visible?;
     Some((
         i64::from(visible.x) - i64::from(outer.x),
         i64::from(visible.y) - i64::from(outer.y),
-        i64::from(outer.x) + i64::from(outer.width)
-            - i64::from(visible.x)
-            - i64::from(visible.width),
-        i64::from(outer.y) + i64::from(outer.height)
-            - i64::from(visible.y)
-            - i64::from(visible.height),
+        i64::from(outer.x) + outer.width - i64::from(visible.x) - visible.width,
+        i64::from(outer.y) + outer.height - i64::from(visible.y) - visible.height,
     ))
+}
+
+fn raw_rect_debug(rect: RawRect) -> String {
+    format!(
+        "Rect {{ x: {}, y: {}, width: {}, height: {} }}",
+        rect.x, rect.y, rect.width, rect.height
+    )
 }
 
 fn optional_debug<T: std::fmt::Debug>(value: Option<T>) -> String {
@@ -886,12 +889,13 @@ impl AppState {
                 landing,
             ) {
                 warn!(
-                    "Window {} landed {}px,{}px away from its requested origin: requested {:?}, actual visible {:?}, submitted outer {}, actual outer {}, used frame insets {}, derived landed insets {}",
-                    window_id, dx, dy, landing.requested_rect, actual,
+                    "Window {} landed {}px,{}px away from its requested origin: requested {:?}, actual visible {}, submitted outer {}, actual outer {}, used frame insets {}, derived landed insets {}",
+                    window_id, dx, dy, landing.requested_rect,
+                    landing.raw_actual_visible_rect.map_or_else(|| format!("{actual:?}"), raw_rect_debug),
                     optional_debug(landing.submitted_outer_rect),
-                    optional_debug(landing.actual_outer_rect),
+                    landing.raw_actual_outer_rect.map_or_else(|| optional_debug(landing.actual_outer_rect), raw_rect_debug),
                     optional_debug(landing.used_frame_insets),
-                    optional_debug(derived_landed_frame_insets(landing.actual_outer_rect, landing.actual_visible_rect))
+                    optional_debug(derived_landed_frame_insets(landing.raw_actual_outer_rect, landing.raw_actual_visible_rect))
                 );
             }
         }
@@ -1458,6 +1462,8 @@ mod tests {
                 measurement_deferred: false,
                 submitted_outer_rect: None,
                 used_frame_insets: None,
+                raw_actual_visible_rect: None,
+                raw_actual_outer_rect: None,
             }],
             &[],
         );
@@ -1665,6 +1671,8 @@ mod tests {
                 measurement_deferred: false,
                 submitted_outer_rect: None,
                 used_frame_insets: None,
+                raw_actual_visible_rect: None,
+                raw_actual_outer_rect: None,
             }],
             &[],
         );
@@ -1753,6 +1761,18 @@ mod tests {
             submitted_outer_rect: Some(Rect::new(92, 38, 916, 1404)),
             actual_outer_rect: Some(Rect::new(0, 40, 1100, 1400)),
             used_frame_insets: Some((8, 0, 8, 8)),
+            raw_actual_visible_rect: Some(RawRect {
+                x: 100,
+                y: 29,
+                width: 900,
+                height: 1405,
+            }),
+            raw_actual_outer_rect: Some(RawRect {
+                x: 0,
+                y: 40,
+                width: 1100,
+                height: 1400,
+            }),
             failed: false,
             unreadable: false,
             measurement_deferred: false,
@@ -1783,7 +1803,7 @@ mod tests {
     #[test]
     fn origin_drift_warning_preserves_extreme_and_nonpositive_outer_geometry() {
         let mut landing = drifting_landing();
-        landing.actual_outer_rect = Some(Rect {
+        landing.raw_actual_outer_rect = Some(RawRect {
             x: i32::MIN,
             y: 40,
             width: -1,
@@ -1803,6 +1823,7 @@ mod tests {
         let mut landing = drifting_landing();
         landing.submitted_outer_rect = None;
         landing.actual_outer_rect = None;
+        landing.raw_actual_outer_rect = None;
         landing.used_frame_insets = None;
         let warnings = landing_warnings(landing.clone(), PhysicalKind::Unchanged, false);
         assert_eq!(warnings.len(), 1);
@@ -1818,6 +1839,51 @@ mod tests {
         let warnings = landing_warnings(landing, PhysicalKind::Unchanged, false);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("used frame insets (0, 0, 0, 0)"));
+    }
+
+    #[test]
+    fn origin_drift_warning_preserves_dwm_failure_and_raw_inverted_bounds() {
+        let mut landing = drifting_landing();
+        landing.actual_visible_rect = landing.actual_outer_rect;
+        landing.raw_actual_visible_rect = None;
+        let warnings = landing_warnings(landing.clone(), PhysicalKind::Unchanged, false);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("derived landed insets unavailable"),
+            "{}",
+            warnings[0]
+        );
+        assert!(!warnings[0].contains("derived landed insets (0, 0, 0, 0)"));
+
+        landing.raw_actual_visible_rect = Some(RawRect {
+            x: 100,
+            y: 29,
+            width: -50,
+            height: -60,
+        });
+        landing.raw_actual_outer_rect = Some(RawRect {
+            x: 0,
+            y: 40,
+            width: -100,
+            height: -200,
+        });
+        let warnings = landing_warnings(landing, PhysicalKind::Unchanged, false);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("actual visible Rect { x: 100, y: 29, width: -50, height: -60 }"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("actual outer Rect { x: 0, y: 40, width: -100, height: -200 }"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("derived landed insets (100, -11, -150, -129)"),
+            "{}",
+            warnings[0]
+        );
     }
 
     #[test]
@@ -1888,6 +1954,8 @@ mod tests {
                         measurement_deferred: deferred,
                         submitted_outer_rect: None,
                         used_frame_insets: None,
+                        raw_actual_visible_rect: None,
+                        raw_actual_outer_rect: None,
                     }],
                     &[],
                 );
@@ -1932,6 +2000,8 @@ mod tests {
                 measurement_deferred: false,
                 submitted_outer_rect: None,
                 used_frame_insets: None,
+                raw_actual_visible_rect: None,
+                raw_actual_outer_rect: None,
             }],
             &[],
         );
@@ -1977,6 +2047,8 @@ mod tests {
                 measurement_deferred: false,
                 submitted_outer_rect: None,
                 used_frame_insets: None,
+                raw_actual_visible_rect: None,
+                raw_actual_outer_rect: None,
             }],
             &[],
         );
@@ -2015,6 +2087,8 @@ mod tests {
                 measurement_deferred: false,
                 submitted_outer_rect: None,
                 used_frame_insets: None,
+                raw_actual_visible_rect: None,
+                raw_actual_outer_rect: None,
             }],
             &[],
         );
@@ -2318,6 +2392,8 @@ mod tests {
                 measurement_deferred: false,
                 submitted_outer_rect: None,
                 used_frame_insets: None,
+                raw_actual_visible_rect: None,
+                raw_actual_outer_rect: None,
             }],
             &[],
         );

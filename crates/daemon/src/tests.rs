@@ -1603,6 +1603,8 @@ fn test_outer_animation_pump_preserves_newer_frame_and_resumes_after_sync_supers
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }],
         &[],
     );
@@ -1796,6 +1798,8 @@ fn test_interrupted_recovery_settles_ghosts_scroll_nudge_and_focus_after_retry()
                     measurement_deferred: false,
                     submitted_outer_rect: None,
                     used_frame_insets: None,
+                    raw_actual_visible_rect: None,
+                    raw_actual_outer_rect: None,
                 }],
             },
         },
@@ -2238,6 +2242,8 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         })
         .collect();
     state.consume_physical_landings(request_id, invalidation_id, &landings, &[]);
@@ -2298,6 +2304,8 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
                         measurement_deferred: false,
                         submitted_outer_rect: None,
                         used_frame_insets: None,
+                        raw_actual_visible_rect: None,
+                        raw_actual_outer_rect: None,
                     },
                     leopardwm_platform_win32::PlacementLanding {
                         window_id: PEER,
@@ -2310,6 +2318,8 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
                         measurement_deferred: false,
                         submitted_outer_rect: None,
                         used_frame_insets: None,
+                        raw_actual_visible_rect: None,
+                        raw_actual_outer_rect: None,
                     },
                 ],
             },
@@ -2399,6 +2409,8 @@ fn test_filtered_empty_apply_releases_only_safe_pending_ghost_sources() {
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }],
         &[],
     );
@@ -2550,6 +2562,8 @@ fn test_apply_layout_preserves_full_partial_native_width_without_parking_follow_
                     measurement_deferred: false,
                     submitted_outer_rect: None,
                     used_frame_insets: None,
+                    raw_actual_visible_rect: None,
+                    raw_actual_outer_rect: None,
                 }],
             },
         },
@@ -2606,6 +2620,8 @@ fn test_primary_feedback_survives_ordinary_contained_landing() {
                     measurement_deferred: false,
                     submitted_outer_rect: None,
                     used_frame_insets: None,
+                    raw_actual_visible_rect: None,
+                    raw_actual_outer_rect: None,
                 }],
             },
         },
@@ -2653,6 +2669,8 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }],
         &[],
     );
@@ -2678,6 +2696,8 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
                     measurement_deferred: false,
                     submitted_outer_rect: None,
                     used_frame_insets: None,
+                    raw_actual_visible_rect: None,
+                    raw_actual_outer_rect: None,
                 }],
             },
         },
@@ -2726,6 +2746,8 @@ fn test_landing_origin_drift() {
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }
     };
 
@@ -2858,6 +2880,8 @@ fn test_animation_projection_runs_once_and_preserves_full_partial_geometry() {
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }],
     };
     assert!(matches!(
@@ -21741,6 +21765,8 @@ fn floating_mismatched_landing_state(owner: &OffscreenResizeOwner, readable: boo
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }],
         &[],
     );
@@ -22437,6 +22463,8 @@ fn consume_visible_recheck_landing(
             measurement_deferred,
             submitted_outer_rect: None,
             used_frame_insets: None,
+            raw_actual_visible_rect: None,
+            raw_actual_outer_rect: None,
         }],
         &[],
     );

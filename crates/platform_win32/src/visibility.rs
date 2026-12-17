@@ -1083,6 +1083,8 @@ mod tests {
                             measurement_deferred: false,
                             submitted_outer_rect: None,
                             used_frame_insets: None,
+                            raw_actual_visible_rect: None,
+                            raw_actual_outer_rect: None,
                         },
                         crate::placement::PlacementLanding {
                             window_id: 20,
@@ -1095,6 +1097,8 @@ mod tests {
                             measurement_deferred: false,
                             submitted_outer_rect: None,
                             used_frame_insets: None,
+                            raw_actual_visible_rect: None,
+                            raw_actual_outer_rect: None,
                         },
                     ],
                     ..Default::default()
@@ -1127,6 +1131,8 @@ mod tests {
                         measurement_deferred: false,
                         submitted_outer_rect: None,
                         used_frame_insets: None,
+                        raw_actual_visible_rect: None,
+                        raw_actual_outer_rect: None,
                     }],
                     ..Default::default()
                 })
@@ -1185,6 +1191,8 @@ mod tests {
                             measurement_deferred: false,
                             submitted_outer_rect: None,
                             used_frame_insets: None,
+                            raw_actual_visible_rect: None,
+                            raw_actual_outer_rect: None,
                         },
                         crate::placement::PlacementLanding {
                             window_id: 50,
@@ -1197,6 +1205,8 @@ mod tests {
                             measurement_deferred: false,
                             submitted_outer_rect: None,
                             used_frame_insets: None,
+                            raw_actual_visible_rect: None,
+                            raw_actual_outer_rect: None,
                         },
                     ],
                     ..Default::default()
