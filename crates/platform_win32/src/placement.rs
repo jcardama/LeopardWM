@@ -6,7 +6,7 @@ mod surface_child;
 use crate::types::{PlatformConfig, Win32Error};
 use crate::window_id_to_hwnd;
 use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
-use crate::window_query::{LandingReadback, RawRect};
+use crate::window_query::LandingReadback;
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
 use leopardwm_ipc::log_text;
 use std::collections::{HashMap, HashSet};
@@ -612,8 +612,7 @@ pub struct PlacementLanding {
     pub requested_visibility: Visibility,
     pub actual_visible_rect: Option<Rect>,
     pub actual_outer_rect: Option<Rect>,
-    pub raw_actual_visible_rect: Option<RawRect>,
-    pub raw_actual_outer_rect: Option<RawRect>,
+    pub actual_visible_from_dwm: bool,
     pub submitted_outer_rect: Option<Rect>,
     pub used_frame_insets: Option<(i32, i32, i32, i32)>,
     pub failed: bool,
@@ -1237,8 +1236,7 @@ fn collect_placement_landings_with_recoveries(
             let LandingReadback {
                 actual_visible_rect,
                 actual_outer_rect,
-                raw_visible_rect,
-                raw_outer_rect,
+                actual_visible_from_dwm,
             } = if unmeasured {
                 LandingReadback::default()
             } else {
@@ -1255,8 +1253,7 @@ fn collect_placement_landings_with_recoveries(
                 measurement_deferred: unmeasured,
                 actual_visible_rect,
                 actual_outer_rect,
-                raw_actual_visible_rect: raw_visible_rect,
-                raw_actual_outer_rect: raw_outer_rect,
+                actual_visible_from_dwm,
                 submitted_outer_rect: failures
                     .submitted_geometry
                     .get(&placement.window_id)
@@ -3932,7 +3929,7 @@ pub(crate) mod tests {
             |_| LandingReadback {
                 actual_visible_rect: Some(measured),
                 actual_outer_rect: Some(measured),
-                ..Default::default()
+                actual_visible_from_dwm: true,
             },
         );
         assert!(!submissions.contains_key(&window_id));
@@ -3940,6 +3937,7 @@ pub(crate) mod tests {
         assert!(!landings[0].measurement_deferred);
         assert_eq!(landings[0].actual_visible_rect, Some(measured));
         assert_eq!(landings[0].actual_outer_rect, Some(measured));
+        assert!(landings[0].actual_visible_from_dwm);
 
         submissions.insert(
             window_id,
@@ -8394,8 +8392,7 @@ pub(crate) mod tests {
             measurement_deferred: false,
             submitted_outer_rect: None,
             used_frame_insets: None,
-            raw_actual_visible_rect: None,
-            raw_actual_outer_rect: None,
+            actual_visible_from_dwm: false,
         };
         let submitted_outer_rects = HashMap::from([(0, submitted)]);
         let mut cache = PlacementCache::new();

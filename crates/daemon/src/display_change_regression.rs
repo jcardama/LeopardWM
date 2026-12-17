@@ -2652,8 +2652,7 @@ fn test_deferred_landing_provenance_survives_suppression_and_another_correction(
             measurement_deferred: true,
             submitted_outer_rect: None,
             used_frame_insets: None,
-            raw_actual_visible_rect: None,
-            raw_actual_outer_rect: None,
+            actual_visible_from_dwm: false,
         })
         .collect();
     let (request_id, invalidation_id) = state.physical_request_ids();

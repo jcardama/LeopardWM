@@ -456,20 +456,11 @@ pub fn cursor_is_over_monitor_desktop(monitor_id: crate::MonitorId) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RawRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i64,
-    pub height: i64,
-}
-
 #[derive(Default)]
 pub(crate) struct LandingReadback {
     pub actual_visible_rect: Option<Rect>,
     pub actual_outer_rect: Option<Rect>,
-    pub raw_visible_rect: Option<RawRect>,
-    pub raw_outer_rect: Option<RawRect>,
+    pub actual_visible_from_dwm: bool,
 }
 
 pub(crate) fn landing_readback_from_raw(dwm: Option<RECT>, outer: Option<RECT>) -> LandingReadback {
@@ -481,17 +472,10 @@ pub(crate) fn landing_readback_from_raw(dwm: Option<RECT>, outer: Option<RECT>) 
             r.bottom.saturating_sub(r.top),
         )
     };
-    let raw = |r: RECT| RawRect {
-        x: r.left,
-        y: r.top,
-        width: i64::from(r.right) - i64::from(r.left),
-        height: i64::from(r.bottom) - i64::from(r.top),
-    };
     LandingReadback {
         actual_visible_rect: dwm.or(outer).map(normalized),
         actual_outer_rect: outer.map(normalized),
-        raw_visible_rect: dwm.map(raw),
-        raw_outer_rect: outer.map(raw),
+        actual_visible_from_dwm: dwm.is_some(),
     }
 }
 
@@ -661,7 +645,7 @@ mod tests {
     use crate::window_id_to_hwnd;
 
     #[test]
-    fn landing_readback_retains_raw_bounds_and_dwm_availability() {
+    fn landing_readback_distinguishes_dwm_from_outer_fallback() {
         let visible = RECT {
             left: 10,
             top: 20,
@@ -680,50 +664,15 @@ mod tests {
             Some(Rect::new(10, 20, 100, 200))
         );
         assert_eq!(result.actual_outer_rect, Some(Rect::new(5, 15, 110, 210)));
-        assert_eq!(
-            result.raw_visible_rect,
-            Some(RawRect {
-                x: 10,
-                y: 20,
-                width: 100,
-                height: 200
-            })
-        );
-        assert_eq!(
-            result.raw_outer_rect,
-            Some(RawRect {
-                x: 5,
-                y: 15,
-                width: 110,
-                height: 210
-            })
-        );
+        assert!(result.actual_visible_from_dwm);
 
         let fallback = landing_readback_from_raw(None, Some(outer));
-        assert_eq!(fallback.actual_visible_rect, fallback.actual_outer_rect);
-        assert_eq!(fallback.raw_visible_rect, None);
-        assert_eq!(fallback.raw_outer_rect, result.raw_outer_rect);
-
-        let inverted = RECT {
-            left: i32::MAX,
-            top: i32::MAX,
-            right: i32::MIN,
-            bottom: i32::MIN,
-        };
-        let result = landing_readback_from_raw(Some(inverted), Some(inverted));
         assert_eq!(
-            result.actual_visible_rect,
-            Some(Rect::new(i32::MAX, i32::MAX, 0, 0))
+            fallback.actual_visible_rect,
+            Some(Rect::new(5, 15, 110, 210))
         );
-        assert_eq!(result.actual_outer_rect, result.actual_visible_rect);
-        let raw = Some(RawRect {
-            x: i32::MAX,
-            y: i32::MAX,
-            width: -4294967295,
-            height: -4294967295,
-        });
-        assert_eq!(result.raw_visible_rect, raw);
-        assert_eq!(result.raw_outer_rect, raw);
+        assert_eq!(fallback.actual_visible_rect, fallback.actual_outer_rect);
+        assert!(!fallback.actual_visible_from_dwm);
     }
 
     #[test]
