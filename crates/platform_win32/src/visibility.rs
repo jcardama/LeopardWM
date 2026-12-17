@@ -302,14 +302,14 @@ fn emergency_marked_move_with_identity(
     origin: Option<(i32, i32)>,
     deadline: Instant,
     identity: WindowIdentity,
-) {
+) -> bool {
     emergency_move_with_identity(
         id,
         RecoveryTarget::Fixed(restored),
         origin,
         deadline,
         identity,
-    );
+    )
 }
 
 enum RecoveryTarget {
@@ -331,14 +331,14 @@ fn emergency_move_with_identity(
     origin: Option<(i32, i32)>,
     deadline: Instant,
     identity: WindowIdentity,
-) {
+) -> bool {
     if Instant::now() >= deadline
         || !RECOVERY_MOVES
             .lock()
             .unwrap_or_else(crate::recover_poisoned_mutex)
             .insert(id)
     {
-        return;
+        return false;
     }
     let in_flight = RecoveryMove(id);
     let wait_for_move = matches!(target, RecoveryTarget::Fixed(_));
@@ -404,6 +404,7 @@ fn emergency_move_with_identity(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
         let _ = done_rx.recv_timeout(budget);
     }
+    helper.is_ok()
 }
 
 fn parked_rect(hwnd: HWND) -> Option<Rect> {
@@ -614,7 +615,8 @@ fn emergency_sentinel_pass(
     work_area: &Rect,
     work_areas: Option<&[Rect]>,
     deadline: std::time::Instant,
-) {
+) -> HashSet<WindowId> {
+    let mut started = HashSet::new();
     for &id in window_ids {
         if crate::placement::is_marked_placement_owner(id) && std::time::Instant::now() >= deadline
         {
@@ -659,13 +661,15 @@ fn emergency_sentinel_pass(
                 continue;
             }
             if crate::placement::is_marked_placement_owner(id) {
-                emergency_marked_move_with_identity(
+                if emergency_marked_move_with_identity(
                     id,
                     restored,
                     owner_wait.then_some((current.x, current.y)),
                     deadline,
                     identity,
-                );
+                ) {
+                    started.insert(id);
+                }
                 continue;
             }
             let frame_refresh = crate::window_style::frame_refresh(id, hwnd);
@@ -711,6 +715,7 @@ fn emergency_sentinel_pass(
             }
         }
     }
+    started
 }
 
 fn emergency_primary_work_area() -> Option<Rect> {
@@ -769,21 +774,42 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
     crate::window_style::emergency_restore_maximizebox(&unmarked, deadline);
     emergency_sentinel_pass(&unmarked, &work_area, work_areas.as_deref(), deadline);
     emergency_sentinel_pass(&marked, &work_area, work_areas.as_deref(), deadline);
-    crate::window_style::emergency_restore_maximizebox(&marked, deadline);
-    emergency_sentinel_pass(&marked, &work_area, work_areas.as_deref(), deadline);
+    let (immediate, pending): (Vec<_>, Vec<_>) = {
+        let moves = RECOVERY_MOVES
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        marked.iter().copied().partition(|id| !moves.contains(id))
+    };
+    let mut pending_maximizebox: HashSet<_> = pending.into_iter().collect();
+    if !immediate.is_empty() {
+        crate::window_style::emergency_restore_maximizebox(&immediate, deadline);
+    }
+    pending_maximizebox.extend(emergency_sentinel_pass(
+        &marked,
+        &work_area,
+        work_areas.as_deref(),
+        deadline,
+    ));
     while Instant::now() < deadline {
         let (ready, moving) = {
             let moves = RECOVERY_MOVES
                 .lock()
                 .unwrap_or_else(crate::recover_poisoned_mutex);
-            let ready: Vec<_> = marked
-                .iter()
-                .copied()
-                .filter(|id| !moves.contains(id))
-                .collect();
-            (ready, !moves.is_empty())
+            pending_maximizebox.extend(marked.iter().copied().filter(|id| moves.contains(id)));
+            let mut ready = Vec::new();
+            pending_maximizebox.retain(|id| {
+                if moves.contains(id) {
+                    true
+                } else {
+                    ready.push(*id);
+                    false
+                }
+            });
+            (ready, marked.iter().any(|id| moves.contains(id)))
         };
-        crate::window_style::emergency_restore_maximizebox(&ready, deadline);
+        if !ready.is_empty() {
+            crate::window_style::emergency_restore_maximizebox(&ready, deadline);
+        }
         if !moving {
             break;
         }

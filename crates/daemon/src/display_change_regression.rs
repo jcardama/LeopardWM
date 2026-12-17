@@ -1289,6 +1289,103 @@ fn test_emergency_recovery_continues_after_marked_move_blocks() {
 }
 
 #[test]
+fn test_emergency_recovery_restores_late_move_amid_hung_owners() {
+    if run_in_placement_test_process("tests::display_change_regression::test_emergency_recovery_restores_late_move_amid_hung_owners") { return; }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,
+    };
+    let _desktop = FixtureDesktop::enter();
+    let slow = PlacementOwner::spawn_with_message_mode(Rect::new(48, 48, 160, 120), 0, false, true);
+    let hung: Vec<_> = (0..16)
+        .map(|_| {
+            PlacementOwner::spawn_with_message_mode(Rect::new(48, 48, 160, 120), 0, false, true)
+        })
+        .collect();
+    for owner in std::iter::once(&slow).chain(&hung) {
+        classify_non_draining_owner(owner);
+        let hwnd = HWND(owner.window_id as usize as *mut _);
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            SetWindowLongW(hwnd, GWL_STYLE, style | WS_MAXIMIZEBOX.0 as i32);
+        }
+        assert!(leopardwm_platform_win32::remove_maximizebox(owner.window_id).unwrap());
+    }
+    assert!(leopardwm_platform_win32::wait_for_window_style_requests(
+        Duration::from_secs(5)
+    ));
+    for owner in std::iter::once(&slow).chain(&hung) {
+        let hwnd = HWND(owner.window_id as usize as *mut _);
+        assert_eq!(
+            unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
+            0
+        );
+    }
+    leopardwm_platform_win32::move_window_offscreen(slow.window_id).unwrap();
+    assert!(wait_for_fixture(
+        || !leopardwm_platform_win32::pending_async_position(slow.window_id),
+        Duration::from_secs(3)
+    ));
+    assert!(
+        leopardwm_platform_win32::get_window_chrome_rect(slow.window_id)
+            .is_some_and(|rect| leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&rect))
+    );
+    for owner in &hung {
+        owner.control.pause_pump.store(true, Ordering::SeqCst);
+    }
+    assert!(wait_for_fixture(
+        || hung
+            .iter()
+            .all(|owner| owner.control.pump_paused.load(Ordering::SeqCst)),
+        Duration::from_secs(3)
+    ));
+    slow.control.block_next.store(true, Ordering::SeqCst);
+    let mut ids = vec![slow.window_id];
+    ids.extend(hung.iter().map(|owner| owner.window_id));
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
+    let (done_tx, done_rx) = mpsc::channel();
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    let recovery = thread::spawn(move || {
+        assert_ne!(unsafe { SetThreadDesktop(desktop as *mut _) }, 0);
+        leopardwm_platform_win32::emergency_restore_windows(&ids, deadline);
+        let finished = Instant::now();
+        let landed = leopardwm_platform_win32::get_window_chrome_rect(ids[0])
+            .is_some_and(|rect| !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&rect));
+        let restored = unsafe { GetWindowLongW(HWND(ids[0] as usize as *mut _), GWL_STYLE) }
+            & WS_MAXIMIZEBOX.0 as i32
+            != 0;
+        let _ = done_tx.send((finished, landed, restored));
+    });
+    let blocked = wait_for_fixture(
+        || slow.control.entered.load(Ordering::SeqCst),
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    let release_at = deadline - Duration::from_millis(300);
+    while Instant::now() < release_at {
+        thread::sleep(Duration::from_millis(1));
+    }
+    slow.control.release();
+    let completion = done_rx.recv_timeout(Duration::from_secs(3)).ok();
+    for owner in &hung {
+        owner.control.release();
+    }
+    recovery.join().unwrap();
+    assert!(
+        blocked,
+        "slow marked owner did not block in its recovery move"
+    );
+    let (finished, landed, restored) = completion.expect("recovery did not return");
+    assert!(landed, "late marked owner remained off screen");
+    assert!(
+        restored,
+        "late marked owner still lacked its maximize button"
+    );
+    assert!(
+        finished < deadline,
+        "recovery did not restore the late owner before its deadline"
+    );
+}
+
+#[test]
 fn test_emergency_recovery_refreshes_frame_after_marked_owner_stops_answering() {
     if run_in_placement_test_process("tests::display_change_regression::test_emergency_recovery_refreshes_frame_after_marked_owner_stops_answering") { return; }
     use windows::Win32::UI::WindowsAndMessaging::{
