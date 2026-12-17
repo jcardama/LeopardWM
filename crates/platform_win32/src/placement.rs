@@ -3809,14 +3809,19 @@ pub(crate) mod tests {
             .expect("create recovery window")
         });
         let color = 0x0012_3456u32;
-        unsafe {
+        let unsupported = |error: &windows::core::Error| {
+            matches!(error.code().0 as u32, 0x8007_0057 | 0x8000_4001)
+        };
+        let set_result = unsafe {
             DwmSetWindowAttribute(
                 owned.0,
                 DWMWA_BORDER_COLOR,
                 &color as *const u32 as *const _,
                 std::mem::size_of::<u32>() as u32,
             )
-            .expect("set app border color");
+        };
+        if let Err(error) = &set_result {
+            assert!(unsupported(error), "set app border color: {error}");
         }
         let mut actual = 0u32;
         let read_color = |actual: &mut u32| unsafe {
@@ -3827,25 +3832,42 @@ pub(crate) mod tests {
                 std::mem::size_of::<u32>() as u32,
             )
         };
-        let read_result = read_color(&mut actual);
-        match &read_result {
-            Ok(()) => assert_eq!(actual, color),
-            Err(error) => assert_eq!(error.code(), windows::core::HRESULT(0x8007_0057u32 as i32)),
-        }
-        let _recording = crate::window_ops::isolate_current_thread();
-        crate::visibility::uncloak_all_managed_windows(&[owned.0 .0 as WindowId]);
-        if read_result.is_ok() {
-            read_color(&mut actual).expect("read app border color after recovery");
-            assert_eq!(actual, color, "recovery changed the app border color");
+        let can_read_color = if set_result.is_ok() {
+            match read_color(&mut actual) {
+                Ok(()) => {
+                    assert_eq!(actual, color);
+                    true
+                }
+                Err(error) => {
+                    assert!(unsupported(&error), "read app border color: {error}");
+                    false
+                }
+            }
         } else {
-            let snapshot = crate::window_ops::snapshot();
-            assert!(
-                snapshot.sites.iter().all(|site| site.foreign
-                    || site.api != "DwmSetWindowAttribute"
-                    || site.counters.style == 0),
-                "recovery wrote a non-cloak DWM attribute: {:?}",
-                snapshot.sites
-            );
+            false
+        };
+        let _recording = crate::window_ops::isolate_current_thread();
+        let ids = [owned.0 .0 as WindowId];
+        for restore in [false, true] {
+            if restore {
+                crate::visibility::restore_windows_moved_offscreen_and_uncloak(&ids)
+                    .expect("restore offscreen windows and uncloak");
+            } else {
+                crate::visibility::uncloak_all_managed_windows(&ids);
+            }
+            if can_read_color {
+                read_color(&mut actual).expect("read app border color after recovery");
+                assert_eq!(actual, color, "recovery changed the app border color");
+            } else {
+                let snapshot = crate::window_ops::snapshot();
+                assert!(
+                    snapshot.sites.iter().all(|site| site.foreign
+                        || site.api != "DwmSetWindowAttribute"
+                        || site.counters.style == 0),
+                    "recovery wrote a non-cloak DWM attribute: {:?}",
+                    snapshot.sites
+                );
+            }
         }
     }
 
