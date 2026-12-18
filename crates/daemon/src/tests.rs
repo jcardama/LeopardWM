@@ -18946,14 +18946,14 @@ async fn hotkey_reload_preserves_installation_identity() {
         let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
         ctx.hotkey_state.generation = 10;
         ctx.hotkey_state.mapping.insert(42, IpcCommand::FocusLeft);
-        let queued = forward_keyboard_event(
-            KeyboardHookEvent::Hotkey(
-                leopardwm_platform_win32::HotkeyEvent { id: 42 },
-                Some(initial_focus),
-            ),
+        // The hook stamps each press with the generation of the binds that matched it.
+        let queued = forward_keyboard_event(KeyboardHookEvent::Hotkey(
+            leopardwm_platform_win32::HotkeyEvent { id: 42 },
+            Some(initial_focus),
             10,
-        );
+        ));
         if reload {
+            // What a successful rebind leaves behind: the hook's new generation and mapping.
             ctx.hotkey_state.generation = 11;
             ctx.hotkey_state.mapping.clear();
             if let Some(command) = replacement {
@@ -18961,13 +18961,11 @@ async fn hotkey_reload_preserves_installation_identity() {
             }
         }
         let event = if fresh {
-            forward_keyboard_event(
-                KeyboardHookEvent::Hotkey(
-                    leopardwm_platform_win32::HotkeyEvent { id: 42 },
-                    Some(0),
-                ),
+            forward_keyboard_event(KeyboardHookEvent::Hotkey(
+                leopardwm_platform_win32::HotkeyEvent { id: 42 },
+                Some(0),
                 11,
-            )
+            ))
         } else {
             queued
         };

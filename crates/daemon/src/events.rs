@@ -49,6 +49,8 @@ pub(crate) enum DaemonEvent {
         responder: oneshot::Sender<SubscribeStartup>,
     },
     WindowEvent(WindowEvent),
+    /// A hotkey the keyboard hook matched, the foreground window when it was
+    /// pressed, and the binding generation of the binds that matched it.
     Hotkey(HotkeyEvent, Option<u64>, u64),
     RecordedHotkey {
         modifiers: Modifiers,

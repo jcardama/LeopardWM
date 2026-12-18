@@ -343,6 +343,9 @@ struct HotkeyState {
     /// when installation failed.
     hook: Option<KeyboardHookHandle>,
     mapping: HashMap<HotkeyId, IpcCommand>,
+    /// Binding generation of the binds `mapping` was built from. The hook
+    /// stamps it on every hotkey it emits, so a press queued before a reload
+    /// is told apart from one matched against the new binds.
     generation: u64,
     requested_count: usize,
     /// Number of hotkeys the hook is matching (equals `requested_count` when
@@ -409,12 +412,6 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     let mouse_hook_handle = &mut *ctx.mouse_hook_handle;
     let keep_awake = ctx.keep_awake;
     let glazewm_compat = &mut *ctx.glazewm_compat;
-    // Drop both handles BEFORE setup_hotkeys rebuilds them: assignment drops the
-    // old HotkeyState last, so an unhook-then-reinstall must happen here or the
-    // keyboard hook's double-install guard would reject the new one.
-    let was_recording = hotkey_state.recording;
-    hotkey_state.handle = None;
-    hotkey_state.hook = None;
     let new_config = {
         let state = state.lock().await;
         state.config.clone()
@@ -423,11 +420,7 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     glazewm_compat
         .configure(&new_config.glazewm_compat, event_tx.clone())
         .await;
-    *hotkey_state = setup_hotkeys(&new_config, event_tx.clone());
-    if was_recording {
-        set_recording(true);
-        hotkey_state.recording = true;
-    }
+    apply_hotkey_config(hotkey_state, &new_config, event_tx);
     sync_mouse_hook(
         new_config.behavior.focus_follows_mouse,
         mouse_hook_handle,
@@ -465,6 +458,44 @@ async fn finish_successful_config_reload(ctx: &mut EventLoopCtx<'_>) {
     info!("Hotkeys reloaded after config reload");
 }
 
+/// Point the daemon at `config`'s hotkeys. The installed hook is rebound in
+/// place, which keeps the key state it tracks across the reload: a hook
+/// reinstall would lose any key release that lands between the old hook and
+/// the new one. Only a missing hook, or one that no longer owns the keyboard,
+/// is rebuilt from scratch.
+fn apply_hotkey_config(
+    hotkey_state: &mut HotkeyState,
+    config: &Config,
+    event_tx: &mpsc::Sender<DaemonEvent>,
+) {
+    let resolved = resolve_hotkey_binds(config);
+    let rebound = hotkey_state
+        .hook
+        .as_ref()
+        .and_then(|hook| hook.rebind(resolved.binds.clone()));
+    let Some(generation) = rebound else {
+        let was_recording = hotkey_state.recording;
+        // Drop both handles BEFORE install_hotkeys rebuilds them: assignment drops
+        // the old HotkeyState last, so an unhook-then-reinstall must happen here
+        // or the keyboard hook's double-install guard would reject the new one.
+        hotkey_state.handle = None;
+        hotkey_state.hook = None;
+        *hotkey_state = install_hotkeys(resolved, event_tx.clone());
+        if was_recording {
+            set_recording(true);
+            hotkey_state.recording = true;
+        }
+        return;
+    };
+    let requested_count = resolved.binds.len();
+    log_hook_outcome(true, requested_count);
+    hotkey_state.mapping = resolved.mapping;
+    hotkey_state.generation = generation;
+    hotkey_state.requested_count = requested_count;
+    hotkey_state.registered_count = requested_count;
+    hotkey_state.failed_binds = resolved.failed_binds;
+}
+
 /// A parsed binding: its id, display string, modifiers, and virtual key.
 type BindInfo = (HotkeyId, String, Modifiers, u32);
 
@@ -488,9 +519,9 @@ fn protected_binds(bind_labels: &[BindInfo]) -> Vec<String> {
         .collect()
 }
 
-fn forward_keyboard_event(event: KeyboardHookEvent, generation: u64) -> DaemonEvent {
+fn forward_keyboard_event(event: KeyboardHookEvent) -> DaemonEvent {
     match event {
-        KeyboardHookEvent::Hotkey(event, foreground) => {
+        KeyboardHookEvent::Hotkey(event, foreground, generation) => {
             DaemonEvent::Hotkey(event, foreground, generation)
         }
         KeyboardHookEvent::Recorded { modifiers, vk } => {
@@ -502,7 +533,6 @@ fn forward_keyboard_event(event: KeyboardHookEvent, generation: u64) -> DaemonEv
 fn install_hotkey_hook(
     binds: Vec<HotkeyBind>,
     event_tx: mpsc::Sender<DaemonEvent>,
-    generation: u64,
 ) -> Option<KeyboardHookHandle> {
     match install_keyboard_hook(binds) {
         Ok((handle, rx)) => {
@@ -510,7 +540,7 @@ fn install_hotkey_hook(
                 .name("hotkey-fwd".to_string())
                 .spawn(move || {
                     while let Ok(event) = rx.recv() {
-                        let event = forward_keyboard_event(event, generation);
+                        let event = forward_keyboard_event(event);
                         if event_tx.blocking_send(event).is_err() {
                             break;
                         }
@@ -549,7 +579,7 @@ fn setup_input_hooks(
             recording: false,
         }
     } else {
-        setup_hotkeys(config, event_tx)
+        install_hotkeys(resolve_hotkey_binds(config), event_tx)
     };
     let mouse_presses = match leopardwm_platform_win32::install_mouse_press_hook() {
         Ok(handle) => Some(handle),
@@ -574,7 +604,15 @@ fn setup_system_event_handle() -> Option<leopardwm_platform_win32::SystemEventHa
     }
 }
 
-fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> HotkeyState {
+/// What a config asks the keyboard hook to match.
+struct ResolvedHotkeys {
+    binds: Vec<HotkeyBind>,
+    mapping: HashMap<HotkeyId, IpcCommand>,
+    /// Binds Windows reserves below the hook, in display form.
+    failed_binds: Vec<String>,
+}
+
+fn resolve_hotkey_binds(config: &Config) -> ResolvedHotkeys {
     let resolved = hotkey_resolution::resolve_hotkeys(&config.hotkeys);
     let mut binds: Vec<HotkeyBind> = Vec::new();
     let mut mapping = HashMap::new();
@@ -604,6 +642,40 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         mapping.insert(id, entry.command);
         bind_labels.push((id, entry.binding, modifiers, vk));
     }
+
+    let failed_binds = protected_binds(&bind_labels);
+    if !failed_binds.is_empty() {
+        warn!(
+            "These hotkeys are reserved by Windows and can't be intercepted: {}",
+            log_text::text(failed_binds.join(", "))
+        );
+    }
+    ResolvedHotkeys {
+        binds,
+        mapping,
+        failed_binds,
+    }
+}
+
+fn log_hook_outcome(installed: bool, requested_count: usize) {
+    if installed && requested_count == 0 {
+        info!("Keyboard hook installed in pass-through mode for Settings recording");
+    } else if installed {
+        info!(
+            "Matching {} global hotkeys via the keyboard hook",
+            requested_count
+        );
+    } else {
+        warn!("Keyboard hook unavailable; global shortcuts are disabled.");
+    }
+}
+
+fn install_hotkeys(resolved: ResolvedHotkeys, event_tx: mpsc::Sender<DaemonEvent>) -> HotkeyState {
+    let ResolvedHotkeys {
+        binds,
+        mapping,
+        failed_binds,
+    } = resolved;
     let requested_count = binds.len();
 
     // The system-event window (display/work-area/power/session-end) is
@@ -616,28 +688,12 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         );
     }
 
-    let failed_binds = protected_binds(&bind_labels);
-    if !failed_binds.is_empty() {
-        warn!(
-            "These hotkeys are reserved by Windows and can't be intercepted: {}",
-            log_text::text(failed_binds.join(", "))
-        );
-    }
-
-    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let hook = install_hotkey_hook(binds, event_tx, generation);
+    let hook = install_hotkey_hook(binds, event_tx);
+    log_hook_outcome(hook.is_some(), requested_count);
+    let generation = hook
+        .as_ref()
+        .map_or(0, KeyboardHookHandle::initial_binding_generation);
     let registered_count = if hook.is_some() { requested_count } else { 0 };
-    if hook.is_some() && requested_count == 0 {
-        info!("Keyboard hook installed in pass-through mode for Settings recording");
-    } else if hook.is_some() {
-        info!(
-            "Matching {} global hotkeys via the keyboard hook",
-            requested_count
-        );
-    } else {
-        warn!("Keyboard hook unavailable; global shortcuts are disabled.");
-    }
 
     HotkeyState {
         handle,
