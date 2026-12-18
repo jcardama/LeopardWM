@@ -788,17 +788,37 @@ static OVERLAY_STATES: LazyLock<Mutex<HashMap<isize, Arc<Mutex<OverviewState>>>>
 static EVENT_TX: LazyLock<Mutex<Option<mpsc::Sender<OverviewEvent>>>> =
     LazyLock::new(|| Mutex::new(None));
 
-/// One pending create-window reply channel.
-type CreateWindowReply = mpsc::Sender<Result<isize, Win32Error>>;
-type CreateWindowRequestMap = HashMap<u64, CreateWindowReply>;
+enum CreateWindowRequest {
+    Waiting(mpsc::Sender<Result<(), Win32Error>>),
+    Ready(isize),
+}
 
-/// Pending on-demand overlay-window creation requests, keyed by a
-/// process-assigned id. The UI thread receives only the id in the posted
-/// message and takes the reply sender from this queue, so a message payload
-/// never carries a Rust allocation across threads. A caller that gives up
-/// removes its entry; a late reply for an unknown id is dropped.
-static CREATE_WINDOW_REQUESTS: LazyLock<Mutex<CreateWindowRequestMap>> =
+// The wakeup carries only a request ID. A created HWND stays owned by the
+// UI thread until the caller removes its Ready entry under the same lock.
+static CREATE_WINDOW_REQUESTS: LazyLock<Mutex<HashMap<u64, CreateWindowRequest>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn publish_created_window(
+    requests: &mut HashMap<u64, CreateWindowRequest>,
+    request_id: u64,
+    result: Result<isize, Win32Error>,
+) -> Option<isize> {
+    let Some(CreateWindowRequest::Waiting(reply)) = requests.remove(&request_id) else {
+        return result.ok();
+    };
+    match result {
+        Ok(hwnd) if reply.send(Ok(())).is_ok() => {
+            requests.insert(request_id, CreateWindowRequest::Ready(hwnd));
+            None
+        }
+        Ok(hwnd) => Some(hwnd),
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            None
+        }
+    }
+}
+
 static NEXT_CREATE_WINDOW_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// How long the caller waits for the UI thread to create one extra overlay
@@ -1474,18 +1494,24 @@ impl OverviewOverlay {
                                 }
                                 if msg.message == WM_OVERVIEW_CREATE_WINDOW {
                                     let request_id = msg.lParam.0 as u64;
-                                    let reply = CREATE_WINDOW_REQUESTS
+                                    let pending = CREATE_WINDOW_REQUESTS
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner())
-                                        .remove(&request_id);
-                                    if let Some(reply) = reply {
-                                        let res = create_overview_window(&class_name)
+                                        .get(&request_id)
+                                        .is_some_and(|request| {
+                                            matches!(request, CreateWindowRequest::Waiting(_))
+                                        });
+                                    if pending {
+                                        let result = create_overview_window(&class_name)
                                             .map(|new_h| new_h.0 as isize);
-                                        // If the caller abandoned the request
-                                        // (timed out), tear down the window we
-                                        // just created instead of leaving an
-                                        // untracked overlay around.
-                                        if let Err(mpsc::SendError(Ok(raw))) = reply.send(res) {
+                                        let unclaimed = publish_created_window(
+                                            &mut CREATE_WINDOW_REQUESTS
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()),
+                                            request_id,
+                                            result,
+                                        );
+                                        if let Some(raw) = unclaimed {
                                             destroy_overview_window(raw);
                                         }
                                     }
@@ -1565,11 +1591,11 @@ impl OverviewOverlay {
         let mut extras = self.extra_hwnds.lock().unwrap_or_else(|p| p.into_inner());
         while 1 + extras.len() < needed {
             let request_id = NEXT_CREATE_WINDOW_REQUEST.fetch_add(1, Ordering::SeqCst);
-            let (reply_tx, reply_rx) = mpsc::channel::<Result<isize, Win32Error>>();
+            let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Win32Error>>();
             CREATE_WINDOW_REQUESTS
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(request_id, reply_tx);
+                .insert(request_id, CreateWindowRequest::Waiting(reply_tx));
             let posted = unsafe {
                 PostThreadMessageW(
                     self.thread_id,
@@ -1587,22 +1613,22 @@ impl OverviewOverlay {
                 break;
             }
             let reply = reply_rx.recv_timeout(CREATE_WINDOW_REPLY_TIMEOUT);
-            if reply.is_err() {
-                // Abandon the request: remove it so a reply arriving after the
-                // timeout is dropped (and its window torn down by the UI
-                // thread) instead of surfacing as an untracked overlay.
-                CREATE_WINDOW_REQUESTS
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&request_id);
+            let claim = CREATE_WINDOW_REQUESTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&request_id);
+            // A reply may arrive just after recv_timeout expires. Claim a
+            // published HWND anyway, or cancel the still-waiting request.
+            if let Some(CreateWindowRequest::Ready(raw)) = claim {
+                extras.push(HWND(raw as *mut c_void));
+                continue;
             }
             match reply {
-                Ok(Ok(raw)) => extras.push(HWND(raw as *mut c_void)),
                 Ok(Err(e)) => {
                     tracing::warn!("Failed to create extra overview window: {e}");
                     break;
                 }
-                Err(_) => {
+                Ok(Ok(())) | Err(_) => {
                     tracing::warn!(
                         "Overview UI thread did not answer extra window request in time"
                     );
@@ -1771,15 +1797,29 @@ impl OverviewOverlay {
         }
     }
 
-    pub fn complete_window_move(&self, model: OverviewModel, wid: u64, generation: u32) {
-        if !is_input_session_current(generation) {
-            return;
-        }
-        let hwnd = INPUT_SESSION
+    pub fn cancel_window_move(&self, generation: u32) {
+        let Some(target) = INPUT_SESSION
             .target()
-            .map(|t| HWND(t.hwnd as *mut c_void))
-            .filter(|h| state_arc(*h).is_some())
-            .unwrap_or(self.hwnd);
+            .filter(|t| t.generation == generation)
+        else {
+            return;
+        };
+        if let Some(shared) = state_arc(HWND(target.hwnd as *mut c_void)) {
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_window_move(generation);
+        }
+    }
+
+    pub fn complete_window_move(&self, model: OverviewModel, wid: u64, generation: u32) {
+        let Some(target) = INPUT_SESSION
+            .target()
+            .filter(|target| target.generation == generation)
+        else {
+            return;
+        };
+        let hwnd = HWND(target.hwnd as *mut c_void);
         let Some(shared) = state_arc(hwnd) else {
             return;
         };
@@ -2848,10 +2888,21 @@ impl OverviewState {
         self.cycle == cycle
     }
 
+    fn dismisses_on_focus_loss(&self) -> bool {
+        !is_closing_state(self)
+    }
+
     fn cancel_pending_input(&mut self) {
         self.input_generation = None;
         self.pending_move = false;
         self.deferred_keys.clear();
+    }
+
+    fn cancel_window_move(&mut self, generation: u32) {
+        if self.input_generation == Some(generation) && self.pending_move {
+            self.pending_move = false;
+            self.deferred_keys.clear();
+        }
     }
 
     fn move_window_event(
@@ -3194,7 +3245,14 @@ unsafe extern "system" fn overview_wnd_proc(
         WM_KILLFOCUS => {
             // Focus moving to another monitor's overview overlay keeps the
             // multi-monitor overview open.
-            if is_overview_hwnd(wparam.0 as isize) {
+            if is_overview_hwnd(wparam.0 as isize)
+                || !state_arc(hwnd).is_some_and(|shared| {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .dismisses_on_focus_loss()
+                })
+            {
                 return LRESULT(0);
             }
             release_input();
@@ -6923,6 +6981,59 @@ mod tests {
                 workspace_index: 1,
             })
         );
+    }
+
+    #[test]
+    fn extra_window_is_claimed_even_if_reply_was_not_read() {
+        let (tx, _rx) = mpsc::channel();
+        let mut requests = HashMap::from([(1, CreateWindowRequest::Waiting(tx))]);
+        assert_eq!(publish_created_window(&mut requests, 1, Ok(42)), None);
+        assert!(matches!(
+            requests.remove(&1),
+            Some(CreateWindowRequest::Ready(42))
+        ));
+
+        let (tx, _rx) = mpsc::channel();
+        requests.insert(2, CreateWindowRequest::Waiting(tx));
+        requests.remove(&2);
+        assert_eq!(publish_created_window(&mut requests, 2, Ok(43)), Some(43));
+    }
+
+    #[test]
+    fn retiring_focused_overlay_ignores_focus_loss_but_survivor_dismisses() {
+        let mut retiring = overlay_state(glide_model(0));
+        let mut remaining = overlay_state(glide_model(0));
+        // hide_single_window clears visibility before ShowWindow can trigger
+        // WM_KILLFOCUS and before the caller gives input to the next overlay.
+        retiring.visible = false;
+        assert!(!retiring.dismisses_on_focus_loss());
+        remaining.input_generation = Some(2);
+        remaining.selected = Some((0, 0));
+        assert!(remaining.visible);
+        assert!(matches!(
+            remaining.handle_input(VK_RETURN.0),
+            OverviewInputResult::Event(OverviewEvent::ActivateWindow(_))
+        ));
+        // A real click outside the remaining, visible overlay still closes it.
+        assert!(remaining.dismisses_on_focus_loss());
+    }
+
+    #[test]
+    fn vanished_card_cancels_queued_input_without_retiring_the_overlay() {
+        let mut state = overlay_state(glide_model(0));
+        let generation = state.input_generation.unwrap();
+        state.pending_move = true;
+        state.deferred_keys.push_back(VK_RETURN.0);
+        state.cancel_window_move(generation.wrapping_add(1));
+        assert!(state.pending_move);
+        state.cancel_window_move(generation);
+        assert!(state.deferred_keys.is_empty());
+        assert!(!state.pending_move);
+        assert_eq!(state.input_generation, Some(generation));
+        assert!(matches!(
+            state.handle_input(VK_ESCAPE.0),
+            OverviewInputResult::Close
+        ));
     }
 
     #[test]
