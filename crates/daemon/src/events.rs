@@ -25,7 +25,7 @@ pub(crate) struct SubscribeStartup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusFollowsMouseTarget {
-    Window(u64),
+    Window(u64, u64),
     EmptyMonitor(MonitorId),
 }
 

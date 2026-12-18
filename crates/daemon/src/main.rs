@@ -2201,7 +2201,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
         }));
         return;
     }
-    if let WindowEvent::MouseEnterWindow(hwnd, locked) = win_event {
+    if let WindowEvent::MouseEnterWindow(hwnd, locked, hover_id) = win_event {
         let (enabled, delay_ms, generation) = {
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
@@ -2217,7 +2217,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             schedule_mouse_focus(
                 ctx.focus_follows_mouse_timer,
                 ctx.event_tx,
-                events::FocusFollowsMouseTarget::Window(hwnd),
+                events::FocusFollowsMouseTarget::Window(hwnd, hover_id),
                 delay_ms,
                 locked,
                 generation,
@@ -4150,7 +4150,7 @@ async fn handle_focus_follows_mouse(
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
         match request.target {
-            events::FocusFollowsMouseTarget::Window(window_id) => {
+            events::FocusFollowsMouseTarget::Window(window_id, hover_id) => {
                 // Last gate before forcing foreground: the debounce may have elapsed
                 // after the cursor moved off this window without a cancel reaching us
                 // (window closed mid-delay, or an event we never got). Skip unless the
@@ -4174,7 +4174,7 @@ async fn handle_focus_follows_mouse(
                         return;
                     }
                 }
-                let applied = state.apply_focus_follows_mouse(window_id);
+                let applied = state.apply_focus_follows_mouse_for_hover(window_id, hover_id);
                 if applied && state.is_animating() && !*ctx.animation_active {
                     kick_animation_locked(
                         &mut state,

@@ -10,7 +10,7 @@ use crate::{
 };
 use leopardwm_core_layout::WindowId;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread::JoinHandle;
@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WM_MOUSEMOVE, WM_USER,
 };
 
+static NEXT_HOVER_ID: AtomicU64 = AtomicU64::new(1);
 static MOUSE_OWNER: HookOwner = HookOwner::new();
 static MOUSE_EVENT_SENDER: std::sync::Mutex<Option<mpsc::Sender<WindowEvent>>> =
     std::sync::Mutex::new(None);
@@ -58,6 +59,7 @@ pub fn focus_lock_blocks_focus() -> bool {
 #[derive(Default)]
 struct MouseTracker {
     window: Option<WindowId>,
+    hover_id: Option<u64>,
     desktop_monitor: Option<MonitorId>,
     last_raw_monitor: Option<MonitorId>,
     over_focusable: bool,
@@ -89,15 +91,18 @@ impl MouseTracker {
         if candidate_managed {
             self.desktop_monitor = None;
             if self.window != candidate_window {
+                let hover_id = NEXT_HOVER_ID.fetch_add(1, Ordering::Relaxed);
                 self.unmanaged_miss = false;
                 self.window = candidate_window;
+                self.hover_id = Some(hover_id);
                 self.over_focusable = true;
                 return candidate_window
-                    .map(|hwnd| WindowEvent::MouseEnterWindow(hwnd, focus_locked));
+                    .map(|hwnd| WindowEvent::MouseEnterWindow(hwnd, focus_locked, hover_id));
             }
             return None;
         }
 
+        self.hover_id = None;
         self.unmanaged_miss = false;
         let window_changed = self.window != candidate_window;
         let was_focusable = self.over_focusable;
@@ -133,6 +138,7 @@ impl MouseTracker {
 
 static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(MouseTracker {
     window: None,
+    hover_id: None,
     desktop_monitor: None,
     last_raw_monitor: None,
     over_focusable: false,
@@ -147,6 +153,7 @@ pub fn retry_rejected_hover(window: WindowId) {
     let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
     if tracker.rejected && tracker.window == Some(window) {
         tracker.window = None;
+        tracker.hover_id = None;
         tracker.last_raw_monitor = None;
         tracker.rejected = false;
     }
@@ -155,9 +162,9 @@ pub fn retry_rejected_hover(window: WindowId) {
     }
 }
 
-pub fn note_unmanaged_hover(window: WindowId) {
+pub fn note_unmanaged_hover(window: WindowId, hover_id: u64) {
     let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
-    if !tracker.rejected && tracker.window == Some(window) {
+    if !tracker.rejected && tracker.window == Some(window) && tracker.hover_id == Some(hover_id) {
         tracker.unmanaged_miss = true;
     }
 }
@@ -168,6 +175,7 @@ pub fn retry_hover_after_admission(window: WindowId) {
     let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
     if (tracker.rejected || tracker.unmanaged_miss) && tracker.window == Some(window) {
         tracker.window = None;
+        tracker.hover_id = None;
         tracker.last_raw_monitor = None;
         tracker.rejected = false;
         tracker.unmanaged_miss = false;
@@ -497,7 +505,7 @@ mod tests {
         assert!(
             matches!(
                 replacement_events.try_recv(),
-                Ok(WindowEvent::MouseEnterWindow(100, false))
+                Ok(WindowEvent::MouseEnterWindow(100, false, _))
             ),
             "a stale hover must not consume the replacement's first transition"
         );
@@ -545,7 +553,7 @@ mod tests {
         assert!(
             matches!(
                 first_events.try_recv(),
-                Ok(WindowEvent::MouseEnterWindow(100, false))
+                Ok(WindowEvent::MouseEnterWindow(100, false, _))
             ),
             "a rejected install must not displace the installed hook"
         );
@@ -602,7 +610,7 @@ mod tests {
         move_mouse(true);
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(100, false))
+            Ok(WindowEvent::MouseEnterWindow(100, false, _))
         ));
         retry_rejected_hover(100);
         move_mouse(true);
@@ -619,11 +627,12 @@ mod tests {
         let move_to_window = |managed| {
             process_hover(Some(100), Some(1), || (managed, false, 0, false));
         };
+        let hover_id = || MOUSE_TRACKER.lock().unwrap().hover_id.unwrap();
 
         move_to_window(true);
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(100, false))
+            Ok(WindowEvent::MouseEnterWindow(100, false, _))
         ));
         retry_hover_after_admission(100);
         move_to_window(true);
@@ -631,7 +640,8 @@ mod tests {
             events.try_recv().is_err(),
             "queued accepted hover must not repeat"
         );
-        note_unmanaged_hover(100);
+        let missed_id = hover_id();
+        note_unmanaged_hover(100, missed_id);
         retry_rejected_hover(100);
         retry_hover_after_admission(200);
         move_to_window(true);
@@ -644,7 +654,7 @@ mod tests {
         move_to_window(true);
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(100, false))
+            Ok(WindowEvent::MouseEnterWindow(100, false, id)) if id != missed_id
         ));
         move_to_window(true);
         assert!(
@@ -657,13 +667,13 @@ mod tests {
             (None, false, true),
             (Some(200), true, false),
         ] {
-            note_unmanaged_hover(100);
+            note_unmanaged_hover(100, hover_id());
             process_hover(destination, Some(1), || (managed, desktop, 0, false));
             assert!(events.try_recv().is_ok());
             move_to_window(true);
             assert!(matches!(
                 events.try_recv(),
-                Ok(WindowEvent::MouseEnterWindow(100, false))
+                Ok(WindowEvent::MouseEnterWindow(100, false, _))
             ));
             retry_hover_after_admission(100);
             move_to_window(true);
@@ -673,7 +683,7 @@ mod tests {
             );
         }
 
-        note_unmanaged_hover(100);
+        note_unmanaged_hover(100, hover_id());
         retry_hover_after_admission(100);
         process_hover(Some(200), Some(1), || (false, false, 0, false));
         assert!(matches!(
@@ -683,9 +693,9 @@ mod tests {
         move_to_window(true);
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(100, false))
+            Ok(WindowEvent::MouseEnterWindow(100, false, _))
         ));
-        note_unmanaged_hover(100);
+        note_unmanaged_hover(100, hover_id());
         retry_hover_after_admission(100);
         process_hover(None, Some(1), || (false, true, 0, false));
         assert!(matches!(
@@ -704,7 +714,7 @@ mod tests {
         move_to_window(true);
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(100, false))
+            Ok(WindowEvent::MouseEnterWindow(100, false, _))
         ));
         assert!(events.try_recv().is_err());
 
@@ -719,9 +729,79 @@ mod tests {
         process_hover(Some(200), Some(1), || (true, false, 0, false));
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(200, false))
+            Ok(WindowEvent::MouseEnterWindow(200, false, _))
         ));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_miss_after_reentry_does_not_retry_new_hover() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        for late_note in [false, true] {
+            let (sender, events) = mpsc::channel();
+            let hook = install_idle_hook(sender).unwrap();
+            let _bound = BoundThread::new(hook.generation);
+            let move_to_window = || {
+                process_hover(Some(100), Some(1), || (true, false, 0, false));
+            };
+            move_to_window();
+            let Ok(WindowEvent::MouseEnterWindow(100, false, old_id)) = events.try_recv() else {
+                panic!("expected first hover");
+            };
+            if !late_note {
+                note_unmanaged_hover(100, old_id);
+            }
+            process_hover(Some(200), Some(1), || (false, false, 0, false));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(WindowEvent::MouseLeftManaged)
+            ));
+            move_to_window();
+            let Ok(WindowEvent::MouseEnterWindow(100, false, new_id)) = events.try_recv() else {
+                panic!("expected re-entry");
+            };
+            assert_ne!(old_id, new_id);
+            if late_note {
+                note_unmanaged_hover(100, old_id);
+            }
+            retry_hover_after_admission(100);
+            move_to_window();
+            assert!(
+                events.try_recv().is_err(),
+                "a stale miss must not retry re-entry"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_miss_from_replaced_hook_does_not_retry_new_hover() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let (sender, events) = mpsc::channel();
+        let first = install_idle_hook(sender).unwrap();
+        let old_id = {
+            let _bound = BoundThread::new(first.generation);
+            first_hover();
+            let Ok(WindowEvent::MouseEnterWindow(100, false, id)) = events.try_recv() else {
+                panic!("expected first hover");
+            };
+            id
+        };
+        drop(first);
+        let (sender, events) = mpsc::channel();
+        let replacement = install_idle_hook(sender).unwrap();
+        let _bound = BoundThread::new(replacement.generation);
+        first_hover();
+        let Ok(WindowEvent::MouseEnterWindow(100, false, new_id)) = events.try_recv() else {
+            panic!("expected replacement hover");
+        };
+        assert_ne!(old_id, new_id);
+        note_unmanaged_hover(100, old_id);
+        retry_hover_after_admission(100);
+        process_hover(Some(100), Some(1), || (true, false, 0, false));
+        assert!(
+            events.try_recv().is_err(),
+            "a stale hook's miss must not retry the replacement hover"
+        );
     }
 
     #[test]
@@ -733,7 +813,7 @@ mod tests {
         process_hover(Some(100), Some(1), || (true, false, 0, false));
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(100, false))
+            Ok(WindowEvent::MouseEnterWindow(100, false, _))
         ));
 
         process_hover(Some(200), Some(1), || {
@@ -747,7 +827,7 @@ mod tests {
         process_hover(Some(200), Some(1), || (true, false, 0, false));
         assert!(matches!(
             events.try_recv(),
-            Ok(WindowEvent::MouseEnterWindow(200, false))
+            Ok(WindowEvent::MouseEnterWindow(200, false, _))
         ));
         assert!(events.try_recv().is_err());
     }
@@ -786,7 +866,7 @@ mod tests {
         // Enter managed window 100 on monitor 1.
         assert!(matches!(
             t.transition(Some(100), true, false, Some(1), false),
-            Some(WindowEvent::MouseEnterWindow(100, false))
+            Some(WindowEvent::MouseEnterWindow(100, false, _))
         ));
         // Move to empty desktop (window 999) on monitor 2.
         assert!(matches!(
@@ -830,7 +910,7 @@ mod tests {
         // Enter a window (e.g. ignored app or window extending from monitor 1) on monitor 2.
         assert!(matches!(
             t.transition(Some(100), true, false, Some(2), false),
-            Some(WindowEvent::MouseEnterWindow(100, false))
+            Some(WindowEvent::MouseEnterWindow(100, false, _))
         ));
         // Moving from that window onto monitor 2's desktop still emits the desktop event
         // so the daemon can decide whether to switch focused_monitor.

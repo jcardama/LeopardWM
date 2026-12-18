@@ -19843,6 +19843,91 @@ async fn title_and_uncloak_notify_without_pending_retry_through_event_loop() {
 }
 
 #[tokio::test]
+async fn hover_notification_carries_identity_through_debounce_and_admission() {
+    use crate::event_handler::hover_notification_test::{
+        ADMISSION_NOTIFICATIONS, MISSED_NOTIFICATIONS, NOTIFICATIONS,
+    };
+    use crate::state::TestApplyPlacementsBehavior;
+
+    for (deliver_miss, already_focused) in [(true, false), (false, false), (true, true)] {
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        app.config.behavior.focus_follows_mouse = true;
+        app.config.behavior.focus_follows_mouse_delay_ms = 0;
+        app.config.behavior.focus_lock_modifier = "none".into();
+        app.config.behavior.focus_new_windows = false;
+        app.paused = false;
+        app.reduce_motion = true;
+        app.injected_window_info.insert(0, make_test_window_info(0));
+        app.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+        MISSED_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        ADMISSION_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(0, false, 71)).await;
+        let Some(DaemonEvent::FocusFollowsMouse(request)) =
+            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a focus request");
+        };
+        assert_eq!(
+            request.target,
+            events::FocusFollowsMouseTarget::Window(0, 71)
+        );
+        if deliver_miss {
+            handle_focus_follows_mouse(&mut ctx, request).await;
+        } else {
+            process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(0, false, 72)).await;
+        }
+        assert_eq!(
+            MISSED_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap()),
+            if deliver_miss { vec![(0, 71)] } else { vec![] }
+        );
+        let mut app = state.lock().await;
+        if already_focused {
+            app.previous_focused_hwnd = Some(0);
+        }
+        let outcome = app.try_admit_window_at_with_native_ops(
+            0,
+            crate::event_handler::AdmissionKind::Automatic,
+            None,
+            |_| false,
+            |_| Ok(false),
+        );
+        assert_eq!(outcome, crate::event_handler::AdmitOutcome::Admitted);
+        assert_eq!(
+            ADMISSION_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap()),
+            if already_focused { vec![] } else { vec![0] }
+        );
+        assert_eq!(
+            NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap()),
+            if already_focused { vec![0] } else { vec![] }
+        );
+    }
+}
+
+#[tokio::test]
 async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.config.behavior.focus_follows_mouse = true;
@@ -19872,9 +19957,9 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
         quit_fallback::QuitTiming::default(),
     );
     let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false, 1)).await;
     assert!(ctx.focus_follows_mouse_timer.is_some());
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true, 2)).await;
     assert!(ctx.focus_follows_mouse_timer.is_none());
     assert!(
         tokio::time::timeout(Duration::from_millis(150), event_rx.recv())
@@ -19882,7 +19967,7 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
             .is_err()
     );
 
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false, 1)).await;
     let Some(DaemonEvent::FocusFollowsMouse(request)) =
         tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
@@ -19890,12 +19975,12 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     else {
         panic!("expected a queued focus request");
     };
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, true)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true, 2)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, true, 1)).await;
     handle_focus_follows_mouse(&mut ctx, request).await;
     assert_eq!(state.lock().await.previous_focused_hwnd, None);
 
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false, 1)).await;
     let Some(DaemonEvent::FocusFollowsMouse(request)) =
         tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
@@ -19917,7 +20002,7 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
     schedule_mouse_focus(
         &mut timer,
         &tx,
-        events::FocusFollowsMouseTarget::Window(100),
+        events::FocusFollowsMouseTarget::Window(100, 1),
         200,
         false,
         1,
@@ -19931,7 +20016,7 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
     schedule_mouse_focus(
         &mut timer,
         &tx,
-        events::FocusFollowsMouseTarget::Window(200),
+        events::FocusFollowsMouseTarget::Window(200, 2),
         20,
         false,
         2,
@@ -19943,7 +20028,7 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
             .unwrap(),
         Some(DaemonEvent::FocusFollowsMouse(
             events::FocusFollowsMouseRequest {
-                target: events::FocusFollowsMouseTarget::Window(200),
+                target: events::FocusFollowsMouseTarget::Window(200, 2),
                 generation: 2
             }
         ))
@@ -33000,7 +33085,7 @@ async fn sticky_slide_rejected_mouse_events_keep_retry_until_a_valid_hover() {
     handle_focus_follows_mouse(
         &mut ctx,
         events::FocusFollowsMouseRequest {
-            target: events::FocusFollowsMouseTarget::Window(200),
+            target: events::FocusFollowsMouseTarget::Window(200, 2),
             generation,
         },
     )
@@ -33011,17 +33096,17 @@ async fn sticky_slide_rejected_mouse_events_keep_retry_until_a_valid_hover() {
     handle_focus_follows_mouse(
         &mut ctx,
         events::FocusFollowsMouseRequest {
-            target: events::FocusFollowsMouseTarget::Window(200),
+            target: events::FocusFollowsMouseTarget::Window(200, 2),
             generation: generation.wrapping_sub(1),
         },
     )
     .await;
     assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
 
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true, 2)).await;
     assert!(ctx.focus_follows_mouse_timer.is_none());
     assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, false, 2)).await;
     assert!(ctx.focus_follows_mouse_timer.is_some());
     assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
     let Some(DaemonEvent::FocusFollowsMouse(request)) =

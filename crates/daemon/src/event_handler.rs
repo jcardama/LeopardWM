@@ -27,19 +27,19 @@ pub(crate) mod hover_notification_test {
     thread_local! {
         pub(crate) static NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
             const { std::cell::RefCell::new(None) };
-        static ADMISSION_NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
+        pub(crate) static ADMISSION_NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
             const { std::cell::RefCell::new(None) };
-        static MISSED_NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
+        pub(crate) static MISSED_NOTIFICATIONS: std::cell::RefCell<Option<Vec<(u64, u64)>>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn note_unmanaged_hover(hwnd: u64) {
+    pub(super) fn note_unmanaged_hover(hwnd: u64, hover_id: u64) {
         MISSED_NOTIFICATIONS.with(|notifications| {
             if let Some(notifications) = notifications.borrow_mut().as_mut() {
-                notifications.push(hwnd);
+                notifications.push((hwnd, hover_id));
             }
         });
-        leopardwm_platform_win32::note_unmanaged_hover(hwnd);
+        leopardwm_platform_win32::note_unmanaged_hover(hwnd, hover_id);
     }
 
     pub(super) fn retry_rejected_hover(hwnd: u64) {
@@ -108,10 +108,17 @@ pub(crate) mod hover_notification_test {
             state.paused = false;
             MISSED_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
             if missed {
-                assert!(!state.apply_focus_follows_mouse(0));
+                assert!(!state.apply_focus_follows_mouse_for_hover(0, 42));
             }
             let misses = MISSED_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
-            assert_eq!(misses, if enabled && missed { vec![0] } else { vec![] });
+            assert_eq!(
+                misses,
+                if enabled && missed {
+                    vec![(0, 42)]
+                } else {
+                    vec![]
+                }
+            );
             state.injected_apply_placements_behavior = Some(if fail {
                 TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO)
             } else {
@@ -4873,7 +4880,16 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_focus_follows_mouse(&mut self, hwnd: u64) -> bool {
+        self.apply_focus_follows_mouse_inner(hwnd, None)
+    }
+
+    pub(crate) fn apply_focus_follows_mouse_for_hover(&mut self, hwnd: u64, hover_id: u64) -> bool {
+        self.apply_focus_follows_mouse_inner(hwnd, Some(hover_id))
+    }
+
+    fn apply_focus_follows_mouse_inner(&mut self, hwnd: u64, hover_id: Option<u64>) -> bool {
         if leopardwm_platform_win32::focus_placeholder::is_focus_placeholder(hwnd) {
             return false;
         }
@@ -4959,7 +4975,9 @@ impl AppState {
                 return true;
             }
         } else if self.config.behavior.focus_follows_mouse {
-            note_unmanaged_hover(hwnd);
+            if let Some(hover_id) = hover_id {
+                note_unmanaged_hover(hwnd, hover_id);
+            }
         }
         false
     }
