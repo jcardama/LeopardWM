@@ -73,7 +73,9 @@ pub use enumeration::{
     monitor_left_of, monitor_right_of, monitor_to_left, monitor_to_right, monitors_by_position,
     TopLevelWindowIdCollection,
 };
-pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, WindowEvent};
+pub use event_hooks::{
+    install_event_hooks, EventHookHandle, ModifierDragDrop, MoveStartCapture, WindowEvent,
+};
 pub use focus::{
     close_window, current_event_time_ms, get_foreground_window, ms_since_last_user_input,
     raise_window_no_activate, restore_window_no_activate, set_foreground_window,
