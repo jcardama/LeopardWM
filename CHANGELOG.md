@@ -6,6 +6,8 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Focus follows mouse now retries a hover received just before a new window is managed.**
+
 - **A hotkey pressed just before a config reload no longer runs the action newly assigned to that key.** The queued press is discarded, and the reload hotkey now applies changed hotkeys immediately.
 - **Emergency recovery now restores the maximize button on slow windows even when other apps are unresponsive.**
 - **Emergency window recovery now checks that a window is still the same one before moving it, so it no longer moves a different window that reused a closed window's handle.**

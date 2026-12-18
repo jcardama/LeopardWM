@@ -151,6 +151,20 @@ pub fn retry_rejected_hover(window: WindowId) {
     }
 }
 
+/// Retry the current hover after the daemon admits the window.
+/// The next mouse movement performs the normal eligibility checks.
+pub fn retry_hover_after_admission(window: WindowId) {
+    let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+    if tracker.window == Some(window) {
+        tracker.window = None;
+        tracker.last_raw_monitor = None;
+        tracker.rejected = false;
+    }
+    if tracker.probe_window == Some(window) {
+        tracker.probe_window = None;
+    }
+}
+
 /// Handle for the low-level mouse hook.
 ///
 /// Dropping this handle will signal the dedicated message-pump thread to
@@ -581,6 +595,90 @@ mod tests {
         retry_rejected_hover(100);
         move_mouse(true);
         assert_eq!(probes.get(), 3, "accepted hovers do not repeat");
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn admission_retries_hover_on_movement_and_preserves_departures() {
+        let _guard = MOUSE_STATE_TEST_LOCK.lock().unwrap();
+        let (sender, events) = mpsc::channel();
+        let hook = install_idle_hook(sender).unwrap();
+        let _bound = BoundThread::new(hook.generation);
+        let move_to_window = |managed| {
+            process_hover(Some(100), Some(1), || (managed, false, 0, false));
+        };
+
+        move_to_window(true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        retry_rejected_hover(100);
+        retry_hover_after_admission(200);
+        move_to_window(true);
+        assert!(
+            events.try_recv().is_err(),
+            "unrelated and rejected-only notifications do not repeat accepted hovers"
+        );
+        retry_hover_after_admission(100);
+        assert!(events.try_recv().is_err(), "admission alone does not emit");
+        move_to_window(true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        move_to_window(true);
+        assert!(
+            events.try_recv().is_err(),
+            "the retried hover emits only once"
+        );
+
+        retry_hover_after_admission(100);
+        process_hover(Some(200), Some(1), || (false, false, 0, false));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseLeftManaged)
+        ));
+        move_to_window(true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        retry_hover_after_admission(100);
+        process_hover(None, Some(1), || (false, true, 0, false));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterEmptyMonitor(1, false))
+        ));
+
+        process_hover(Some(200), Some(1), || (false, false, 0, false));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseLeftManaged)
+        ));
+        move_to_window(false);
+        retry_hover_after_admission(100);
+        assert!(events.try_recv().is_err());
+        move_to_window(true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(100, false))
+        ));
+        assert!(events.try_recv().is_err());
+
+        process_hover(Some(200), Some(1), || {
+            retry_hover_after_admission(200);
+            (false, false, 0, false)
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseLeftManaged)
+        ));
+        process_hover(Some(200), Some(1), || (true, false, 0, false));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WindowEvent::MouseEnterWindow(200, false))
+        ));
         assert!(events.try_recv().is_err());
     }
 

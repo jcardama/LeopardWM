@@ -8,11 +8,13 @@ use crate::state::{
 };
 use crate::ui_sync::DepartureCause;
 #[cfg(test)]
-use hover_notification_test::retry_rejected_hover;
+use hover_notification_test::{retry_hover_after_admission, retry_rejected_hover};
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_ipc::log_text;
 #[cfg(not(test))]
-use leopardwm_platform_win32::{enumerate_monitors, retry_rejected_hover};
+use leopardwm_platform_win32::{
+    enumerate_monitors, retry_hover_after_admission, retry_rejected_hover,
+};
 use leopardwm_platform_win32::{
     find_monitor_for_rect, get_process_executable, is_shift_key_pressed, MonitorInfo, WindowEvent,
 };
@@ -23,6 +25,8 @@ pub(crate) mod hover_notification_test {
     thread_local! {
         pub(crate) static NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
             const { std::cell::RefCell::new(None) };
+        static ADMISSION_NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn retry_rejected_hover(hwnd: u64) {
@@ -32,6 +36,15 @@ pub(crate) mod hover_notification_test {
             }
         });
         leopardwm_platform_win32::retry_rejected_hover(hwnd);
+    }
+
+    pub(super) fn retry_hover_after_admission(hwnd: u64) {
+        ADMISSION_NOTIFICATIONS.with(|notifications| {
+            if let Some(notifications) = notifications.borrow_mut().as_mut() {
+                notifications.push(hwnd);
+            }
+        });
+        leopardwm_platform_win32::retry_hover_after_admission(hwnd);
     }
 
     fn state(enabled: bool) -> super::AppState {
@@ -79,6 +92,7 @@ pub(crate) mod hover_notification_test {
                 TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO)
             });
             NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+            ADMISSION_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
             let outcome = state.try_admit_window_at_with_native_ops(
                 0,
                 super::AdmissionKind::Automatic,
@@ -87,6 +101,7 @@ pub(crate) mod hover_notification_test {
                 |_| Ok(false),
             );
             let notifications = NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
+            let admissions = ADMISSION_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
             assert_eq!(
                 outcome,
                 if fail {
@@ -95,7 +110,11 @@ pub(crate) mod hover_notification_test {
                     super::AdmitOutcome::Admitted
                 }
             );
-            assert_eq!(notifications, if enabled { vec![0] } else { vec![] });
+            assert!(
+                notifications.is_empty(),
+                "admission is not a rejected-hover notification"
+            );
+            assert_eq!(admissions, if enabled { vec![0] } else { vec![] });
             assert_eq!(state.previous_focused_hwnd, None);
         }
     }
@@ -1190,7 +1209,7 @@ impl AppState {
                 AdmitOutcome::Admitted | AdmitOutcome::AdmittedPlacementFailed
             )
         {
-            retry_rejected_hover(hwnd);
+            retry_hover_after_admission(hwnd);
         }
         if outcome == AdmitOutcome::ShellCloaked && kind == AdmissionKind::Automatic {
             let on_current_desktop = self.window_on_current_virtual_desktop(hwnd);
