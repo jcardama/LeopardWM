@@ -80,12 +80,22 @@ pub(crate) mod hover_notification_test {
     }
 
     #[test]
-    fn admission_notifies_with_focus_new_windows_disabled_even_if_placement_fails() {
+    fn admission_notifies_only_for_a_missed_hover() {
         use crate::state::TestApplyPlacementsBehavior;
         use std::time::Duration;
-        for (enabled, fail) in [(false, false), (true, false), (true, true)] {
+        for (enabled, fail, missed, focus_new) in [
+            (false, false, true, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, false, false, false),
+            (true, false, true, true),
+        ] {
             let mut state = state(enabled);
+            state.config.behavior.focus_new_windows = focus_new;
             state.paused = false;
+            if missed {
+                assert!(!state.apply_focus_follows_mouse(0));
+            }
             state.injected_apply_placements_behavior = Some(if fail {
                 TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO)
             } else {
@@ -110,12 +120,26 @@ pub(crate) mod hover_notification_test {
                     super::AdmitOutcome::Admitted
                 }
             );
-            assert!(
-                notifications.is_empty(),
-                "admission is not a rejected-hover notification"
+            assert_eq!(
+                notifications,
+                if enabled && (!missed || focus_new) {
+                    vec![0]
+                } else {
+                    vec![]
+                }
             );
-            assert_eq!(admissions, if enabled { vec![0] } else { vec![] });
-            assert_eq!(state.previous_focused_hwnd, None);
+            assert_eq!(
+                admissions,
+                if enabled && missed && !focus_new {
+                    vec![0]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                state.previous_focused_hwnd,
+                if focus_new { Some(0) } else { None }
+            );
         }
     }
 }
@@ -1203,13 +1227,21 @@ impl AppState {
         if replaced {
             self.reconcile_replaced_lifetime_admission(hwnd);
         }
-        if self.config.behavior.focus_follows_mouse
-            && matches!(
-                outcome,
-                AdmitOutcome::Admitted | AdmitOutcome::AdmittedPlacementFailed
-            )
-        {
-            retry_hover_after_admission(hwnd);
+        if matches!(
+            outcome,
+            AdmitOutcome::Admitted | AdmitOutcome::AdmittedPlacementFailed
+        ) {
+            let missed_hover = self.missed_unmanaged_hover_hwnd == Some(hwnd);
+            if missed_hover {
+                self.missed_unmanaged_hover_hwnd = None;
+            }
+            if self.config.behavior.focus_follows_mouse {
+                if missed_hover && self.previous_focused_hwnd != Some(hwnd) {
+                    retry_hover_after_admission(hwnd);
+                } else {
+                    retry_rejected_hover(hwnd);
+                }
+            }
         }
         if outcome == AdmitOutcome::ShellCloaked && kind == AdmissionKind::Automatic {
             let on_current_desktop = self.window_on_current_virtual_desktop(hwnd);
@@ -4834,6 +4866,7 @@ impl AppState {
             return false;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
+            self.missed_unmanaged_hover_hwnd = None;
             let layout_viewport = self.layout_viewport(monitor_id);
             if self.config.behavior.focus_follows_mouse_skip_shrunk
                 && !self.is_application_fullscreen(hwnd)
@@ -4914,6 +4947,8 @@ impl AppState {
                 self.sync_foreground_window();
                 return true;
             }
+        } else {
+            self.missed_unmanaged_hover_hwnd = Some(hwnd);
         }
         false
     }

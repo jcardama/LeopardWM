@@ -477,6 +477,7 @@ pub(crate) struct AppState {
     pub(crate) pending_suppress_landing_focus_resync: bool,
     pub(crate) previous_focused_hwnd: Option<u64>,
     pub(crate) focus_follows_mouse_generation: u64,
+    pub(crate) missed_unmanaged_hover_hwnd: Option<u64>,
     /// Suppresses delayed focus notifications for the exact window left by a
     /// successful workspace switch whose destination has no visible focus.
     pub(crate) pending_workspace_switch_focus: Option<PendingWorkspaceSwitchFocus>,
@@ -1109,9 +1110,7 @@ impl AppState {
         }
 
         if focused_monitor == 0 {
-            if let Some(&first_id) = monitor_map.keys().next() {
-                focused_monitor = first_id;
-            }
+            focused_monitor = monitor_map.keys().next().copied().unwrap_or(0);
         }
 
         let platform_config = PlatformConfig::default();
@@ -1134,6 +1133,7 @@ impl AppState {
             pending_suppress_landing_focus_resync: false,
             previous_focused_hwnd: None,
             focus_follows_mouse_generation: 0,
+            missed_unmanaged_hover_hwnd: None,
             pending_workspace_switch_focus: None,
             pending_last_window_departure: None,
             recently_restored_managed_windows: HashMap::new(),

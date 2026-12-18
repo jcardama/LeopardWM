@@ -2206,6 +2206,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
+            state.missed_unmanaged_hover_hwnd = None;
             (
                 state.config.behavior.focus_follows_mouse,
                 state.config.behavior.focus_follows_mouse_delay_ms,
@@ -2229,6 +2230,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
+            state.missed_unmanaged_hover_hwnd = None;
             (
                 state.config.behavior.focus_follows_mouse,
                 state.config.behavior.focus_follows_mouse_delay_ms,
@@ -2252,6 +2254,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
+            state.missed_unmanaged_hover_hwnd = None;
         }
         // The cursor left a managed window for the taskbar/a popup. Drop any
         // pending focus so the debounce doesn't foreground the window we just
@@ -2929,6 +2932,7 @@ async fn handle_tray_event(ctx: &mut EventLoopCtx<'_>, tray_event: tray::TrayEve
                 if !state.config.behavior.focus_follows_mouse {
                     state.focus_follows_mouse_generation =
                         state.focus_follows_mouse_generation.wrapping_add(1);
+                    state.missed_unmanaged_hover_hwnd = None;
                 }
                 info!(
                     "Tray: Focus follows mouse toggled to {}",
