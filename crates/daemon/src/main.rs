@@ -459,6 +459,12 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     }
 }
 
+async fn finish_successful_config_reload(ctx: &mut EventLoopCtx<'_>) {
+    reload_config_and_hotkeys(ctx).await;
+    settings::push_reload_config(&ctx.state.lock().await.config);
+    info!("Hotkeys reloaded after config reload");
+}
+
 /// A parsed binding: its id, display string, modifiers, and virtual key.
 type BindInfo = (HotkeyId, String, Modifiers, u32);
 
@@ -1992,9 +1998,7 @@ async fn handle_ipc_command(
     };
 
     if is_reload && matches!(response, IpcResponse::Ok) {
-        reload_config_and_hotkeys(ctx).await;
-        settings::push_reload_config(&ctx.state.lock().await.config);
-        info!("Hotkeys reloaded after config reload");
+        finish_successful_config_reload(ctx).await;
     }
 
     if responder.send(response).is_err() {
@@ -2422,21 +2426,28 @@ async fn handle_hotkey_event(
                 (false, false, None, 200)
             } else {
                 let is_resize = matches!(cmd, IpcCommand::Resize { .. });
-                let mut state = ctx.state.lock().await;
-                let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
-                    return false;
+                let is_reload = matches!(cmd, IpcCommand::Reload);
+                let (animating, rect, duration, reloaded) = {
+                    let mut state = ctx.state.lock().await;
+                    let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
+                        return false;
+                    };
+                    let reloaded = is_reload && matches!(response, IpcResponse::Ok);
+                    if let IpcResponse::Error { message } = response {
+                        warn!("Hotkey command failed: {}", log_text::text(message));
+                    }
+                    let animating = state.is_animating();
+                    let rect = if is_resize && state.config.snap_hints.enabled {
+                        state.get_focused_column_rect()
+                    } else {
+                        None
+                    };
+                    let duration = state.config.snap_hints.duration_ms;
+                    (animating, rect, duration, reloaded)
                 };
-                if let IpcResponse::Error { message } = response {
-                    warn!("Hotkey command failed: {}", log_text::text(message));
+                if reloaded {
+                    finish_successful_config_reload(ctx).await;
                 }
-                let animating = state.is_animating();
-
-                let rect = if is_resize && state.config.snap_hints.enabled {
-                    state.get_focused_column_rect()
-                } else {
-                    None
-                };
-                let duration = state.config.snap_hints.duration_ms;
 
                 (animating, is_resize, rect, duration)
             }
@@ -2740,9 +2751,7 @@ async fn handle_tray_event(ctx: &mut EventLoopCtx<'_>, tray_event: tray::TrayEve
             };
 
             if matches!(response, IpcResponse::Ok) {
-                reload_config_and_hotkeys(ctx).await;
-                settings::push_reload_config(&ctx.state.lock().await.config);
-                info!("Hotkeys reloaded after tray config reload");
+                finish_successful_config_reload(ctx).await;
             } else if let IpcResponse::Error { message } = response {
                 warn!("Reload failed: {}", log_text::text(message));
             }
