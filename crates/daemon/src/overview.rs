@@ -155,10 +155,15 @@ impl AppState {
         if self.overview_open
             && leopardwm_platform_win32::overview::is_input_session_current(generation)
         {
-            let target_monitor = self
-                .find_window_workspace(wid)
-                .map(|(m, _)| m)
-                .unwrap_or(self.focused_monitor);
+            let Some((target_monitor, _)) = self.find_window_workspace(wid) else {
+                if let Some(overlay) = &self.overview_overlay {
+                    overlay.cancel_window_move(generation);
+                }
+                // Refresh each overlay from its own monitor after the card
+                // disappears, including when a monitor loses its last card.
+                self.refresh_overview_model();
+                return response;
+            };
             match self.build_overview_model_for_monitor(target_monitor, Some(wid)) {
                 Some((_, model)) => {
                     if let Some(overlay) = &self.overview_overlay {
