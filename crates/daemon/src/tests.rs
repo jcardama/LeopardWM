@@ -4292,7 +4292,6 @@ fn drop_mode_change_result(
     action: crate::config::DragAction,
     reorder_drop: bool,
     final_motion: bool,
-    invalid_drop: bool,
     dragged: u64,
     peer: u64,
     target: u64,
@@ -4317,15 +4316,10 @@ fn drop_mode_change_result(
         crate::config::DragAction::Reorder => !reorder_drop,
     };
     state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, !drop_shift);
-    let cursor = if invalid_drop {
-        (-100, cursor.1)
-    } else {
-        cursor
-    };
     if final_motion {
         state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, drop_shift);
     }
-    state.finish_tiled_drop_at(dragged, 1, 1, &target_rect, Some(cursor), drop_shift);
+    state.finish_tiled_drop_at(dragged, 1, 1, &target_rect, cursor, drop_shift);
     let ws = state.focused_workspace().unwrap();
     let columns: Vec<Vec<u64>> = ws.columns().iter().map(|c| c.windows().to_vec()).collect();
     assert_eq!(
@@ -4353,7 +4347,6 @@ fn assert_changed_drop_mode_matches_final_motion(reorder_drop: bool) {
             action,
             reorder_drop,
             false,
-            false,
             dragged.id(),
             peer.id(),
             target.id(),
@@ -4362,7 +4355,6 @@ fn assert_changed_drop_mode_matches_final_motion(reorder_drop: bool) {
             action,
             reorder_drop,
             true,
-            false,
             dragged.id(),
             peer.id(),
             target.id(),
@@ -4381,30 +4373,6 @@ fn assert_changed_drop_mode_matches_final_motion(reorder_drop: bool) {
             assert!(actual.0.iter().any(|column| column == &[peer.id()]));
             assert_eq!(actual.1, Some(dragged.id()));
         }
-        let invalid = drop_mode_change_result(
-            action,
-            reorder_drop,
-            false,
-            true,
-            dragged.id(),
-            peer.id(),
-            target.id(),
-        );
-        let invalid_with_motion = drop_mode_change_result(
-            action,
-            reorder_drop,
-            true,
-            true,
-            dragged.id(),
-            peer.id(),
-            target.id(),
-        );
-        assert_eq!(invalid, invalid_with_motion, "{action:?}, invalid drop");
-        assert!(invalid
-            .0
-            .iter()
-            .any(|column| column.contains(&dragged.id()) && column.contains(&peer.id())));
-        assert!(invalid.0.iter().any(|column| column == &[target.id()]));
     }
 }
 
@@ -4416,6 +4384,37 @@ fn changed_drop_mode_reorders_after_merge_preview() {
 #[test]
 fn changed_drop_mode_merges_after_reorder_preview() {
     assert_changed_drop_mode_matches_final_motion(false);
+}
+
+#[test]
+fn changed_drop_mode_preserves_cross_row_insertion_edge() {
+    let dragged = ResizeTestWindow::new(800);
+    let target = ResizeTestWindow::new(800);
+    let mut state = safe_band_drag_fixture();
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(100).unwrap();
+    ws.remove_window(200).unwrap();
+    ws.set_row_gap(0);
+    ws.set_row_layout(&[0.5, 0.5]);
+    ws.insert_window_in_row(dragged.id(), 0, Some(300)).unwrap();
+    ws.insert_window_in_row(target.id(), 1, Some(800)).unwrap();
+    state.drag_state.as_mut().unwrap().hwnd = dragged.id();
+    let rect = state.snapshot_layout()[&target.id()];
+    let cursor = (rect.x + 10, rect.y + rect.height / 2);
+    state.update_drag_hint_at(dragged.id(), cursor.0, cursor.1, 1, true);
+
+    state.finish_tiled_drop_at(dragged.id(), 1, 1, &rect, cursor, false);
+
+    let ws = state.focused_workspace().unwrap();
+    let (row, col, _) = ws.find_window_location_rc(dragged.id()).unwrap();
+    let (target_row, target_col, _) = ws.find_window_location_rc(target.id()).unwrap();
+    assert_eq!(row, 1);
+    assert_eq!(target_row, 1);
+    assert_ne!(col, target_col);
 }
 
 #[test]

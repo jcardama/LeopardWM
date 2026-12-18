@@ -3723,11 +3723,7 @@ impl AppState {
             .unwrap_or(drag.source_monitor);
 
         let shift_held = is_shift_key_pressed();
-        let cursor = (!self.paused
-            && drag.preview_reorders.is_some_and(|reorders| {
-                reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
-            }))
-        .then(|| crate::drag::drag_cursor_position(&win_info.rect));
+        let cursor = crate::drag::drag_cursor_position(&win_info.rect);
         let preview_monitor = find_monitor_for_rect(&monitors, &win_info.rect)
             .map(|m| m.id)
             .unwrap_or(self.focused_monitor);
@@ -3751,23 +3747,44 @@ impl AppState {
         target_monitor: leopardwm_platform_win32::MonitorId,
         preview_monitor: leopardwm_platform_win32::MonitorId,
         rect: &Rect,
-        cursor: Option<(i32, i32)>,
+        cursor: (i32, i32),
         shift_held: bool,
     ) {
-        if let Some((x, y)) = cursor {
-            if !self.paused
-                && self.drag_state.as_ref().is_some_and(|drag| {
-                    drag.preview_reorders.is_some_and(|reorders| {
-                        reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
-                    })
-                })
-            {
-                self.update_drag_hint_at(hwnd, x, y, preview_monitor, shift_held);
-            }
+        let refresh = !self.paused
+            && self.drag_state.as_ref().is_some_and(|drag| {
+                drag.preview_reorders.is_some_and(|reorders| {
+                    reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
+                }) && !(drag.removed_from_source && self.managed_lifetime_replaced(hwnd))
+                    && preview_monitor == drag.source_monitor
+                    && self
+                        .monitors
+                        .get(&drag.source_monitor)
+                        .is_some_and(|monitor| monitor.contains_point(cursor.0, cursor.1))
+                    && self
+                        .workspaces
+                        .get(&drag.source_monitor)
+                        .and_then(|workspaces| workspaces.get(drag.source_workspace_idx))
+                        .is_some_and(|workspace| {
+                            crate::drag::target_row_for_cursor(
+                                workspace,
+                                self.layout_viewport(drag.source_monitor),
+                                cursor.1,
+                            ) == drag.source_row
+                        })
+            });
+        if refresh {
+            self.update_drag_hint_at(hwnd, cursor.0, cursor.1, preview_monitor, shift_held);
         }
         let drag = self.drag_state.take().unwrap();
         self.pending_drag_hint = Some(DragHintAction::Hide);
-        self.finalize_tiled_drop(hwnd, &drag, target_monitor, rect, shift_held, cursor);
+        self.finalize_tiled_drop(
+            hwnd,
+            &drag,
+            target_monitor,
+            rect,
+            shift_held,
+            refresh.then_some(cursor),
+        );
     }
 
     pub(crate) fn finalize_tiled_drop(
@@ -5659,6 +5676,32 @@ mod failed_drop_lookup_tests {
             unsafe { GetWindowLongW(dragged.0, GWL_STYLE) } & WS_MAXIMIZEBOX.0 as i32,
             0
         );
+    }
+
+    #[test]
+    fn changed_drop_mode_does_not_restore_replaced_detached_lifetime() {
+        let dragged = TestWindow::new();
+        let first = TestWindow::new();
+        let last = TestWindow::new();
+        let target = TestWindow::new();
+        let hwnd = dragged.id();
+        let mut state = state_after_preview(hwnd, [first.id(), last.id()], target.id());
+        state.paused = false;
+        state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        state.drag_state.as_mut().unwrap().preview_reorders = Some(false);
+        state.injected_live_hwnds.insert(hwnd);
+        state.record_managed_lifetime(hwnd, None);
+        *state.injected_managed_tokens.get_mut(&hwnd).unwrap() += 1;
+        let rect = state.snapshot_layout()[&target.id()];
+        let cursor = (rect.x + 10, rect.y + 10);
+
+        state.finish_tiled_drop_at(hwnd, 1, 1, &rect, cursor, true);
+
+        assert!(!state.focused_workspace().unwrap().contains_window(hwnd));
+        assert!(!state
+            .focused_workspace()
+            .unwrap()
+            .contains_window(DRAG_PLACEHOLDER_HWND));
     }
 
     #[test]
