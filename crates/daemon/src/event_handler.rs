@@ -3734,6 +3734,7 @@ impl AppState {
             &win_info.rect,
             cursor,
             shift_held,
+            leopardwm_platform_win32::get_window_visible_rect(hwnd),
         );
         // Restore minimize/maximize transitions after placement; the temporary
         // DWM disable suppresses only the drop-to-layout slide.
@@ -3746,12 +3747,18 @@ impl AppState {
         preview_monitor: leopardwm_platform_win32::MonitorId,
         cursor: (i32, i32),
         shift_held: bool,
+        end_visible_rect: Option<Rect>,
     ) -> bool {
         !self.paused
             && self.drag_state.as_ref().is_some_and(|drag| {
-                drag.preview_reorders.is_some_and(|reorders| {
-                    reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
-                }) && !(drag.removed_from_source && self.managed_lifetime_replaced(hwnd))
+                !drag
+                    .start_visible_rect
+                    .zip(end_visible_rect)
+                    .is_some_and(|(start, end)| start == end)
+                    && drag.preview_reorders.is_some_and(|reorders| {
+                        reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
+                    })
+                    && !(drag.removed_from_source && self.managed_lifetime_replaced(hwnd))
                     && preview_monitor == drag.source_monitor
                     && self
                         .monitors
@@ -3792,9 +3799,32 @@ impl AppState {
         rect: &Rect,
         cursor: (i32, i32),
         shift_held: bool,
+        end_visible_rect: Option<Rect>,
     ) {
-        let refresh =
-            self.should_refresh_tiled_drop_preview(hwnd, preview_monitor, cursor, shift_held);
+        let mut refresh = self.should_refresh_tiled_drop_preview(
+            hwnd,
+            preview_monitor,
+            cursor,
+            shift_held,
+            end_visible_rect,
+        );
+        if refresh {
+            let drag = self.drag_state.as_ref().unwrap();
+            if !drag.removed_from_source {
+                let column = self
+                    .workspaces
+                    .get(&drag.source_monitor)
+                    .and_then(|workspaces| workspaces.get(drag.source_workspace_idx))
+                    .and_then(|workspace| workspace.find_window_location_rc(hwnd))
+                    .filter(|(row, _, _)| *row == drag.source_row)
+                    .map(|(_, column, _)| column);
+                if let Some(column) = column {
+                    self.drag_state.as_mut().unwrap().current_column_index = column;
+                } else {
+                    refresh = false;
+                }
+            }
+        }
         if refresh {
             self.update_drag_hint_at(hwnd, cursor.0, cursor.1, preview_monitor, shift_held);
         }
@@ -5718,7 +5748,7 @@ mod failed_drop_lookup_tests {
         let rect = state.snapshot_layout()[&target.id()];
         let cursor = (rect.x + 10, rect.y + 10);
 
-        state.finish_tiled_drop_at(hwnd, 1, 1, &rect, cursor, true);
+        state.finish_tiled_drop_at(hwnd, 1, 1, &rect, cursor, true, None);
 
         assert!(!state.focused_workspace().unwrap().contains_window(hwnd));
         assert!(!state
@@ -5835,7 +5865,7 @@ mod failed_drop_lookup_tests {
             for (reorders, expected_row) in [(false, merge_row), (true, reorder_row)] {
                 state.drag_state.as_mut().unwrap().preview_reorders = Some(!reorders);
                 assert_eq!(
-                    state.should_refresh_tiled_drop_preview(100, monitor, cursor, reorders),
+                    state.should_refresh_tiled_drop_preview(100, monitor, cursor, reorders, None),
                     expected_row == 0 && same_monitor,
                     "{name}, reorders={reorders}"
                 );
