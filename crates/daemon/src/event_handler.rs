@@ -3740,17 +3740,14 @@ impl AppState {
         leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_tiled_drop_at(
-        &mut self,
+    fn should_refresh_tiled_drop_preview(
+        &self,
         hwnd: u64,
-        target_monitor: leopardwm_platform_win32::MonitorId,
         preview_monitor: leopardwm_platform_win32::MonitorId,
-        rect: &Rect,
         cursor: (i32, i32),
         shift_held: bool,
-    ) {
-        let refresh = !self.paused
+    ) -> bool {
+        !self.paused
             && self.drag_state.as_ref().is_some_and(|drag| {
                 drag.preview_reorders.is_some_and(|reorders| {
                     reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
@@ -3763,15 +3760,41 @@ impl AppState {
                     && self
                         .workspaces
                         .get(&drag.source_monitor)
-                        .and_then(|workspaces| workspaces.get(drag.source_workspace_idx))
-                        .is_some_and(|workspace| {
-                            crate::drag::target_row_for_cursor(
-                                workspace,
-                                self.layout_viewport(drag.source_monitor),
-                                cursor.1,
-                            ) == drag.source_row
+                        .and_then(|workspaces| {
+                            workspaces.get(self.active_workspace_idx(preview_monitor))
                         })
-            });
+                        .is_some_and(|workspace| {
+                            let viewport = self.layout_viewport(drag.source_monitor);
+                            let row = if self.config.behavior.plain_drag_action.reorders(shift_held)
+                            {
+                                crate::drag::target_row_for_cursor(workspace, viewport, cursor.1)
+                            } else {
+                                self.merge_target_row_for_cursor(
+                                    workspace,
+                                    viewport,
+                                    preview_monitor,
+                                    self.active_workspace_idx(preview_monitor),
+                                    cursor,
+                                )
+                                .0
+                            };
+                            row == drag.source_row
+                        })
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_tiled_drop_at(
+        &mut self,
+        hwnd: u64,
+        target_monitor: leopardwm_platform_win32::MonitorId,
+        preview_monitor: leopardwm_platform_win32::MonitorId,
+        rect: &Rect,
+        cursor: (i32, i32),
+        shift_held: bool,
+    ) {
+        let refresh =
+            self.should_refresh_tiled_drop_preview(hwnd, preview_monitor, cursor, shift_held);
         if refresh {
             self.update_drag_hint_at(hwnd, cursor.0, cursor.1, preview_monitor, shift_held);
         }
@@ -5722,6 +5745,102 @@ mod failed_drop_lookup_tests {
         assert_eq!(ws.columns()[0].windows(), &[first.id(), hwnd, last.id()]);
         assert_eq!(ws.columns()[1].windows(), &[target.id()]);
         assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+
+    #[test]
+    fn changed_drop_mode_refresh_matches_preview_row_and_monitor() {
+        use leopardwm_platform_win32::tab_strip::{
+            TabCloseAction, TabLabel, TabStripColors, TabStripOverlay,
+        };
+
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+        let mut state = state_after_preview(100, [101, 102], 103);
+        state.paused = false;
+        state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        let monitor = state.monitors.get_mut(&1).unwrap();
+        monitor.rect.x = -10000;
+        monitor.work_area.x = -10000;
+        monitor.scale_factor = 1.25;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.set_row_gap(20);
+        ws.set_row_layout(&[0.5, 0.5]);
+        let viewport = state.layout_viewport(1);
+        let rows = state.focused_workspace().unwrap().row_rects(viewport);
+        let midpoint = (rows[0].y + rows[0].height + rows[1].y) / 2;
+        let x = viewport.x + 50;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let strip = TabStripOverlay::new(tx).unwrap();
+        strip.show_overlay_rect(
+            Rect::new(x, midpoint - 1, 200, 18),
+            vec![TabLabel {
+                title: "tab".into(),
+                icon: None,
+            }],
+            0,
+            TabStripColors::default(),
+            1,
+            0,
+            1,
+            0,
+            1.25,
+            TabCloseAction::default(),
+        );
+        let strip_cursor = (x + 10, midpoint - 1);
+        assert_eq!(
+            strip
+                .hit_test_screen(strip_cursor.0, strip_cursor.1)
+                .unwrap()
+                .row_idx,
+            1
+        );
+        state.tab_strip_overlays.insert((1, 0, 1, 0), strip);
+        state.drag_state.as_mut().unwrap().removed_from_source = false;
+
+        for (name, cursor, monitor, merge_row, reorder_row, same_monitor) in [
+            (
+                "source body",
+                (x + 10, rows[0].y + rows[0].height / 2),
+                1,
+                0,
+                0,
+                true,
+            ),
+            (
+                "other body",
+                (x + 10, rows[1].y + rows[1].height / 2),
+                1,
+                1,
+                1,
+                true,
+            ),
+            ("other row strip", strip_cursor, 1, 1, 0, true),
+            ("row gap", (x + 10, midpoint - 5), 1, 0, 0, true),
+            (
+                "off source monitor",
+                (viewport.x - 1, rows[0].y + 10),
+                1,
+                0,
+                0,
+                false,
+            ),
+            (
+                "other preview monitor",
+                (x + 10, rows[0].y + 10),
+                2,
+                0,
+                0,
+                false,
+            ),
+        ] {
+            for (reorders, expected_row) in [(false, merge_row), (true, reorder_row)] {
+                state.drag_state.as_mut().unwrap().preview_reorders = Some(!reorders);
+                assert_eq!(
+                    state.should_refresh_tiled_drop_preview(100, monitor, cursor, reorders),
+                    expected_row == 0 && same_monitor,
+                    "{name}, reorders={reorders}"
+                );
+            }
+        }
     }
 
     #[test]

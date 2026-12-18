@@ -683,6 +683,28 @@ impl AppState {
         }
     }
 
+    pub(crate) fn merge_target_row_for_cursor(
+        &self,
+        workspace: &Workspace,
+        viewport: Rect,
+        monitor: MonitorId,
+        workspace_idx: usize,
+        cursor: (i32, i32),
+    ) -> (
+        usize,
+        Option<leopardwm_platform_win32::tab_strip::TabStripHit>,
+    ) {
+        let strip_hit = self
+            .tab_strip_overlays
+            .values()
+            .find_map(|s| s.hit_test_screen(cursor.0, cursor.1))
+            .filter(|hit| hit.monitor == monitor && hit.workspace_idx == workspace_idx);
+        let row = strip_hit
+            .map(|hit| hit.row_idx)
+            .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor.1));
+        (row, strip_hit)
+    }
+
     pub(crate) fn update_drag_hint_at(
         &mut self,
         hwnd: u64,
@@ -740,14 +762,13 @@ impl AppState {
             // `compute_target_column_index`. Tab-index within the strip is
             // intentionally ignored — see the slot computation below for
             // the "always append" rationale.
-            let strip_hit = self
-                .tab_strip_overlays
-                .values()
-                .find_map(|s| s.hit_test_screen(cursor_x, cursor_y))
-                .filter(|hit| hit.monitor == target_monitor_id && hit.workspace_idx == ws_idx);
-            let target_row = strip_hit
-                .map(|hit| hit.row_idx)
-                .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor_y));
+            let (target_row, strip_hit) = self.merge_target_row_for_cursor(
+                workspace,
+                viewport,
+                target_monitor_id,
+                ws_idx,
+                (cursor_x, cursor_y),
+            );
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, target_row);
             let (live_target_col, is_new_column) = match strip_hit {

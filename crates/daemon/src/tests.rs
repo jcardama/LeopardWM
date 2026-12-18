@@ -4410,11 +4410,12 @@ fn changed_drop_mode_preserves_cross_row_insertion_edge() {
     state.finish_tiled_drop_at(dragged.id(), 1, 1, &rect, cursor, false);
 
     let ws = state.focused_workspace().unwrap();
-    let (row, col, _) = ws.find_window_location_rc(dragged.id()).unwrap();
-    let (target_row, target_col, _) = ws.find_window_location_rc(target.id()).unwrap();
-    assert_eq!(row, 1);
-    assert_eq!(target_row, 1);
-    assert_ne!(col, target_col);
+    let columns: Vec<Vec<u64>> = ws.rows()[1]
+        .columns()
+        .iter()
+        .map(|column| column.windows().to_vec())
+        .collect();
+    assert_eq!(columns, vec![vec![dragged.id()], vec![target.id()]]);
 }
 
 #[test]
