@@ -3751,14 +3751,13 @@ impl AppState {
     ) -> bool {
         !self.paused
             && self.drag_state.as_ref().is_some_and(|drag| {
-                !drag
-                    .start_visible_rect
+                drag.start_visible_rect
                     .zip(end_visible_rect)
-                    .is_some_and(|(start, end)| start == end)
+                    .is_some_and(|(start, end)| start != end)
                     && drag.preview_reorders.is_some_and(|reorders| {
                         reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
                     })
-                    && !(drag.removed_from_source && self.managed_lifetime_replaced(hwnd))
+                    && !self.managed_lifetime_replaced(hwnd)
                     && preview_monitor == drag.source_monitor
                     && self
                         .monitors
@@ -5757,14 +5756,24 @@ mod failed_drop_lookup_tests {
         let mut state = state_after_preview(hwnd, [first.id(), last.id()], target.id());
         state.paused = false;
         state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
-        state.drag_state.as_mut().unwrap().preview_reorders = Some(false);
+        let drag = state.drag_state.as_mut().unwrap();
+        drag.preview_reorders = Some(false);
+        drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
         state.injected_live_hwnds.insert(hwnd);
         state.record_managed_lifetime(hwnd, None);
         *state.injected_managed_tokens.get_mut(&hwnd).unwrap() += 1;
         let rect = state.snapshot_layout()[&target.id()];
         let cursor = (rect.x + 10, rect.y + 10);
 
-        state.finish_tiled_drop_at(hwnd, 1, 1, &rect, cursor, true, None);
+        state.finish_tiled_drop_at(
+            hwnd,
+            1,
+            1,
+            &rect,
+            cursor,
+            true,
+            Some(Rect::new(1, 0, 100, 100)),
+        );
 
         assert!(!state.focused_workspace().unwrap().contains_window(hwnd));
         assert!(!state
@@ -5840,7 +5849,9 @@ mod failed_drop_lookup_tests {
             1
         );
         state.tab_strip_overlays.insert((1, 0, 1, 0), strip);
-        state.drag_state.as_mut().unwrap().removed_from_source = false;
+        let drag = state.drag_state.as_mut().unwrap();
+        drag.removed_from_source = false;
+        drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
 
         for (name, cursor, monitor, merge_row, reorder_row, same_monitor) in [
             (
@@ -5881,7 +5892,13 @@ mod failed_drop_lookup_tests {
             for (reorders, expected_row) in [(false, merge_row), (true, reorder_row)] {
                 state.drag_state.as_mut().unwrap().preview_reorders = Some(!reorders);
                 assert_eq!(
-                    state.should_refresh_tiled_drop_preview(100, monitor, cursor, reorders, None),
+                    state.should_refresh_tiled_drop_preview(
+                        100,
+                        monitor,
+                        cursor,
+                        reorders,
+                        Some(Rect::new(1, 0, 100, 100))
+                    ),
                     expected_row == 0 && same_monitor,
                     "{name}, reorders={reorders}"
                 );

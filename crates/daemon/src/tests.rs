@@ -4399,7 +4399,9 @@ fn changed_drop_mode_merges_after_reorder_preview() {
 fn attached_drop_after_merge_preview(
     ids: [u64; 4],
     departure: bool,
-    canceled: bool,
+    start: Option<Rect>,
+    end: Option<Rect>,
+    replaced: bool,
 ) -> Vec<Vec<u64>> {
     let [first, dragged, neighbor, target] = ids;
     let mut state = safe_band_drag_fixture();
@@ -4414,11 +4416,15 @@ fn attached_drop_after_merge_preview(
         ws.insert_window(id, Some(300)).unwrap();
     }
     ws.focus_window(dragged).unwrap();
-    let start = Rect::new(0, 0, 100, 100);
     let drag = state.drag_state.as_mut().unwrap();
     drag.hwnd = dragged;
     drag.current_column_index = 1;
-    drag.start_visible_rect = Some(start);
+    drag.start_visible_rect = start;
+    if replaced {
+        state.injected_live_hwnds.insert(dragged);
+        state.record_managed_lifetime(dragged, None);
+        *state.injected_managed_tokens.get_mut(&dragged).unwrap() += 1;
+    }
     let neighbor_rect = state.snapshot_layout()[&neighbor];
     state.update_drag_hint_at(
         dragged,
@@ -4436,12 +4442,7 @@ fn attached_drop_after_merge_preview(
     }
     let rect = state.snapshot_layout()[&target];
     let cursor = (rect.x + 10, rect.y + 100);
-    let end = if canceled {
-        start
-    } else {
-        Rect::new(1, 0, 100, 100)
-    };
-    state.finish_tiled_drop_at(dragged, 1, 1, &rect, cursor, true, Some(end));
+    state.finish_tiled_drop_at(dragged, 1, 1, &rect, cursor, true, end);
     state
         .focused_workspace()
         .unwrap()
@@ -4461,11 +4462,23 @@ fn changed_drop_mode_reorders_attached_source_after_column_departure() {
         windows[3].id(),
     ];
     assert_eq!(
-        attached_drop_after_merge_preview(ids, true, false),
+        attached_drop_after_merge_preview(
+            ids,
+            true,
+            Some(Rect::new(0, 0, 100, 100)),
+            Some(Rect::new(1, 0, 100, 100)),
+            false
+        ),
         vec![vec![ids[2]], vec![ids[3]], vec![ids[1]]]
     );
     assert_eq!(
-        attached_drop_after_merge_preview(ids, false, false),
+        attached_drop_after_merge_preview(
+            ids,
+            false,
+            Some(Rect::new(0, 0, 100, 100)),
+            Some(Rect::new(1, 0, 100, 100)),
+            false
+        ),
         vec![vec![ids[0]], vec![ids[2]], vec![ids[3]], vec![ids[1]]]
     );
 }
@@ -4571,9 +4584,52 @@ fn changed_drop_mode_canceled_at_start_rect_does_not_reorder() {
         windows[3].id(),
     ];
     assert_eq!(
-        attached_drop_after_merge_preview(ids, false, true),
+        attached_drop_after_merge_preview(
+            ids,
+            false,
+            Some(Rect::new(0, 0, 100, 100)),
+            Some(Rect::new(0, 0, 100, 100)),
+            false
+        ),
         ids.into_iter().map(|id| vec![id]).collect::<Vec<_>>()
     );
+}
+
+fn assert_changed_drop_mode_keeps_attached_columns(
+    start: Option<Rect>,
+    end: Option<Rect>,
+    replaced: bool,
+) {
+    let windows: Vec<_> = (0..4).map(|_| ResizeTestWindow::new(800)).collect();
+    let ids = [
+        windows[0].id(),
+        windows[1].id(),
+        windows[2].id(),
+        windows[3].id(),
+    ];
+    assert_eq!(
+        attached_drop_after_merge_preview(ids, false, start, end, replaced),
+        ids.into_iter().map(|id| vec![id]).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn changed_drop_mode_replaced_attached_lifetime_keeps_columns() {
+    assert_changed_drop_mode_keeps_attached_columns(
+        Some(Rect::new(0, 0, 100, 100)),
+        Some(Rect::new(1, 0, 100, 100)),
+        true,
+    );
+}
+
+#[test]
+fn changed_drop_mode_missing_start_rect_keeps_columns() {
+    assert_changed_drop_mode_keeps_attached_columns(None, Some(Rect::new(1, 0, 100, 100)), false);
+}
+
+#[test]
+fn changed_drop_mode_missing_end_rect_keeps_columns() {
+    assert_changed_drop_mode_keeps_attached_columns(Some(Rect::new(0, 0, 100, 100)), None, false);
 }
 
 #[test]
@@ -4592,12 +4648,22 @@ fn changed_drop_mode_preserves_cross_row_insertion_edge() {
     ws.set_row_layout(&[0.5, 0.5]);
     ws.insert_window_in_row(dragged.id(), 0, Some(300)).unwrap();
     ws.insert_window_in_row(target.id(), 1, Some(800)).unwrap();
-    state.drag_state.as_mut().unwrap().hwnd = dragged.id();
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.hwnd = dragged.id();
+    drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
     let rect = state.snapshot_layout()[&target.id()];
     let cursor = (rect.x + 10, rect.y + rect.height / 2);
     state.update_drag_hint_at(dragged.id(), cursor.0, cursor.1, 1, true);
 
-    state.finish_tiled_drop_at(dragged.id(), 1, 1, &rect, cursor, false, None);
+    state.finish_tiled_drop_at(
+        dragged.id(),
+        1,
+        1,
+        &rect,
+        cursor,
+        false,
+        Some(Rect::new(1, 0, 100, 100)),
+    );
 
     let ws = state.focused_workspace().unwrap();
     let columns: Vec<Vec<u64>> = ws.rows()[1]
