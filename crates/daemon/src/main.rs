@@ -487,6 +487,11 @@ fn apply_hotkey_config(
         }
         return;
     };
+    // A reload used to recreate this window, so one that failed to open earlier
+    // is retried here.
+    if hotkey_state.handle.is_none() {
+        hotkey_state.handle = setup_system_event_handle();
+    }
     let requested_count = resolved.binds.len();
     log_hook_outcome(true, requested_count);
     hotkey_state.mapping = resolved.mapping;
@@ -547,7 +552,10 @@ fn install_hotkey_hook(
                     }
                 })
             {
+                // Dropping the handle unhooks: a hook whose events nobody forwards
+                // must not stay installed, so a reload reinstalls it.
                 warn!("Failed to spawn hotkey-fwd thread: {}", e);
+                return None;
             }
             Some(handle)
         }

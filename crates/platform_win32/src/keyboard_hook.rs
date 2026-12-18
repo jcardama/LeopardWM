@@ -493,6 +493,13 @@ fn decide(
         return Action::Swallow;
     }
 
+    // A rebind can end a held F-key's modifier role. Its press was swallowed and
+    // so is its release, so its repeats are too: the app must never see a down
+    // without its up.
+    if !is_new_press && fn_mod_bit(vk).is_some_and(|bit| fn_held & bit != 0) {
+        return Action::Swallow;
+    }
+
     if alt_gr {
         return Action::Pass;
     }
@@ -2542,7 +2549,13 @@ mod tests {
         let generation = hook.handle.rebind(vec![trigger]).unwrap();
         let repeat = key_down(0x7C, Modifiers::default());
         let after_repeat = presses();
-        key_up(0x7C);
+        let release = decide_key_if_owner(
+            KeyMsg::Up,
+            &test_key(0x7C, false),
+            Modifiers::default(),
+            false,
+            false,
+        );
         let fresh = key_down(0x7C, Modifiers::default());
         let fresh_repeat = key_down(0x7C, Modifiers::default());
         let after_fresh = presses();
@@ -2550,13 +2563,19 @@ mod tests {
 
         assert_eq!(modifier_press, Action::Swallow);
         assert_eq!(after_modifier_press, before, "a modifier is not a press");
-        assert!(
-            !matches!(repeat, Action::SwallowHotkey { emit: true, .. }),
-            "the held key's repeat must not run its new trigger: {repeat:?}"
+        assert_eq!(
+            repeat,
+            Action::Swallow,
+            "the held key's repeat is swallowed like its press and release, and does not run the new trigger"
         );
         assert_eq!(
             after_repeat, after_modifier_press,
             "the held key's repeat is not a new press"
+        );
+        assert_eq!(
+            release,
+            Some(Action::Swallow),
+            "the app never saw the press, so it must not see the release"
         );
         assert_eq!(fresh, matched(trigger, true, generation));
         assert!(matches!(
