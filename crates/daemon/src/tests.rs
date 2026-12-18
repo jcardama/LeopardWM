@@ -6328,6 +6328,7 @@ fn float_drag_drop_uses_default_size_and_leaves_tiling() {
     let capture = leopardwm_platform_win32::MoveStartCapture {
         rect: start,
         generation: 0,
+        modifier_drag: false,
     };
     move_float_drag_fixture(hwnd, start.x + 100, start.y);
     let dropped = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
@@ -6399,6 +6400,7 @@ fn assert_toggle_event_updates_hint(is_tiled: bool) {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     assert_eq!(state.drag_state.as_ref().unwrap().is_tiled, is_tiled);
@@ -6475,6 +6477,7 @@ fn floating_drag_toggled_border_follows_motion_with_hint() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     state.last_border_show_hwnd.store(0, Ordering::Relaxed);
@@ -6536,6 +6539,7 @@ fn assert_double_toggle_restores_original_drop_behavior(is_tiled: bool) {
             Some(leopardwm_platform_win32::MoveStartCapture {
                 rect: start,
                 generation: 0,
+                modifier_drag: false,
             }),
         ));
         move_float_drag_fixture(hwnd, start.x + 100, start.y);
@@ -8302,6 +8306,7 @@ fn floating_drag_tiles_at_previewed_slot() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     move_float_drag_fixture(hwnd, start.x + 100, start.y);
@@ -8352,6 +8357,7 @@ fn floating_drag_fallback_records_release_before_preview_cleanup() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     state.toggle_drag_drop(hwnd);
@@ -8414,6 +8420,7 @@ fn floating_drag_merge_in_gap_creates_column_at_hint() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     state.toggle_drag_drop(hwnd);
@@ -8494,6 +8501,7 @@ fn floating_drag_consecutive_hints_track_column_identity() {
             Some(leopardwm_platform_win32::MoveStartCapture {
                 rect: start,
                 generation: 0,
+                modifier_drag: false,
             }),
         ));
         state.toggle_drag_drop(hwnd);
@@ -8643,6 +8651,7 @@ fn tiled_drag_float_drop_does_not_animate_from_stale_slot() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     let snapshot = state.snapshot_layout();
@@ -8706,6 +8715,7 @@ fn floating_drag_quick_drop_does_not_animate_from_stored_rect() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     move_float_drag_fixture(hwnd, start.x + 100, start.y);
@@ -8771,6 +8781,7 @@ fn floating_drag_new_column_scrolls_into_view() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     state.toggle_drag_drop(hwnd);
@@ -8839,6 +8850,7 @@ fn floating_drag_reorder_inserts_a_new_column_at_the_hint() {
         Some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         }),
     ));
     state.toggle_drag_drop(hwnd);
@@ -8883,6 +8895,7 @@ fn floating_drag_without_target_or_cancel_stays_floating() {
             Some(leopardwm_platform_win32::MoveStartCapture {
                 rect: start,
                 generation: 0,
+                modifier_drag: false,
             }),
         ));
         state.toggle_drag_drop(hwnd);
@@ -9022,6 +9035,7 @@ fn cancelled_float_drag_stays_tiled() {
         let capture = has_start.then_some(leopardwm_platform_win32::MoveStartCapture {
             rect: start,
             generation: 0,
+            modifier_drag: false,
         });
         move_float_drag_fixture(hwnd, start.x + 100, start.y);
         assert_ne!(
@@ -9192,6 +9206,36 @@ fn test_matching_move_size_end_completes_resize_and_ignores_mismatch() {
     assert_resize_session_cleared(&state);
     assert_eq!(state.resize_complete_count.load(Ordering::Relaxed), 1);
     assert!(state.focused_workspace().unwrap().contains_window(100));
+}
+
+#[test]
+fn modifier_drag_start_near_resize_border_is_classified_as_move() {
+    // A modifier-drag (Win+LMB) pressed near the window edge must start a move
+    // drag, not a resize session, even though the cursor is on the border.
+    let mut state = two_managed_windows();
+    state.injected_cursor_on_resize_border.insert(100, true);
+    let capture = leopardwm_platform_win32::MoveStartCapture {
+        rect: Rect::new(100, 100, 400, 300),
+        generation: 1,
+        modifier_drag: true,
+    };
+    state.handle_window_event(WindowEvent::MoveSizeStart(100, Some(capture)));
+    assert_eq!(state.resize_hwnd, None, "must not enter resize tracking");
+    let drag = state.drag_state.as_ref().expect("must start a move drag");
+    assert_eq!(drag.hwnd, 100);
+    assert!(drag.is_tiled);
+
+    // Without the modifier flag the same border position is a resize.
+    let mut state = two_managed_windows();
+    state.injected_cursor_on_resize_border.insert(100, true);
+    let capture = leopardwm_platform_win32::MoveStartCapture {
+        rect: Rect::new(100, 100, 400, 300),
+        generation: 1,
+        modifier_drag: false,
+    };
+    state.handle_window_event(WindowEvent::MoveSizeStart(100, Some(capture)));
+    assert_eq!(state.resize_hwnd, Some(100));
+    assert!(state.drag_state.is_none());
 }
 
 #[test]

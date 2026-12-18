@@ -39,6 +39,15 @@ const WM_QUIT_WINEVENT_THREAD: u32 = WM_USER + 3;
 pub struct MoveStartCapture {
     pub rect: Rect,
     pub generation: u64,
+    pub modifier_drag: bool,
+}
+
+/// Confirmed modifier-drag endpoint and the input sampled by the mouse hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModifierDragDrop {
+    pub rect: Rect,
+    pub cursor: (i32, i32),
+    pub shift_held: bool,
 }
 
 /// Window event types that the daemon needs to handle.
@@ -73,6 +82,7 @@ pub enum WindowEvent {
     MoveSizeStart(WindowId, Option<MoveStartCapture>),
     /// User finished dragging/resizing a window.
     MoveSizeEnd(WindowId),
+    ModifierDragEnd(WindowId, Option<ModifierDragDrop>),
     /// Display configuration changed (monitors added/removed/rearranged).
     DisplayChange,
     /// The desktop work area changed without a topology change (e.g. the
