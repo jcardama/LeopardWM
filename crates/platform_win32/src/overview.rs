@@ -41,10 +41,14 @@ pub enum OverviewEvent {
     SwitchWorkspace(usize),
     /// Close the given window; the overview stays open.
     CloseWindow(u64),
+    /// Move the window one workspace. `generation` is the input session and
+    /// `binding_generation` the keyboard hook's binds that mapped the key, so
+    /// the daemon can tell a move a reload has since unbound from a current one.
     MoveWindow {
         window_id: u64,
         forward: bool,
         generation: u32,
+        binding_generation: Option<u64>,
     },
     /// Dismiss the overview without acting (Esc, backdrop click, focus loss).
     Dismissed { cycle: u64 },
@@ -87,19 +91,42 @@ const OVERVIEW_NOOP: u16 = 0x102;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverviewInput {
-    Action(OverviewAction),
+    /// A mapped hotkey, with the binding generation the keyboard hook decided
+    /// it under.
+    Action(OverviewAction, u64),
     Key(u16),
 }
 
 impl OverviewInput {
     pub(crate) fn key(self) -> u16 {
         match self {
-            Self::Action(OverviewAction::Navigate(direction)) => direction.key(),
-            Self::Action(OverviewAction::MoveUp) => OVERVIEW_MOVE_UP,
-            Self::Action(OverviewAction::MoveDown) => OVERVIEW_MOVE_DOWN,
-            Self::Action(OverviewAction::Noop) => OVERVIEW_NOOP,
+            Self::Action(OverviewAction::Navigate(direction), _) => direction.key(),
+            Self::Action(OverviewAction::MoveUp, _) => OVERVIEW_MOVE_UP,
+            Self::Action(OverviewAction::MoveDown, _) => OVERVIEW_MOVE_DOWN,
+            Self::Action(OverviewAction::Noop, _) => OVERVIEW_NOOP,
             Self::Key(key) => key,
         }
+    }
+
+    fn binding_generation(self) -> Option<u64> {
+        match self {
+            Self::Action(_, generation) => Some(generation),
+            Self::Key(_) => None,
+        }
+    }
+}
+
+/// A key in the overlay's input queue. `binding` is the binding generation a
+/// mapped hotkey was decided under; native keys carry none and are never stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputKey {
+    key: u16,
+    binding: Option<u64>,
+}
+
+impl From<u16> for InputKey {
+    fn from(key: u16) -> Self {
+        Self { key, binding: None }
     }
 }
 
@@ -145,7 +172,12 @@ impl OverviewInputSession {
             .is_some_and(|target| target.generation == generation)
     }
 
-    fn posted_key(&self, visible: bool, target: OverviewInputTarget, key: u16) -> Option<u16> {
+    fn posted_key(
+        &self,
+        visible: bool,
+        target: OverviewInputTarget,
+        key: InputKey,
+    ) -> Option<InputKey> {
         (visible && self.target() == Some(target)).then_some(key)
     }
 }
@@ -173,20 +205,30 @@ fn release_input() {
     crate::keyboard_hook::clear_overview_press_ownership();
 }
 
+/// WPARAM holds the key in its low 16 bits and a mapped hotkey's binding
+/// generation above them. Binding generations start at 1, so 0 marks a native
+/// key. LPARAM holds the input session generation.
+const BINDING_SHIFT: u32 = 16;
+
 fn encode_input(target: OverviewInputTarget, input: OverviewInput) -> (WPARAM, LPARAM) {
+    let binding = input.binding_generation().unwrap_or(0) as usize;
     (
-        WPARAM(usize::from(input.key())),
+        WPARAM(usize::from(input.key()) | (binding << BINDING_SHIFT)),
         LPARAM(target.generation as isize),
     )
 }
 
-fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTarget, u16) {
+fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTarget, InputKey) {
+    let binding = (wparam.0 >> BINDING_SHIFT) as u64;
     (
         OverviewInputTarget {
             hwnd: hwnd.0 as isize,
             generation: lparam.0 as u32,
         },
-        wparam.0 as u16,
+        InputKey {
+            key: wparam.0 as u16,
+            binding: (binding != 0).then_some(binding),
+        },
     )
 }
 
@@ -571,7 +613,7 @@ struct OverviewState {
     selected: Option<(usize, usize)>,
     input_generation: Option<u32>,
     pending_move: bool,
-    deferred_keys: VecDeque<u16>,
+    deferred_keys: VecDeque<InputKey>,
     mouse_tracking_armed: bool,
     backdrop: BackdropMode,
     event_tx: Option<mpsc::Sender<OverviewEvent>>,
@@ -2264,7 +2306,11 @@ impl OverviewState {
         self.deferred_keys.clear();
     }
 
-    fn move_window_event(&mut self, forward: bool) -> Option<OverviewEvent> {
+    fn move_window_event(
+        &mut self,
+        forward: bool,
+        binding_generation: Option<u64>,
+    ) -> Option<OverviewEvent> {
         if is_closing_state(self) {
             return None;
         }
@@ -2275,6 +2321,7 @@ impl OverviewState {
             window_id,
             forward,
             generation,
+            binding_generation,
         })
     }
 
@@ -2304,7 +2351,8 @@ impl OverviewState {
         Some(model_changed || selection_changed)
     }
 
-    fn handle_input(&mut self, vk: u16) -> OverviewInputResult {
+    fn handle_input(&mut self, input: impl Into<InputKey>) -> OverviewInputResult {
+        let InputKey { key: vk, binding } = input.into();
         if is_closing_state(self) || self.input_generation.is_none() {
             return OverviewInputResult::Consumed;
         }
@@ -2319,12 +2367,19 @@ impl OverviewState {
         if !supported {
             return OverviewInputResult::Pass;
         }
+        // A mapped action whose binds a reload has replaced is dropped, whether
+        // it is fresh from the hook or replayed after a pending move.
+        if binding.is_some_and(|generation| {
+            generation != crate::keyboard_hook::current_binding_generation()
+        }) {
+            return OverviewInputResult::Consumed;
+        }
         if self.pending_move {
-            self.deferred_keys.push_back(vk);
+            self.deferred_keys.push_back(InputKey { key: vk, binding });
             return OverviewInputResult::Consumed;
         }
         let event = if vk == OVERVIEW_MOVE_UP || vk == OVERVIEW_MOVE_DOWN {
-            self.move_window_event(vk == OVERVIEW_MOVE_DOWN)
+            self.move_window_event(vk == OVERVIEW_MOVE_DOWN, binding)
         } else if vk == VK_RETURN.0 {
             self.activation_event()
         } else if (0x31..=0x39).contains(&vk) {
@@ -2341,8 +2396,8 @@ impl OverviewState {
         event.map_or(OverviewInputResult::Consumed, OverviewInputResult::Event)
     }
 
-    fn next_input(&mut self, input: &mut Option<u16>) -> Option<OverviewInputResult> {
-        if *input == Some(VK_ESCAPE.0) {
+    fn next_input(&mut self, input: &mut Option<InputKey>) -> Option<OverviewInputResult> {
+        if input.is_some_and(|input| input.key == VK_ESCAPE.0) {
             return input.take().map(|key| self.handle_input(key));
         }
         self.next_deferred_input()
@@ -2432,11 +2487,11 @@ fn next_selection(model: &OverviewModel, ri: usize, ci: usize, key: u16) -> Opti
     }
 }
 
-fn handle_key_down(hwnd: HWND, vk: u16) -> bool {
-    dispatch_pending_input(hwnd, Some(vk))
+fn handle_key_down(hwnd: HWND, key: InputKey) -> bool {
+    dispatch_pending_input(hwnd, Some(key))
 }
 
-fn dispatch_pending_input(hwnd: HWND, mut input: Option<u16>) -> bool {
+fn dispatch_pending_input(hwnd: HWND, mut input: Option<InputKey>) -> bool {
     let mut consumed = true;
     loop {
         let result = state().next_input(&mut input);
@@ -2597,7 +2652,7 @@ unsafe extern "system" fn overview_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if handle_key_down(hwnd, wparam.0 as u16) {
+            if handle_key_down(hwnd, InputKey::from(wparam.0 as u16)) {
                 LRESULT(0)
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4305,18 +4360,21 @@ mod tests {
             (OverviewInput::Key(VK_RETURN.0), VK_RETURN.0),
             (OverviewInput::Key(0x31), 0x31),
             (
-                OverviewInput::Action(OverviewAction::Navigate(OverviewDirection::Right)),
+                OverviewInput::Action(OverviewAction::Navigate(OverviewDirection::Right), 9),
                 VK_RIGHT.0,
             ),
             (
-                OverviewInput::Action(OverviewAction::MoveUp),
+                OverviewInput::Action(OverviewAction::MoveUp, 9),
                 OVERVIEW_MOVE_UP,
             ),
             (
-                OverviewInput::Action(OverviewAction::MoveDown),
+                OverviewInput::Action(OverviewAction::MoveDown, (1 << 40) + 3),
                 OVERVIEW_MOVE_DOWN,
             ),
-            (OverviewInput::Action(OverviewAction::Noop), OVERVIEW_NOOP),
+            (
+                OverviewInput::Action(OverviewAction::Noop, 9),
+                OVERVIEW_NOOP,
+            ),
         ];
         let round_trip = |target: OverviewInputTarget, input| {
             let (wparam, lparam) = encode_input(target, input);
@@ -4326,8 +4384,13 @@ mod tests {
         };
         for (input, expected) in inputs {
             let (target, key) = round_trip(queued_target, input);
-            assert_eq!(key, expected);
-            assert_eq!(session.posted_key(s.visible, target, key), Some(expected));
+            assert_eq!(key.key, expected);
+            assert_eq!(
+                key.binding,
+                input.binding_generation(),
+                "the binding generation rides with the key; native keys carry none"
+            );
+            assert_eq!(session.posted_key(s.visible, target, key), Some(key));
             round_trip(
                 OverviewInputTarget {
                     hwnd: 42,
@@ -4350,11 +4413,11 @@ mod tests {
 
         session.acquire(42);
         let reopened_target = session.target().unwrap();
-        for (input, expected) in inputs {
+        for (input, _) in inputs {
             let (target, key) = round_trip(queued_target, input);
             assert_eq!(session.posted_key(s.visible, target, key), None);
             let (target, key) = round_trip(reopened_target, input);
-            assert_eq!(session.posted_key(s.visible, target, key), Some(expected));
+            assert_eq!(session.posted_key(s.visible, target, key), Some(key));
             assert_eq!(session.posted_key(false, target, key), None);
         }
     }
@@ -4457,11 +4520,12 @@ mod tests {
             s.selected = Some((0, 0));
             assert!(s.move_selection(VK_DOWN.0));
             assert_eq!(
-                s.move_window_event(forward),
+                s.move_window_event(forward, None),
                 Some(OverviewEvent::MoveWindow {
                     window_id: 17,
                     forward,
                     generation: 1,
+                    binding_generation: None,
                 })
             );
             let mut refreshed = s.model.clone();
@@ -4477,9 +4541,9 @@ mod tests {
             refreshed.rows[0].cards.clear();
             assert!(apply_model_update(&mut s, refreshed));
             assert_eq!(s.selection_window_id(), None);
-            assert_eq!(s.move_window_event(forward), None);
+            assert_eq!(s.move_window_event(forward, None), None);
             s.visible = false;
-            assert_eq!(s.move_window_event(forward), None);
+            assert_eq!(s.move_window_event(forward, None), None);
         }
     }
 
@@ -4493,7 +4557,8 @@ mod tests {
                 OverviewInputResult::Event(OverviewEvent::MoveWindow {
                     window_id: 7,
                     forward: true,
-                    generation: 1
+                    generation: 1,
+                    binding_generation: None
                 })
             );
             assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
@@ -4504,7 +4569,7 @@ mod tests {
             other.window_id = 8;
             model.rows[0].cards.insert(0, other);
             if cancel {
-                let mut escape = Some(VK_ESCAPE.0);
+                let mut escape = Some(VK_ESCAPE.0.into());
                 assert_eq!(s.next_input(&mut escape), Some(OverviewInputResult::Close));
             }
             assert_eq!(s.complete_window_move(model, 7, 1).is_some(), !cancel);
@@ -4753,7 +4818,7 @@ mod tests {
             }
             assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
             assert!(s.complete_window_move(s.model.clone(), 7, 1).is_some());
-            let mut input = Some(VK_LEFT.0);
+            let mut input = Some(VK_LEFT.0.into());
             let mut replayed = Vec::new();
             while let Some(result) = s.next_input(&mut input) {
                 replayed.push(result);
@@ -4766,7 +4831,8 @@ mod tests {
                         OverviewInputResult::Event(OverviewEvent::MoveWindow {
                             window_id: 8,
                             forward: true,
-                            generation: 1
+                            generation: 1,
+                            binding_generation: None
                         }),
                         OverviewInputResult::Consumed
                     ]
@@ -4826,6 +4892,7 @@ mod tests {
                     window_id: 7,
                     forward: real_move,
                     generation: 1,
+                    binding_generation: None,
                 })
             );
             assert_eq!(s.handle_input(VK_RIGHT.0), OverviewInputResult::Consumed);
@@ -4861,7 +4928,8 @@ mod tests {
             OverviewInputResult::Event(OverviewEvent::MoveWindow {
                 window_id: 7,
                 forward: true,
-                generation
+                generation,
+                binding_generation: None
             })
         );
         assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
@@ -4904,7 +4972,8 @@ mod tests {
             OverviewInputResult::Event(OverviewEvent::MoveWindow {
                 window_id: 8,
                 forward: true,
-                generation: new
+                generation: new,
+                binding_generation: None
             })
         );
         assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
@@ -4953,6 +5022,7 @@ mod tests {
                 window_id: 8,
                 forward: true,
                 generation: 1,
+                binding_generation: None,
             }))
         );
         assert_eq!(s.next_deferred_input(), None);
@@ -4969,6 +5039,182 @@ mod tests {
         );
         assert_eq!(s.next_deferred_input(), Some(OverviewInputResult::Consumed));
         assert_eq!(s.next_deferred_input(), None);
+    }
+
+    /// A keyboard hook with a live binding generation. Hook state is
+    /// process-global, so it holds both hook test locks for the whole test.
+    struct LiveHook {
+        handle: crate::keyboard_hook::KeyboardHookHandle,
+        _events: mpsc::Receiver<crate::keyboard_hook::KeyboardHookEvent>,
+        _press_counts: MutexGuard<'static, ()>,
+        _hook_state: MutexGuard<'static, ()>,
+    }
+
+    impl LiveHook {
+        fn install() -> Self {
+            let hook_state = crate::keyboard_hook::HOOK_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(crate::recover_poisoned_mutex);
+            let press_counts = crate::user_press::PRESS_COUNT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(crate::recover_poisoned_mutex);
+            let (handle, events) = crate::keyboard_hook::install_idle_hook(Vec::new()).unwrap();
+            Self {
+                handle,
+                _events: events,
+                _press_counts: press_counts,
+                _hook_state: hook_state,
+            }
+        }
+
+        /// A successful reload: the binds are replaced under a new generation.
+        fn rebind(&self) -> u64 {
+            self.handle
+                .rebind(Vec::new())
+                .expect("the hook still owns the keyboard")
+        }
+    }
+
+    /// An input as the window procedure receives it: posted, decoded, and
+    /// admitted by the session check.
+    fn posted(session: &OverviewInputSession, input: OverviewInput) -> InputKey {
+        let target = session.target().unwrap();
+        let (wparam, lparam) = encode_input(target, input);
+        let (target, key) = decode_input(HWND(target.hwnd as *mut c_void), wparam, lparam);
+        session
+            .posted_key(true, target, key)
+            .expect("the input session is current")
+    }
+
+    #[test]
+    fn mapped_actions_decided_under_replaced_binds_are_dropped_when_posted_input_is_handled() {
+        let hook = LiveHook::install();
+        let session = OverviewInputSession::new();
+        session.acquire(42);
+        let session_generation = session.target().unwrap().generation;
+        // (case, reload replaces the binds before the input is handled, the
+        // press was decided under the replaced binds, the action still runs)
+        for (case, reloads, decided_before_reload, runs) in [
+            ("decided before a successful reload", true, true, false),
+            ("failed reload keeps the binds", false, true, true),
+            ("decided after the reload", true, false, true),
+        ] {
+            for action in [
+                OverviewAction::Navigate(OverviewDirection::Right),
+                OverviewAction::MoveUp,
+                OverviewAction::MoveDown,
+            ] {
+                let mut s = three_card_state();
+                s.input_generation = Some(session_generation);
+                let mut stamp = crate::keyboard_hook::current_binding_generation();
+                if reloads {
+                    let reloaded = hook.rebind();
+                    assert_ne!(reloaded, stamp);
+                    if !decided_before_reload {
+                        stamp = reloaded;
+                    }
+                }
+                let result = s.handle_input(posted(&session, OverviewInput::Action(action, stamp)));
+                if runs {
+                    match action {
+                        OverviewAction::Navigate(_) => {
+                            assert_eq!(result, OverviewInputResult::Repaint, "{case}");
+                            assert_eq!(s.selection_window_id(), Some(8), "{case}");
+                        }
+                        _ => {
+                            assert_eq!(
+                                result,
+                                OverviewInputResult::Event(OverviewEvent::MoveWindow {
+                                    window_id: 7,
+                                    forward: action == OverviewAction::MoveDown,
+                                    generation: session_generation,
+                                    binding_generation: Some(stamp),
+                                }),
+                                "{case}"
+                            );
+                            assert!(s.pending_move, "{case}");
+                        }
+                    }
+                    continue;
+                }
+                assert_eq!(result, OverviewInputResult::Consumed, "{case}: {action:?}");
+                assert!(
+                    !s.pending_move,
+                    "{case}: {action:?} must not wait on a move"
+                );
+                assert_eq!(s.selection_window_id(), Some(7), "{case}: {action:?}");
+                assert_eq!(
+                    s.handle_input(posted(&session, OverviewInput::Key(VK_RETURN.0))),
+                    OverviewInputResult::Event(OverviewEvent::ActivateWindow(7)),
+                    "{case}: a native key is not tied to the binds and still runs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_mapped_actions_are_rechecked_when_replayed_and_do_not_block_later_input() {
+        let hook = LiveHook::install();
+        for reloads in [false, true] {
+            let mut s = three_card_state();
+            assert!(matches!(
+                s.handle_input(OVERVIEW_MOVE_UP),
+                OverviewInputResult::Event(_)
+            ));
+            let stamp = crate::keyboard_hook::current_binding_generation();
+            let deferred = InputKey {
+                key: OVERVIEW_MOVE_DOWN,
+                binding: Some(stamp),
+            };
+            assert_eq!(s.handle_input(deferred), OverviewInputResult::Consumed);
+            assert_eq!(s.handle_input(VK_RIGHT.0), OverviewInputResult::Consumed);
+            assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
+            let current = if reloads { hook.rebind() } else { stamp };
+            assert!(s.complete_window_move(s.model.clone(), 7, 1).is_some());
+
+            if !reloads {
+                assert_eq!(
+                    s.next_deferred_input(),
+                    Some(OverviewInputResult::Event(OverviewEvent::MoveWindow {
+                        window_id: 7,
+                        forward: true,
+                        generation: 1,
+                        binding_generation: Some(stamp),
+                    })),
+                    "a failed reload leaves the queued move alone"
+                );
+                assert!(s.pending_move);
+                assert_eq!(s.next_deferred_input(), None);
+                continue;
+            }
+            assert_eq!(
+                s.next_deferred_input(),
+                Some(OverviewInputResult::Consumed),
+                "the stale move is dropped where it stood in the queue"
+            );
+            assert!(
+                !s.pending_move,
+                "a dropped move must not wait for a completion"
+            );
+            assert_eq!(s.next_deferred_input(), Some(OverviewInputResult::Repaint));
+            assert_eq!(
+                s.next_deferred_input(),
+                Some(OverviewInputResult::Event(OverviewEvent::ActivateWindow(8)))
+            );
+            assert_eq!(s.next_deferred_input(), None);
+            assert_eq!(
+                s.handle_input(InputKey {
+                    key: OVERVIEW_MOVE_DOWN,
+                    binding: Some(current),
+                }),
+                OverviewInputResult::Event(OverviewEvent::MoveWindow {
+                    window_id: 8,
+                    forward: true,
+                    generation: 1,
+                    binding_generation: Some(current),
+                })
+            );
+        }
     }
 
     #[test]

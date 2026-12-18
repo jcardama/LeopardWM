@@ -542,7 +542,7 @@ fn retain_overview_press(
                 action,
                 Action::SwallowHotkey { .. }
                     | Action::SwallowOverview {
-                        input: crate::overview::OverviewInput::Action(_),
+                        input: crate::overview::OverviewInput::Action(..),
                         ..
                     }
             )
@@ -575,11 +575,12 @@ fn route_overview_action(
         Action::SwallowHotkey {
             emit: true,
             mask,
+            generation,
             overview_action: Some(overview_action),
             ..
         } => {
             return Action::SwallowOverview {
-                input: OverviewInput::Action(overview_action),
+                input: OverviewInput::Action(overview_action, generation),
                 mask,
             };
         }
@@ -670,6 +671,16 @@ fn reset_held_keys() {
         .unwrap_or_else(recover_poisoned_mutex)
         .clear();
     HOOK_RECORDING.store(false, Ordering::SeqCst);
+}
+
+/// The binding generation of the binds the hook matches now, 0 when no hook is
+/// installed. A mapped overview action decided under another generation is
+/// stale: a `rebind` has replaced the binds that produced it.
+pub(crate) fn current_binding_generation() -> u64 {
+    HOOK_BINDS
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex)
+        .generation
 }
 
 /// Replace the binds and the F13-F24 modifier mask they imply, and return the
@@ -1270,6 +1281,17 @@ impl Drop for BoundThread {
     }
 }
 
+/// An installed hook with no OS hook behind it, for tests that need a live
+/// binding generation. Hold `HOOK_STATE_TEST_LOCK` while it exists.
+#[cfg(test)]
+pub(crate) fn install_idle_hook(
+    binds: Vec<HotkeyBind>,
+) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
+    install_keyboard_hook_with(binds, HOOK_TEST_WAIT, |generation, startup| {
+        fake_hook_thread(generation, startup, || {})
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1282,14 +1304,6 @@ mod tests {
             alt: true,
             ..Default::default()
         }
-    }
-
-    fn install_idle_hook(
-        binds: Vec<HotkeyBind>,
-    ) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
-        install_keyboard_hook_with(binds, TEST_WAIT, |generation, startup| {
-            fake_hook_thread(generation, startup, || {})
-        })
     }
 
     /// Owns the keyboard hook state on the calling thread, as a hook thread does.
@@ -1639,7 +1653,7 @@ mod tests {
                 false,
                 true,
                 Action::SwallowOverview {
-                    input: crate::overview::OverviewInput::Action(navigate),
+                    input: crate::overview::OverviewInput::Action(navigate, binding_generation()),
                     mask: None,
                 },
             ),
@@ -2259,7 +2273,7 @@ mod tests {
             event: HotkeyEvent { id: 123 },
             emit: true,
             mask: None,
-            generation: 0,
+            generation: 7,
             overview_action,
         };
         for mapped in [
@@ -2277,7 +2291,8 @@ mod tests {
             }
             assert_eq!(
                 queued,
-                [OverviewInput::Action(mapped), OverviewInput::Key(0x0D)]
+                [OverviewInput::Action(mapped, 7), OverviewInput::Key(0x0D)],
+                "a mapped action keeps the binding generation the hook stamped on it"
             );
             assert_eq!(
                 route_overview_action(true, 0x48, hotkey(Some(mapped)), false),
@@ -2285,7 +2300,7 @@ mod tests {
                 "hidden, closing, or non-foreground overview keeps normal command dispatch"
             );
         }
-        assert_eq!(OverviewInput::Action(navigate).key(), 0x27);
+        assert_eq!(OverviewInput::Action(navigate, 7).key(), 0x27);
         assert_eq!(
             route_overview_action(true, 0x48, hotkey(None), true),
             hotkey(None)
@@ -2680,10 +2695,10 @@ mod tests {
         assert_eq!(
             to_overview,
             Some(Action::SwallowOverview {
-                input: crate::overview::OverviewInput::Action(navigate),
+                input: crate::overview::OverviewInput::Action(navigate, old_generation),
                 mask: None,
             }),
-            "routing must use the overview action captured at decision time"
+            "routing must use the overview action and binding generation captured at decision time"
         );
         assert_eq!(
             sent,

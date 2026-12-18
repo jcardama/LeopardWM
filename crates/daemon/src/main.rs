@@ -3598,10 +3598,13 @@ async fn handle_overview_event(
             window_id,
             forward,
             generation,
+            binding_generation,
         } => {
+            let binding_current =
+                binding_generation.is_none_or(|bound| bound == ctx.hotkey_state.generation);
             let mut s = ctx.state.lock().await;
             if let IpcResponse::Error { message } =
-                s.move_overview_window(window_id, forward, generation)
+                s.move_overview_window(window_id, forward, generation, binding_current)
             {
                 warn!("Overview window move failed: {}", log_text::text(message));
             }
