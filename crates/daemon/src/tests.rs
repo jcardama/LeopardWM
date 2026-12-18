@@ -4471,6 +4471,97 @@ fn changed_drop_mode_reorders_attached_source_after_column_departure() {
 }
 
 #[test]
+fn changed_drop_mode_attached_reorder_preserves_other_columns_after_departures() {
+    let windows: Vec<_> = (0..6).map(|_| ResizeTestWindow::new(800)).collect();
+    let ids: Vec<_> = windows.iter().map(ResizeTestWindow::id).collect();
+    let cases = [
+        ("no departure", 1, None, false, vec![2, 0, 1, 3, 4]),
+        ("plain left", 1, Some(0), false, vec![2, 1, 3, 4]),
+        ("plain right", 1, Some(4), false, vec![2, 0, 1, 3]),
+        ("target left", 1, Some(1), false, vec![2, 0, 3, 4]),
+        ("target right", 3, Some(3), false, vec![2, 0, 1, 4]),
+        (
+            "target peer survives",
+            1,
+            Some(1),
+            true,
+            vec![2, 0, 5, 3, 4],
+        ),
+    ];
+
+    for (name, target, departed, add_peer, expected) in cases {
+        let mut state = safe_band_drag_fixture();
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.remove_window(100).unwrap();
+        ws.remove_window(200).unwrap();
+        for &id in &ids[..5] {
+            ws.insert_window(id, Some(300)).unwrap();
+        }
+        if add_peer {
+            ws.insert_window_in_column(ids[5], target).unwrap();
+        }
+        ws.focus_window(ids[2]).unwrap();
+        let drag = state.drag_state.as_mut().unwrap();
+        drag.hwnd = ids[2];
+        drag.current_column_index = 2;
+        drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
+
+        let preview_rect = state.snapshot_layout()[&ids[target]];
+        state.update_drag_hint_at(ids[2], preview_rect.x + 10, preview_rect.y + 100, 1, false);
+        let ws = state.focused_workspace().unwrap();
+        let (_, placeholder_col, _) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+        assert!(
+            ws.columns()[placeholder_col].contains(ids[target]),
+            "{name}"
+        );
+        if let Some(departed) = departed {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .remove_window(ids[departed])
+                .unwrap();
+        }
+        let ws = state.focused_workspace().unwrap();
+        let (_, placeholder_col, _) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+        let occupants = ws.columns()[placeholder_col].windows();
+        assert_eq!(
+            occupants.len(),
+            if departed == Some(target) && !add_peer {
+                1
+            } else {
+                2
+            },
+            "{name}"
+        );
+        let first = if departed == Some(0) { ids[1] } else { ids[0] };
+        let rect = state.snapshot_layout()[&first];
+        let cursor = (rect.x + 10, rect.y + 100);
+        state.finish_tiled_drop_at(
+            ids[2],
+            1,
+            1,
+            &rect,
+            cursor,
+            true,
+            Some(Rect::new(1, 0, 100, 100)),
+        );
+        let columns: Vec<Vec<u64>> = state
+            .focused_workspace()
+            .unwrap()
+            .columns()
+            .iter()
+            .map(|column| column.windows().to_vec())
+            .collect();
+        let expected: Vec<Vec<u64>> = expected.into_iter().map(|index| vec![ids[index]]).collect();
+        assert_eq!(columns, expected, "{name}");
+    }
+}
+
+#[test]
 fn changed_drop_mode_canceled_at_start_rect_does_not_reorder() {
     let windows: Vec<_> = (0..4).map(|_| ResizeTestWindow::new(800)).collect();
     let ids = [

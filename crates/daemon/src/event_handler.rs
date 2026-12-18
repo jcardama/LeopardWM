@@ -3815,9 +3815,25 @@ impl AppState {
                     .workspaces
                     .get(&drag.source_monitor)
                     .and_then(|workspaces| workspaces.get(drag.source_workspace_idx))
-                    .and_then(|workspace| workspace.find_window_location_rc(hwnd))
-                    .filter(|(row, _, _)| *row == drag.source_row)
-                    .map(|(_, column, _)| column);
+                    .and_then(|workspace| {
+                        let (row, column, _) = workspace.find_window_location_rc(hwnd)?;
+                        if row != drag.source_row {
+                            return None;
+                        }
+                        let placeholder_before_source =
+                            self.config.behavior.plain_drag_action.reorders(shift_held)
+                                && drag.preview_mode == crate::state::DragPreviewMode::Body
+                                && workspace
+                                    .find_window_location_rc(crate::state::DRAG_PLACEHOLDER_HWND)
+                                    .is_some_and(|(placeholder_row, placeholder_col, _)| {
+                                        placeholder_row == row
+                                            && placeholder_col < column
+                                            && workspace.rows()[row]
+                                                .column(placeholder_col)
+                                                .is_some_and(|col| col.len() == 1)
+                                    });
+                        Some(column - usize::from(placeholder_before_source))
+                    });
                 if let Some(column) = column {
                     self.drag_state.as_mut().unwrap().current_column_index = column;
                 } else {
