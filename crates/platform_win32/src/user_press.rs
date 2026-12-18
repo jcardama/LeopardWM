@@ -36,6 +36,8 @@ static MODIFIER_DRAG_OFFSET_X: AtomicI32 = AtomicI32::new(0);
 static MODIFIER_DRAG_OFFSET_Y: AtomicI32 = AtomicI32::new(0);
 /// Packed `(x as u32) | ((y as u32) << 32)` so coalesced moves never tear.
 static MODIFIER_DRAG_TARGET_POS: AtomicU64 = AtomicU64::new(0);
+static MODIFIER_DRAG_SHIFT: AtomicBool = AtomicBool::new(false);
+static MODIFIER_DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static MODIFIER_DRAG_MOVE_PENDING: AtomicBool = AtomicBool::new(false);
 /// Tracks ownership of a swallowed primary button-down separately from the
 /// active drag hwnd so an early worker abort (e.g. UIPI failure) still swallows
@@ -59,13 +61,21 @@ enum ModifierDragCmd {
     Start {
         hwnd: u64,
         flags: u8,
+        generation: u64,
         capture: Option<crate::event_hooks::MoveStartCapture>,
     },
-    Move,
+    Move(u64),
     End {
         hwnd: u64,
-        final_pos: Option<(i32, i32)>,
+        endpoint: DragEndpoint,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DragEndpoint {
+    position: (i32, i32),
+    cursor: (i32, i32),
+    shift_held: bool,
 }
 
 fn apply_modifier_drag_pos(hwnd: u64, x: i32, y: i32) -> bool {
@@ -82,28 +92,65 @@ fn apply_modifier_drag_pos(hwnd: u64, x: i32, y: i32) -> bool {
     }
 }
 
-/// Wait (bounded) until an asynchronous move has actually placed the window at
-/// `(x, y)` so the daemon's drop logic reads the release position rather than
-/// the previous frame's rectangle. Runs on the worker thread only, never in the
-/// low-level hook. Returns true once confirmed.
-fn wait_for_modifier_drag_landing(hwnd: u64, x: i32, y: i32) -> bool {
-    let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+fn wait_for_modifier_drag_landing(
+    hwnd: u64,
+    position: (i32, i32),
+    deadline: std::time::Instant,
+) -> bool {
     loop {
-        let mut rect = RECT::default();
-        if !unsafe { IsWindow(Some(raw)) }.as_bool() {
-            return false;
+        match crate::placement::observed_async_position(HWND(hwnd as usize as *mut _)) {
+            Some(actual) if actual == position => return true,
+            None => return false,
+            _ if std::time::Instant::now() >= deadline => return false,
+            _ => std::thread::sleep(std::time::Duration::from_millis(2)),
         }
-        if unsafe { GetWindowRect(raw, &mut rect) }.is_ok()
-            && (rect.left - x).abs() <= 2
-            && (rect.top - y).abs() <= 2
-        {
-            return true;
+    }
+}
+
+fn complete_modifier_drag(
+    hwnd: u64,
+    mut queued: Option<(i32, i32)>,
+    endpoint: DragEndpoint,
+) -> Option<crate::ModifierDragDrop> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    // Drain the previous move first. A window already at the release point
+    // can otherwise appear confirmed while another move is still queued.
+    let landed = (|| {
+        if let Some(position) = queued {
+            if !wait_for_modifier_drag_landing(hwnd, position, deadline) {
+                return None;
+            }
+            queued = None;
         }
-        if std::time::Instant::now() >= deadline {
-            return false;
+        let raw = HWND(hwnd as usize as *mut _);
+        if crate::placement::observed_async_position(raw)? != endpoint.position {
+            let (x, y) = endpoint.position;
+            if !apply_modifier_drag_pos(hwnd, x, y) {
+                return None;
+            }
+            queued = Some(endpoint.position);
+            if !wait_for_modifier_drag_landing(hwnd, endpoint.position, deadline) {
+                return None;
+            }
+            queued = None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        Some(crate::ModifierDragDrop {
+            rect: crate::get_window_visible_rect(hwnd)?,
+            cursor: endpoint.cursor,
+            shift_held: endpoint.shift_held,
+        })
+    })();
+    if let Some((x, y)) = queued {
+        // Cancellation restores the layout through the normal placement path.
+        // Keep its recovery ordered behind the outstanding native drag move.
+        crate::placement::record_queued_owner_position(hwnd, x, y, None);
+    }
+    landed
+}
+
+fn publish_modifier_drag_end(hwnd: u64, drop: Option<crate::ModifierDragDrop>) {
+    if let Some(sender) = crate::event_hooks::clone_event_sender() {
+        let _ = sender.send(crate::WindowEvent::ModifierDragEnd(hwnd, drop));
     }
 }
 
@@ -118,7 +165,8 @@ fn ensure_modifier_drag_worker() -> bool {
     match std::thread::Builder::new()
         .name("modifier-drag-worker".into())
         .spawn(move || {
-            let mut last_pos: Option<(u64, i32, i32)> = None;
+            let mut queued = None;
+            let mut active = (0, 0);
             let mut last_move_at = std::time::Instant::now();
             let min_interval = std::time::Duration::from_millis(6);
             while let Ok(cmd) = rx.recv() {
@@ -126,9 +174,11 @@ fn ensure_modifier_drag_worker() -> bool {
                     ModifierDragCmd::Start {
                         hwnd,
                         flags,
+                        generation,
                         capture,
                     } => {
-                        last_pos = None;
+                        active = (hwnd, generation);
+                        queued = None;
                         if flags & 0x08 != 0 {
                             crate::keyboard_hook::mask_modifier_key(0x5B);
                         } else if flags & 0x02 != 0 {
@@ -141,51 +191,52 @@ fn ensure_modifier_drag_worker() -> bool {
                             ));
                         }
                     }
-                    ModifierDragCmd::Move => {
+                    ModifierDragCmd::Move(generation) => {
                         let elapsed = last_move_at.elapsed();
                         if elapsed < min_interval {
                             std::thread::sleep(min_interval - elapsed);
                         }
+                        if MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) != generation {
+                            continue;
+                        }
                         MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
                         let hwnd = MODIFIER_DRAG_HWND.load(Ordering::Acquire);
-                        if hwnd != 0 {
-                            let (x, y) =
-                                unpack_pos(MODIFIER_DRAG_TARGET_POS.load(Ordering::Relaxed));
-                            if last_pos == Some((hwnd, x, y)) {
-                                continue;
-                            }
-                            last_pos = Some((hwnd, x, y));
-                            last_move_at = std::time::Instant::now();
-                            if !apply_modifier_drag_pos(hwnd, x, y) {
-                                last_pos = None;
-                                if MODIFIER_DRAG_HWND
-                                    .compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire)
-                                    .is_ok()
-                                {
-                                    if let Some(sender) = crate::event_hooks::clone_event_sender() {
-                                        let _ = sender.send(
-                                            crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd),
-                                        );
-                                    }
-                                }
-                            }
+                        if hwnd == 0 || active != (hwnd, generation) {
+                            continue;
+                        }
+                        let position = unpack_pos(MODIFIER_DRAG_TARGET_POS.load(Ordering::Acquire));
+                        // A newly admitted drag can publish a different target
+                        // while this command is waking from its pacing sleep.
+                        if MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) != generation {
+                            continue;
+                        }
+                        let actual = crate::placement::observed_async_position(HWND(
+                            hwnd as usize as *mut _,
+                        ));
+                        // Keep at most one asynchronous move outstanding.
+                        if queued.is_some_and(|previous| Some(previous) != actual) {
+                            continue;
+                        }
+                        queued = None;
+                        if actual == Some(position) {
+                            continue;
+                        }
+                        last_move_at = std::time::Instant::now();
+                        if apply_modifier_drag_pos(hwnd, position.0, position.1) {
+                            queued = Some(position);
+                        } else if MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) == generation
+                            && MODIFIER_DRAG_HWND
+                                .compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            publish_modifier_drag_end(hwnd, None);
                         }
                     }
-                    ModifierDragCmd::End { hwnd, final_pos } => {
-                        MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
-                        if let Some((x, y)) = final_pos {
-                            if last_pos != Some((hwnd, x, y)) {
-                                // A previous asynchronous move may still be pending;
-                                // wait (bounded) so the release position is confirmed
-                                // before the daemon reads the window rect.
-                                let _ = apply_modifier_drag_pos(hwnd, x, y);
-                            }
-                            let _ = wait_for_modifier_drag_landing(hwnd, x, y);
-                        }
-                        last_pos = None;
-                        if let Some(sender) = crate::event_hooks::clone_event_sender() {
-                            let _ = sender.send(crate::event_hooks::WindowEvent::MoveSizeEnd(hwnd));
-                        }
+                    ModifierDragCmd::End { hwnd, endpoint } => {
+                        publish_modifier_drag_end(
+                            hwnd,
+                            complete_modifier_drag(hwnd, queued.take(), endpoint),
+                        );
                     }
                 }
             }
@@ -314,7 +365,7 @@ fn try_start_modifier_drag(pt: POINT) -> bool {
         return false;
     }
     if MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0 {
-        let _ = finish_modifier_drag(Some(pt));
+        let _ = finish_modifier_drag(None);
     }
     let hwnd_id = hwnd.0 as usize as u64;
     let capture = capture_move_size_start(hwnd_id)
@@ -334,14 +385,17 @@ fn try_start_modifier_drag(pt: POINT) -> bool {
                 modifier_drag: true,
             })
         });
+    let generation = MODIFIER_DRAG_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     MODIFIER_DRAG_OFFSET_X.store(rect.left - pt.x, Ordering::Relaxed);
     MODIFIER_DRAG_OFFSET_Y.store(rect.top - pt.y, Ordering::Relaxed);
-    MODIFIER_DRAG_TARGET_POS.store(pack_pos(rect.left, rect.top), Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_POS.store(pack_pos(rect.left, rect.top), Ordering::Release);
     MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Relaxed);
+    MODIFIER_DRAG_SHIFT.store(crate::is_shift_key_pressed(), Ordering::Relaxed);
     MODIFIER_DRAG_HWND.store(hwnd_id, Ordering::Release);
     if !send_modifier_drag_cmd(ModifierDragCmd::Start {
         hwnd: hwnd_id,
         flags,
+        generation,
         capture,
     }) {
         let _ =
@@ -355,9 +409,12 @@ fn try_start_modifier_drag(pt: POINT) -> bool {
 fn update_modifier_drag(pt: POINT) {
     let x = pt.x + MODIFIER_DRAG_OFFSET_X.load(Ordering::Relaxed);
     let y = pt.y + MODIFIER_DRAG_OFFSET_Y.load(Ordering::Relaxed);
-    MODIFIER_DRAG_TARGET_POS.store(pack_pos(x, y), Ordering::Relaxed);
+    MODIFIER_DRAG_TARGET_POS.store(pack_pos(x, y), Ordering::Release);
+    MODIFIER_DRAG_SHIFT.store(crate::is_shift_key_pressed(), Ordering::Relaxed);
     if !MODIFIER_DRAG_MOVE_PENDING.swap(true, Ordering::SeqCst) {
-        let _ = send_modifier_drag_cmd(ModifierDragCmd::Move);
+        let _ = send_modifier_drag_cmd(ModifierDragCmd::Move(
+            MODIFIER_DRAG_GENERATION.load(Ordering::Acquire),
+        ));
     }
 }
 
@@ -366,15 +423,27 @@ fn finish_modifier_drag(release_pt: Option<POINT>) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let final_pos = Some(match release_pt {
-        Some(pt) => (
-            pt.x + MODIFIER_DRAG_OFFSET_X.load(Ordering::Relaxed),
-            pt.y + MODIFIER_DRAG_OFFSET_Y.load(Ordering::Relaxed),
-        ),
-        None => unpack_pos(MODIFIER_DRAG_TARGET_POS.load(Ordering::Relaxed)),
-    });
-    let _ = send_modifier_drag_cmd(ModifierDragCmd::End { hwnd, final_pos });
+    let endpoint = drag_endpoint(release_pt);
+    let _ = send_modifier_drag_cmd(ModifierDragCmd::End { hwnd, endpoint });
     true
+}
+
+fn drag_endpoint(release_pt: Option<POINT>) -> DragEndpoint {
+    let offset_x = MODIFIER_DRAG_OFFSET_X.load(Ordering::Relaxed);
+    let offset_y = MODIFIER_DRAG_OFFSET_Y.load(Ordering::Relaxed);
+    if let Some(pt) = release_pt {
+        return DragEndpoint {
+            position: (pt.x + offset_x, pt.y + offset_y),
+            cursor: (pt.x, pt.y),
+            shift_held: crate::is_shift_key_pressed(),
+        };
+    }
+    let (x, y) = unpack_pos(MODIFIER_DRAG_TARGET_POS.load(Ordering::Acquire));
+    DragEndpoint {
+        position: (x, y),
+        cursor: (x - offset_x, y - offset_y),
+        shift_held: MODIFIER_DRAG_SHIFT.load(Ordering::Relaxed),
+    }
 }
 
 fn finish_modifier_drag_release(release_pt: POINT) -> bool {
@@ -386,11 +455,11 @@ fn finish_modifier_drag_release(release_pt: POINT) -> bool {
 /// Retire a drag whose release the hook missed before forwarding a new primary
 /// press. Otherwise the old drag still owns its swallow flag and the app gets
 /// a button-down whose matching button-up would be swallowed.
-fn retire_stale_modifier_drag_before_press(pt: POINT) {
+fn retire_stale_modifier_drag_before_press() {
     if MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0
         || SWALLOW_MODIFIER_PRIMARY_UP.load(Ordering::Acquire)
     {
-        let _ = finish_modifier_drag(Some(pt));
+        let _ = finish_modifier_drag(None);
         SWALLOW_MODIFIER_PRIMARY_UP.store(false, Ordering::Release);
     }
 }
@@ -690,7 +759,7 @@ unsafe extern "system" fn mouse_press_hook_proc(
         if message == primary_down && !self_injected {
             // Retire a drag whose release was missed before forwarding this
             // press, so the app never receives a button-down without its match.
-            retire_stale_modifier_drag_before_press(mouse.pt);
+            retire_stale_modifier_drag_before_press();
             if try_start_modifier_drag(mouse.pt) {
                 return LRESULT(1);
             }
@@ -747,7 +816,27 @@ mod tests {
         // Missed release: the drag hwnd and swallow flag outlive the button.
         MODIFIER_DRAG_HWND.store(99, Ordering::SeqCst);
         SWALLOW_MODIFIER_PRIMARY_UP.store(true, Ordering::SeqCst);
-        retire_stale_modifier_drag_before_press(POINT { x: 5, y: 6 });
+        MODIFIER_DRAG_TARGET_POS.store(pack_pos(100, 200), Ordering::Relaxed);
+        MODIFIER_DRAG_OFFSET_X.store(-10, Ordering::Relaxed);
+        MODIFIER_DRAG_OFFSET_Y.store(-20, Ordering::Relaxed);
+        MODIFIER_DRAG_SHIFT.store(true, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let original = MODIFIER_DRAG_SENDER.lock().unwrap().replace(tx);
+        // The next press is at (5, 6), with no intervening move.
+        retire_stale_modifier_drag_before_press();
+        *MODIFIER_DRAG_SENDER.lock().unwrap() = original;
+        let ModifierDragCmd::End { hwnd, endpoint } = rx.try_recv().unwrap() else {
+            panic!("expected the old drag endpoint");
+        };
+        assert_eq!(hwnd, 99);
+        assert_eq!(
+            endpoint,
+            DragEndpoint {
+                position: (100, 200),
+                cursor: (110, 220),
+                shift_held: true,
+            }
+        );
         assert_eq!(MODIFIER_DRAG_HWND.load(Ordering::SeqCst), 0);
         assert!(!SWALLOW_MODIFIER_PRIMARY_UP.load(Ordering::SeqCst));
         // A following release is no longer swallowed by the stale drag.
@@ -758,7 +847,11 @@ mod tests {
     fn modifier_drag_landing_wait_is_false_for_missing_window() {
         // Waiting on a window that does not exist must bail, not poll to the deadline.
         let started = std::time::Instant::now();
-        assert!(!wait_for_modifier_drag_landing(0x7FFF_FFFF_FFFF, 10, 20));
+        assert!(!wait_for_modifier_drag_landing(
+            0,
+            (10, 20),
+            started + std::time::Duration::from_millis(250)
+        ));
         assert!(
             started.elapsed() < std::time::Duration::from_millis(100),
             "missing window should return immediately"
