@@ -216,16 +216,13 @@ impl HeldKeys {
     fn release(&mut self, vk: i32, injected: bool) {
         self.source(injected).retain(|&key| key != vk);
     }
-
-    fn clear(&mut self) {
-        self.physical.clear();
-        self.injected.clear();
-    }
 }
 
 /// Track matched and unmatched keys per source. Hardware repeat is never
 /// injected, so a remapper's injected press is distinct from the physical one;
 /// repeats from the same source remain guarded even if modifiers change.
+/// Preserve holds across hook replacement: swallowed key-downs are invisible to
+/// GetAsyncKeyState. A key released during the gap loses its next press instead.
 static HOOK_HELD: std::sync::Mutex<HeldKeys> = std::sync::Mutex::new(HeldKeys {
     physical: Vec::new(),
     injected: Vec::new(),
@@ -592,11 +589,7 @@ pub(crate) fn reset_focus_lock_state() {
         .unwrap_or_else(recover_poisoned_mutex) = 0;
 }
 
-fn reset_held_keys() {
-    HOOK_HELD
-        .lock()
-        .unwrap_or_else(recover_poisoned_mutex)
-        .clear();
+fn reset_hook_state() {
     reset_focus_lock_state();
     *HOOK_RECORDED_PENDING
         .lock()
@@ -623,7 +616,7 @@ fn claim_keyboard_owner(
         *HOOK_FN_MOD_MASK
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = fn_mod_mask;
-        reset_held_keys();
+        reset_hook_state();
     })
 }
 
@@ -636,7 +629,7 @@ fn clear_keyboard_state() {
     *HOOK_FN_MOD_MASK
         .lock()
         .unwrap_or_else(recover_poisoned_mutex) = 0;
-    reset_held_keys();
+    reset_hook_state();
 }
 
 /// Give up the keyboard hook's ownership and its observer together. The
@@ -1216,6 +1209,11 @@ mod tests {
 
     const TEST_WAIT: Duration = HOOK_TEST_WAIT;
 
+    fn reset_held_keys() {
+        *HOOK_HELD.lock().unwrap() = HeldKeys::default();
+        reset_hook_state();
+    }
+
     fn ctrl_alt() -> Modifiers {
         Modifiers {
             ctrl: true,
@@ -1362,6 +1360,7 @@ mod tests {
     fn timed_out_keyboard_owner_cannot_mark_replacement_press_as_repeat() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
         let modifiers = ctrl_alt();
         let replacement_bind = bind(modifiers, 0x48);
         let replaced = replace_hung_owner(vec![replacement_bind], move || {
@@ -1399,6 +1398,7 @@ mod tests {
             }),
             "a stale key-down must not consume the replacement's first press"
         );
+        release_key(&self_injected_key(0x48));
     }
 
     fn hotkey_action() -> Action {
@@ -1590,12 +1590,14 @@ mod tests {
                 "open_at_match={open_at_match}, open_at_routing={open_at_routing}"
             );
         }
+        release_key(&self_injected_key(0x48));
     }
 
     #[test]
     fn overview_lookup_runs_outside_the_owner_lock_and_routing_revalidates_ownership() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
         let owner = OwnedHook::claim();
         let modifiers = ctrl_alt();
         let (mapped, _) = overview_mapped_bind(modifiers);
@@ -1632,6 +1634,7 @@ mod tests {
             HOOK_OVERVIEW_HELD.lock().unwrap().is_empty(),
             "a replaced hook must not claim overview press ownership"
         );
+        reset_held_keys();
     }
 
     #[test]
@@ -1749,6 +1752,7 @@ mod tests {
 
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
         let _owner = OwnedHook::claim();
         let modifiers = ctrl_alt();
         *HOOK_BINDS.lock().unwrap() = vec![bind(modifiers, 0x48)];
@@ -1779,12 +1783,14 @@ mod tests {
             0,
             "a slow log sink under the owner lock would stall retirement"
         );
+        release_key(&self_injected_key(0x48));
     }
 
     #[test]
     fn keyboard_hook_rejects_a_second_install_and_reinstalls_after_drop() {
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
         let modifiers = ctrl_alt();
         let (first, _first_events) = install_idle_hook(vec![bind(modifiers, 0x48)]).unwrap();
 
@@ -1824,6 +1830,8 @@ mod tests {
                 mask: None,
             })
         );
+        release_key(&self_injected_key(0x48));
+        release_key(&self_injected_key(0x49));
     }
 
     #[test]
@@ -2031,6 +2039,58 @@ mod tests {
         ));
         HOOK_BINDS.lock().unwrap().clear();
         reset_held_keys();
+    }
+
+    #[test]
+    fn held_trigger_across_hook_replacement_suppresses_remapped_action_until_release() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
+        let modifiers = ctrl_alt();
+        let mut binding = bind(modifiers, 0x48);
+        binding.id = 11;
+        let (sender, _receiver) = mpsc::channel();
+        let generation = claim_keyboard_owner(vec![binding], sender).unwrap();
+        let owner = OwnedHook {
+            generation,
+            _bound: BoundThread::new(generation),
+        };
+        let key = test_key(0x48, false);
+        assert_eq!(
+            decide_key_if_owner(KeyMsg::Down, &key, modifiers, false, false),
+            Some(Action::SwallowHotkey {
+                event: HotkeyEvent { id: 11 },
+                emit: true,
+                mask: None,
+            })
+        );
+        drop(owner);
+
+        binding.id = 12;
+        let (sender, _receiver) = mpsc::channel();
+        let generation = claim_keyboard_owner(vec![binding], sender).unwrap();
+        let _owner = OwnedHook {
+            generation,
+            _bound: BoundThread::new(generation),
+        };
+        assert_eq!(
+            decide_key_if_owner(KeyMsg::Down, &key, modifiers, false, false),
+            Some(Action::SwallowHotkey {
+                event: HotkeyEvent { id: 12 },
+                emit: false,
+                mask: None,
+            })
+        );
+        release_key(&key);
+        assert_eq!(
+            decide_key_if_owner(KeyMsg::Down, &key, modifiers, false, false),
+            Some(Action::SwallowHotkey {
+                event: HotkeyEvent { id: 12 },
+                emit: true,
+                mask: None,
+            })
+        );
+        release_key(&key);
     }
 
     #[test]
@@ -2276,24 +2336,35 @@ mod tests {
     }
 
     #[test]
-    fn hook_install_reset_clears_every_held_key_tracker() {
+    fn hook_claim_and_retire_reset_transient_state_but_preserve_held_keys() {
+        fn set_transient_state() {
+            HOOK_OVERVIEW_HELD.lock().unwrap().push(0x48);
+            *HOOK_FN_HELD.lock().unwrap() = 1;
+            *HOOK_RECORDING_FN_HELD.lock().unwrap() = 2;
+            *HOOK_RECORDED_PENDING.lock().unwrap() = Some(0x49);
+            HOOK_RECORDING.store(true, Ordering::SeqCst);
+        }
+        fn assert_reset() {
+            assert_eq!(HOOK_HELD.lock().unwrap().physical, [0x48]);
+            assert_eq!(HOOK_HELD.lock().unwrap().injected, [0x49]);
+            assert!(HOOK_OVERVIEW_HELD.lock().unwrap().is_empty());
+            assert_eq!(*HOOK_FN_HELD.lock().unwrap(), 0);
+            assert_eq!(*HOOK_RECORDING_FN_HELD.lock().unwrap(), 0);
+            assert_eq!(*HOOK_RECORDED_PENDING.lock().unwrap(), None);
+            assert!(!HOOK_RECORDING.load(Ordering::SeqCst));
+        }
+
         let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
         reset_held_keys();
         HOOK_HELD.lock().unwrap().press(0x48, false);
         HOOK_HELD.lock().unwrap().press(0x49, true);
-        HOOK_OVERVIEW_HELD.lock().unwrap().push(0x48);
-        *HOOK_FN_HELD.lock().unwrap() = 1;
-        *HOOK_RECORDING_FN_HELD.lock().unwrap() = 2;
-        *HOOK_RECORDED_PENDING.lock().unwrap() = Some(0x49);
-        HOOK_RECORDING.store(true, Ordering::SeqCst);
+        set_transient_state();
+        let owner = OwnedHook::claim();
+        assert_reset();
+        set_transient_state();
+        drop(owner);
+        assert_reset();
         reset_held_keys();
-        assert!(HOOK_HELD.lock().unwrap().physical.is_empty());
-        assert!(HOOK_HELD.lock().unwrap().injected.is_empty());
-        assert!(HOOK_OVERVIEW_HELD.lock().unwrap().is_empty());
-        assert_eq!(*HOOK_FN_HELD.lock().unwrap(), 0);
-        assert_eq!(*HOOK_RECORDING_FN_HELD.lock().unwrap(), 0);
-        assert_eq!(*HOOK_RECORDED_PENDING.lock().unwrap(), None);
-        assert!(!HOOK_RECORDING.load(Ordering::SeqCst));
     }
 
     #[test]
