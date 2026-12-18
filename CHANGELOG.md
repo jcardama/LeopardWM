@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Pressing or releasing Shift after the last pointer move of a tiled drag now applies the final Shift state when dropping.**
 - **Focus follows mouse now retries a hover received just before a new window is managed.**
 - **A hotkey pressed just before a config reload no longer runs the action newly assigned to that key.** The queued press is discarded, and the reload hotkey now applies changed hotkeys immediately.
 - **Emergency recovery now restores the maximize button on slow windows even when other apps are unresponsive.**

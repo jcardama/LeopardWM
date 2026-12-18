@@ -2236,6 +2236,7 @@ mod tests {
             current_column_index: 0,
             last_drop_target: None,
             last_hint_update: None,
+            preview_reorders: None,
             removed_from_source: false,
             preview_mode: DragPreviewMode::None,
             target_column_peers: Vec::new(),

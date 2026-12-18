@@ -4228,6 +4228,7 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4273,6 +4274,7 @@ fn safe_band_drag_fixture() -> AppState {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4284,6 +4286,136 @@ fn safe_band_drag_fixture() -> AppState {
         source_column_width: None,
     });
     state
+}
+
+fn drop_mode_change_result(
+    action: crate::config::DragAction,
+    reorder_drop: bool,
+    final_motion: bool,
+    invalid_drop: bool,
+    dragged: u64,
+    peer: u64,
+    target: u64,
+) -> (Vec<Vec<u64>>, Option<u64>) {
+    let mut state = safe_band_drag_fixture();
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.config.behavior.plain_drag_action = action;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(100).unwrap();
+    ws.remove_window(200).unwrap();
+    ws.insert_window(dragged, Some(300)).unwrap();
+    ws.insert_window_in_column(peer, 0).unwrap();
+    ws.insert_window(target, Some(800)).unwrap();
+    ws.focus_window(dragged).unwrap();
+    state.drag_state.as_mut().unwrap().hwnd = dragged;
+    let target_rect = state.snapshot_layout()[&target];
+    let cursor = (target_rect.x + 10, target_rect.y + 300);
+    let drop_shift = match action {
+        crate::config::DragAction::Merge => reorder_drop,
+        crate::config::DragAction::Reorder => !reorder_drop,
+    };
+    state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, !drop_shift);
+    let cursor = if invalid_drop {
+        (-100, cursor.1)
+    } else {
+        cursor
+    };
+    if final_motion {
+        state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, drop_shift);
+    }
+    state.finish_tiled_drop_at(dragged, 1, 1, &target_rect, Some(cursor), drop_shift);
+    let ws = state.focused_workspace().unwrap();
+    let columns: Vec<Vec<u64>> = ws.columns().iter().map(|c| c.windows().to_vec()).collect();
+    assert_eq!(
+        columns
+            .iter()
+            .flatten()
+            .filter(|&&id| id == dragged)
+            .count(),
+        1
+    );
+    assert!(!columns
+        .iter()
+        .flatten()
+        .any(|&id| id == DRAG_PLACEHOLDER_HWND));
+    (columns, ws.focused_window())
+}
+
+fn assert_changed_drop_mode_matches_final_motion(reorder_drop: bool) {
+    use crate::config::DragAction;
+    let dragged = ResizeTestWindow::new(800);
+    let peer = ResizeTestWindow::new(800);
+    let target = ResizeTestWindow::new(800);
+    for action in [DragAction::Merge, DragAction::Reorder] {
+        let actual = drop_mode_change_result(
+            action,
+            reorder_drop,
+            false,
+            false,
+            dragged.id(),
+            peer.id(),
+            target.id(),
+        );
+        let expected = drop_mode_change_result(
+            action,
+            reorder_drop,
+            true,
+            false,
+            dragged.id(),
+            peer.id(),
+            target.id(),
+        );
+        assert_eq!(actual, expected, "{action:?}, reorder_drop={reorder_drop}");
+        if reorder_drop {
+            assert_eq!(
+                actual.0,
+                vec![vec![target.id()], vec![dragged.id(), peer.id()]]
+            );
+        } else {
+            assert!(actual
+                .0
+                .iter()
+                .any(|column| column.contains(&target.id()) && column.contains(&dragged.id())));
+            assert!(actual.0.iter().any(|column| column == &[peer.id()]));
+            assert_eq!(actual.1, Some(dragged.id()));
+        }
+        let invalid = drop_mode_change_result(
+            action,
+            reorder_drop,
+            false,
+            true,
+            dragged.id(),
+            peer.id(),
+            target.id(),
+        );
+        let invalid_with_motion = drop_mode_change_result(
+            action,
+            reorder_drop,
+            true,
+            true,
+            dragged.id(),
+            peer.id(),
+            target.id(),
+        );
+        assert_eq!(invalid, invalid_with_motion, "{action:?}, invalid drop");
+        assert!(invalid
+            .0
+            .iter()
+            .any(|column| column.contains(&dragged.id()) && column.contains(&peer.id())));
+        assert!(invalid.0.iter().any(|column| column == &[target.id()]));
+    }
+}
+
+#[test]
+fn changed_drop_mode_reorders_after_merge_preview() {
+    assert_changed_drop_mode_matches_final_motion(true);
+}
+
+#[test]
+fn changed_drop_mode_merges_after_reorder_preview() {
+    assert_changed_drop_mode_matches_final_motion(false);
 }
 
 #[test]
@@ -4543,6 +4675,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4617,6 +4750,7 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4697,6 +4831,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4805,7 +4940,7 @@ fn assert_drag_to_other_workspace_repairs_source_scroll(
         state.workspaces.get_mut(&target_monitor).unwrap()[target_idx]
             .insert_window(DRAG_PLACEHOLDER_HWND, Some(1000))
             .unwrap();
-        state.finalize_drag_merge(0, &drag, target_monitor, &drop_rect);
+        state.finalize_drag_merge(0, &drag, target_monitor, &drop_rect, None);
         assert!(
             !state.workspaces[&target_monitor][target_idx].contains_window(DRAG_PLACEHOLDER_HWND)
         );
@@ -4898,7 +5033,7 @@ fn plain_drag_from_maximized_column_restores_width_in_new_row() {
         drag.last_drop_target.map(|target| target.target_row),
         Some(1)
     );
-    state.finalize_drag_merge(0, &drag, monitor, &Rect::new(200, 700, 550, 400));
+    state.finalize_drag_merge(0, &drag, monitor, &Rect::new(200, 700, 550, 400), None);
 
     let workspace = state.focused_workspace().unwrap();
     let (row, column, _) = workspace.find_window_location_rc(0).unwrap();
@@ -4953,6 +5088,7 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5082,6 +5218,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5203,6 +5340,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5324,7 +5462,7 @@ fn test_safe_band_drop_uses_no_placeholder_fallback_target() {
     state.update_drag_hint_at(100, target.x + 10, target.y, 1, false);
     let drag = state.drag_state.take().unwrap();
 
-    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040));
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040), None);
 
     let workspace = state.focused_workspace().unwrap();
     let (column, slot) = workspace.rows()[0].find_window_location(100).unwrap();
@@ -5364,6 +5502,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5395,7 +5534,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
     );
 
     let drag = state.drag_state.take().unwrap();
-    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040));
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040), None);
 
     let workspace = state.focused_workspace().unwrap();
     // Must land in the column that still contains 200/201 (now index 1),
@@ -5442,6 +5581,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5470,7 +5610,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
     // resolution is safe: it either recomputes onto the source column
     // itself (single-window-onto-itself snap-back) or finds nothing
     // (out-of-bounds snap-back) — never an unrelated/fallback column.
-    state.finalize_drag_merge(100, &drag, 1, &Rect::new(100_000, 0, 800, 600));
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(100_000, 0, 800, 600), None);
 
     let workspace = state.focused_workspace().unwrap();
     assert_eq!(workspace.column_count(), 1);
@@ -5508,6 +5648,7 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         current_column_index: 1,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5602,6 +5743,7 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         current_column_index: 1,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -6340,6 +6482,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -6686,6 +6829,7 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         current_column_index: 1,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -7711,7 +7855,7 @@ fn detached_drag_return_restores_weights_by_window() {
             state.clear_drag_placeholder();
         }
         let drag = state.drag_state.take().unwrap();
-        state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, y, 400, 300));
+        state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, y, 400, 300), None);
         let col = state.focused_workspace().unwrap().column(1).unwrap();
         let expected = if slot == 0 {
             vec![100, 101, 102]
@@ -7774,7 +7918,13 @@ fn detached_drag_return_preserves_edited_peer_weights() {
                 state.clear_drag_placeholder();
             }
             let drag = state.drag_state.take().unwrap();
-            state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, first.y + 1, 400, 300));
+            state.finalize_drag_merge(
+                100,
+                &drag,
+                1,
+                &Rect::new(first.x, first.y + 1, 400, 300),
+                None,
+            );
             let col = state.focused_workspace().unwrap().column(1).unwrap();
             assert_eq!(col.windows(), &[100, 101, 102]);
             let expected = if equalize {
@@ -7825,7 +7975,7 @@ fn detached_drag_onto_expelled_peer_keeps_target_weights() {
             state.clear_drag_placeholder();
         }
         let drag = state.drag_state.take().unwrap();
-        state.finalize_drag_merge(100, &drag, 1, &p);
+        state.finalize_drag_merge(100, &drag, 1, &p, None);
         let ws = state.focused_workspace().unwrap();
         let (row, col, _) = ws.find_window_location_rc(101).unwrap();
         let column = ws.rows()[row].column(col).unwrap();
@@ -17030,6 +17180,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             current_column_index: 0,
                             last_drop_target: None,
                             last_hint_update: None,
+                            preview_reorders: None,
                             removed_from_source: false,
                             preview_mode: crate::state::DragPreviewMode::None,
                             target_column_peers: Vec::new(),
@@ -17049,9 +17200,9 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             state.workspaces.get_mut(&3).unwrap()[0]
                                 .insert_window(DRAG_PLACEHOLDER_HWND, Some(500))
                                 .unwrap();
-                            state.finalize_drag_merge(100, &drag, 3, &rect);
+                            state.finalize_drag_merge(100, &drag, 3, &rect, None);
                         } else {
-                            state.execute_window_merge(100, &drag, 3, &rect);
+                            state.execute_window_merge(100, &drag, 3, &rect, None);
                         }
                     }
                 }
@@ -22313,6 +22464,7 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     current_column_index: 0,
                     last_drop_target: None,
                     last_hint_update: None,
+                    preview_reorders: None,
                     removed_from_source: false,
                     preview_mode: crate::state::DragPreviewMode::None,
                     target_column_peers: Vec::new(),
@@ -31624,7 +31776,7 @@ fn test_cross_row_placeholder_drop_repairs_source_scroll() {
         .insert_window_in_row(DRAG_PLACEHOLDER_HWND, 1, Some(400))
         .unwrap();
     let drag = state.drag_state.take().unwrap();
-    state.finalize_drag_merge(101, &drag, 1, &Rect::new(0, 700, 400, 300));
+    state.finalize_drag_merge(101, &drag, 1, &Rect::new(0, 700, 400, 300), None);
     assert_eq!(
         state
             .focused_workspace()
@@ -31961,6 +32113,7 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: true,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: vec![],
@@ -32029,6 +32182,7 @@ fn test_drag_window_to_empty_row_creates_column() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32047,7 +32201,7 @@ fn test_drag_window_to_empty_row_creates_column() {
     assert_eq!(drag.last_drop_target.map(|t| t.insert_index), Some(0));
 
     // Finalize drop
-    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 400, 400));
+    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 400, 400), None);
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(100), Some((1, 0, 0)));
     assert_eq!(ws.find_window_location_rc(101), Some((0, 0, 0)));
@@ -32082,6 +32236,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32107,7 +32262,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
     assert_eq!(drag.last_drop_target.map(|t| t.insert_index), Some(0));
     assert_eq!(drag.last_drop_target.and_then(|t| t.window_slot), Some(1));
 
-    state.finalize_drag_merge(100, &drag, mon, &target);
+    state.finalize_drag_merge(100, &drag, mon, &target, None);
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(200), Some((1, 0, 0)));
     assert_eq!(ws.find_window_location_rc(100), Some((1, 0, 1)));
@@ -32142,6 +32297,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32172,6 +32328,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         &drag,
         mon,
         &Rect::new(target.x + target.width + 100, target.y, 400, 400),
+        None,
     );
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(200), Some((1, 0, 0)));
@@ -32208,6 +32365,7 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32277,6 +32435,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32296,7 +32455,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
     assert_eq!(ws.rows()[1].column(0).unwrap().width(), 550);
 
     let drag = state.drag_state.take().unwrap();
-    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 550, 400));
+    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 550, 400), None);
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(100), Some((1, 0, 0)));
     // Window in row 1 preserved custom width 550
@@ -36356,6 +36515,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),

@@ -43,6 +43,7 @@ pub(crate) struct DragState {
     pub(crate) current_column_index: usize,
     pub(crate) last_drop_target: Option<DropTarget>,
     pub(crate) last_hint_update: Option<std::time::Instant>,
+    pub(crate) preview_reorders: Option<bool>,
     /// Whether the tiled window was detached from its source during drag.
     pub(crate) removed_from_source: bool,
     pub(crate) preview_mode: DragPreviewMode,

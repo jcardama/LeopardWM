@@ -8,6 +8,11 @@ use leopardwm_core_layout::{workspace::state::default_floating_size, Rect, Visib
 use leopardwm_platform_win32::{find_monitor_for_rect, is_shift_key_pressed, MonitorId};
 use tracing::{debug, info, warn};
 
+pub(crate) fn drag_cursor_position(rect: &Rect) -> (i32, i32) {
+    leopardwm_platform_win32::get_cursor_pos()
+        .unwrap_or_else(|| (rect.x + rect.width / 2, rect.y + rect.height / 2))
+}
+
 #[derive(Debug)]
 pub(crate) struct ReplacedDragSource;
 
@@ -555,15 +560,7 @@ impl AppState {
             return;
         };
 
-        // Use actual cursor position for more intuitive hit-testing —
-        // the window center lags behind the cursor for large windows.
-        let (cursor_x, cursor_y) =
-            leopardwm_platform_win32::get_cursor_pos().unwrap_or_else(|| {
-                (
-                    win_info.rect.x + win_info.rect.width / 2,
-                    win_info.rect.y + win_info.rect.height / 2,
-                )
-            });
+        let (cursor_x, cursor_y) = drag_cursor_position(&win_info.rect);
 
         // Determine which monitor the dragged window is on.
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
@@ -704,7 +701,9 @@ impl AppState {
             None => return,
         };
 
-        if self.config.behavior.plain_drag_action.reorders(shift_held) {
+        let reorders = self.config.behavior.plain_drag_action.reorders(shift_held);
+        self.drag_state.as_mut().unwrap().preview_reorders = Some(reorders);
+        if reorders {
             self.update_shift_drag_hint_at(
                 hwnd,
                 cursor_x,
@@ -1393,6 +1392,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: MonitorId,
         win_rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         let source_monitor = drag.source_monitor;
 
@@ -1466,13 +1466,7 @@ impl AppState {
                 self.abandon_tiled_drop(drag);
                 return;
             };
-            let (cursor_x, cursor_y) =
-                leopardwm_platform_win32::get_cursor_pos().unwrap_or_else(|| {
-                    (
-                        win_rect.x + win_rect.width / 2,
-                        win_rect.y + win_rect.height / 2,
-                    )
-                });
+            let (cursor_x, cursor_y) = cursor.unwrap_or_else(|| drag_cursor_position(win_rect));
             let target_row = target_row_for_cursor(workspace, target_viewport, cursor_y);
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, target_viewport, target_row);
@@ -1732,6 +1726,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: MonitorId,
         win_rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         use crate::state::DRAG_PLACEHOLDER_HWND;
         let source_monitor = drag.source_monitor;
@@ -1913,7 +1908,7 @@ impl AppState {
         } else {
             // No placeholder found — fall back to full merge (cross-monitor or edge case).
             self.clear_drag_placeholder();
-            self.execute_window_merge(hwnd, drag, target_monitor, win_rect);
+            self.execute_window_merge(hwnd, drag, target_monitor, win_rect, cursor);
         }
     }
 

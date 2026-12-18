@@ -3562,6 +3562,7 @@ impl AppState {
             current_column_index: col_idx,
             last_drop_target: None,
             last_hint_update: None,
+            preview_reorders: None,
             removed_from_source: false,
             preview_mode: crate::state::DragPreviewMode::None,
             target_column_peers: Vec::new(),
@@ -3628,7 +3629,7 @@ impl AppState {
         }
 
         leopardwm_platform_win32::disarm_drag_float();
-        let drag = self.drag_state.take();
+        let drag = self.drag_state.clone();
         self.pending_drag_hint = Some(DragHintAction::Hide);
 
         let Some(drag) = drag else {
@@ -3637,6 +3638,7 @@ impl AppState {
         };
 
         if !drag.is_tiled {
+            self.drag_state.take();
             let visible_rect = leopardwm_platform_win32::get_window_visible_rect(hwnd);
             if !self.paused
                 && drag.drop_toggled
@@ -3675,6 +3677,9 @@ impl AppState {
             return;
         }
 
+        if drag.drop_toggled {
+            self.drag_state.take();
+        }
         if !self.paused && drag.drop_toggled {
             if let Some(rect) = leopardwm_platform_win32::get_window_visible_rect(hwnd) {
                 if drag.start_visible_rect.is_some_and(|start| start != rect) {
@@ -3705,6 +3710,7 @@ impl AppState {
         }
 
         let Some(win_info) = self.lookup_window_info(hwnd) else {
+            self.drag_state.take();
             self.clear_drag_placeholder();
             let _ = self.restore_removed_drag_source(&drag);
             self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
@@ -3716,16 +3722,52 @@ impl AppState {
             .map(|m| m.id)
             .unwrap_or(drag.source_monitor);
 
-        self.finalize_tiled_drop(
+        let shift_held = is_shift_key_pressed();
+        let cursor = (!self.paused
+            && drag.preview_reorders.is_some_and(|reorders| {
+                reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
+            }))
+        .then(|| crate::drag::drag_cursor_position(&win_info.rect));
+        let preview_monitor = find_monitor_for_rect(&monitors, &win_info.rect)
+            .map(|m| m.id)
+            .unwrap_or(self.focused_monitor);
+        self.finish_tiled_drop_at(
             hwnd,
-            &drag,
             target_monitor,
+            preview_monitor,
             &win_info.rect,
-            is_shift_key_pressed(),
+            cursor,
+            shift_held,
         );
         // Restore minimize/maximize transitions after placement; the temporary
         // DWM disable suppresses only the drop-to-layout slide.
         leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_tiled_drop_at(
+        &mut self,
+        hwnd: u64,
+        target_monitor: leopardwm_platform_win32::MonitorId,
+        preview_monitor: leopardwm_platform_win32::MonitorId,
+        rect: &Rect,
+        cursor: Option<(i32, i32)>,
+        shift_held: bool,
+    ) {
+        if let Some((x, y)) = cursor {
+            if !self.paused
+                && self.drag_state.as_ref().is_some_and(|drag| {
+                    drag.preview_reorders.is_some_and(|reorders| {
+                        reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
+                    })
+                })
+            {
+                self.update_drag_hint_at(hwnd, x, y, preview_monitor, shift_held);
+            }
+        }
+        let drag = self.drag_state.take().unwrap();
+        self.pending_drag_hint = Some(DragHintAction::Hide);
+        self.finalize_tiled_drop(hwnd, &drag, target_monitor, rect, shift_held, cursor);
     }
 
     pub(crate) fn finalize_tiled_drop(
@@ -3735,11 +3777,12 @@ impl AppState {
         target_monitor: leopardwm_platform_win32::MonitorId,
         rect: &Rect,
         shift_held: bool,
+        cursor: Option<(i32, i32)>,
     ) {
         if self.config.behavior.plain_drag_action.reorders(shift_held) {
-            self.finalize_shift_drag(drag, target_monitor, rect);
+            self.finalize_shift_drag(drag, target_monitor, rect, cursor);
         } else {
-            self.finalize_drag_merge(hwnd, drag, target_monitor, rect);
+            self.finalize_drag_merge(hwnd, drag, target_monitor, rect, cursor);
         }
     }
 
@@ -3748,6 +3791,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: leopardwm_platform_win32::MonitorId,
         rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         self.clear_drag_placeholder();
         let _ = self.restore_removed_drag_source(drag);
@@ -3758,7 +3802,8 @@ impl AppState {
             .get(&target_monitor)
             .and_then(|v| v.get(target_ws_idx))
             .map(|ws| {
-                let cursor_y = leopardwm_platform_win32::get_cursor_pos()
+                let cursor_y = cursor
+                    .or_else(leopardwm_platform_win32::get_cursor_pos)
                     .map(|(_, y)| y)
                     .unwrap_or(rect.y + rect.height / 2);
                 crate::drag::target_row_for_cursor(ws, target_viewport, cursor_y)
@@ -5458,6 +5503,7 @@ mod failed_drop_lookup_tests {
             current_column_index: 1,
             last_drop_target: None,
             last_hint_update: None,
+            preview_reorders: None,
             removed_from_source: true,
             preview_mode: DragPreviewMode::Body,
             target_column_peers: vec![target],
@@ -5652,7 +5698,14 @@ mod failed_drop_lookup_tests {
             let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
             state.config.behavior.plain_drag_action = action;
             let drag = state.drag_state.take().unwrap();
-            state.finalize_tiled_drop(dragged.id(), &drag, 1, &Rect::new(0, 0, 200, 100), shift);
+            state.finalize_tiled_drop(
+                dragged.id(),
+                &drag,
+                1,
+                &Rect::new(0, 0, 200, 100),
+                shift,
+                None,
+            );
             let ws = state.focused_workspace().unwrap();
             if reorder {
                 assert_eq!(
@@ -5677,7 +5730,7 @@ mod failed_drop_lookup_tests {
         state.clear_drag_placeholder();
         let drag = state.drag_state.take().unwrap();
 
-        state.finalize_drag_merge(dragged.id(), &drag, 2, &Rect::new(0, 0, 200, 100));
+        state.finalize_drag_merge(dragged.id(), &drag, 2, &Rect::new(0, 0, 200, 100), None);
 
         let ws = state.focused_workspace().unwrap();
         assert_eq!(
@@ -5696,7 +5749,7 @@ mod failed_drop_lookup_tests {
         let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
         let drag = state.drag_state.take().unwrap();
 
-        state.finalize_shift_drag(&drag, 1, &Rect::new(0, 0, 200, 100));
+        state.finalize_shift_drag(&drag, 1, &Rect::new(0, 0, 200, 100), None);
 
         let ws = state.focused_workspace().unwrap();
         assert_eq!(
