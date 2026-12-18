@@ -127,6 +127,10 @@ impl Column {
         self.width
     }
 
+    pub fn has_manual_width(&self) -> bool {
+        self.manual_width
+    }
+
     /// Sets width in pixels, clamped to at least 100.
     pub fn set_width(&mut self, width: i32) {
         self.width = width.max(MIN_COLUMN_WIDTH);

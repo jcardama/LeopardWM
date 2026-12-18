@@ -25150,6 +25150,32 @@ fn pulling_window_repairs_visible_source_workspace_scroll() {
 }
 
 #[test]
+fn manual_width_survives_editor_pull_and_flag_only_reset_changes_save_signature() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.ensure_workspace_exists(1, 1);
+    let source = &mut state.workspaces.get_mut(&1).unwrap()[1];
+    source.insert_window(0, Some(700)).unwrap();
+    source.set_column_width(0, 700).unwrap();
+    assert!(state.pull_window_to_workspace(0, 1, 1, 1, 0));
+    state.prepare_layout_geometry();
+    assert_eq!(state.workspaces[&1][0].columns()[0].width(), 700);
+    assert!(state.workspaces[&1][0].manual_width_for_window(0));
+    let width = state.viewport_width_for(1);
+    let widths = state.config.layout.auto_column_widths;
+    let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    ws.reset_automatic_column_widths(width, widths);
+    let pixels = ws.columns()[0].width();
+    ws.set_manual_width_for_window(0, true);
+    let signature = state.persisted_signature();
+    state.workspaces.get_mut(&1).unwrap()[0].reset_automatic_column_widths(width, widths);
+    assert_eq!(state.workspaces[&1][0].columns()[0].width(), pixels);
+    assert_ne!(state.persisted_signature(), signature);
+}
+
+#[test]
 fn test_pull_window_to_workspace() {
     // The Edit Config pull moves a tiled window from another workspace onto the
     // active one and focuses it (#57).
@@ -29522,7 +29548,9 @@ fn test_destroyed_or_hidden_unfocused_window_preserves_focus() {
 
 #[test]
 fn test_hidden_window_restores_column_width_on_reshow() {
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
     state
         .injected_window_info
         .insert(300, make_test_window_info(300));
@@ -29560,6 +29588,7 @@ fn test_hidden_window_restores_column_width_on_reshow() {
         width_before,
         "reshown window keeps its prior column width"
     );
+    assert!(ws.manual_width_for_window(300));
     assert!(
         !state.hidden_column_widths.contains_key(&300),
         "remembered width is consumed on restore"
@@ -29572,6 +29601,7 @@ fn test_take_remembered_column_width_consumes_entry() {
     state.hidden_column_widths.insert(
         100,
         crate::state::HiddenColumnWidth {
+            manual_width: false,
             hidden_at: std::time::Instant::now(),
             width: 555,
             managed_token: None,

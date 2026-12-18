@@ -936,6 +936,31 @@ impl AppState {
         }
     }
 
+    fn admission_column_width_policy(
+        &mut self,
+        hwnd: u64,
+        kind: AdmissionKind,
+        has_rule_width: bool,
+    ) -> (Option<i32>, bool) {
+        let manual = self
+            .hidden_column_widths
+            .get(&hwnd)
+            .is_some_and(|entry| entry.manual_width);
+        let remembered = if kind == AdmissionKind::ExplicitReadmit {
+            None
+        } else {
+            self.take_remembered_column_width(hwnd)
+        };
+        (
+            remembered,
+            if remembered.is_some() {
+                manual
+            } else {
+                has_rule_width
+            },
+        )
+    }
+
     /// Changed titles or block reasons get a fresh notification; identical records
     /// stay deduped until management becomes possible or the window departs.
     pub(crate) fn note_elevation_block(
@@ -1472,12 +1497,8 @@ impl AppState {
 
             // Automatic re-admission preserves the hidden window's width; explicit
             // readmission instead reapplies the rule's viewport fraction.
-            let remembered_width = if kind == AdmissionKind::ExplicitReadmit {
-                None
-            } else {
-                self.take_remembered_column_width(hwnd)
-            };
-            let rule_width_applied = remembered_width.is_none() && rule_column_width.is_some();
+            let (remembered_width, protected_width) =
+                self.admission_column_width_policy(hwnd, kind, rule_column_width.is_some());
             let take_workspace_focus = if recreated_slot.is_some() {
                 self.config.behavior.focus_new_windows && !opens_in_background
             } else {
@@ -1524,7 +1545,7 @@ impl AppState {
                         );
                         // A width rule only applies when admission created a column.
                         // Joining an existing stack must not change its width policy.
-                        if result.is_some() && rule_width_applied && recreated_slot.is_none() {
+                        if result.is_some() && protected_width && recreated_slot.is_none() {
                             protect_admitted_rule_width(workspace, hwnd);
                         }
                         if result.is_some()
@@ -1820,6 +1841,11 @@ impl AppState {
             self.pending_workspace_switch_focus = None;
         }
 
+        let hidden_manual_width = self
+            .workspaces
+            .values()
+            .flatten()
+            .any(|workspace| workspace.manual_width_for_window(hwnd));
         let matching_drag = self.drag_state.as_ref().filter(|d| d.hwnd == hwnd);
         let drag_source = matching_drag.map(|d| (d.source_monitor, d.source_workspace_idx));
         let detached_width = matching_drag
@@ -1980,6 +2006,7 @@ impl AppState {
                     self.hidden_column_widths.insert(
                         hwnd,
                         HiddenColumnWidth {
+                            manual_width: hidden_manual_width,
                             hidden_at: std::time::Instant::now(),
                             width: w,
                             managed_token: self
@@ -1998,6 +2025,7 @@ impl AppState {
                     self.hidden_column_widths.insert(
                         hwnd,
                         HiddenColumnWidth {
+                            manual_width: hidden_manual_width,
                             hidden_at: std::time::Instant::now(),
                             width,
                             managed_token: self
@@ -2209,6 +2237,7 @@ impl AppState {
             return false;
         }
         let tiled_width = self.tiled_column_width(from_mid, from_widx, hwnd);
+        let manual_width = self.workspaces[&from_mid][from_widx].manual_width_for_window(hwnd);
         let snapshot = self.snapshot_layout();
         self.ensure_workspace_exists(to_mid, to_widx);
         let removed = self
@@ -2225,7 +2254,13 @@ impl AppState {
             .workspaces
             .get_mut(&to_mid)
             .and_then(|v| v.get_mut(to_widx))
-            .is_some_and(|ws| ws.insert_window(hwnd, tiled_width).is_ok());
+            .is_some_and(|ws| {
+                let inserted = ws.insert_window(hwnd, tiled_width).is_ok();
+                if inserted {
+                    ws.set_manual_width_for_window(hwnd, manual_width);
+                }
+                inserted
+            });
         if !inserted {
             if let Some(ws) = self
                 .workspaces
@@ -2233,6 +2268,7 @@ impl AppState {
                 .and_then(|v| v.get_mut(from_widx))
             {
                 let _ = ws.insert_window(hwnd, tiled_width);
+                ws.set_manual_width_for_window(hwnd, manual_width);
             }
             return false;
         }
