@@ -18804,6 +18804,7 @@ macro_rules! test_event_loop_ctx {
                 handle: None,
                 hook: None,
                 mapping: HashMap::new(),
+                generation: 0,
                 requested_count: 0,
                 registered_count: 0,
                 failed_binds: Vec::new(),
@@ -18863,9 +18864,137 @@ async fn dispatch_test_input(
                 ctx,
                 leopardwm_platform_win32::HotkeyEvent { id: 42 },
                 captured,
+                ctx.hotkey_state.generation,
             )
             .await;
         }
+    }
+}
+
+#[tokio::test]
+async fn hotkey_reload_preserves_installation_identity() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    for (case, replacement, reload, fresh, expected_focus) in [
+        (
+            "remapped close",
+            Some(IpcCommand::CloseWindow),
+            true,
+            false,
+            0,
+        ),
+        ("removed", None, true, false, 0),
+        (
+            "remapped shutdown",
+            Some(IpcCommand::PanicRevert),
+            true,
+            false,
+            0,
+        ),
+        (
+            "failed reload",
+            Some(IpcCommand::FocusRight),
+            false,
+            false,
+            200,
+        ),
+        ("fresh press", Some(IpcCommand::FocusRight), true, true, 200),
+        ("fresh close", Some(IpcCommand::CloseWindow), true, true, 0),
+    ] {
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.insert_window(0, Some(400)).unwrap();
+        ws.insert_window(200, Some(400)).unwrap();
+        ws.insert_window(300, Some(400)).unwrap();
+        let initial_focus = if reload { 0 } else { 300 };
+        ws.focus_window(initial_focus).unwrap();
+        app.previous_focused_hwnd = Some(initial_focus);
+        app.injected_foreground_hwnd = Some(Some(initial_focus));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+        ctx.hotkey_state.generation = 10;
+        ctx.hotkey_state.mapping.insert(42, IpcCommand::FocusLeft);
+        let queued = forward_keyboard_event(
+            KeyboardHookEvent::Hotkey(
+                leopardwm_platform_win32::HotkeyEvent { id: 42 },
+                Some(initial_focus),
+            ),
+            10,
+        );
+        if reload {
+            ctx.hotkey_state.generation = 11;
+            ctx.hotkey_state.mapping.clear();
+            if let Some(command) = replacement {
+                ctx.hotkey_state.mapping.insert(42, command);
+            }
+        }
+        let event = if fresh {
+            forward_keyboard_event(
+                KeyboardHookEvent::Hotkey(
+                    leopardwm_platform_win32::HotkeyEvent { id: 42 },
+                    Some(0),
+                ),
+                11,
+            )
+        } else {
+            queued
+        };
+        let DaemonEvent::Hotkey(event, foreground, generation) = event else {
+            panic!("{case}: expected a hotkey event");
+        };
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let shutdown = handle_hotkey_event(&mut ctx, event, foreground, generation)
+            .with_subscriber(subscriber)
+            .await;
+        assert!(!shutdown, "{case}: requested shutdown");
+        assert_eq!(
+            warnings.load(Ordering::Relaxed),
+            usize::from(case == "fresh close"),
+            "{case}: unexpected warning or close request"
+        );
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .focused_workspace()
+                .unwrap()
+                .focused_window(),
+            Some(expected_focus),
+            "{case}: wrong number of navigation actions"
+        );
     }
 }
 

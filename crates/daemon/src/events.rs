@@ -49,7 +49,7 @@ pub(crate) enum DaemonEvent {
         responder: oneshot::Sender<SubscribeStartup>,
     },
     WindowEvent(WindowEvent),
-    Hotkey(HotkeyEvent, Option<u64>),
+    Hotkey(HotkeyEvent, Option<u64>, u64),
     RecordedHotkey {
         modifiers: Modifiers,
         vk: u32,

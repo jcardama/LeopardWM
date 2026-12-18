@@ -343,6 +343,7 @@ struct HotkeyState {
     /// when installation failed.
     hook: Option<KeyboardHookHandle>,
     mapping: HashMap<HotkeyId, IpcCommand>,
+    generation: u64,
     requested_count: usize,
     /// Number of hotkeys the hook is matching (equals `requested_count` when
     /// the hook installed, 0 when it failed).
@@ -481,9 +482,21 @@ fn protected_binds(bind_labels: &[BindInfo]) -> Vec<String> {
         .collect()
 }
 
+fn forward_keyboard_event(event: KeyboardHookEvent, generation: u64) -> DaemonEvent {
+    match event {
+        KeyboardHookEvent::Hotkey(event, foreground) => {
+            DaemonEvent::Hotkey(event, foreground, generation)
+        }
+        KeyboardHookEvent::Recorded { modifiers, vk } => {
+            DaemonEvent::RecordedHotkey { modifiers, vk }
+        }
+    }
+}
+
 fn install_hotkey_hook(
     binds: Vec<HotkeyBind>,
     event_tx: mpsc::Sender<DaemonEvent>,
+    generation: u64,
 ) -> Option<KeyboardHookHandle> {
     match install_keyboard_hook(binds) {
         Ok((handle, rx)) => {
@@ -491,14 +504,7 @@ fn install_hotkey_hook(
                 .name("hotkey-fwd".to_string())
                 .spawn(move || {
                     while let Ok(event) = rx.recv() {
-                        let event = match event {
-                            KeyboardHookEvent::Hotkey(event, foreground) => {
-                                DaemonEvent::Hotkey(event, foreground)
-                            }
-                            KeyboardHookEvent::Recorded { modifiers, vk } => {
-                                DaemonEvent::RecordedHotkey { modifiers, vk }
-                            }
-                        };
+                        let event = forward_keyboard_event(event, generation);
                         if event_tx.blocking_send(event).is_err() {
                             break;
                         }
@@ -530,6 +536,7 @@ fn setup_input_hooks(
             handle: setup_system_event_handle(),
             hook: None,
             mapping: HashMap::new(),
+            generation: 0,
             requested_count: 0,
             registered_count: 0,
             failed_binds: Vec::new(),
@@ -611,7 +618,9 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         );
     }
 
-    let hook = install_hotkey_hook(binds, event_tx);
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hook = install_hotkey_hook(binds, event_tx, generation);
     let registered_count = if hook.is_some() { requested_count } else { 0 };
     if hook.is_some() && requested_count == 0 {
         info!("Keyboard hook installed in pass-through mode for Settings recording");
@@ -628,6 +637,7 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         handle,
         hook,
         mapping,
+        generation,
         requested_count,
         registered_count,
         failed_binds,
@@ -2397,7 +2407,12 @@ async fn handle_hotkey_event(
     ctx: &mut EventLoopCtx<'_>,
     hotkey_event: leopardwm_platform_win32::HotkeyEvent,
     foreground: Option<u64>,
+    generation: u64,
 ) -> bool {
+    if generation != ctx.hotkey_state.generation {
+        debug!("Discarding hotkey from an old hook installation");
+        return false;
+    }
     let mut requested_shutdown: Option<ShutdownMode> = None;
     let (should_animate, is_resize, column_rect, hint_duration) =
         if let Some(cmd) = ctx.hotkey_state.mapping.get(&hotkey_event.id).cloned() {
@@ -4675,8 +4690,8 @@ async fn main() -> Result<()> {
                 }
             }
             DaemonEvent::WindowEvent(win_event) => process_window_event(&mut ctx, win_event).await,
-            DaemonEvent::Hotkey(hotkey_event, foreground) => {
-                if handle_hotkey_event(&mut ctx, hotkey_event, foreground).await {
+            DaemonEvent::Hotkey(hotkey_event, foreground, generation) => {
+                if handle_hotkey_event(&mut ctx, hotkey_event, foreground, generation).await {
                     break;
                 }
             }
