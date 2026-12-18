@@ -62,6 +62,7 @@ struct MouseTracker {
     last_raw_monitor: Option<MonitorId>,
     over_focusable: bool,
     rejected: bool,
+    unmanaged_miss: bool,
     probe_window: Option<WindowId>,
 }
 
@@ -88,6 +89,7 @@ impl MouseTracker {
         if candidate_managed {
             self.desktop_monitor = None;
             if self.window != candidate_window {
+                self.unmanaged_miss = false;
                 self.window = candidate_window;
                 self.over_focusable = true;
                 return candidate_window
@@ -96,6 +98,7 @@ impl MouseTracker {
             return None;
         }
 
+        self.unmanaged_miss = false;
         let window_changed = self.window != candidate_window;
         let was_focusable = self.over_focusable;
         self.window = candidate_window;
@@ -134,6 +137,7 @@ static MOUSE_TRACKER: std::sync::Mutex<MouseTracker> = std::sync::Mutex::new(Mou
     last_raw_monitor: None,
     over_focusable: false,
     rejected: false,
+    unmanaged_miss: false,
     probe_window: None,
 });
 
@@ -151,14 +155,22 @@ pub fn retry_rejected_hover(window: WindowId) {
     }
 }
 
-/// Retry the current hover after the daemon admits the window.
+pub fn note_unmanaged_hover(window: WindowId) {
+    let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
+    if !tracker.rejected && tracker.window == Some(window) {
+        tracker.unmanaged_miss = true;
+    }
+}
+
+/// Retry a missed or rejected hover after the daemon admits the window.
 /// The next mouse movement performs the normal eligibility checks.
 pub fn retry_hover_after_admission(window: WindowId) {
     let mut tracker = MOUSE_TRACKER.lock().unwrap_or_else(recover_poisoned_mutex);
-    if tracker.window == Some(window) {
+    if (tracker.rejected || tracker.unmanaged_miss) && tracker.window == Some(window) {
         tracker.window = None;
         tracker.last_raw_monitor = None;
         tracker.rejected = false;
+        tracker.unmanaged_miss = false;
     }
     if tracker.probe_window == Some(window) {
         tracker.probe_window = None;
@@ -613,6 +625,13 @@ mod tests {
             events.try_recv(),
             Ok(WindowEvent::MouseEnterWindow(100, false))
         ));
+        retry_hover_after_admission(100);
+        move_to_window(true);
+        assert!(
+            events.try_recv().is_err(),
+            "queued accepted hover must not repeat"
+        );
+        note_unmanaged_hover(100);
         retry_rejected_hover(100);
         retry_hover_after_admission(200);
         move_to_window(true);
@@ -633,6 +652,28 @@ mod tests {
             "the retried hover emits only once"
         );
 
+        for (destination, managed, desktop) in [
+            (Some(200), false, false),
+            (None, false, true),
+            (Some(200), true, false),
+        ] {
+            note_unmanaged_hover(100);
+            process_hover(destination, Some(1), || (managed, desktop, 0, false));
+            assert!(events.try_recv().is_ok());
+            move_to_window(true);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(WindowEvent::MouseEnterWindow(100, false))
+            ));
+            retry_hover_after_admission(100);
+            move_to_window(true);
+            assert!(
+                events.try_recv().is_err(),
+                "departure invalidates the old miss"
+            );
+        }
+
+        note_unmanaged_hover(100);
         retry_hover_after_admission(100);
         process_hover(Some(200), Some(1), || (false, false, 0, false));
         assert!(matches!(
@@ -644,6 +685,7 @@ mod tests {
             events.try_recv(),
             Ok(WindowEvent::MouseEnterWindow(100, false))
         ));
+        note_unmanaged_hover(100);
         retry_hover_after_admission(100);
         process_hover(None, Some(1), || (false, true, 0, false));
         assert!(matches!(

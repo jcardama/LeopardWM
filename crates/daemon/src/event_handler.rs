@@ -8,12 +8,14 @@ use crate::state::{
 };
 use crate::ui_sync::DepartureCause;
 #[cfg(test)]
-use hover_notification_test::{retry_hover_after_admission, retry_rejected_hover};
+use hover_notification_test::{
+    note_unmanaged_hover, retry_hover_after_admission, retry_rejected_hover,
+};
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_ipc::log_text;
 #[cfg(not(test))]
 use leopardwm_platform_win32::{
-    enumerate_monitors, retry_hover_after_admission, retry_rejected_hover,
+    enumerate_monitors, note_unmanaged_hover, retry_hover_after_admission, retry_rejected_hover,
 };
 use leopardwm_platform_win32::{
     find_monitor_for_rect, get_process_executable, is_shift_key_pressed, MonitorInfo, WindowEvent,
@@ -27,6 +29,17 @@ pub(crate) mod hover_notification_test {
             const { std::cell::RefCell::new(None) };
         static ADMISSION_NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
             const { std::cell::RefCell::new(None) };
+        static MISSED_NOTIFICATIONS: std::cell::RefCell<Option<Vec<u64>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn note_unmanaged_hover(hwnd: u64) {
+        MISSED_NOTIFICATIONS.with(|notifications| {
+            if let Some(notifications) = notifications.borrow_mut().as_mut() {
+                notifications.push(hwnd);
+            }
+        });
+        leopardwm_platform_win32::note_unmanaged_hover(hwnd);
     }
 
     pub(super) fn retry_rejected_hover(hwnd: u64) {
@@ -80,7 +93,7 @@ pub(crate) mod hover_notification_test {
     }
 
     #[test]
-    fn admission_notifies_only_for_a_missed_hover() {
+    fn admission_notifies_for_unfocused_or_rejected_hover() {
         use crate::state::TestApplyPlacementsBehavior;
         use std::time::Duration;
         for (enabled, fail, missed, focus_new) in [
@@ -93,9 +106,12 @@ pub(crate) mod hover_notification_test {
             let mut state = state(enabled);
             state.config.behavior.focus_new_windows = focus_new;
             state.paused = false;
+            MISSED_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
             if missed {
                 assert!(!state.apply_focus_follows_mouse(0));
             }
+            let misses = MISSED_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap());
+            assert_eq!(misses, if enabled && missed { vec![0] } else { vec![] });
             state.injected_apply_placements_behavior = Some(if fail {
                 TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO)
             } else {
@@ -122,7 +138,7 @@ pub(crate) mod hover_notification_test {
             );
             assert_eq!(
                 notifications,
-                if enabled && (!missed || focus_new) {
+                if enabled && focus_new {
                     vec![0]
                 } else {
                     vec![]
@@ -130,7 +146,7 @@ pub(crate) mod hover_notification_test {
             );
             assert_eq!(
                 admissions,
-                if enabled && missed && !focus_new {
+                if enabled && !focus_new {
                     vec![0]
                 } else {
                     vec![]
@@ -1227,20 +1243,16 @@ impl AppState {
         if replaced {
             self.reconcile_replaced_lifetime_admission(hwnd);
         }
-        if matches!(
-            outcome,
-            AdmitOutcome::Admitted | AdmitOutcome::AdmittedPlacementFailed
-        ) {
-            let missed_hover = self.missed_unmanaged_hover_hwnd == Some(hwnd);
-            if missed_hover {
-                self.missed_unmanaged_hover_hwnd = None;
-            }
-            if self.config.behavior.focus_follows_mouse {
-                if missed_hover && self.previous_focused_hwnd != Some(hwnd) {
-                    retry_hover_after_admission(hwnd);
-                } else {
-                    retry_rejected_hover(hwnd);
-                }
+        if self.config.behavior.focus_follows_mouse
+            && matches!(
+                outcome,
+                AdmitOutcome::Admitted | AdmitOutcome::AdmittedPlacementFailed
+            )
+        {
+            if self.previous_focused_hwnd != Some(hwnd) {
+                retry_hover_after_admission(hwnd);
+            } else {
+                retry_rejected_hover(hwnd);
             }
         }
         if outcome == AdmitOutcome::ShellCloaked && kind == AdmissionKind::Automatic {
@@ -4866,7 +4878,6 @@ impl AppState {
             return false;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
-            self.missed_unmanaged_hover_hwnd = None;
             let layout_viewport = self.layout_viewport(monitor_id);
             if self.config.behavior.focus_follows_mouse_skip_shrunk
                 && !self.is_application_fullscreen(hwnd)
@@ -4947,8 +4958,8 @@ impl AppState {
                 self.sync_foreground_window();
                 return true;
             }
-        } else {
-            self.missed_unmanaged_hover_hwnd = Some(hwnd);
+        } else if self.config.behavior.focus_follows_mouse {
+            note_unmanaged_hover(hwnd);
         }
         false
     }
