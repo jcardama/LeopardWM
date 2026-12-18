@@ -756,6 +756,7 @@ impl AppState {
         self.commit_pending_min_size_clears();
         self.reconcile_workspace_scroll_bounds();
 
+        self.clear_abandoned_compositor_repairs();
         let mut all_placements = self.collect_apply_placements();
         let logically_empty = all_placements.is_empty();
 
@@ -839,6 +840,7 @@ impl AppState {
         );
 
         let timeout = self.layout_apply_timeout;
+        let ran_post_animation_nudge = self.post_animation_nudge_pending;
         let (rx, worker_handle, suppress_late_recovery) =
             match self.spawn_apply_worker(dispatched_placements) {
                 Ok(worker) => worker,
@@ -888,6 +890,7 @@ impl AppState {
                         &landings,
                         &maximized_skipped_window_ids,
                     );
+                    self.reconcile_compositor_repair_landings(&landings, ran_post_animation_nudge);
                     self.reconcile_floating_landing_sizes(
                         physical_request_id,
                         physical_invalidation_id,
@@ -1577,6 +1580,51 @@ impl AppState {
         }
 
         constraints_changed
+    }
+
+    fn clear_abandoned_compositor_repairs(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_compositor_nudge_windows);
+        for hwnd in pending {
+            let active = self
+                .find_window_workspace(hwnd)
+                .is_some_and(|(monitor, index)| {
+                    self.monitors.contains_key(&monitor)
+                        && index == self.active_workspace_idx(monitor)
+                        && !self.workspaces[&monitor][index].is_minimized(hwnd)
+                });
+            if active
+                || self
+                    .drag_state
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd)
+            {
+                self.deferred_compositor_nudge_windows.insert(hwnd);
+            } else {
+                leopardwm_platform_win32::clear_compositor_repair(hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_compositor_repair_landings(
+        &mut self,
+        landings: &[leopardwm_platform_win32::PlacementLanding],
+        post_animation: bool,
+    ) {
+        for landing in landings {
+            let hwnd = landing.window_id;
+            if landing.failed || !landing.measurement_deferred {
+                self.deferred_compositor_nudge_windows.remove(&hwnd);
+                leopardwm_platform_win32::clear_compositor_repair(hwnd);
+            } else if landing.requested_visibility == leopardwm_core_layout::Visibility::Visible {
+                if post_animation {
+                    leopardwm_platform_win32::request_compositor_nudge(hwnd);
+                }
+                if leopardwm_platform_win32::compositor_repair_pending(hwnd) {
+                    self.deferred_compositor_nudge_windows.insert(hwnd);
+                }
+            }
+        }
+        self.clear_abandoned_compositor_repairs();
     }
 
     fn finalize_layout_success(&mut self, refresh_focus_border: bool) {
