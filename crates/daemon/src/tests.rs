@@ -205,6 +205,148 @@ fn test_app_state_new() {
     assert_eq!(state.focused_monitor, 1);
 }
 
+pub(crate) fn auto_width_destination_test_state() -> AppState {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.layout.auto_column_widths = [0.5, 0.5, 1.0 / 3.0];
+    config.behavior.swap_chain_ghost_animation = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.reduce_motion = false;
+    state.ensure_workspace_exists(1, 1);
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(0, Some(400))
+        .unwrap();
+    state
+}
+
+pub(crate) fn assert_auto_width_incoming_geometry(state: &AppState) {
+    let viewport = state.layout_viewport(1);
+    let target = state.workspaces[&1][1].compute_placements_animated(viewport)[0].rect;
+    let start = state.layout_transition.as_ref().unwrap().start_rects[&0];
+    assert_ne!(target.width, 400, "destination must have been sized");
+    assert_eq!((start.x, start.width), (target.x, target.width));
+}
+
+#[test]
+fn auto_width_explicit_switch_prepares_incoming_geometry() {
+    let mut state = auto_width_destination_test_state();
+    assert!(matches!(
+        state.switch_workspace_on_monitor(1, 2, None, false, None),
+        IpcResponse::Ok
+    ));
+    assert_auto_width_incoming_geometry(&state);
+}
+
+#[test]
+fn auto_width_off_on_invalidates_inactive_workspace() {
+    let mut state = auto_width_destination_test_state();
+    let width = state.viewport_width_for(1);
+    let widths = Some(state.config.layout.auto_column_widths);
+    let workspace = &mut state.workspaces.get_mut(&1).unwrap()[1];
+    workspace.auto_size_columns(width, widths);
+    let expected = workspace.columns()[0].width();
+    // Simulate a non-manual width change while the workspace is inactive.
+    workspace.columns_mut()[0].set_width(400);
+    let mut config = state.config.clone();
+    config.layout.auto_column_width = false;
+    state.apply_config(config.clone());
+    config.layout.auto_column_width = true;
+    state.apply_config(config);
+    state.active_workspace.insert(1, 1);
+    state.prepare_layout_geometry();
+    assert_eq!(state.workspaces[&1][1].columns()[0].width(), expected);
+}
+
+#[test]
+fn auto_column_width_is_applied_without_animation() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.layout.auto_column_widths = [0.5, 0.5, 1.0 / 3.0];
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(0, Some(400))
+        .unwrap();
+    state.apply_layout().unwrap();
+    let workspace = &state.workspaces[&1][0];
+    assert_eq!(
+        workspace.columns()[0].width(),
+        state.viewport_width_for(1) / 2
+    );
+}
+
+#[test]
+fn auto_width_target_is_ready_before_layout_transition_starts() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.behavior.swap_chain_ghost_animation = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = false;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(0, Some(400))
+        .unwrap();
+    let before = state.snapshot_layout();
+    state.start_layout_transition_with_duration(before.clone(), 100);
+    let target = state.snapshot_layout();
+    assert!(target[&0].width > before[&0].width);
+    state.tick_animations(25);
+    assert_eq!(state.snapshot_layout(), target);
+    let transition = state.layout_transition.as_ref().unwrap();
+    assert_eq!(transition.start_rects, before);
+}
+
+#[test]
+fn auto_width_and_position_share_animation_progress_or_apply_immediately() {
+    for reduce_motion in [false, true] {
+        let mut config = test_config();
+        config.layout.auto_column_width = true;
+        config.layout.auto_column_widths = [0.5, 0.5, 1.0 / 3.0];
+        config.animation.easing = leopardwm_core_layout::Easing::Linear;
+        config.animation.layout_duration_ms = 100;
+        config.behavior.swap_chain_ghost_animation = false;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.reduce_motion = reduce_motion;
+        state.paused = false;
+        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Single);
+        workspace.insert_window(0, Some(400)).unwrap();
+        let before = state.snapshot_layout();
+        assert_eq!(
+            state.start_layout_transition(before.clone()),
+            !reduce_motion
+        );
+        let target = state.snapshot_layout();
+        assert_ne!(before[&0].x, target[&0].x);
+        assert_ne!(before[&0].width, target[&0].width);
+        if reduce_motion {
+            assert!(state.layout_transition.is_none());
+            continue;
+        }
+        let viewport = state.layout_viewport(1);
+        for elapsed in [0, 25, 50, 75, 100] {
+            let transition = state.layout_transition.as_mut().unwrap();
+            transition.elapsed_ms = elapsed;
+            let mut frame = state.workspaces[&1][0].compute_placements(viewport);
+            AppState::apply_transition_interpolation(transition, &mut frame);
+            let progress = elapsed as f64 / 100.0;
+            let start = before[&0];
+            let end = target[&0];
+            assert_eq!(
+                frame[0].rect.x,
+                start.x + ((end.x - start.x) as f64 * progress).round() as i32
+            );
+            assert_eq!(
+                frame[0].rect.width,
+                start.width + ((end.width - start.width) as f64 * progress).round() as i32
+            );
+        }
+    }
+}
+
 #[test]
 fn test_application_fullscreen_detector_prefers_chrome_and_rejects_maximized() {
     use crate::event_handler::detect_application_fullscreen;
@@ -24885,6 +25027,61 @@ fn test_automatic_reshow_preserves_remembered_width_over_rule() {
 }
 
 #[test]
+fn rule_column_width_overrides_automatic_sizing_until_reset() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        column_width: Some(0.5),
+        ..Default::default()
+    }];
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state
+        .injected_window_info
+        .insert(0, make_test_window_info(0));
+    state.handle_window_event(WindowEvent::Created(0, 0));
+    let viewport = state.viewport_width_for(1);
+    state.prepare_layout_geometry();
+    let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    let expected = ws.column_width_for_fraction(0.5, viewport);
+    assert_eq!(ws.columns()[0].width(), expected);
+    assert!(ws.manual_width_for_window(0));
+    ws.insert_window(1, None).unwrap();
+    ws.auto_size_columns(viewport, Some([1.0, 0.5, 1.0 / 3.0]));
+    assert_eq!(ws.columns()[0].width(), expected);
+    ws.reset_automatic_column_widths(viewport, [1.0, 0.5, 1.0 / 3.0]);
+    assert!(!ws.manual_width_for_window(0));
+}
+
+#[test]
+fn rule_width_does_not_change_an_existing_stack_policy() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.behavior.new_window_placement = crate::config::NewWindowPlacement::InColumn;
+    config.window_rules = vec![crate::config::WindowRule {
+        match_class: Some("TestWindowClass".to_string()),
+        column_width: Some(0.5),
+        ..Default::default()
+    }];
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(1, Some(600))
+        .unwrap();
+    state.prepare_layout_geometry();
+    let initial_width = state.workspaces[&1][0].columns()[0].width();
+    state
+        .injected_window_info
+        .insert(0, make_test_window_info(0));
+    state.handle_window_event(WindowEvent::Created(0, 0));
+    let ws = &state.workspaces[&1][0];
+    assert_eq!(ws.column_count(), 1);
+    assert_eq!(ws.columns()[0].width(), initial_width);
+    assert!(!ws.manual_width_for_window(0));
+}
+
+#[test]
 fn test_created_event_focus_new_windows_false_preserves_focus() {
     let mut config = test_config();
     config.behavior.focus_new_windows = false;
@@ -24950,6 +25147,32 @@ fn pulling_window_repairs_visible_source_workspace_scroll() {
     let max_scroll = (source.total_width() - source.visible_width(width)).max(0) as f64;
     assert!(old_offset > max_scroll);
     assert!((0.0..=max_scroll).contains(&source.scroll_offset()));
+}
+
+#[test]
+fn manual_width_survives_editor_pull_and_flag_only_reset_changes_save_signature() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.ensure_workspace_exists(1, 1);
+    let source = &mut state.workspaces.get_mut(&1).unwrap()[1];
+    source.insert_window(0, Some(700)).unwrap();
+    source.set_column_width(0, 700).unwrap();
+    assert!(state.pull_window_to_workspace(0, 1, 1, 1, 0));
+    state.prepare_layout_geometry();
+    assert_eq!(state.workspaces[&1][0].columns()[0].width(), 700);
+    assert!(state.workspaces[&1][0].manual_width_for_window(0));
+    let width = state.viewport_width_for(1);
+    let widths = state.config.layout.auto_column_widths;
+    let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    ws.reset_automatic_column_widths(width, widths);
+    let pixels = ws.columns()[0].width();
+    ws.set_manual_width_for_window(0, true);
+    let signature = state.persisted_signature();
+    state.workspaces.get_mut(&1).unwrap()[0].reset_automatic_column_widths(width, widths);
+    assert_eq!(state.workspaces[&1][0].columns()[0].width(), pixels);
+    assert_ne!(state.persisted_signature(), signature);
 }
 
 #[test]
@@ -29325,7 +29548,9 @@ fn test_destroyed_or_hidden_unfocused_window_preserves_focus() {
 
 #[test]
 fn test_hidden_window_restores_column_width_on_reshow() {
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
     state
         .injected_window_info
         .insert(300, make_test_window_info(300));
@@ -29363,6 +29588,7 @@ fn test_hidden_window_restores_column_width_on_reshow() {
         width_before,
         "reshown window keeps its prior column width"
     );
+    assert!(ws.manual_width_for_window(300));
     assert!(
         !state.hidden_column_widths.contains_key(&300),
         "remembered width is consumed on restore"
@@ -29375,6 +29601,7 @@ fn test_take_remembered_column_width_consumes_entry() {
     state.hidden_column_widths.insert(
         100,
         crate::state::HiddenColumnWidth {
+            manual_width: false,
             hidden_at: std::time::Instant::now(),
             width: 555,
             managed_token: None,

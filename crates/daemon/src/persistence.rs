@@ -199,6 +199,7 @@ impl AppState {
                         row.columns().len().hash(&mut hasher);
                         for column in row.columns() {
                             column.width().hash(&mut hasher);
+                            column.has_manual_width().hash(&mut hasher);
                             column.windows().len().hash(&mut hasher);
                             for &wid in column.windows() {
                                 wid.hash(&mut hasher);

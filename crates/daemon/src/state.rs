@@ -185,6 +185,7 @@ pub(crate) struct RecentlyHiddenEntry {
 /// `None` means this session never recorded a token.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HiddenColumnWidth {
+    pub(crate) manual_width: bool,
     pub(crate) hidden_at: std::time::Instant,
     pub(crate) width: i32,
     pub(crate) managed_token: Option<u64>,

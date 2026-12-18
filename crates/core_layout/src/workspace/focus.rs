@@ -693,6 +693,7 @@ impl Workspace {
             return Ok(());
         }
 
+        let manual_width = self.rows[source_row].columns[source_col].manual_width;
         let maximized_source = self.rows[source_row]
             .maximized_column
             .as_ref()
@@ -724,6 +725,7 @@ impl Workspace {
         self.clamp_focus_indices_for_row(source_row);
 
         let mut new_col = Column::new(window_id, width);
+        new_col.manual_width = manual_width;
         new_col.width_fraction_cache = cache;
 
         let insert_idx = target_col.min(self.rows[target_row].columns.len());

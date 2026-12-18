@@ -39,6 +39,17 @@ fn cycle_preset(presets: &[f64], current: f64, cycle: PresetCycle) -> Option<f64
 }
 
 impl Workspace {
+    /// Preserve the width policy when a tiled window is moved to a new column.
+    pub fn manual_width_for_window(&self, window: WindowId) -> bool {
+        self.find_window_location_rc(window)
+            .is_some_and(|(row, column, _)| self.rows[row].columns[column].manual_width)
+    }
+
+    pub fn set_manual_width_for_window(&mut self, window: WindowId, manual: bool) {
+        if let Some((row, column, _)) = self.find_window_location_rc(window) {
+            self.rows[row].columns[column].manual_width = manual;
+        }
+    }
     /// Cycle a floating dimension through the same presets as tiled windows.
     pub fn cycle_floating_size(
         &mut self,
@@ -160,6 +171,7 @@ impl Workspace {
             ));
         }
         row.columns[column_index].set_width(width);
+        row.columns[column_index].manual_width = true;
         for wid in row.columns[column_index].windows() {
             self.window_min_widths.remove(wid);
             self.window_min_heights.remove(wid);
@@ -277,10 +289,120 @@ impl Workspace {
         if let Some(column) = row.columns.get_mut(row.focused_column) {
             let prev_width = column.width();
             column.set_width(new_width);
+            column.manual_width = true;
             restored || column.width() != prev_width
         } else {
             restored
         }
+    }
+
+    /// Resize active columns when a row's composition or viewport changes.
+    /// A manually resized active column preserves its row until explicitly reset.
+    pub fn auto_size_columns(&mut self, viewport_width: i32, widths: Option<[f64; 3]>) -> bool {
+        self.auto_size_columns_for_row(viewport_width, widths, None)
+    }
+
+    fn auto_size_columns_for_row(
+        &mut self,
+        viewport_width: i32,
+        widths: Option<[f64; 3]>,
+        only_row: Option<usize>,
+    ) -> bool {
+        let mut changed = false;
+        for row_index in 0..self.rows.len() {
+            if only_row.is_some_and(|row| row != row_index) {
+                continue;
+            }
+            let Some(widths) = widths else {
+                self.rows[row_index].auto_width_signature = None;
+                continue;
+            };
+            if self.rows[row_index].maximized_column.is_some() {
+                continue;
+            }
+            let active: Vec<bool> = self.rows[row_index]
+                .columns
+                .iter()
+                .map(|column| self.is_column_active(column))
+                .collect();
+            let identities: Vec<Vec<WindowId>> = self.rows[row_index]
+                .columns
+                .iter()
+                .zip(&active)
+                .filter(|(_, active)| **active)
+                .map(|(column, _)| {
+                    // Reordering a stack does not change its membership or width policy.
+                    let mut windows = column.windows().to_vec();
+                    windows.sort_unstable();
+                    windows
+                })
+                .collect();
+            let count = identities.len().min(3) as i32;
+            let signature = (
+                identities,
+                viewport_width,
+                self.gap,
+                self.outer_gap_left,
+                self.outer_gap_right,
+                widths.map(f64::to_bits),
+            );
+            if self.rows[row_index].auto_width_signature.as_ref() == Some(&signature) {
+                continue;
+            }
+            self.rows[row_index].auto_width_signature = Some(signature);
+            if count == 0 {
+                continue;
+            }
+            // Preserve the entire user-arranged strip while any active column
+            // has a manual width. New columns keep their configured default.
+            if self.rows[row_index]
+                .columns
+                .iter()
+                .zip(&active)
+                .any(|(column, active)| *active && column.manual_width)
+            {
+                continue;
+            }
+            let available = viewport_width
+                .saturating_sub(self.outer_gap_left.max(0))
+                .saturating_sub(self.outer_gap_right.max(0));
+            let fraction = widths[(count - 1) as usize];
+            let fraction = if fraction.is_finite() {
+                fraction.clamp(0.05, 1.0)
+            } else {
+                1.0 / f64::from(count)
+            };
+            let width = (((available + self.gap.max(0)) as f64 * fraction).floor() as i32
+                - self.gap.max(0))
+            .max(MIN_COLUMN_WIDTH);
+            let mut row_changed = false;
+            for (column, active) in self.rows[row_index].columns.iter_mut().zip(active) {
+                if active && !column.manual_width && column.width() != width {
+                    column.set_width(width);
+                    row_changed = true;
+                }
+            }
+            if row_changed {
+                // A scroll target computed for the previous widths is no longer valid.
+                if let Some(animation) = self.rows[row_index].active_animation.take() {
+                    self.rows[row_index].scroll_offset = animation.current_offset();
+                }
+                self.ensure_focused_visible_for_row(row_index, viewport_width);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Return every column in the focused row to the automatic width policy.
+    pub fn reset_automatic_column_widths(&mut self, viewport_width: i32, widths: [f64; 3]) {
+        let row = &mut self.rows[self.focused_row];
+        row.maximized_column = None;
+        for column in &mut row.columns {
+            column.manual_width = false;
+        }
+        row.auto_width_signature = None;
+        self.auto_size_columns_for_row(viewport_width, Some(widths), Some(self.focused_row));
     }
 
     /// Equalize all column widths in the focused row to share the viewport equally.
@@ -493,6 +615,7 @@ impl Workspace {
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
             let new_width = self.column_width_for_fraction(frac, viewport_width);
             self.rows[fr].columns[foc].set_width(new_width);
+            self.rows[fr].columns[foc].manual_width = true;
             restored || self.rows[fr].columns[foc].width() != prev_width
         } else {
             restored
@@ -531,6 +654,7 @@ impl Workspace {
                         row.maximized_column = None;
                     }
                     column.set_width(new_w);
+                    column.manual_width = true;
                 }
                 if let Some(column) = row.columns.get(col_idx) {
                     for wid in column.windows() {
@@ -810,6 +934,9 @@ impl Workspace {
             row.maximized_column = None;
         }
         let column = &mut row.columns[col_idx];
+        if column.width() != width {
+            column.manual_width = true;
+        }
         column.set_width(width);
         if let Some(weight) = weight {
             column.set_height_weight(win_idx, weight);
