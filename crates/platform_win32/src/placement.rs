@@ -3832,6 +3832,7 @@ pub(crate) mod tests {
 
     #[test]
     fn compositor_repair_targets_only_include_marked_windows() {
+        let _cloak = lock_cloak_set_tests();
         let a = u64::MAX - 201;
         let b = u64::MAX - 202;
         request_compositor_nudge(a);
@@ -3846,13 +3847,15 @@ pub(crate) mod tests {
             },
         ];
         let failed = HashSet::new();
-        let pending = HashSet::new();
+        let pending = HashSet::from([b]);
         assert!(any_compositor_repair_pending());
         let targets = consume_compositor_repair_targets(&entries, &failed, &pending);
         assert_eq!(targets, HashSet::from([a]));
         assert!(!compositor_repair_pending(a));
         assert!(!compositor_repair_pending(b));
-        // A second pass must not re-nudge the already-repaired window.
+        // B settles on the next pass. Neither the resize nor the surface
+        // repair path will receive it, and A has already consumed its intent.
+        let pending = HashSet::new();
         let again = consume_compositor_repair_targets(&entries, &failed, &pending);
         assert!(again.is_empty());
         // The batch-wide post-animation nudge still covers every landed
@@ -3872,6 +3875,7 @@ pub(crate) mod tests {
 
     #[test]
     fn compositor_repair_intent_survives_a_deferred_return_and_clears_on_landing() {
+        let _cloak = lock_cloak_set_tests();
         let wid = u64::MAX - 203;
         let hwnd = HWND(std::ptr::dangling_mut::<std::ffi::c_void>());
         request_compositor_nudge(wid);
@@ -3897,6 +3901,7 @@ pub(crate) mod tests {
 
     #[test]
     fn compositor_repair_intent_survives_a_batch_without_its_window() {
+        let _cloak = lock_cloak_set_tests();
         let wid = u64::MAX - 204;
         request_compositor_nudge(wid);
         assert!(compositor_repair_pending(wid));
@@ -3917,6 +3922,7 @@ pub(crate) mod tests {
 
     #[test]
     fn compositor_repair_intent_requires_a_synchronous_visible_landing() {
+        let _cloak = lock_cloak_set_tests();
         let wid = u64::MAX - 206;
         request_compositor_nudge(wid);
         let parked = [DeferEntry {

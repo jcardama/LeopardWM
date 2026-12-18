@@ -756,6 +756,7 @@ impl AppState {
         self.commit_pending_min_size_clears();
         self.reconcile_workspace_scroll_bounds();
 
+        self.clear_abandoned_compositor_repairs();
         let mut all_placements = self.collect_apply_placements();
         let logically_empty = all_placements.is_empty();
 
@@ -840,10 +841,6 @@ impl AppState {
 
         let timeout = self.layout_apply_timeout;
         let ran_post_animation_nudge = self.post_animation_nudge_pending;
-        let had_pending_compositor_repair = !self.deferred_compositor_nudge_windows.is_empty()
-            || dispatched_placements.iter().any(|placement| {
-                leopardwm_platform_win32::compositor_repair_pending(placement.window_id)
-            });
         let (rx, worker_handle, suppress_late_recovery) =
             match self.spawn_apply_worker(dispatched_placements) {
                 Ok(worker) => worker,
@@ -893,10 +890,7 @@ impl AppState {
                         &landings,
                         &maximized_skipped_window_ids,
                     );
-                    self.reconcile_compositor_repair_landings(
-                        &landings,
-                        ran_post_animation_nudge || had_pending_compositor_repair,
-                    );
+                    self.reconcile_compositor_repair_landings(&landings, ran_post_animation_nudge);
                     self.reconcile_floating_landing_sizes(
                         physical_request_id,
                         physical_invalidation_id,
@@ -1588,51 +1582,49 @@ impl AppState {
         constraints_changed
     }
 
-    /// Complete pending DirectComposition repair bookkeeping after a successful
-    /// landing pass, whether or not the pass followed an animation.
-    ///
-    /// A deferred window keeps a per-window repair intent so only that window is
-    /// nudged once it lands synchronously. A failed window drops its intent. A
-    /// confirmed landing consumes it. Requests for windows absent from this
-    /// successful batch are stale (the window left layout or its workspace is
-    /// inactive) and are abandoned so a later unrelated apply never nudges them.
-    fn reconcile_compositor_repair_landings(
+    fn clear_abandoned_compositor_repairs(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_compositor_nudge_windows);
+        for hwnd in pending {
+            let active = self
+                .find_window_workspace(hwnd)
+                .is_some_and(|(monitor, index)| {
+                    self.monitors.contains_key(&monitor)
+                        && index == self.active_workspace_idx(monitor)
+                        && !self.workspaces[&monitor][index].is_minimized(hwnd)
+                });
+            if active
+                || self
+                    .drag_state
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd)
+            {
+                self.deferred_compositor_nudge_windows.insert(hwnd);
+            } else {
+                leopardwm_platform_win32::clear_compositor_repair(hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_compositor_repair_landings(
         &mut self,
         landings: &[leopardwm_platform_win32::PlacementLanding],
-        had_repair_or_post_animation: bool,
+        post_animation: bool,
     ) {
-        if !had_repair_or_post_animation {
-            return;
-        }
-        let landed_ids: std::collections::HashSet<u64> =
-            landings.iter().map(|landing| landing.window_id).collect();
         for landing in landings {
-            if landing.failed {
-                self.deferred_compositor_nudge_windows
-                    .remove(&landing.window_id);
-                leopardwm_platform_win32::clear_compositor_repair(landing.window_id);
-            } else if landing.measurement_deferred {
-                self.deferred_compositor_nudge_windows
-                    .insert(landing.window_id);
-                leopardwm_platform_win32::request_compositor_nudge(landing.window_id);
-            } else {
-                // Confirmed synchronous landing: the platform consumed any
-                // per-window repair intent during this pass. Clearing here is
-                // idempotent and also completes the repair on landings that did
-                // not go through the platform placement path (injected tests).
-                self.deferred_compositor_nudge_windows
-                    .remove(&landing.window_id);
-                leopardwm_platform_win32::clear_compositor_repair(landing.window_id);
+            let hwnd = landing.window_id;
+            if landing.failed || !landing.measurement_deferred {
+                self.deferred_compositor_nudge_windows.remove(&hwnd);
+                leopardwm_platform_win32::clear_compositor_repair(hwnd);
+            } else if landing.requested_visibility == leopardwm_core_layout::Visibility::Visible {
+                if post_animation {
+                    leopardwm_platform_win32::request_compositor_nudge(hwnd);
+                }
+                if leopardwm_platform_win32::compositor_repair_pending(hwnd) {
+                    self.deferred_compositor_nudge_windows.insert(hwnd);
+                }
             }
         }
-        self.deferred_compositor_nudge_windows.retain(|id| {
-            if landed_ids.contains(id) {
-                true
-            } else {
-                leopardwm_platform_win32::clear_compositor_repair(*id);
-                false
-            }
-        });
+        self.clear_abandoned_compositor_repairs();
     }
 
     fn finalize_layout_success(&mut self, refresh_focus_border: bool) {

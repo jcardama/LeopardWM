@@ -3096,6 +3096,8 @@ impl AppState {
         if !(workspace.mark_minimized(hwnd) || cleared_fullscreen || is_floating) {
             return None;
         }
+        self.deferred_compositor_nudge_windows.remove(&hwnd);
+        leopardwm_platform_win32::clear_compositor_repair(hwnd);
         if is_floating && self.previous_focused_hwnd == Some(hwnd) {
             self.previous_focused_hwnd = None;
         }
@@ -3978,17 +3980,8 @@ impl AppState {
                 && !leopardwm_platform_win32::pending_async_position(hwnd);
             let before = self.physical_request_seq;
             if finalize_landing {
-                let needs_compositor_nudge = self.deferred_compositor_nudge_windows.remove(&hwnd);
-                if needs_compositor_nudge {
-                    // Repair only this window when it settles, instead of
-                    // re-nudging every sticky-compositor window in the batch.
-                    leopardwm_platform_win32::request_compositor_nudge(hwnd);
-                }
                 self.last_placed_layout_rects.remove(&hwnd);
                 if let Err(error) = self.apply_layout() {
-                    if needs_compositor_nudge {
-                        self.deferred_compositor_nudge_windows.insert(hwnd);
-                    }
                     warn!(
                         "Failed to finalize deferred placement of window {}: {}",
                         hwnd, error

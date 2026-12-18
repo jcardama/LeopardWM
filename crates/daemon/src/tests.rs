@@ -36154,7 +36154,7 @@ fn test_two_window_post_animation_deferral_nudges_only_the_deferred_window() {
         TestApplyPlacementsStep {
             delay: Duration::ZERO,
             outcome: TestApplyPlacementsOutcome::Succeed {
-                landings: vec![landing(landed_wid, false), landing(deferred_wid, false)],
+                landings: vec![landing(landed_wid, true), landing(deferred_wid, false)],
             },
         },
     ]));
@@ -36186,7 +36186,55 @@ fn test_two_window_post_animation_deferral_nudges_only_the_deferred_window() {
 }
 
 #[test]
-fn test_stale_compositor_repair_request_is_abandoned_when_window_leaves_batch() {
+fn normal_apply_tracks_a_repair_discovered_by_the_worker_until_minimize() {
+    if run_in_placement_test_process(
+        "tests::normal_apply_tracks_a_repair_discovered_by_the_worker_until_minimize",
+    ) {
+        return;
+    }
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let wid = u64::MAX - 202;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(480))
+        .unwrap();
+    assert!(state.deferred_compositor_nudge_windows.is_empty());
+    // The placement worker discovers the offscreen return after dispatch.
+    leopardwm_platform_win32::request_compositor_nudge(wid);
+    state.reconcile_compositor_repair_landings(
+        &[leopardwm_platform_win32::PlacementLanding {
+            window_id: wid,
+            requested_visibility: leopardwm_core_layout::Visibility::Visible,
+            requested_rect: Rect::new(0, 0, 480, 480),
+            actual_visible_rect: None,
+            actual_outer_rect: None,
+            failed: false,
+            unreadable: false,
+            measurement_deferred: true,
+        }],
+        false,
+    );
+    assert_eq!(
+        state.deferred_compositor_nudge_windows,
+        std::collections::HashSet::from([wid])
+    );
+    // A filtered batch omits this active, non-minimized window.
+    state.reconcile_compositor_repair_landings(&[], false);
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+    assert!(leopardwm_platform_win32::compositor_repair_pending(wid));
+    assert!(state.mark_minimized_and_reflow(wid).is_some());
+    assert!(state.deferred_compositor_nudge_windows.is_empty());
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
+}
+
+#[test]
+fn test_switch_to_empty_workspace_abandons_old_compositor_repair() {
+    if run_in_placement_test_process(
+        "tests::test_switch_to_empty_workspace_abandons_old_compositor_repair",
+    ) {
+        return;
+    }
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     state.paused = false;
     let wid = u64::MAX - 201;
@@ -36218,26 +36266,18 @@ fn test_stale_compositor_repair_request_is_abandoned_when_window_leaves_batch() 
                 landings: vec![deferred],
             },
         },
-        // The window is gone from the batch on the next successful landing.
-        TestApplyPlacementsStep {
-            delay: Duration::ZERO,
-            outcome: TestApplyPlacementsOutcome::Succeed {
-                landings: Vec::new(),
-            },
-        },
     ]));
     state.post_animation_nudge_pending = true;
     state.apply_layout().unwrap();
     assert!(state.deferred_compositor_nudge_windows.contains(&wid));
     assert!(leopardwm_platform_win32::compositor_repair_pending(wid));
 
-    // Remove the window from layout; the next successful landing no longer
-    // includes it, so the stale intent must be abandoned.
-    state
-        .focused_workspace_mut()
-        .unwrap()
-        .remove_window(wid)
-        .unwrap();
+    state.injected_apply_placements_behavior = None;
+    // Exercise the production empty apply after switching away.
+    state.reduce_motion = true;
+    state.ensure_workspace_exists(1, 1).unwrap();
+    state.active_workspace.insert(1, 1);
+    assert!(state.workspaces[&1][0].contains_window(wid));
     state.apply_layout().unwrap();
     assert!(!state.deferred_compositor_nudge_windows.contains(&wid));
     assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
