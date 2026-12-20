@@ -1,6 +1,6 @@
 use crate::event_handler::{AdmissionKind, AdmitOutcome};
 use crate::layout_apply::LayoutApplyOutcome;
-use crate::monitors::MonitorIdentities;
+use crate::monitors::{AssignedSource, MonitorIdentities};
 use crate::state::AppState;
 use leopardwm_ipc::log_text;
 use leopardwm_ipc::IpcResponse;
@@ -353,6 +353,7 @@ impl AppState {
     pub(crate) fn update_ignore_monitor_identities(
         &mut self,
         new_monitors: &[leopardwm_platform_win32::MonitorInfo],
+        assignments: &std::collections::HashMap<MonitorId, AssignedSource>,
     ) {
         let identities = MonitorIdentities::new(new_monitors);
         for entry in self.temporary_ignores.values_mut() {
@@ -360,13 +361,8 @@ impl AppState {
                 continue;
             };
             if identity.path.is_some() {
-                let handle_present = new_monitors.iter().any(|monitor| monitor.id == identity.id);
-                if !handle_present {
-                    identity.handle_observed_absent = true;
-                    if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
-                        identity.continuity = PathedContinuity::Disconnected;
-                    }
-                }
+                let mut handle_present =
+                    new_monitors.iter().any(|monitor| monitor.id == identity.id);
                 let confirmed_path_monitor = new_monitors
                     .iter()
                     .find(|monitor| identities.usable_path(monitor) == identity.path.as_deref());
@@ -374,7 +370,27 @@ impl AppState {
                     identity.id = monitor.id;
                     identity.handle_observed_absent = false;
                     identity.continuity = PathedContinuity::Live;
-                } else if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
+                    continue;
+                }
+                if identity.continuity == PathedContinuity::Live
+                    && !handle_present
+                    && !identity.handle_observed_absent
+                {
+                    if let Some(&new_id) = assignments.iter().find_map(|(new_id, source)| {
+                        matches!(source, AssignedSource::Live(old_id) if *old_id == identity.id)
+                            .then_some(new_id)
+                    }) {
+                        identity.id = new_id;
+                        handle_present = true;
+                    }
+                }
+                if !handle_present {
+                    identity.handle_observed_absent = true;
+                    if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
+                        identity.continuity = PathedContinuity::Disconnected;
+                    }
+                }
+                if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
                     if handle_present
                         && identities.match_live_identity(&identity.name, identity.path.as_deref())
                             == Some(identity.id)

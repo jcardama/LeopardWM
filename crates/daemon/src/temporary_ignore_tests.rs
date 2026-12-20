@@ -1426,6 +1426,46 @@ fn pathed_continuity_rebinds_on_confirmed_path_and_recovers_live_fallback() {
             11,
             true,
         ),
+        (
+            "live-rekey-changed-path-then-transient-rename",
+            &[
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+                &[(11, "DISPLAY5", Some("path-b"), 0, true)],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            true,
+        ),
+        (
+            "live-rekey-pathless-then-transient-rename",
+            &[
+                &[(11, "DISPLAY1", None, 0, true)],
+                &[(11, "DISPLAY5", None, 0, true)],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            true,
+        ),
+        (
+            "live-rekey-changed-path-then-disconnect-reused-handle",
+            &[
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+                &[],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            false,
+        ),
+        (
+            "live-rekey-changed-path-then-disconnect-new-handle",
+            &[
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+                &[],
+                &[(12, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            12,
+            false,
+        ),
     ];
     for (name, steps, expected_monitor, expected_kept) in cases {
         for reverse in [false, true] {

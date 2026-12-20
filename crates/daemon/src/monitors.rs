@@ -12,7 +12,7 @@ struct MonitorIdentity<'a> {
     path: Option<&'a str>,
 }
 
-enum AssignedSource {
+pub(crate) enum AssignedSource {
     Live(MonitorId),
     Stash(String),
 }
@@ -481,7 +481,6 @@ impl AppState {
     }
 
     pub(crate) fn reconcile_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
-        self.update_ignore_monitor_identities(&new_monitors);
         let old_monitors: Vec<_> = self.monitors.values().cloned().collect();
         let old_identities = MonitorIdentities::new(&old_monitors);
         let new_identities = MonitorIdentities::new(&new_monitors);
@@ -511,6 +510,7 @@ impl AppState {
             &new_ids,
             &self.stashed_monitor_layouts,
         );
+        self.update_ignore_monitor_identities(&new_monitors, &assignments);
 
         // Re-key live layouts when only monitor handles or names changed.
         if new_ids != old_ids && new_monitors.len() == self.monitors.len() {
