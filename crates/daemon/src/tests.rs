@@ -16412,6 +16412,64 @@ fn test_reconcile_promoted_primary_just_in_view_scroll_boundaries() {
     }
 }
 
+#[test]
+fn test_reconcile_promoted_primary_preserves_mid_animation_scroll_offset() {
+    let mut config = test_config();
+    config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
+    config.layout.center_past_edges = false;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    config.layout.outer_gap_top = 0;
+    config.layout.outer_gap_bottom = 0;
+    config.animation.scroll_duration_ms = 200;
+    config.animation.easing = leopardwm_core_layout::Easing::Linear;
+    config.animation.reduce_motion_on_battery = false;
+
+    let mut state = AppState::new_with_config(config, two_monitors());
+    state.reduce_motion = false;
+
+    let primary_ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    primary_ws.insert_window(100, Some(600)).unwrap();
+
+    let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    secondary_ws.set_reduce_motion(false);
+    secondary_ws.set_scroll_animation(200, leopardwm_core_layout::Easing::Linear);
+    secondary_ws.insert_window(200, Some(1100)).unwrap();
+    secondary_ws.insert_window(201, Some(1100)).unwrap();
+    secondary_ws.focus_window(201).unwrap();
+    secondary_ws.set_scroll_offset(280.0);
+
+    // Animate back toward column 200 at 0.0 and stop halfway so the live
+    // animated position diverges from the stale backing scroll_offset().
+    secondary_ws.focus_window(200).unwrap();
+    secondary_ws.ensure_focused_visible_animated(1920);
+    assert!(secondary_ws.tick_animation(100));
+    assert_eq!(secondary_ws.effective_scroll_offset(), 140.0);
+    assert_eq!(secondary_ws.scroll_offset(), 280.0);
+
+    let mut promoted = two_monitors()[1].clone();
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1280, 1080);
+    promoted.work_area = Rect::new(0, 0, 1280, 1040);
+
+    state.reconcile_monitors(vec![promoted]);
+
+    let ws = state.workspaces.get_mut(&2).unwrap().get_mut(0).unwrap();
+    assert_eq!(ws.scroll_offset(), 140.0);
+    assert_eq!(ws.effective_scroll_offset(), 140.0);
+
+    let resident_200 = column_width_of(ws, 200);
+    let resident_201 = column_width_of(ws, 201);
+    let migrated_100 = column_width_of(ws, 100);
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_100, fresh_width);
+    assert_eq!(resident_200, 733);
+    assert_eq!(resident_201, 733);
+}
+
 fn display_change_focus_state() -> AppState {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     let primary = &mut state.workspaces.get_mut(&1).unwrap()[0];

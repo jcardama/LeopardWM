@@ -276,7 +276,7 @@ fn apply_reconciled_geometry_to_workspace(
     let old_gap = workspace.gap();
     let (old_ol, old_or, _, _) = workspace.outer_gaps();
     params.apply_to(workspace, ws_idx);
-    let pre_rescale_scroll = workspace.scroll_offset();
+    let pre_rescale_scroll = workspace.effective_scroll_offset();
     let rescaled = workspace.rescale_column_widths(
         old_gap,
         old_ol,
