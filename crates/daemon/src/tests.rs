@@ -16041,9 +16041,11 @@ fn test_reconcile_promoted_primary_width_change_uses_new_default_width() {
     // scaled already-new-geometry migrated columns a second time whenever the
     // newly promoted primary also changed work-area width or DPI/gaps.
     for secondary_preset in [None, Some(3)] {
-        for (new_width, new_scale, expected_default, expected_resident) in
-            [(1280, 1.0, 412, 625), (2560, 1.5, 832, 1258)]
-        {
+        for (new_width, new_scale, expected_default, expected_resident) in [
+            (1280, 1.0, 412, 625),
+            (1920, 1.5, 619, 938),
+            (2560, 1.5, 832, 1258),
+        ] {
             let mut config = test_config();
             config.layout.default_width_preset = 1;
             config.layout.secondary_default_width_preset = secondary_preset;
@@ -16233,6 +16235,37 @@ fn test_reconcile_promoted_stashed_primary_width_change_migrates_once() {
     assert_eq!(migrated_100, fresh_width);
     assert_eq!(migrated_100, 412);
     assert_eq!(resident_200, 625);
+}
+
+#[test]
+fn test_reconcile_promoted_primary_just_in_view_preserves_scroll_offset_for_migrated_focus() {
+    let mut config = test_config();
+    config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
+    config.layout.default_width_preset = 1;
+    let mut state = AppState::new_with_config(config, two_monitors());
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(600))
+        .unwrap();
+    let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    for id in [200, 201, 202] {
+        secondary_ws.insert_window(id, Some(945)).unwrap();
+    }
+    secondary_ws.focus_window(200).unwrap();
+    secondary_ws.set_scroll_offset(400.0);
+
+    let mut promoted = two_monitors()[1].clone();
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1280, 1080);
+    promoted.work_area = Rect::new(0, 0, 1280, 1040);
+
+    state.reconcile_monitors(vec![promoted]);
+
+    let ws = &state.workspaces[&2][0];
+    assert_eq!(ws.scroll_offset(), 400.0);
+    assert_eq!(column_width_of(ws, 100), 412);
+    for id in [200, 201, 202] {
+        assert_eq!(column_width_of(ws, id), 625);
+    }
 }
 
 fn display_change_focus_state() -> AppState {

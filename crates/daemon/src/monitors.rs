@@ -257,12 +257,21 @@ fn assign_pairs(
     pairs
 }
 
+struct PendingMigration {
+    removed_id: MonitorId,
+    source_wa: Option<Rect>,
+    tiled_window_ids: Vec<u64>,
+    floating_windows: Vec<(u64, Rect)>,
+    minimized_ids: Vec<u64>,
+}
+
 fn apply_reconciled_geometry_to_workspace(
     workspace: &mut Workspace,
     ws_idx: usize,
     params: &ScaledLayoutParams,
     source_viewport_width: i32,
     destination_viewport_width: i32,
+    ensure_visible: bool,
 ) -> bool {
     let old_gap = workspace.gap();
     let (old_ol, old_or, _, _) = workspace.outer_gaps();
@@ -274,7 +283,7 @@ fn apply_reconciled_geometry_to_workspace(
         source_viewport_width,
         destination_viewport_width,
     );
-    if rescaled {
+    if rescaled && ensure_visible {
         workspace.ensure_focused_visible(destination_viewport_width);
     }
     rescaled
@@ -293,6 +302,7 @@ pub(crate) fn apply_reconciled_geometry(
             params,
             source_viewport_width,
             destination_viewport_width,
+            true,
         );
     }
 }
@@ -387,6 +397,62 @@ impl AppState {
         self.previous_workspace.extend(previous);
         if let Some(&new_id) = remap.get(&self.focused_monitor) {
             self.focused_monitor = new_id;
+        }
+    }
+
+    fn apply_pending_migrations(
+        &mut self,
+        primary: MonitorId,
+        primary_active_idx: usize,
+        pending_migrations: Vec<PendingMigration>,
+        ensure_visible_viewport: Option<i32>,
+    ) {
+        let target_wa = self.monitors.get(&primary).map(|m| m.work_area);
+        let Some(primary_ws) = self
+            .workspaces
+            .get_mut(&primary)
+            .and_then(|v| v.get_mut(primary_active_idx))
+        else {
+            return;
+        };
+        for migration in pending_migrations {
+            for window_id in &migration.tiled_window_ids {
+                if let Err(e) = primary_ws.insert_window(*window_id, None) {
+                    warn!("Failed to migrate tiled window {}: {}", window_id, e);
+                }
+            }
+            for (wid, rect) in &migration.floating_windows {
+                let translated = match (migration.source_wa, target_wa) {
+                    (Some(src), Some(tgt)) => {
+                        let dx = tgt.x - src.x;
+                        let dy = tgt.y - src.y;
+                        let max_x = (tgt.x + tgt.width - rect.width).max(tgt.x);
+                        let max_y = (tgt.y + tgt.height - rect.height).max(tgt.y);
+                        Rect::new(
+                            (rect.x + dx).clamp(tgt.x, max_x),
+                            (rect.y + dy).clamp(tgt.y, max_y),
+                            rect.width,
+                            rect.height,
+                        )
+                    }
+                    _ => *rect,
+                };
+                if let Err(e) = primary_ws.add_floating(*wid, translated) {
+                    warn!("Failed to migrate floating window {}: {}", wid, e);
+                }
+            }
+            for wid in &migration.minimized_ids {
+                primary_ws.mark_minimized(*wid);
+            }
+            info!(
+                "Migrated {} tiled + {} floating windows from removed monitor {} to primary",
+                migration.tiled_window_ids.len(),
+                migration.floating_windows.len(),
+                migration.removed_id
+            );
+        }
+        if let Some(viewport_width) = ensure_visible_viewport {
+            primary_ws.ensure_focused_visible(viewport_width);
         }
     }
 
@@ -565,13 +631,6 @@ impl AppState {
             }
         }
 
-        struct PendingMigration {
-            removed_id: MonitorId,
-            source_wa: Option<Rect>,
-            tiled_window_ids: Vec<u64>,
-            floating_windows: Vec<(u64, Rect)>,
-            minimized_ids: Vec<u64>,
-        }
         let mut pending_migrations = Vec::new();
 
         for removed_id in old_ids.difference(&new_ids) {
@@ -688,14 +747,16 @@ impl AppState {
                 primary_viewport_width = Some(viewport_width);
             }
             for (ws_idx, workspace) in ws_vec.iter_mut().enumerate() {
+                let is_primary_active = is_primary && Some(ws_idx) == primary_active_idx;
                 let rescaled = apply_reconciled_geometry_to_workspace(
                     workspace,
                     ws_idx,
                     &params,
                     source_viewport_width,
                     viewport_width,
+                    !is_primary_active,
                 );
-                if is_primary && Some(ws_idx) == primary_active_idx && rescaled {
+                if is_primary_active && rescaled {
                     primary_active_rescaled = true;
                 }
             }
@@ -705,57 +766,14 @@ impl AppState {
         // the incoming primary so tiled columns receive default_column_width
         // once and floating windows translate into the incoming work area.
         if let (Some(primary), Some(primary_active_idx)) = (primary_id, primary_active_idx) {
-            let target_wa = self.monitors.get(&primary).map(|m| m.work_area);
-            if let Some(primary_ws) = self
-                .workspaces
-                .get_mut(&primary)
-                .and_then(|v| v.get_mut(primary_active_idx))
-            {
-                let mut migrated_tiled = false;
-                for migration in pending_migrations {
-                    for window_id in &migration.tiled_window_ids {
-                        if let Err(e) = primary_ws.insert_window(*window_id, None) {
-                            warn!("Failed to migrate tiled window {}: {}", window_id, e);
-                        } else {
-                            migrated_tiled = true;
-                        }
-                    }
-                    for (wid, rect) in &migration.floating_windows {
-                        let translated = match (migration.source_wa, target_wa) {
-                            (Some(src), Some(tgt)) => {
-                                let dx = tgt.x - src.x;
-                                let dy = tgt.y - src.y;
-                                let max_x = (tgt.x + tgt.width - rect.width).max(tgt.x);
-                                let max_y = (tgt.y + tgt.height - rect.height).max(tgt.y);
-                                Rect::new(
-                                    (rect.x + dx).clamp(tgt.x, max_x),
-                                    (rect.y + dy).clamp(tgt.y, max_y),
-                                    rect.width,
-                                    rect.height,
-                                )
-                            }
-                            _ => *rect,
-                        };
-                        if let Err(e) = primary_ws.add_floating(*wid, translated) {
-                            warn!("Failed to migrate floating window {}: {}", wid, e);
-                        }
-                    }
-                    for wid in &migration.minimized_ids {
-                        primary_ws.mark_minimized(*wid);
-                    }
-                    info!(
-                        "Migrated {} tiled + {} floating windows from removed monitor {} to primary",
-                        migration.tiled_window_ids.len(),
-                        migration.floating_windows.len(),
-                        migration.removed_id
-                    );
-                }
-                if primary_active_rescaled && migrated_tiled {
-                    if let Some(viewport_width) = primary_viewport_width {
-                        primary_ws.ensure_focused_visible(viewport_width);
-                    }
-                }
-            }
+            self.apply_pending_migrations(
+                primary,
+                primary_active_idx,
+                pending_migrations,
+                primary_active_rescaled
+                    .then_some(primary_viewport_width)
+                    .flatten(),
+            );
         }
 
         if !self.monitors.contains_key(&self.focused_monitor) {
