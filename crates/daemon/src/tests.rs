@@ -16030,6 +16030,211 @@ fn test_reconcile_remove_monitor() {
     assert!(!state.workspaces.contains_key(&2));
 }
 
+fn column_width_of(ws: &Workspace, wid: u64) -> i32 {
+    let (col_idx, _) = ws.rows()[0].find_window_location(wid).unwrap();
+    ws.column(col_idx).unwrap().width()
+}
+
+#[test]
+fn test_reconcile_promoted_primary_width_change_uses_new_default_width() {
+    // Regression: inserting migrated tiled windows before apply_reconciled_geometry
+    // scaled already-new-geometry migrated columns a second time whenever the
+    // newly promoted primary also changed work-area width or DPI/gaps.
+    for secondary_preset in [None, Some(3)] {
+        for (new_width, new_scale, expected_default, expected_resident) in
+            [(1280, 1.0, 412, 625), (2560, 1.5, 832, 1258)]
+        {
+            let mut config = test_config();
+            config.layout.default_width_preset = 1;
+            config.layout.secondary_default_width_preset = secondary_preset;
+            let mut state = AppState::new_with_config(config, two_monitors());
+            state.workspaces.get_mut(&1).unwrap()[0]
+                .insert_window(100, Some(600))
+                .unwrap();
+            let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+            secondary_ws.insert_window(200, Some(945)).unwrap();
+            secondary_ws.insert_window(201, Some(945)).unwrap();
+            secondary_ws.set_scroll_offset(0.0);
+
+            let mut promoted = two_monitors()[1].clone();
+            promoted.is_primary = true;
+            promoted.rect = Rect::new(0, 0, new_width, 1080);
+            promoted.work_area = Rect::new(0, 0, new_width, 1040);
+            promoted.scale_factor = new_scale;
+
+            state.reconcile_monitors(vec![promoted]);
+
+            let ws = state.workspaces.get_mut(&2).unwrap().get_mut(0).unwrap();
+            let migrated_width = column_width_of(ws, 100);
+            let resident_200 = column_width_of(ws, 200);
+            let resident_201 = column_width_of(ws, 201);
+
+            let placements = ws.compute_placements(Rect::new(0, 0, new_width, 1040));
+            let focused = placements.iter().find(|p| p.window_id == 100).unwrap();
+            assert!(
+                focused.rect.x >= 0 && focused.rect.x + focused.rect.width <= new_width,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}: migrated focused column should stay visible"
+            );
+
+            ws.insert_window(999, None).unwrap();
+            let fresh_width = column_width_of(ws, 999);
+
+            assert_eq!(
+                migrated_width, fresh_width,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}: migrated column must match fresh insert_window(None)"
+            );
+            assert_eq!(
+                migrated_width, expected_default,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}"
+            );
+            assert_eq!(
+                resident_200, expected_resident,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}"
+            );
+            assert_eq!(
+                resident_201, expected_resident,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_reconcile_promoted_primary_unchanged_width_uses_primary_default_width() {
+    let mut config = test_config();
+    config.layout.default_width_preset = 1;
+    config.layout.secondary_default_width_preset = Some(3);
+    let mut state = AppState::new_with_config(config, two_monitors());
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(600))
+        .unwrap();
+    let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    secondary_ws.insert_window(200, Some(1263)).unwrap();
+    secondary_ws.insert_window(201, Some(1263)).unwrap();
+    secondary_ws.set_scroll_offset(250.0);
+
+    let mut promoted = two_monitors()[1].clone();
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1920, 1080);
+    promoted.work_area = Rect::new(0, 0, 1920, 1040);
+
+    state.reconcile_monitors(vec![promoted]);
+
+    let ws = state.workspaces.get_mut(&2).unwrap().get_mut(0).unwrap();
+    let scroll_after = ws.scroll_offset();
+    let migrated_width = column_width_of(ws, 100);
+    let resident_200 = column_width_of(ws, 200);
+    let resident_201 = column_width_of(ws, 201);
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_width, fresh_width);
+    assert_eq!(migrated_width, 626);
+    assert_eq!(resident_200, 1263);
+    assert_eq!(resident_201, 1263);
+    assert_eq!(scroll_after, 250.0);
+}
+
+#[test]
+fn test_reconcile_promoted_rekeyed_primary_width_change_migrates_once() {
+    let mut config = test_config();
+    config.layout.default_width_preset = 1;
+    config.layout.secondary_default_width_preset = Some(3);
+    let mut state = AppState::new_with_config(config, two_monitors());
+    {
+        let primary_ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        primary_ws.insert_window(100, Some(600)).unwrap();
+        primary_ws.insert_window(102, Some(600)).unwrap();
+        primary_ws.mark_minimized(102);
+        primary_ws
+            .add_floating(101, Rect::new(1700, 900, 400, 300))
+            .unwrap();
+    }
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(200, Some(945))
+        .unwrap();
+
+    // Same-pass handle change (2 -> 99) plus an added monitor (3) skips the
+    // equal-count re-key shortcut while promoting 99 and shrinking its work area.
+    let mut promoted = two_monitors()[1].clone();
+    promoted.id = 99;
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1280, 1040);
+    promoted.work_area = Rect::new(0, 0, 1280, 1000);
+    let added = MonitorInfo {
+        monitor_path: None,
+        id: 3,
+        rect: Rect::new(1280, 0, 1920, 1080),
+        work_area: Rect::new(1280, 0, 1920, 1040),
+        is_primary: false,
+        device_name: "DISPLAY3".to_string(),
+        scale_factor: 1.0,
+    };
+
+    state.reconcile_monitors(vec![promoted, added]);
+
+    let ws = state.workspaces.get_mut(&99).unwrap().get_mut(0).unwrap();
+    let migrated_100 = column_width_of(ws, 100);
+    let migrated_102 = column_width_of(ws, 102);
+    let resident_200 = column_width_of(ws, 200);
+    assert!(ws.is_minimized(102));
+    let floating = ws
+        .floating_windows()
+        .iter()
+        .find(|fw| fw.id == 101)
+        .unwrap()
+        .rect;
+    assert_eq!(floating, Rect::new(880, 700, 400, 300));
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_100, fresh_width);
+    assert_eq!(migrated_102, fresh_width);
+    assert_eq!(migrated_100, 412);
+    assert_eq!(resident_200, 625);
+}
+
+#[test]
+fn test_reconcile_promoted_stashed_primary_width_change_migrates_once() {
+    let mut config = test_config();
+    config.layout.default_width_preset = 1;
+    config.layout.secondary_default_width_preset = Some(3);
+    let mut initial = two_monitors();
+    initial[0].monitor_path = Some("path-1".to_string());
+    initial[1].monitor_path = Some("path-2".to_string());
+    let mut state = AppState::new_with_config(config, initial.clone());
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(600))
+        .unwrap();
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(200, Some(945))
+        .unwrap();
+
+    // Disconnect DISPLAY2 so its layout (with window 200 at 945px) is stashed.
+    state.reconcile_monitors(vec![initial[0].clone()]);
+    assert!(!state.stashed_monitor_layouts.is_empty());
+
+    // Reconnect DISPLAY2 as a new handle promoted to primary with a smaller
+    // work area while removing DISPLAY1 so 100 migrates onto the restored stash.
+    let mut returned = initial[1].clone();
+    returned.id = 99;
+    returned.is_primary = true;
+    returned.rect = Rect::new(0, 0, 1280, 1080);
+    returned.work_area = Rect::new(0, 0, 1280, 1040);
+
+    state.reconcile_monitors(vec![returned]);
+
+    let ws = state.workspaces.get_mut(&99).unwrap().get_mut(0).unwrap();
+    let migrated_100 = column_width_of(ws, 100);
+    let resident_200 = column_width_of(ws, 200);
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_100, fresh_width);
+    assert_eq!(migrated_100, 412);
+    assert_eq!(resident_200, 625);
+}
+
 fn display_change_focus_state() -> AppState {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     let primary = &mut state.workspaces.get_mut(&1).unwrap()[0];
