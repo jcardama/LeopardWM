@@ -272,10 +272,11 @@ fn apply_reconciled_geometry_to_workspace(
     source_viewport_width: i32,
     destination_viewport_width: i32,
     ensure_visible: bool,
-) -> bool {
+) -> Option<f64> {
     let old_gap = workspace.gap();
     let (old_ol, old_or, _, _) = workspace.outer_gaps();
     params.apply_to(workspace, ws_idx);
+    let pre_rescale_scroll = workspace.scroll_offset();
     let rescaled = workspace.rescale_column_widths(
         old_gap,
         old_ol,
@@ -286,7 +287,7 @@ fn apply_reconciled_geometry_to_workspace(
     if rescaled && ensure_visible {
         workspace.ensure_focused_visible(destination_viewport_width);
     }
-    rescaled
+    rescaled.then_some(pre_rescale_scroll)
 }
 
 pub(crate) fn apply_reconciled_geometry(
@@ -405,7 +406,7 @@ impl AppState {
         primary: MonitorId,
         primary_active_idx: usize,
         pending_migrations: Vec<PendingMigration>,
-        ensure_visible_viewport: Option<i32>,
+        rescaled_viewport: Option<(i32, f64)>,
     ) {
         let target_wa = self.monitors.get(&primary).map(|m| m.work_area);
         let Some(primary_ws) = self
@@ -415,10 +416,12 @@ impl AppState {
         else {
             return;
         };
+        let mut migrated_tiled = false;
         for migration in pending_migrations {
             for window_id in &migration.tiled_window_ids {
-                if let Err(e) = primary_ws.insert_window(*window_id, None) {
-                    warn!("Failed to migrate tiled window {}: {}", window_id, e);
+                match primary_ws.insert_window(*window_id, None) {
+                    Ok(_) => migrated_tiled = true,
+                    Err(e) => warn!("Failed to migrate tiled window {}: {}", window_id, e),
                 }
             }
             for (wid, rect) in &migration.floating_windows {
@@ -451,7 +454,11 @@ impl AppState {
                 migration.removed_id
             );
         }
-        if let Some(viewport_width) = ensure_visible_viewport {
+        if let Some((viewport_width, pre_rescale_scroll)) = rescaled_viewport {
+            if migrated_tiled {
+                primary_ws.set_scroll_offset(pre_rescale_scroll);
+                primary_ws.reconcile_scroll_bounds(viewport_width);
+            }
             primary_ws.ensure_focused_visible(viewport_width);
         }
     }
@@ -713,7 +720,7 @@ impl AppState {
         self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
 
         let primary_active_idx = primary_id.map(|primary| self.active_workspace_idx(primary));
-        let mut primary_active_rescaled = false;
+        let mut primary_active_rescaled_scroll = None;
         let mut primary_viewport_width = None;
 
         // Re-apply scaled gaps to ALL existing workspaces — monitor DPI or work
@@ -748,7 +755,7 @@ impl AppState {
             }
             for (ws_idx, workspace) in ws_vec.iter_mut().enumerate() {
                 let is_primary_active = is_primary && Some(ws_idx) == primary_active_idx;
-                let rescaled = apply_reconciled_geometry_to_workspace(
+                let rescaled_scroll = apply_reconciled_geometry_to_workspace(
                     workspace,
                     ws_idx,
                     &params,
@@ -756,8 +763,10 @@ impl AppState {
                     viewport_width,
                     !is_primary_active,
                 );
-                if is_primary_active && rescaled {
-                    primary_active_rescaled = true;
+                if is_primary_active {
+                    if let Some(pre_rescale_scroll) = rescaled_scroll {
+                        primary_active_rescaled_scroll = Some(pre_rescale_scroll);
+                    }
                 }
             }
         }
@@ -770,9 +779,7 @@ impl AppState {
                 primary,
                 primary_active_idx,
                 pending_migrations,
-                primary_active_rescaled
-                    .then_some(primary_viewport_width)
-                    .flatten(),
+                primary_viewport_width.zip(primary_active_rescaled_scroll),
             );
         }
 

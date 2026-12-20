@@ -16238,33 +16238,177 @@ fn test_reconcile_promoted_stashed_primary_width_change_migrates_once() {
 }
 
 #[test]
-fn test_reconcile_promoted_primary_just_in_view_preserves_scroll_offset_for_migrated_focus() {
-    let mut config = test_config();
-    config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
-    config.layout.default_width_preset = 1;
-    let mut state = AppState::new_with_config(config, two_monitors());
-    state.workspaces.get_mut(&1).unwrap()[0]
-        .insert_window(100, Some(600))
-        .unwrap();
-    let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
-    for id in [200, 201, 202] {
-        secondary_ws.insert_window(id, Some(945)).unwrap();
+fn test_reconcile_promoted_primary_just_in_view_scroll_boundaries() {
+    struct Case {
+        name: &'static str,
+        zero_gaps: bool,
+        resident_ids: &'static [u64],
+        resident_width: i32,
+        resident_focus: u64,
+        initial_scroll: f64,
+        migrate_tiled: bool,
+        migrate_floating: bool,
+        expected_scroll: f64,
+        expected_focus: u64,
     }
-    secondary_ws.focus_window(200).unwrap();
-    secondary_ws.set_scroll_offset(400.0);
 
-    let mut promoted = two_monitors()[1].clone();
-    promoted.is_primary = true;
-    promoted.rect = Rect::new(0, 0, 1280, 1080);
-    promoted.work_area = Rect::new(0, 0, 1280, 1040);
+    let cases = [
+        Case {
+            name: "within resident max_scroll and migrated visible",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 200,
+            initial_scroll: 400.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 400.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "above resident max_scroll (635) but within post-migration max_scroll",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 201,
+            initial_scroll: 850.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 850.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "zero gaps above resident max_scroll (186) but within post-migration max_scroll",
+            zero_gaps: true,
+            resident_ids: &[200, 201],
+            resident_width: 1100,
+            resident_focus: 200,
+            initial_scroll: 240.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 240.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "above post-migration max_scroll clamps to post-migration max_scroll",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 201,
+            initial_scroll: 2000.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 1057.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "zero offset with migrated focus off-screen right scrolls to reveal",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 202,
+            initial_scroll: 0.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 1057.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "floating-only migration clamps and reveals resident focus",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 200,
+            initial_scroll: 900.0,
+            migrate_tiled: false,
+            migrate_floating: true,
+            expected_scroll: 0.0,
+            expected_focus: 200,
+        },
+        Case {
+            name: "empty removed monitor clamps and reveals resident focus",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 200,
+            initial_scroll: 900.0,
+            migrate_tiled: false,
+            migrate_floating: false,
+            expected_scroll: 0.0,
+            expected_focus: 200,
+        },
+    ];
 
-    state.reconcile_monitors(vec![promoted]);
+    for case in cases {
+        let mut config = test_config();
+        config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
+        config.layout.center_past_edges = false;
+        config.layout.default_width_preset = 1;
+        if case.zero_gaps {
+            config.layout.gap = 0;
+            config.layout.outer_gap_left = 0;
+            config.layout.outer_gap_right = 0;
+            config.layout.outer_gap_top = 0;
+            config.layout.outer_gap_bottom = 0;
+        }
+        let mut state = AppState::new_with_config(config, two_monitors());
+        let primary_ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        if case.migrate_tiled {
+            primary_ws.insert_window(100, Some(600)).unwrap();
+        }
+        if case.migrate_floating {
+            primary_ws
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+        }
+        let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+        for &id in case.resident_ids {
+            secondary_ws
+                .insert_window(id, Some(case.resident_width))
+                .unwrap();
+        }
+        secondary_ws.focus_window(case.resident_focus).unwrap();
+        secondary_ws.set_scroll_offset(case.initial_scroll);
 
-    let ws = &state.workspaces[&2][0];
-    assert_eq!(ws.scroll_offset(), 400.0);
-    assert_eq!(column_width_of(ws, 100), 412);
-    for id in [200, 201, 202] {
-        assert_eq!(column_width_of(ws, id), 625);
+        let mut promoted = two_monitors()[1].clone();
+        promoted.is_primary = true;
+        promoted.rect = Rect::new(0, 0, 1280, 1080);
+        promoted.work_area = Rect::new(0, 0, 1280, 1040);
+
+        state.reconcile_monitors(vec![promoted]);
+
+        let ws = &state.workspaces[&2][0];
+        assert_eq!(
+            ws.scroll_offset(),
+            case.expected_scroll,
+            "case: {}",
+            case.name
+        );
+
+        let (focus_col, _) = ws.rows()[0]
+            .find_window_location(case.expected_focus)
+            .unwrap_or_else(|| panic!("case {}: missing focus {}", case.name, case.expected_focus));
+        let vis_w = ws.visible_width(1280);
+        let col_x = ws.column_x_for_row(0, focus_col);
+        let col_right = col_x + ws.column(focus_col).unwrap().width();
+        let scroll_left = ws.scroll_offset().round() as i32;
+        let scroll_right = scroll_left + vis_w;
+        assert!(
+            col_x >= scroll_left && col_right <= scroll_right,
+            "case {}: focus column [{}, {}] not visible in [{}, {}]",
+            case.name,
+            col_x,
+            col_right,
+            scroll_left,
+            scroll_right
+        );
+
+        if case.migrate_tiled && !case.zero_gaps {
+            assert_eq!(column_width_of(ws, 100), 412, "case: {}", case.name);
+            for &id in case.resident_ids {
+                assert_eq!(column_width_of(ws, id), 625, "case: {}", case.name);
+            }
+        }
     }
 }
 
