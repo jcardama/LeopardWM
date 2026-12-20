@@ -1466,6 +1466,37 @@ fn pathed_continuity_rebinds_on_confirmed_path_and_recovers_live_fallback() {
             12,
             false,
         ),
+        (
+            "missing-pathless-rekey-then-return",
+            &[
+                &[(1, "DISPLAY5", None, 0, true)],
+                &[(11, "DISPLAY5", None, 0, true)],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            true,
+        ),
+        (
+            "missing-changed-path-rekey-then-return",
+            &[
+                &[(1, "DISPLAY1", Some("path-b"), 0, true)],
+                &[(1, "DISPLAY5", Some("path-b"), 0, true)],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            true,
+        ),
+        (
+            "missing-rekey-then-disconnect-contrast",
+            &[
+                &[(1, "DISPLAY5", None, 0, true)],
+                &[(11, "DISPLAY5", None, 0, true)],
+                &[],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            false,
+        ),
     ];
     for (name, steps, expected_monitor, expected_kept) in cases {
         for reverse in [false, true] {
@@ -1479,7 +1510,11 @@ fn pathed_continuity_rebinds_on_confirmed_path_and_recovers_live_fallback() {
                         monitor_with(&monitors[0], id, dev, path, x, is_primary)
                     })
                     .collect();
-                connected.push(monitors[2].clone());
+                let mut third = monitors[2].clone();
+                if step.is_empty() {
+                    third.is_primary = true;
+                }
+                connected.push(third);
                 reconcile_in_order(&mut state, connected.clone(), reverse);
             }
             assert_readmit_kept(

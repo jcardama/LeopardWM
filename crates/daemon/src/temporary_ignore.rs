@@ -372,7 +372,7 @@ impl AppState {
                     identity.continuity = PathedContinuity::Live;
                     continue;
                 }
-                if identity.continuity == PathedContinuity::Live
+                if identity.continuity != PathedContinuity::Disconnected
                     && !handle_present
                     && !identity.handle_observed_absent
                 {
