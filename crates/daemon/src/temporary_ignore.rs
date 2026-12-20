@@ -367,16 +367,19 @@ impl AppState {
                         identity.continuity = PathedContinuity::Disconnected;
                     }
                 }
-                if identity.continuity != PathedContinuity::Live {
-                    if new_monitors
-                        .iter()
-                        .any(|monitor| identities.usable_path(monitor) == identity.path.as_deref())
-                    {
+                let confirmed_path_monitor = new_monitors
+                    .iter()
+                    .find(|monitor| identities.usable_path(monitor) == identity.path.as_deref());
+                if let Some(monitor) = confirmed_path_monitor {
+                    if identity.continuity != PathedContinuity::Live || !handle_present {
+                        identity.id = monitor.id;
+                        identity.handle_observed_absent = false;
                         identity.continuity = PathedContinuity::Live;
                     }
-                } else if identities
-                    .match_live_identity(&identity.name, identity.path.as_deref())
-                    .is_none()
+                } else if identity.continuity == PathedContinuity::Live
+                    && identities
+                        .match_live_identity(&identity.name, identity.path.as_deref())
+                        .is_none()
                 {
                     identity.continuity = if identity.handle_observed_absent || !handle_present {
                         PathedContinuity::Disconnected

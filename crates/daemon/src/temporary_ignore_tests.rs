@@ -1242,15 +1242,13 @@ fn replacement_after_handle_reuse_and_path_return_continuity() {
             &format!("rekey-then-reused-handle reverse={reverse}"),
         );
 
-        // Same-reconcile disconnect where unrelated DISPLAY3/C takes handle 1, then
+        // Same-reconcile disconnect where unrelated DISPLAY4/C takes handle 1, then
         // DISPLAY1/B arrives on handle 12.
         let (mut state, monitors) = disconnected_monitor_with_primary_path(Some("primary-path"));
-        let hijacked = monitor_with(&monitors[0], 1, "DISPLAY3", Some("path-c"), 5760, false);
-        reconcile_in_order(
-            &mut state,
-            vec![hijacked.clone(), monitors[2].clone()],
-            reverse,
-        );
+        let hijacked = monitor_with(&monitors[0], 1, "DISPLAY4", Some("path-c"), 5760, false);
+        let mut promoted = monitors[2].clone();
+        promoted.is_primary = true;
+        reconcile_in_order(&mut state, vec![hijacked.clone(), promoted], reverse);
         let replacement = monitor_with(&monitors[0], 12, "DISPLAY1", Some("path-b"), 0, true);
         let mut connected = vec![replacement, hijacked, monitors[2].clone()];
         if reverse {
@@ -1288,6 +1286,75 @@ fn replacement_after_handle_reuse_and_path_return_continuity() {
             reverse,
             &format!("path-return-restores-live-fallback reverse={reverse}"),
         );
+    }
+}
+
+#[test]
+fn confirmed_return_rebinds_handle_for_continuity_contrast() {
+    for reverse in [false, true] {
+        // After disconnect and confirmed return on handle 11, transient rename + path loss on
+        // continuously present handle 11 followed by return to DISPLAY1/path-b keeps window 10.
+        let (mut state, monitors) = disconnected_monitor_with_primary_path(Some("primary-path"));
+        let mut promoted = monitors[2].clone();
+        promoted.is_primary = true;
+        reconcile_in_order(&mut state, vec![promoted.clone()], reverse);
+        let returned = monitor_with(&monitors[0], 11, "DISPLAY1", Some("primary-path"), 0, true);
+        reconcile_in_order(&mut state, vec![returned, monitors[2].clone()], reverse);
+        let renamed = monitor_with(&monitors[0], 11, "DISPLAY5", None, 0, true);
+        reconcile_in_order(&mut state, vec![renamed, monitors[2].clone()], reverse);
+        let changed = monitor_with(&monitors[0], 11, "DISPLAY1", Some("path-b"), 0, true);
+        let mut connected = vec![changed, monitors[2].clone()];
+        if reverse {
+            connected.reverse();
+        }
+        state.reconcile_monitors(connected.clone());
+        assert_readmit_kept(
+            &mut state,
+            connected,
+            &monitors[1],
+            11,
+            true,
+            reverse,
+            &format!("confirmed-return-transient-rename reverse={reverse}"),
+        );
+
+        // Contrast: genuine disconnect of handle 11 followed by replacement DISPLAY1/path-b on
+        // either handle 11 or 12 forgets window 10.
+        for replacement_id in [11, 12] {
+            let (mut state, monitors) =
+                disconnected_monitor_with_primary_path(Some("primary-path"));
+            let mut promoted = monitors[2].clone();
+            promoted.is_primary = true;
+            reconcile_in_order(&mut state, vec![promoted.clone()], reverse);
+            let returned =
+                monitor_with(&monitors[0], 11, "DISPLAY1", Some("primary-path"), 0, true);
+            reconcile_in_order(&mut state, vec![returned, monitors[2].clone()], reverse);
+            reconcile_in_order(&mut state, vec![promoted], reverse);
+            let replacement = monitor_with(
+                &monitors[0],
+                replacement_id,
+                "DISPLAY1",
+                Some("path-b"),
+                0,
+                true,
+            );
+            let mut connected = vec![replacement, monitors[2].clone()];
+            if reverse {
+                connected.reverse();
+            }
+            state.reconcile_monitors(connected.clone());
+            assert_readmit_kept(
+                &mut state,
+                connected,
+                &monitors[1],
+                replacement_id,
+                false,
+                reverse,
+                &format!(
+                    "confirmed-return-then-disconnect replacement_id={replacement_id} reverse={reverse}"
+                ),
+            );
+        }
     }
 }
 
