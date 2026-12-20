@@ -24,6 +24,7 @@ struct IgnoreMonitorIdentity {
     path: Option<String>,
     learned_path: Option<String>,
     handle_observed_absent: bool,
+    observed_disconnected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,22 +339,30 @@ impl AppState {
                 .map(str::to_owned),
             learned_path: None,
             handle_observed_absent: false,
+            observed_disconnected: false,
         })
     }
 
-    pub(crate) fn learn_ignore_monitor_paths(
+    pub(crate) fn update_ignore_monitor_identities(
         &mut self,
         new_monitors: &[leopardwm_platform_win32::MonitorInfo],
     ) {
         let identities = MonitorIdentities::new(new_monitors);
         for entry in self.temporary_ignores.values_mut() {
-            let Some(identity) = entry
-                .monitor_identity
-                .as_mut()
-                .filter(|identity| identity.path.is_none())
-            else {
+            let Some(identity) = entry.monitor_identity.as_mut() else {
                 continue;
             };
+            if identity.path.is_some() {
+                if !identity.observed_disconnected
+                    && !new_monitors.iter().any(|monitor| monitor.id == identity.id)
+                    && identities
+                        .match_live_identity(&identity.name, identity.path.as_deref())
+                        .is_none()
+                {
+                    identity.observed_disconnected = true;
+                }
+                continue;
+            }
             if identity.handle_observed_absent {
                 continue;
             }
@@ -380,14 +389,17 @@ impl AppState {
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let matched_monitor = original_monitor.and_then(|original| {
             let identities = MonitorIdentities::new(&monitors);
-            identities
-                .match_live_identity(&original.name, original.path.as_deref())
-                .or_else(|| {
-                    original
-                        .learned_path
-                        .as_deref()
-                        .and_then(|path| identities.match_live_identity(&original.name, Some(path)))
-                })
+            let matched = if original.observed_disconnected {
+                identities.match_detached_identity(&original.name, original.path.as_deref())
+            } else {
+                identities.match_live_identity(&original.name, original.path.as_deref())
+            };
+            matched.or_else(|| {
+                original
+                    .learned_path
+                    .as_deref()
+                    .and_then(|path| identities.match_live_identity(&original.name, Some(path)))
+            })
         });
         let current_monitor = self.find_window_workspace(hwnd).map(|(id, _)| id);
         if !matched_monitor

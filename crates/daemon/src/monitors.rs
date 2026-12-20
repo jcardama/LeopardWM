@@ -73,22 +73,39 @@ impl<'a> MonitorIdentities<'a> {
         }
     }
 
-    pub(crate) fn match_live_identity(&self, name: &str, path: Option<&str>) -> Option<MonitorId> {
+    fn match_identity(&self, source: LayoutSource<'_>) -> Option<MonitorId> {
         let targets: Vec<_> = self
             .monitors
             .iter()
             .map(|monitor| self.identity(monitor))
             .collect();
-        let sources = [LayoutSource::Live(
+        assign_monitor_sources(&targets, &[source])
+            .first()
+            .map(|(target, _)| self.monitors[*target].id)
+    }
+
+    pub(crate) fn match_live_identity(&self, name: &str, path: Option<&str>) -> Option<MonitorId> {
+        self.match_identity(LayoutSource::Live(
             0,
             MonitorIdentity {
                 name: Some(name),
                 path,
             },
-        )];
-        assign_monitor_sources(&targets, &sources)
-            .first()
-            .map(|(target, _)| self.monitors[*target].id)
+        ))
+    }
+
+    pub(crate) fn match_detached_identity(
+        &self,
+        name: &str,
+        path: Option<&str>,
+    ) -> Option<MonitorId> {
+        self.match_identity(LayoutSource::Stash(
+            "",
+            MonitorIdentity {
+                name: Some(name),
+                path,
+            },
+        ))
     }
 
     fn assign_sources<'b>(
@@ -464,7 +481,7 @@ impl AppState {
     }
 
     pub(crate) fn reconcile_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
-        self.learn_ignore_monitor_paths(&new_monitors);
+        self.update_ignore_monitor_identities(&new_monitors);
         let old_monitors: Vec<_> = self.monitors.values().cloned().collect();
         let old_identities = MonitorIdentities::new(&old_monitors);
         let new_identities = MonitorIdentities::new(&new_monitors);

@@ -583,12 +583,12 @@ const READMISSION_CASES: &[(&str, Case, bool)] = &[
     (
         "ReplacementAfterDisconnect",
         Case::ReplacementAfterDisconnect,
-        true,
+        false,
     ),
     (
         "ReplacementOnReusedHandle",
         Case::ReplacementOnReusedHandle,
-        true,
+        false,
     ),
     ("PathAppearsThenRename", Case::PathAppearsThenRename, true),
     ("PathDropsThenRename", Case::PathDropsThenRename, true),
@@ -1004,6 +1004,324 @@ fn readmission_path_learning_input_combinations() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+#[test]
+fn replacement_after_disconnect_preserves_disconnected_monitor_stash() {
+    for reuse_handle in [false, true] {
+        for reverse in [false, true] {
+            let (mut state, mut monitors) =
+                disconnected_monitor_with_primary_path(Some("primary-path"));
+            inject(&mut state, 30, "Primary", "PrimaryClass", 1030);
+            state.workspaces.get_mut(&1).unwrap()[0]
+                .insert_window(30, None)
+                .unwrap();
+
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+            assert!(
+                state.stashed_monitor_layouts["primary-path"].workspaces[0].contains_window(30),
+                "reuse_handle={reuse_handle} reverse={reverse}: primary-path should stash window 30"
+            );
+
+            let mut replacement = monitors[0].clone();
+            if !reuse_handle {
+                replacement.id = 11;
+            }
+            replacement.monitor_path = Some("replacement-path".into());
+            let mut connected = vec![replacement.clone(), monitors[2].clone()];
+            if reverse {
+                connected.reverse();
+            }
+            state.reconcile_monitors(connected.clone());
+
+            assert!(
+                matches!(
+                    state.handle_command(IpcCommand::ToggleIgnore),
+                    IpcResponse::Ok
+                ),
+                "reuse_handle={reuse_handle} reverse={reverse}"
+            );
+            assert_eq!(
+                state.find_window_workspace(10),
+                Some((replacement.id, 0)),
+                "reuse_handle={reuse_handle} reverse={reverse}"
+            );
+            assert!(
+                !state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10),
+                "reuse_handle={reuse_handle} reverse={reverse}: window 10 should be forgotten from DISPLAY2 stash"
+            );
+            assert!(
+                state
+                    .stashed_monitor_layouts
+                    .get("primary-path")
+                    .is_some_and(|stash| stash.workspaces[0].contains_window(30)),
+                "reuse_handle={reuse_handle} reverse={reverse}: primary-path stash should keep window 30"
+            );
+
+            let mut returning_primary = monitors[0].clone();
+            returning_primary.id = 12;
+            returning_primary.device_name = "DISPLAY5".into();
+            returning_primary.rect = Rect::new(5760, 0, 1920, 1080);
+            returning_primary.work_area = Rect::new(5760, 0, 1920, 1040);
+            returning_primary.is_primary = false;
+            connected.push(returning_primary);
+            if reverse {
+                connected.reverse();
+            }
+            state.reconcile_monitors(connected.clone());
+
+            assert!(
+                state.workspaces[&12].iter().any(|ws| ws.contains_window(30)),
+                "reuse_handle={reuse_handle} reverse={reverse}: window 30 should restore onto returning primary-path"
+            );
+            assert!(
+                state.workspaces[&replacement.id]
+                    .iter()
+                    .any(|ws| ws.contains_window(10)),
+                "reuse_handle={reuse_handle} reverse={reverse}: window 10 should stay on replacement monitor"
+            );
+            assert!(
+                !state.stashed_monitor_layouts.contains_key("primary-path"),
+                "reuse_handle={reuse_handle} reverse={reverse}: primary-path stash should be consumed"
+            );
+
+            monitors[1].id = 99;
+            connected.push(monitors[1].clone());
+            if reverse {
+                connected.reverse();
+            }
+            state.reconcile_monitors(connected);
+            assert!(
+                state.workspaces[&99].iter().all(|ws| !ws.contains_window(10)),
+                "reuse_handle={reuse_handle} reverse={reverse}: window 10 should not jump back to DISPLAY2"
+            );
+            assert!(
+                state.workspaces[&replacement.id]
+                    .iter()
+                    .any(|ws| ws.contains_window(10)),
+                "reuse_handle={reuse_handle} reverse={reverse}: window 10 should remain on replacement monitor"
+            );
+        }
+    }
+}
+
+#[test]
+fn replacement_after_rekey_and_disconnect_checks_original_path() {
+    for (label, next_name, next_path, expected_kept) in [
+        ("replacement", "DISPLAY1", "replacement-path", false),
+        ("returning", "DISPLAY5", "primary-path", true),
+    ] {
+        for reverse in [false, true] {
+            let (mut state, mut monitors) =
+                disconnected_monitor_with_primary_path(Some("primary-path"));
+
+            let mut rekeyed = monitors[0].clone();
+            rekeyed.id = 11;
+            rekeyed.device_name = "DISPLAY5".into();
+            let mut rekey_list = vec![rekeyed, monitors[2].clone()];
+            if reverse {
+                rekey_list.reverse();
+            }
+            state.reconcile_monitors(rekey_list);
+
+            state.reconcile_monitors(vec![monitors[2].clone()]);
+
+            let mut next = monitors[0].clone();
+            next.id = 12;
+            next.device_name = next_name.into();
+            next.monitor_path = Some(next_path.into());
+            let mut connected = vec![next, monitors[2].clone()];
+            if reverse {
+                connected.reverse();
+            }
+            state.reconcile_monitors(connected.clone());
+
+            assert!(
+                matches!(
+                    state.handle_command(IpcCommand::ToggleIgnore),
+                    IpcResponse::Ok
+                ),
+                "{label} reverse={reverse}"
+            );
+            assert_eq!(
+                state.find_window_workspace(10),
+                Some((12, 0)),
+                "{label} reverse={reverse}"
+            );
+            assert_eq!(
+                state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10),
+                expected_kept,
+                "{label} reverse={reverse}: kept mismatch"
+            );
+
+            monitors[1].id = 99;
+            connected.push(monitors[1].clone());
+            if reverse {
+                connected.reverse();
+            }
+            state.reconcile_monitors(connected);
+            assert_eq!(
+                state.workspaces[&99]
+                    .iter()
+                    .any(|ws| ws.contains_window(10)),
+                expected_kept,
+                "{label} reverse={reverse}: returned mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn readmission_stays_kept_when_live_match_moves_to_departing_handle() {
+    for reverse in [false, true] {
+        // Name fallback moves match to live handle 6, which disappears while ignore-time handle 1
+        // remains and later returns to DISPLAY1 with a changed path.
+        let (mut state, mut monitors) =
+            disconnected_monitor_with_primary_path(Some("primary-path"));
+        let mut original = monitors[0].clone();
+        original.device_name = "DISPLAY5".into();
+        original.monitor_path = Some("other-a".into());
+        let mut other = monitors[0].clone();
+        other.id = 6;
+        other.device_name = "DISPLAY1".into();
+        other.monitor_path = Some("other-b".into());
+        other.rect = Rect::new(5760, 0, 1920, 1080);
+        other.work_area = Rect::new(5760, 0, 1920, 1040);
+        other.is_primary = false;
+        let mut step1 = vec![original.clone(), other, monitors[2].clone()];
+        if reverse {
+            step1.reverse();
+        }
+        state.reconcile_monitors(step1);
+
+        let mut step2 = vec![original.clone(), monitors[2].clone()];
+        if reverse {
+            step2.reverse();
+        }
+        state.reconcile_monitors(step2);
+
+        original.device_name = "DISPLAY1".into();
+        original.monitor_path = Some("changed-final".into());
+        let mut step3 = vec![original, monitors[2].clone()];
+        if reverse {
+            step3.reverse();
+        }
+        state.reconcile_monitors(step3.clone());
+        assert!(matches!(
+            state.handle_command(IpcCommand::ToggleIgnore),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+        assert!(
+            state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10),
+            "name-fallback reverse={reverse}: should stay kept"
+        );
+        monitors[1].id = 99;
+        step3.push(monitors[1].clone());
+        if reverse {
+            step3.reverse();
+        }
+        state.reconcile_monitors(step3);
+        assert!(
+            state.workspaces[&99]
+                .iter()
+                .any(|ws| ws.contains_window(10)),
+            "name-fallback reverse={reverse}: should return to DISPLAY2"
+        );
+
+        // Path match moves match to live handle 6, which disappears while ignore-time handle 1
+        // remains on DISPLAY1 with a changed path.
+        let (mut state, mut monitors) =
+            disconnected_monitor_with_primary_path(Some("primary-path"));
+        let mut original = monitors[0].clone();
+        original.monitor_path = Some("other-a".into());
+        let mut path_holder = monitors[0].clone();
+        path_holder.id = 6;
+        path_holder.device_name = "DISPLAY5".into();
+        path_holder.monitor_path = Some("primary-path".into());
+        path_holder.rect = Rect::new(5760, 0, 1920, 1080);
+        path_holder.work_area = Rect::new(5760, 0, 1920, 1040);
+        path_holder.is_primary = false;
+        let mut step1 = vec![original.clone(), path_holder, monitors[2].clone()];
+        if reverse {
+            step1.reverse();
+        }
+        state.reconcile_monitors(step1);
+
+        let mut step2 = vec![original, monitors[2].clone()];
+        if reverse {
+            step2.reverse();
+        }
+        state.reconcile_monitors(step2.clone());
+        assert!(matches!(
+            state.handle_command(IpcCommand::ToggleIgnore),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.find_window_workspace(10), Some((1, 0)));
+        assert!(
+            state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10),
+            "path-match-same-handle reverse={reverse}: should stay kept"
+        );
+        monitors[1].id = 99;
+        step2.push(monitors[1].clone());
+        if reverse {
+            step2.reverse();
+        }
+        state.reconcile_monitors(step2);
+        assert!(
+            state.workspaces[&99]
+                .iter()
+                .any(|ws| ws.contains_window(10)),
+            "path-match-same-handle reverse={reverse}: should return to DISPLAY2"
+        );
+
+        // Path match moves match to live handle 6, which disappears while a re-keyed handle 11
+        // remains on DISPLAY1 with a changed path.
+        let (mut state, mut monitors) =
+            disconnected_monitor_with_primary_path(Some("primary-path"));
+        let mut rekeyed = monitors[0].clone();
+        rekeyed.id = 11;
+        rekeyed.monitor_path = Some("other-a".into());
+        let mut path_holder = monitors[0].clone();
+        path_holder.id = 6;
+        path_holder.device_name = "DISPLAY5".into();
+        path_holder.monitor_path = Some("primary-path".into());
+        path_holder.rect = Rect::new(5760, 0, 1920, 1080);
+        path_holder.work_area = Rect::new(5760, 0, 1920, 1040);
+        path_holder.is_primary = false;
+        let mut step1 = vec![rekeyed.clone(), path_holder, monitors[2].clone()];
+        if reverse {
+            step1.reverse();
+        }
+        state.reconcile_monitors(step1);
+
+        let mut step2 = vec![rekeyed, monitors[2].clone()];
+        if reverse {
+            step2.reverse();
+        }
+        state.reconcile_monitors(step2.clone());
+        assert!(matches!(
+            state.handle_command(IpcCommand::ToggleIgnore),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.find_window_workspace(10), Some((11, 0)));
+        assert!(
+            state.stashed_monitor_layouts["DISPLAY2"].workspaces[0].contains_window(10),
+            "path-match-rekeyed-handle reverse={reverse}: should stay kept"
+        );
+        monitors[1].id = 99;
+        step2.push(monitors[1].clone());
+        if reverse {
+            step2.reverse();
+        }
+        state.reconcile_monitors(step2);
+        assert!(
+            state.workspaces[&99]
+                .iter()
+                .any(|ws| ws.contains_window(10)),
+            "path-match-rekeyed-handle reverse={reverse}: should return to DISPLAY2"
+        );
+    }
 }
 
 #[test]
