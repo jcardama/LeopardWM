@@ -371,9 +371,14 @@ impl AppState {
                     .iter()
                     .find(|monitor| identities.usable_path(monitor) == identity.path.as_deref());
                 if let Some(monitor) = confirmed_path_monitor {
-                    if identity.continuity != PathedContinuity::Live || !handle_present {
-                        identity.id = monitor.id;
-                        identity.handle_observed_absent = false;
+                    identity.id = monitor.id;
+                    identity.handle_observed_absent = false;
+                    identity.continuity = PathedContinuity::Live;
+                } else if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
+                    if handle_present
+                        && identities.match_live_identity(&identity.name, identity.path.as_deref())
+                            == Some(identity.id)
+                    {
                         identity.continuity = PathedContinuity::Live;
                     }
                 } else if identity.continuity == PathedContinuity::Live
@@ -418,9 +423,7 @@ impl AppState {
             let identities = MonitorIdentities::new(&monitors);
             let use_detached = match original.continuity {
                 PathedContinuity::Live => false,
-                PathedContinuity::MissingOnRetainedHandle => {
-                    original.handle_observed_absent || current_monitor != Some(original.id)
-                }
+                PathedContinuity::MissingOnRetainedHandle => current_monitor != Some(original.id),
                 PathedContinuity::Disconnected => true,
             };
             let matched = if use_detached {

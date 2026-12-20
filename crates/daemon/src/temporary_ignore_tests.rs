@@ -1359,6 +1359,103 @@ fn confirmed_return_rebinds_handle_for_continuity_contrast() {
 }
 
 #[test]
+fn pathed_continuity_rebinds_on_confirmed_path_and_recovers_live_fallback() {
+    type MonitorSpec = (
+        leopardwm_platform_win32::MonitorId,
+        &'static str,
+        Option<&'static str>,
+        i32,
+        bool,
+    );
+    let cases: &[(
+        &str,
+        &[&[MonitorSpec]],
+        leopardwm_platform_win32::MonitorId,
+        bool,
+    )] = &[
+        (
+            "rekey-with-reused-handle-then-disconnect-and-rename",
+            &[
+                &[
+                    (11, "DISPLAY1", Some("primary-path"), 0, true),
+                    (1, "DISPLAY4", Some("path-c"), 5760, false),
+                ],
+                &[(1, "DISPLAY4", Some("path-c"), 0, true)],
+                &[(1, "DISPLAY1", Some("path-c"), 0, true)],
+            ],
+            1,
+            false,
+        ),
+        (
+            "rekey-with-reused-handle-then-transient-rename-on-new-handle",
+            &[
+                &[
+                    (11, "DISPLAY1", Some("primary-path"), 0, true),
+                    (1, "DISPLAY4", Some("path-c"), 5760, false),
+                ],
+                &[
+                    (11, "DISPLAY5", None, 0, true),
+                    (1, "DISPLAY4", Some("path-c"), 5760, false),
+                ],
+                &[
+                    (11, "DISPLAY1", Some("path-b"), 0, true),
+                    (1, "DISPLAY4", Some("path-c"), 5760, false),
+                ],
+            ],
+            11,
+            true,
+        ),
+        (
+            "name-fallback-round-trip-then-transient-rename",
+            &[
+                &[(11, "DISPLAY1", None, 0, true)],
+                &[(1, "DISPLAY1", Some("primary-path"), 0, true)],
+                &[(1, "DISPLAY5", None, 0, true)],
+                &[(1, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            1,
+            true,
+        ),
+        (
+            "recovered-live-fallback-rekey",
+            &[
+                &[(1, "DISPLAY5", None, 0, true)],
+                &[(1, "DISPLAY1", Some("path-b"), 0, true)],
+                &[(11, "DISPLAY1", Some("path-b"), 0, true)],
+            ],
+            11,
+            true,
+        ),
+    ];
+    for (name, steps, expected_monitor, expected_kept) in cases {
+        for reverse in [false, true] {
+            let (mut state, monitors) =
+                disconnected_monitor_with_primary_path(Some("primary-path"));
+            let mut connected = Vec::new();
+            for step in *steps {
+                connected = step
+                    .iter()
+                    .map(|&(id, dev, path, x, is_primary)| {
+                        monitor_with(&monitors[0], id, dev, path, x, is_primary)
+                    })
+                    .collect();
+                connected.push(monitors[2].clone());
+                reconcile_in_order(&mut state, connected.clone(), reverse);
+            }
+            assert_readmit_kept(
+                &mut state,
+                connected,
+                &monitors[1],
+                *expected_monitor,
+                *expected_kept,
+                reverse,
+                &format!("{name} reverse={reverse}"),
+            );
+        }
+    }
+}
+
+#[test]
 fn real_primary_stash_readmission_sequences() {
     for target_handle in [11, 3] {
         for reverse in [false, true] {
