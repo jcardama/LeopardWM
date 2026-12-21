@@ -193,7 +193,7 @@
 "settings.text.max_width_tooltip" = "Matches only windows whose current outer width is at most this many whole logical pixels. Does not resize the window."
 "settings.text.max_height" = "Max height"
 "settings.text.column_width" = "Column width"
-"settings.text.column_width_tooltip" = "Width of the new tiled column this window opens in, as a fraction of the viewport from 0.05 to 1 (0.35 means 35%). A width remembered for a returning window is kept instead."
+"settings.text.column_width_tooltip" = "Requested initial width of the new tiled column this window opens in, as a fraction of the viewport from 0.05 to 1 (0.35 means 35%). When a window returns automatically, its remembered width is used instead."
 "settings.text.maximize_on_open" = "Maximize on open"
 "settings.text.sticky_follows_workspaces" = "Sticky (follows workspaces)"
 "settings.text.corners" = "Corners"
