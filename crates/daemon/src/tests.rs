@@ -30684,6 +30684,7 @@ fn test_cmd_health_check_reports_live_motion_status() {
 
     state.windows_animations_enabled = false;
     state.on_battery_or_saver = false;
+    state.config.animation.reduce_motion_on_battery = true;
     state.reduce_motion = true;
     match state.handle_command(IpcCommand::HealthCheck) {
         IpcResponse::HealthInfo { motion, .. } => {
@@ -30692,7 +30693,7 @@ fn test_cmd_health_check_reports_live_motion_status() {
                 Some(MotionStatus {
                     windows_animations_enabled: false,
                     on_battery_or_saver: false,
-                    reduce_motion_on_battery: false,
+                    reduce_motion_on_battery: true,
                     reduced: true,
                 })
             );

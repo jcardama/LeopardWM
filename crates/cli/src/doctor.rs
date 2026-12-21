@@ -45,7 +45,7 @@ pub(crate) fn motion_check(status: Option<&MotionStatus>) -> CheckResult {
         Some(s) => {
             let on_off = |enabled: bool| if enabled { "on" } else { "off" };
             CheckResult::Pass(format!(
-                "Motion: {} (Windows animation effects {}; {}; Reduce motion on battery {})",
+                "Motion: {} (Windows animation effects {} when last applied by the daemon; {}; Reduce motion on battery {})",
                 if s.reduced { "reduced" } else { "full" },
                 on_off(s.windows_animations_enabled),
                 if s.on_battery_or_saver {
@@ -729,7 +729,7 @@ mod motion_check_tests {
                     reduced: false,
                 }),
                 CheckResult::Pass(
-                    "Motion: full (Windows animation effects on; on battery or power saver; Reduce motion on battery off)"
+                    "Motion: full (Windows animation effects on when last applied by the daemon; on battery or power saver; Reduce motion on battery off)"
                         .to_string(),
                 ),
             ),
@@ -741,7 +741,7 @@ mod motion_check_tests {
                     reduced: true,
                 }),
                 CheckResult::Pass(
-                    "Motion: reduced (Windows animation effects off; not on battery or power saver; Reduce motion on battery on)"
+                    "Motion: reduced (Windows animation effects off when last applied by the daemon; not on battery or power saver; Reduce motion on battery on)"
                         .to_string(),
                 ),
             ),
@@ -753,7 +753,7 @@ mod motion_check_tests {
                     reduced: true,
                 }),
                 CheckResult::Pass(
-                    "Motion: reduced (Windows animation effects on; on battery or power saver; Reduce motion on battery on)"
+                    "Motion: reduced (Windows animation effects on when last applied by the daemon; on battery or power saver; Reduce motion on battery on)"
                         .to_string(),
                 ),
             ),
