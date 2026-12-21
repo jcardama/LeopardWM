@@ -30663,42 +30663,39 @@ fn test_cmd_health_check_reports_live_motion_status() {
     use leopardwm_ipc::MotionStatus;
 
     let mut state = AppState::new_with_config(test_config(), test_monitors());
-    state.windows_animations_enabled = true;
-    state.on_battery_or_saver = true;
-    state.config.animation.reduce_motion_on_battery = false;
-    state.reduce_motion = false;
-    match state.handle_command(IpcCommand::HealthCheck) {
-        IpcResponse::HealthInfo { motion, .. } => {
-            assert_eq!(
-                motion,
-                Some(MotionStatus {
-                    windows_animations_enabled: true,
-                    on_battery_or_saver: true,
-                    reduce_motion_on_battery: false,
-                    reduced: false,
-                })
-            );
-        }
-        other => panic!("Expected HealthInfo, got {:?}", other),
-    }
+    let cases = [
+        ("A", true, true, false, false),
+        ("B", false, false, true, true),
+        ("C", false, true, false, true),
+    ];
 
-    state.windows_animations_enabled = false;
-    state.on_battery_or_saver = false;
-    state.config.animation.reduce_motion_on_battery = true;
-    state.reduce_motion = true;
-    match state.handle_command(IpcCommand::HealthCheck) {
-        IpcResponse::HealthInfo { motion, .. } => {
-            assert_eq!(
-                motion,
-                Some(MotionStatus {
-                    windows_animations_enabled: false,
-                    on_battery_or_saver: false,
-                    reduce_motion_on_battery: true,
-                    reduced: true,
-                })
-            );
+    for (
+        label,
+        windows_animations_enabled,
+        on_battery_or_saver,
+        reduce_motion_on_battery,
+        reduced,
+    ) in cases
+    {
+        state.windows_animations_enabled = windows_animations_enabled;
+        state.on_battery_or_saver = on_battery_or_saver;
+        state.config.animation.reduce_motion_on_battery = reduce_motion_on_battery;
+        state.reduce_motion = reduced;
+        match state.handle_command(IpcCommand::HealthCheck) {
+            IpcResponse::HealthInfo { motion, .. } => {
+                assert_eq!(
+                    motion,
+                    Some(MotionStatus {
+                        windows_animations_enabled,
+                        on_battery_or_saver,
+                        reduce_motion_on_battery,
+                        reduced,
+                    }),
+                    "state {label}"
+                );
+            }
+            other => panic!("state {label}: Expected HealthInfo, got {:?}", other),
         }
-        other => panic!("Expected HealthInfo, got {:?}", other),
     }
 }
 
