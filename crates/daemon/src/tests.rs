@@ -19218,20 +19218,81 @@ fn test_startup_banner_high_contrast() {
 
 #[test]
 fn test_startup_banner_power_and_motion_separate() {
-    let mut info = make_banner_info();
-    info.on_battery_or_saver = true;
-    info.reduce_motion = false;
-    let banner = format_startup_banner(&info);
-    assert!(banner.contains("Power:    battery or power saver"));
-    assert!(!banner.contains("animations disabled"));
-    assert!(!banner.contains("Motion:"));
+    let cases = [
+        (
+            false,
+            false,
+            "  Motion:   full",
+            "  Motion:   reduced (animations disabled)",
+            "  Power:    neither battery nor power saver",
+            "  Power:    battery or power saver",
+        ),
+        (
+            false,
+            true,
+            "  Motion:   full",
+            "  Motion:   reduced (animations disabled)",
+            "  Power:    battery or power saver",
+            "  Power:    neither battery nor power saver",
+        ),
+        (
+            true,
+            false,
+            "  Motion:   reduced (animations disabled)",
+            "  Motion:   full",
+            "  Power:    neither battery nor power saver",
+            "  Power:    battery or power saver",
+        ),
+        (
+            true,
+            true,
+            "  Motion:   reduced (animations disabled)",
+            "  Motion:   full",
+            "  Power:    battery or power saver",
+            "  Power:    neither battery nor power saver",
+        ),
+    ];
 
-    let mut info = make_banner_info();
-    info.reduce_motion = true;
-    info.on_battery_or_saver = false;
-    let banner = format_startup_banner(&info);
-    assert!(banner.contains("Motion:   reduced (animations disabled)"));
-    assert!(!banner.contains("Power:"));
+    for (
+        reduce_motion,
+        on_battery_or_saver,
+        expected_motion,
+        opposite_motion,
+        expected_power,
+        opposite_power,
+    ) in cases
+    {
+        let mut info = make_banner_info();
+        info.reduce_motion = reduce_motion;
+        info.on_battery_or_saver = on_battery_or_saver;
+        let banner = format_startup_banner(&info);
+        let ctx =
+            format!("reduce_motion={reduce_motion}, on_battery_or_saver={on_battery_or_saver}");
+        let motion_lines: Vec<&str> = banner
+            .lines()
+            .filter(|line| line.starts_with("  Motion:"))
+            .collect();
+        let power_lines: Vec<&str> = banner
+            .lines()
+            .filter(|line| line.starts_with("  Power:"))
+            .collect();
+        assert_eq!(motion_lines, vec![expected_motion], "{ctx}");
+        assert_eq!(power_lines, vec![expected_power], "{ctx}");
+        assert!(
+            !banner.contains(opposite_motion),
+            "{ctx}: unexpected motion line {opposite_motion:?} in:\n{banner}"
+        );
+        assert!(
+            !banner.contains(opposite_power),
+            "{ctx}: unexpected power line {opposite_power:?} in:\n{banner}"
+        );
+        if !reduce_motion {
+            assert!(
+                !banner.contains("animations disabled"),
+                "{ctx}: full-motion banner must not say animations disabled:\n{banner}"
+            );
+        }
+    }
 }
 
 #[test]
