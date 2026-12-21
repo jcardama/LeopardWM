@@ -19,6 +19,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Improvements
 
 - **Origin drift warnings in diagnostic logs and `lwm record` now include submitted and landed outer window bounds and used and derived frame insets.**
+- **Window rule options in Settings now explain that Max width only matches windows up to that outer width, and that Column width is a fraction of the viewport (0.35 means 35%).**
 
 ## 0.4.5
 
