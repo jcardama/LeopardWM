@@ -16,6 +16,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **When a removed monitor's windows move to another monitor that becomes primary and changes size or display scaling, their columns now open at the new primary's default width instead of being scaled twice.**
 - **Re-admitting a temporarily ignored window on a replacement monitor that reuses a disconnected monitor's display name no longer moves it back when another disconnected monitor reconnects.**
 - **The startup summary now always shows whether motion is full or reduced and whether the system is on battery or power saver, on separate lines, and `lwm doctor` now shows whether motion is reduced along with the Windows animation effects setting the daemon last applied, battery or power saver state, and that preference.**
+- **Updated the `cookie` dependency to 0.18.3.** This update addresses GHSA-8wcq-xq25-7fhm.
 
 ### Improvements
 
