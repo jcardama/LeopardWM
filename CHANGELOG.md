@@ -12,6 +12,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Emergency recovery now restores the maximize button on slow windows even when other apps are unresponsive.**
 - **Emergency window recovery now checks that a window is still the same one before moving it, so it no longer moves a different window that reused a closed window's handle.**
 - **After a daemon crash, an unresponsive app no longer stops LeopardWM from restoring other hidden windows or restarting.** Recovery and restart now wait a bounded time, a few seconds at most, instead of indefinitely; an unresponsive app's window may stay hidden. LeopardWM does not start laying out windows while crash recovery is still running. Thanks to @bberka for the report. (#250)
+- **After a daemon crash, starting a second LeopardWM while one is already running no longer drops the running one's floating windows out of always-on-top.**
 - **Quitting LeopardWM no longer resets the window border color that apps set for their own windows.**
 - **When a removed monitor's windows move to another monitor that becomes primary and changes size or display scaling, their columns now open at the new primary's default width instead of being scaled twice.**
 - **Re-admitting a temporarily ignored window on a replacement monitor that reuses a disconnected monitor's display name no longer moves it back when another disconnected monitor reconnects.**

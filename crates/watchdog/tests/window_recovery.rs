@@ -15,10 +15,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetPropW,
-    GetWindowRect, PeekMessageW, PostMessageW, PostThreadMessageW, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, GWLP_WNDPROC, MSG, PEEK_MESSAGE_REMOVE_TYPE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_APP, WM_NULL, WM_QUIT, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowLongW, GetWindowRect, PeekMessageW, PostMessageW, PostThreadMessageW, SetPropW,
+    SetWindowLongPtrW, SetWindowPos, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG,
+    PEEK_MESSAGE_REMOVE_TYPE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_APP,
+    WM_NULL, WM_QUIT, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 #[link(name = "user32")]
@@ -435,6 +436,31 @@ impl Owner {
         }
         .unwrap();
     }
+    fn topmost(&self) -> bool {
+        unsafe { GetWindowLongW(self.hwnd(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+    }
+    fn make_marked_topmost_float(&self) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            SetPropW(
+                self.hwnd(),
+                w!("LeopardWMFloatingTopmost"),
+                Some(HANDLE(std::ptr::dangling_mut::<c_void>())),
+            )
+            .unwrap();
+        }
+        assert!(self.topmost(), "fixture window was not made topmost");
+        assert!(self.parked(), "fixture window left its parked position");
+    }
     fn post(&self, message: u32) {
         unsafe { PostMessageW(Some(self.hwnd()), message, WPARAM(0), LPARAM(0)) }.unwrap();
     }
@@ -485,9 +511,24 @@ fn acquire_on_desktop(desktop: &Desktop, timeout: Duration) -> bool {
 }
 
 #[test]
+fn recovery_demotes_marked_topmost_floats_after_taking_the_desktop() {
+    let desktop = Desktop::new();
+    let owner = Owner::new(&desktop);
+    owner.make_marked_topmost_float();
+    let (code, _) = desktop.run_child();
+    assert_eq!(code, 0);
+    assert!(!owner.parked(), "parked window was not restored");
+    assert!(
+        wait_until(|| !owner.topmost()),
+        "recovery child left a marked floating window topmost"
+    );
+}
+
+#[test]
 fn recovery_skips_desktop_owned_by_another_thread() {
     let desktop = Desktop::new();
     let owner = Owner::new(&desktop);
+    owner.make_marked_topmost_float();
     let handle = desktop.handle;
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -501,7 +542,12 @@ fn recovery_skips_desktop_owned_by_another_thread() {
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let (code, _) = desktop.run_child();
     assert_eq!(code, 3);
+    owner.drain();
     assert!(owner.parked());
+    assert!(
+        owner.topmost(),
+        "recovery demoted a floating window on a desktop another thread owns"
+    );
     release_tx.send(()).unwrap();
     holder.join().unwrap();
 }

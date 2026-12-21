@@ -145,9 +145,9 @@ fn main() -> ExitCode {
             }
             Err(_) => std::process::exit(2),
         };
-        let result = leopardwm_platform_win32::restore_parked_windows_before_exit(
-            Instant::now() + Duration::from_millis(1300),
-        );
+        let deadline = Instant::now() + Duration::from_millis(1300);
+        leopardwm_platform_win32::floating_topmost::demote_marked_async();
+        let result = leopardwm_platform_win32::restore_parked_windows_before_exit(deadline);
         std::process::exit(match result {
             leopardwm_platform_win32::ParkedRestore::Complete => 0,
             leopardwm_platform_win32::ParkedRestore::Incomplete => 2,
@@ -457,8 +457,7 @@ fn classify_post_kill_wait(result: &io::Result<Option<ExitStatus>>) -> RecoveryR
 }
 
 fn recover_from_crash() -> RecoveryReport {
-    info!("Running emergency topmost demotion and parked-window recovery");
-    leopardwm_platform_win32::floating_topmost::demote_marked_async();
+    info!("Starting window recovery child for topmost demotion and parked-window recovery");
     let mut child = match std::env::current_exe().and_then(|exe| {
         Command::new(exe)
             .arg(RECOVER_WINDOWS_FLAG)
