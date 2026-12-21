@@ -19217,6 +19217,24 @@ fn test_startup_banner_high_contrast() {
 }
 
 #[test]
+fn test_startup_banner_power_and_motion_separate() {
+    let mut info = make_banner_info();
+    info.on_battery_or_saver = true;
+    info.reduce_motion = false;
+    let banner = format_startup_banner(&info);
+    assert!(banner.contains("Power:    battery or power saver"));
+    assert!(!banner.contains("animations disabled"));
+    assert!(!banner.contains("Motion:"));
+
+    let mut info = make_banner_info();
+    info.reduce_motion = true;
+    info.on_battery_or_saver = false;
+    let banner = format_startup_banner(&info);
+    assert!(banner.contains("Motion:   reduced (animations disabled)"));
+    assert!(!banner.contains("Power:"));
+}
+
+#[test]
 fn test_join_with_timeout_hanging_thread() {
     let mut handle = Some(std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(300));
@@ -30635,6 +30653,49 @@ fn test_cmd_health_check_paused() {
     match resp {
         IpcResponse::HealthInfo { paused, .. } => {
             assert!(paused, "paused flag should be true");
+        }
+        other => panic!("Expected HealthInfo, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_cmd_health_check_reports_live_motion_status() {
+    use leopardwm_ipc::MotionStatus;
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.windows_animations_enabled = true;
+    state.on_battery_or_saver = true;
+    state.config.animation.reduce_motion_on_battery = false;
+    state.reduce_motion = false;
+    match state.handle_command(IpcCommand::HealthCheck) {
+        IpcResponse::HealthInfo { motion, .. } => {
+            assert_eq!(
+                motion,
+                Some(MotionStatus {
+                    windows_animations_enabled: true,
+                    on_battery_or_saver: true,
+                    reduce_motion_on_battery: false,
+                    reduced: false,
+                })
+            );
+        }
+        other => panic!("Expected HealthInfo, got {:?}", other),
+    }
+
+    state.windows_animations_enabled = false;
+    state.on_battery_or_saver = false;
+    state.reduce_motion = true;
+    match state.handle_command(IpcCommand::HealthCheck) {
+        IpcResponse::HealthInfo { motion, .. } => {
+            assert_eq!(
+                motion,
+                Some(MotionStatus {
+                    windows_animations_enabled: false,
+                    on_battery_or_saver: false,
+                    reduce_motion_on_battery: false,
+                    reduced: true,
+                })
+            );
         }
         other => panic!("Expected HealthInfo, got {:?}", other),
     }

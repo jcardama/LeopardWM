@@ -688,8 +688,10 @@ impl AppState {
     }
 
     pub(crate) fn refresh_reduce_motion(&mut self) {
+        let windows_animations_enabled = leopardwm_platform_win32::are_animations_enabled();
+        self.windows_animations_enabled = windows_animations_enabled;
         let should_reduce = reduce_motion_enabled(
-            leopardwm_platform_win32::are_animations_enabled(),
+            windows_animations_enabled,
             self.on_battery_or_saver,
             self.config.animation.reduce_motion_on_battery,
         );

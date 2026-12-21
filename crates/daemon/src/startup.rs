@@ -73,11 +73,7 @@ pub fn format_startup_banner(info: &StartupInfo) -> String {
         writeln!(out, "  Motion:   reduced (animations disabled)").unwrap();
     }
     if info.on_battery_or_saver {
-        writeln!(
-            out,
-            "  Power:    battery / power saver (animations disabled)"
-        )
-        .unwrap();
+        writeln!(out, "  Power:    battery or power saver").unwrap();
     }
     if info.high_contrast {
         writeln!(out, "  Display:  high contrast").unwrap();

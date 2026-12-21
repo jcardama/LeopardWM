@@ -15,6 +15,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **Quitting LeopardWM no longer resets the window border color that apps set for their own windows.**
 - **When a removed monitor's windows move to another monitor that becomes primary and changes size or display scaling, their columns now open at the new primary's default width instead of being scaled twice.**
 - **Re-admitting a temporarily ignored window on a replacement monitor that reuses a disconnected monitor's display name no longer moves it back when another disconnected monitor reconnects.**
+- **The startup summary no longer says that battery or power saver disables animations when Reduce motion on battery is off, and `lwm doctor` now shows whether motion is reduced along with the Windows animation effects setting, battery or power saver state, and that preference.**
 
 ### Improvements
 

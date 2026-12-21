@@ -141,6 +141,7 @@ fn test_all_responses_roundtrip() {
             daemon_log: None,
             unknown_config_keys: None,
             window_ops: None,
+            motion: None,
         },
     ];
 
