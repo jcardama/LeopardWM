@@ -30667,6 +30667,7 @@ fn test_cmd_health_check_reports_live_motion_status() {
         ("A", true, true, false, false),
         ("B", false, false, true, true),
         ("C", false, true, false, true),
+        ("D", true, true, true, true),
     ];
 
     for (
