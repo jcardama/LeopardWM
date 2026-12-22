@@ -76,9 +76,10 @@ pub use enumeration::{
 };
 pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, WindowEvent};
 pub use focus::{
-    close_window, current_event_time_ms, get_foreground_window, ms_since_last_user_input,
-    raise_window_no_activate, restore_window_no_activate, set_foreground_window,
-    warp_cursor_to_rect, warp_cursor_to_window,
+    close_window, current_event_time_ms, cursor_warp_point_in_bounds, get_foreground_window,
+    ms_since_last_user_input, raise_window_no_activate, restore_window_no_activate,
+    set_foreground_window, warp_cursor_to_point, warp_cursor_to_rect, warp_cursor_to_window,
+    warp_cursor_to_window_in_bounds,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;

@@ -292,8 +292,8 @@ pub(crate) struct WindowMoveRecheckAttempt {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CursorWarpTarget {
-    Rect(Rect),
-    Window(u64),
+    Point(i32, i32),
+    Window { hwnd: u64, bounds: Option<Rect> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

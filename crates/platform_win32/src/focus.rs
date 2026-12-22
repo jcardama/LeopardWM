@@ -56,6 +56,29 @@ pub(crate) fn cursor_warp_center_for_rect(rect: Rect) -> Option<(i32, i32)> {
     Some((rect.x + rect.width / 2, rect.y + rect.height / 2))
 }
 
+/// Compute the center point for a cursor warp target in `rect`, optionally
+/// clamped inside `bounds`. Rejects empty rects and MoveOffScreen sentinel
+/// origins even when `bounds` is provided.
+pub fn cursor_warp_point_in_bounds(rect: Rect, bounds: Option<Rect>) -> Option<(i32, i32)> {
+    let (mut cx, mut cy) = cursor_warp_center_for_rect(rect)?;
+    if let Some(bounds) = bounds.filter(|b| b.width > 0 && b.height > 0) {
+        cx = cx.clamp(bounds.x, bounds.x.saturating_add(bounds.width - 1));
+        cy = cy.clamp(bounds.y, bounds.y.saturating_add(bounds.height - 1));
+    }
+    Some((cx, cy))
+}
+
+/// Move the mouse cursor to `(x, y)` (the "mouse follows focus" behavior).
+/// Skips MoveOffScreen sentinel coordinates.
+pub fn warp_cursor_to_point(x: i32, y: i32) {
+    if crate::visibility::is_move_offscreen_sentinel_position(x, y) {
+        return;
+    }
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+}
+
 /// Move the mouse cursor to the center of `rect` (the "mouse follows focus"
 /// behavior). Skips empty rects and MoveOffScreen sentinel coordinates.
 pub fn warp_cursor_to_rect(rect: Rect) {
@@ -66,10 +89,10 @@ pub fn warp_cursor_to_rect(rect: Rect) {
     }
 }
 
-/// Move the mouse cursor to the center of `hwnd` (the "mouse follows focus"
-/// behavior). Best-effort: does nothing if the handle is invalid, minimized,
+/// Move the mouse cursor to the center of `hwnd`, optionally clamped inside
+/// `bounds`. Best-effort: does nothing if the handle is invalid, minimized,
 /// parked off-screen, or its rect can't be read.
-pub fn warp_cursor_to_window(hwnd: WindowId) {
+pub fn warp_cursor_to_window_in_bounds(hwnd: WindowId, bounds: Option<Rect>) {
     let Ok(hwnd) = window_id_to_hwnd(hwnd) else {
         return;
     };
@@ -90,7 +113,18 @@ pub fn warp_cursor_to_window(hwnd: WindowId) {
             rect.bottom - rect.top,
         )
     };
-    warp_cursor_to_rect(rect);
+    if let Some((cx, cy)) = cursor_warp_point_in_bounds(rect, bounds) {
+        unsafe {
+            let _ = SetCursorPos(cx, cy);
+        }
+    }
+}
+
+/// Move the mouse cursor to the center of `hwnd` (the "mouse follows focus"
+/// behavior). Best-effort: does nothing if the handle is invalid, minimized,
+/// parked off-screen, or its rect can't be read.
+pub fn warp_cursor_to_window(hwnd: WindowId) {
+    warp_cursor_to_window_in_bounds(hwnd, None);
 }
 
 /// Restore a minimized window without activating it.
@@ -760,5 +794,48 @@ mod tests {
             cursor_warp_center_for_rect(Rect::new(sentinel, sentinel, 800, 600)),
             None
         );
+
+        let bounds = Rect::new(0, 0, 1000, 800);
+        let neg_bounds = Rect::new(-1920, -1080, 1920, 1080);
+        let point_cases = [
+            // Inside bounds stays unchanged.
+            (
+                Rect::new(100, 200, 800, 400),
+                Some(bounds),
+                Some((500, 400)),
+            ),
+            // Out-of-bounds centers clamp on all four sides to inclusive max bounds - 1.
+            (Rect::new(-500, 100, 600, 400), Some(bounds), Some((0, 300))),
+            (
+                Rect::new(800, 100, 600, 400),
+                Some(bounds),
+                Some((999, 300)),
+            ),
+            (Rect::new(100, -500, 400, 600), Some(bounds), Some((300, 0))),
+            (
+                Rect::new(100, 600, 400, 600),
+                Some(bounds),
+                Some((300, 799)),
+            ),
+            // Negative multi-monitor centers inside negative bounds are preserved.
+            (
+                Rect::new(-1920, -1080, 960, 540),
+                Some(neg_bounds),
+                Some((-1440, -810)),
+            ),
+            // Unbounded leaves negative centers intact.
+            (Rect::new(-500, -400, 400, 200), None, Some((-300, -300))),
+            // Empty or sentinel rects stay rejected even with valid bounds.
+            (Rect::new(100, 200, 0, 600), Some(bounds), None),
+            (Rect::new(100, 200, 800, -1), Some(bounds), None),
+            (Rect::new(sentinel, sentinel, 800, 600), Some(bounds), None),
+        ];
+        for (rect, rect_bounds, expected) in point_cases {
+            assert_eq!(
+                cursor_warp_point_in_bounds(rect, rect_bounds),
+                expected,
+                "rect={rect:?}, bounds={rect_bounds:?}"
+            );
+        }
     }
 }

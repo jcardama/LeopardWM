@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **With `mouse_follows_focus` enabled, focusing a window across a workspace switch or horizontal scroll animation now moves the pointer to its settled position instead of `(0, 0)`.** (#265)
+- **With `mouse_follows_focus` enabled, focusing a window across a workspace switch or horizontal scroll animation now moves the pointer to its settled position instead of the top-left corner of the screen.** (#265)
 
 ## 0.4.6
 

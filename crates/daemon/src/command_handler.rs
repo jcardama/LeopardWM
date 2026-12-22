@@ -1289,15 +1289,17 @@ impl AppState {
         resp
     }
 
-    fn cursor_warp_target_rect(&self, hwnd: u64) -> Option<Rect> {
+    fn cursor_warp_target_point(&self, hwnd: u64, viewport: Option<Rect>) -> Option<(i32, i32)> {
+        let rect = self.cursor_warp_target_rect(hwnd, viewport)?;
+        leopardwm_platform_win32::cursor_warp_point_in_bounds(rect, viewport)
+    }
+
+    fn cursor_warp_target_rect(&self, hwnd: u64, viewport: Option<Rect>) -> Option<Rect> {
         if self.paused || self.is_application_fullscreen(hwnd) {
             return None;
         }
-        if !self.monitors.contains_key(&self.focused_monitor) {
-            return None;
-        }
+        let viewport = viewport?;
         let workspace = self.focused_workspace()?;
-        let viewport = self.layout_viewport(self.focused_monitor);
         // Horizontal scroll animations keep `row.scroll_offset` at the start
         // until completion, so settle a clone before reading the target rect.
         let placements = if workspace.is_animating() {
@@ -1325,18 +1327,25 @@ impl AppState {
         if Some(hwnd) == before {
             return;
         }
-        let target_rect = self.cursor_warp_target_rect(hwnd);
+        let viewport = self
+            .monitors
+            .contains_key(&self.focused_monitor)
+            .then(|| self.layout_viewport(self.focused_monitor));
+        let target_point = self.cursor_warp_target_point(hwnd, viewport);
         #[cfg(not(test))]
-        if let Some(rect) = target_rect {
-            leopardwm_platform_win32::warp_cursor_to_rect(rect);
+        if let Some((cx, cy)) = target_point {
+            leopardwm_platform_win32::warp_cursor_to_point(cx, cy);
         } else {
-            leopardwm_platform_win32::warp_cursor_to_window(hwnd);
+            leopardwm_platform_win32::warp_cursor_to_window_in_bounds(hwnd, viewport);
         }
         #[cfg(test)]
         {
-            let target = target_rect.map_or(
-                crate::state::CursorWarpTarget::Window(hwnd),
-                crate::state::CursorWarpTarget::Rect,
+            let target = target_point.map_or(
+                crate::state::CursorWarpTarget::Window {
+                    hwnd,
+                    bounds: viewport,
+                },
+                |(cx, cy)| crate::state::CursorWarpTarget::Point(cx, cy),
             );
             self.cursor_warp_targets.push(target);
         }
@@ -4591,7 +4600,49 @@ mod cursor_warp_tests {
     use leopardwm_platform_win32::MonitorInfo;
     use std::time::Duration;
 
-    fn test_state(work_area: Rect, paused: bool) -> AppState {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MotionMode {
+        AnimationsOn,
+        AnimationsOff,
+        ReduceMotion,
+    }
+
+    impl MotionMode {
+        const ALL: [Self; 3] = [Self::AnimationsOn, Self::AnimationsOff, Self::ReduceMotion];
+
+        fn expects_animation(self) -> bool {
+            self == Self::AnimationsOn
+        }
+    }
+
+    fn monitor_info(id: MonitorId, work_area: Rect, is_primary: bool, name: &str) -> MonitorInfo {
+        MonitorInfo {
+            monitor_path: None,
+            id,
+            rect: work_area,
+            work_area,
+            is_primary,
+            device_name: name.to_string(),
+            scale_factor: 1.0,
+        }
+    }
+
+    fn test_state_with_monitors(
+        monitors: Vec<MonitorInfo>,
+        motion: MotionMode,
+        paused: bool,
+    ) -> AppState {
+        let (windows_animations_enabled, on_battery, reduce_on_battery, duration_ms) = match motion
+        {
+            MotionMode::AnimationsOn => (true, false, false, 200),
+            MotionMode::AnimationsOff => (false, false, false, 0),
+            MotionMode::ReduceMotion => (true, true, true, 200),
+        };
+        let reduce_motion = crate::transitions::reduce_motion_enabled(
+            windows_animations_enabled,
+            on_battery,
+            reduce_on_battery,
+        );
         let mut config = Config::default();
         config.layout.gap = 0;
         config.layout.outer_gap_left = 0;
@@ -4602,154 +4653,405 @@ mod cursor_warp_tests {
         config.behavior.mouse_follows_focus = true;
         config.behavior.workspace_edge_wrap = WorkspaceEdgeWrap::Wrap;
         config.behavior.skip_empty_workspaces = true;
-        config.animation.reduce_motion_on_battery = false;
-        config.animation.scroll_duration_ms = 200;
-        config.animation.workspace_switch_duration_ms = 200;
-        let mut state = AppState::new_with_config(
-            config,
-            vec![MonitorInfo {
-                monitor_path: None,
-                id: 1,
-                rect: work_area,
-                work_area,
-                is_primary: true,
-                device_name: "DISPLAY1".to_string(),
-                scale_factor: 1.0,
-            }],
-        );
+        config.animation.reduce_motion_on_battery = reduce_on_battery;
+        config.animation.scroll_duration_ms = duration_ms;
+        config.animation.workspace_switch_duration_ms = duration_ms;
+        let monitor_ids: Vec<MonitorId> = monitors.iter().map(|m| m.id).collect();
+        let mut state = AppState::new_with_config(config, monitors);
         state.paused = paused;
-        state.reduce_motion = false;
+        state.windows_animations_enabled = windows_animations_enabled;
+        state.reduce_motion = reduce_motion;
         state.injected_foreground_hwnd = Some(None);
         state.injected_apply_placements_behavior =
             Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
-        for ws in state.workspaces.get_mut(&1).unwrap() {
-            ws.set_reduce_motion(false);
-            ws.set_scroll_animation(200, leopardwm_core_layout::Easing::EaseOut);
+        for monitor_id in monitor_ids {
+            for ws in state.workspaces.get_mut(&monitor_id).unwrap() {
+                ws.set_reduce_motion(reduce_motion);
+                ws.set_scroll_animation(duration_ms, leopardwm_core_layout::Easing::EaseOut);
+            }
         }
         state
     }
 
-    fn settled_rect_for(state: &AppState, ws_idx: usize, hwnd: u64) -> Rect {
-        let mut ws = state.workspaces[&1][ws_idx].clone();
+    fn test_state(work_area: Rect, paused: bool) -> AppState {
+        test_state_with_monitors(
+            vec![monitor_info(1, work_area, true, "DISPLAY1")],
+            MotionMode::AnimationsOn,
+            paused,
+        )
+    }
+
+    fn settled_rect_for(state: &AppState, monitor_id: MonitorId, ws_idx: usize, hwnd: u64) -> Rect {
+        let mut ws = state.workspaces[&monitor_id][ws_idx].clone();
         ws.stop_animation();
-        ws.compute_placements(state.layout_viewport(1))
+        ws.compute_placements(state.layout_viewport(monitor_id))
             .into_iter()
             .find(|p| p.window_id == hwnd && p.visibility == Visibility::Visible)
             .expect("expected visible placement")
             .rect
     }
 
-    #[test]
-    fn focus_down_workspace_wrap_warps_to_settled_rects_during_transition() {
-        let mut state = test_state(Rect::new(0, 0, 1000, 1000), false);
-        state.ensure_workspace_exists(1, 1);
+    fn rect_center(rect: Rect) -> (i32, i32) {
+        (rect.x + rect.width / 2, rect.y + rect.height / 2)
+    }
 
-        // Workspace 1: left 50% (101), right 50% stacked 25%/25% (102 top, 103 bottom).
-        {
-            let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
-            ws1.insert_window(101, Some(500)).unwrap();
-            ws1.insert_window(102, Some(500)).unwrap();
-            ws1.insert_window_in_column(103, 1).unwrap();
-            ws1.set_focus(1, 1).unwrap();
-        }
-        // Workspace 2: single window (201).
-        {
-            let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
-            ws2.insert_window(201, Some(1000)).unwrap();
-        }
-        let ws1_bottom_right = settled_rect_for(&state, 0, 103);
-        let ws2_rect = settled_rect_for(&state, 1, 201);
-        assert_eq!(ws1_bottom_right, Rect::new(500, 500, 500, 500));
-        assert_eq!(ws2_rect, Rect::new(0, 0, 1000, 1000));
-
-        state.previous_focused_hwnd = Some(103);
-        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
-        assert_eq!(state.active_workspace_idx(1), 1);
-        assert!(state.layout_transition.is_some());
-        assert_eq!(
-            state.cursor_warp_targets,
-            vec![CursorWarpTarget::Rect(ws2_rect)]
-        );
-
-        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
-        assert_eq!(state.active_workspace_idx(1), 0);
-        assert!(state.layout_transition.is_some());
-        assert_eq!(
-            state.cursor_warp_targets,
-            vec![
-                CursorWarpTarget::Rect(ws2_rect),
-                CursorWarpTarget::Rect(ws1_bottom_right),
-            ]
+    fn assert_point_within(point: (i32, i32), bounds: Rect) {
+        let (x, y) = point;
+        assert!(
+            x >= bounds.x
+                && x < bounds.x + bounds.width
+                && y >= bounds.y
+                && y < bounds.y + bounds.height,
+            "point {point:?} escaped bounds {bounds:?}"
         );
     }
 
-    #[test]
-    fn focus_right_during_scroll_animation_warps_to_settled_rect() {
-        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
-        {
-            let ws = state.focused_workspace_mut().unwrap();
-            ws.insert_window(101, Some(600)).unwrap();
-            ws.insert_window(102, Some(600)).unwrap();
-            ws.insert_window(103, Some(600)).unwrap();
-            ws.set_focus(1, 0).unwrap();
-            ws.set_scroll_offset(200.0);
-        }
-        state.previous_focused_hwnd = Some(102);
+    fn populate_two_workspace_layout(
+        state: &mut AppState,
+        monitor_id: MonitorId,
+        width: i32,
+        left_id: u64,
+        top_right_id: u64,
+        bottom_right_id: u64,
+        ws2_id: u64,
+    ) {
+        state.ensure_workspace_exists(monitor_id, 1);
+        let half = width / 2;
+        let ws1 = &mut state.workspaces.get_mut(&monitor_id).unwrap()[0];
+        ws1.insert_window(left_id, Some(half)).unwrap();
+        ws1.insert_window(top_right_id, Some(half)).unwrap();
+        ws1.insert_window_in_column(bottom_right_id, 1).unwrap();
+        ws1.set_focus(1, 1).unwrap();
 
+        let ws2 = &mut state.workspaces.get_mut(&monitor_id).unwrap()[1];
+        ws2.insert_window(ws2_id, Some(width)).unwrap();
+    }
+
+    #[test]
+    fn workspace_edge_wrap_warps_to_settled_centers_across_motion_modes_and_directions() {
+        for mode in MotionMode::ALL {
+            for direction in [IpcCommand::FocusDown, IpcCommand::FocusUp] {
+                let mut state = test_state_with_monitors(
+                    vec![monitor_info(
+                        1,
+                        Rect::new(0, 0, 1000, 1000),
+                        true,
+                        "DISPLAY1",
+                    )],
+                    mode,
+                    false,
+                );
+                // Workspace 1: left 50% (101), right 50% stacked 25%/25% (102 top, 103 bottom).
+                // Workspace 2: single full window (201).
+                populate_two_workspace_layout(&mut state, 1, 1000, 101, 102, 103, 201);
+                let ws1_top_right = rect_center(settled_rect_for(&state, 1, 0, 102));
+                let ws1_bottom_right = rect_center(settled_rect_for(&state, 1, 0, 103));
+                let ws2_center = rect_center(settled_rect_for(&state, 1, 1, 201));
+                assert_eq!(ws1_top_right, (750, 250));
+                assert_eq!(ws1_bottom_right, (750, 750));
+                assert_eq!(ws2_center, (500, 500));
+
+                if matches!(direction, IpcCommand::FocusDown) {
+                    state.previous_focused_hwnd = Some(103);
+                    assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 1);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(ws2_center.0, ws2_center.1)],
+                        "mode={mode:?} FocusDown -> ws2"
+                    );
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 0);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(
+                            ws1_bottom_right.0,
+                            ws1_bottom_right.1
+                        )],
+                        "mode={mode:?} FocusDown -> ws1"
+                    );
+                } else {
+                    state.set_active_workspace_with_history(1, 1);
+                    state.previous_focused_hwnd = Some(201);
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 0);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(
+                            ws1_bottom_right.0,
+                            ws1_bottom_right.1
+                        )],
+                        "mode={mode:?} FocusUp -> ws1"
+                    );
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 0);
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(ws1_top_right.0, ws1_top_right.1)],
+                        "mode={mode:?} FocusUp inside ws1"
+                    );
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 1);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(ws2_center.0, ws2_center.1)],
+                        "mode={mode:?} FocusUp -> ws2"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focus_right_scroll_warps_to_settled_center_across_motion_modes() {
+        for mode in MotionMode::ALL {
+            let mut state = test_state_with_monitors(
+                vec![monitor_info(
+                    1,
+                    Rect::new(0, 0, 1000, 800),
+                    true,
+                    "DISPLAY1",
+                )],
+                mode,
+                false,
+            );
+            {
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(101, Some(600)).unwrap();
+                ws.insert_window(102, Some(600)).unwrap();
+                ws.insert_window(103, Some(600)).unwrap();
+                ws.set_focus(1, 0).unwrap();
+                ws.set_scroll_offset(200.0);
+            }
+            state.previous_focused_hwnd = Some(102);
+
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusRight),
+                IpcResponse::Ok
+            );
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(ws.is_animating(), mode.expects_animation(), "mode={mode:?}");
+            if mode.expects_animation() {
+                let animated = ws
+                    .compute_placements_animated(state.layout_viewport(1))
+                    .into_iter()
+                    .find(|p| p.window_id == 103)
+                    .unwrap();
+                assert_eq!(animated.visibility, Visibility::OffScreenRight);
+            }
+            let settled = settled_rect_for(&state, 1, 0, 103);
+            assert_eq!(settled, Rect::new(400, 0, 600, 800));
+            let (cx, cy) = rect_center(settled);
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(cx, cy)],
+                "mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_edge_wrap_return_to_floating_warps_to_floating_center_across_motion_modes() {
+        let float_rect = Rect::new(120, 140, 420, 320);
+        let float_center = rect_center(float_rect);
+        for mode in MotionMode::ALL {
+            for direction in [IpcCommand::FocusDown, IpcCommand::FocusUp] {
+                let mut state = test_state_with_monitors(
+                    vec![monitor_info(
+                        1,
+                        Rect::new(0, 0, 1000, 800),
+                        true,
+                        "DISPLAY1",
+                    )],
+                    mode,
+                    false,
+                );
+                state.ensure_workspace_exists(1, 1);
+                {
+                    let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+                    ws1.insert_window(101, Some(500)).unwrap();
+                    ws1.add_floating(199, float_rect).unwrap();
+                }
+                {
+                    let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+                    ws2.insert_window(201, Some(1000)).unwrap();
+                }
+                state.previous_focused_hwnd = Some(199);
+
+                assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
+                assert_eq!(state.active_workspace_idx(1), 1);
+                assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+
+                state.cursor_warp_targets.clear();
+                assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
+                assert_eq!(state.active_workspace_idx(1), 0);
+                assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                assert_eq!(state.previous_focused_hwnd, Some(199));
+                assert_eq!(
+                    state.cursor_warp_targets,
+                    vec![CursorWarpTarget::Point(float_center.0, float_center.1)],
+                    "mode={mode:?} direction={direction:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_warp_clamps_partially_offscreen_stacked_and_floating_targets_to_viewport() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+
+        // Partly scrolled stacked column leaves the focused column center outside
+        // the viewport; vertical focus inside the column preserves scroll.
+        let stacked_cases = [
+            // Right edge: col 1 spans [700..1500), raw center of 103 is (1100, 600).
+            (
+                0.0,
+                0,
+                102,
+                IpcCommand::FocusDown,
+                103,
+                (1100, 600),
+                (999, 600),
+            ),
+            // Left edge: col 1 spans [-500..300), raw center of 102 is (-100, 200).
+            (
+                1200.0,
+                1,
+                103,
+                IpcCommand::FocusUp,
+                102,
+                (-100, 200),
+                (0, 200),
+            ),
+        ];
+        for (scroll, start_idx, start_hwnd, cmd, target_hwnd, raw_center, clamped) in stacked_cases
+        {
+            let mut state = test_state(viewport, false);
+            {
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(101, Some(700)).unwrap();
+                ws.insert_window(102, Some(800)).unwrap();
+                ws.insert_window_in_column(103, 1).unwrap();
+                ws.insert_window(104, Some(700)).unwrap();
+                ws.set_focus(1, start_idx).unwrap();
+                ws.set_scroll_offset(scroll);
+            }
+            state.previous_focused_hwnd = Some(start_hwnd);
+
+            assert_eq!(state.handle_command(cmd.clone()), IpcResponse::Ok);
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(ws.scroll_offset(), scroll, "cmd={cmd:?} should keep scroll");
+            assert_eq!(state.previous_focused_hwnd, Some(target_hwnd));
+            assert_eq!(
+                rect_center(settled_rect_for(&state, 1, 0, target_hwnd)),
+                raw_center
+            );
+            assert_point_within(clamped, viewport);
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(clamped.0, clamped.1)],
+                "cmd={cmd:?} scroll={scroll}"
+            );
+        }
+
+        // Floating windows dragged mostly off the monitor clamp via FocusFloating
+        // and when returning to their workspace via FocusDown.
+        let float_cases = [
+            (Rect::new(700, 600, 800, 600), (1100, 900), (999, 799)),
+            (Rect::new(-500, -400, 800, 600), (-100, -100), (0, 0)),
+        ];
+        for (float_rect, raw_center, clamped) in float_cases {
+            assert_eq!(rect_center(float_rect), raw_center);
+            assert_point_within(clamped, viewport);
+            let mut state = test_state(viewport, false);
+            state.ensure_workspace_exists(1, 1);
+            {
+                let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+                ws1.insert_window(101, Some(500)).unwrap();
+                ws1.add_floating(199, float_rect).unwrap();
+            }
+            {
+                let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+                ws2.insert_window(201, Some(1000)).unwrap();
+            }
+            state.previous_focused_hwnd = Some(101);
+
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusFloating),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(clamped.0, clamped.1)],
+                "FocusFloating rect={float_rect:?}"
+            );
+
+            state.cursor_warp_targets.clear();
+            assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+            assert_eq!(state.active_workspace_idx(1), 1);
+
+            state.cursor_warp_targets.clear();
+            assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+            assert_eq!(state.active_workspace_idx(1), 0);
+            assert_eq!(state.previous_focused_hwnd, Some(199));
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(clamped.0, clamped.1)],
+                "FocusDown return rect={float_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_warp_skips_noops_and_falls_back_with_bounds() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+
+        // mouse_follows_focus = false records no warp target on focus move.
+        let mut disabled_state = test_state(viewport, false);
+        disabled_state.config.behavior.mouse_follows_focus = false;
+        {
+            let ws = disabled_state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.insert_window(102, Some(500)).unwrap();
+            ws.set_focus(0, 0).unwrap();
+        }
+        disabled_state.previous_focused_hwnd = Some(101);
         assert_eq!(
-            state.handle_command(IpcCommand::FocusRight),
+            disabled_state.handle_command(IpcCommand::FocusRight),
             IpcResponse::Ok
         );
-        let ws = state.focused_workspace().unwrap();
-        assert!(ws.is_animating());
-        let animated = ws
-            .compute_placements_animated(state.layout_viewport(1))
-            .into_iter()
-            .find(|p| p.window_id == 103)
-            .unwrap();
-        assert_eq!(animated.visibility, Visibility::OffScreenRight);
-        let settled = settled_rect_for(&state, 0, 103);
-        assert_eq!(settled, Rect::new(400, 0, 600, 800));
-        assert_eq!(
-            state.cursor_warp_targets,
-            vec![CursorWarpTarget::Rect(settled)]
-        );
-    }
+        assert_eq!(disabled_state.previous_focused_hwnd, Some(102));
+        assert!(disabled_state.cursor_warp_targets.is_empty());
 
-    #[test]
-    fn focus_down_return_to_floating_focus_warps_to_floating_rect() {
-        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
-        state.ensure_workspace_exists(1, 1);
-        let float_rect = Rect::new(120, 140, 420, 320);
+        // Empty destination workspace with skip_empty_workspaces = false records no warp.
+        let mut empty_ws_state = test_state(viewport, false);
+        empty_ws_state.config.behavior.skip_empty_workspaces = false;
+        empty_ws_state.ensure_workspace_exists(1, 1);
         {
-            let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+            let ws1 = &mut empty_ws_state.workspaces.get_mut(&1).unwrap()[0];
             ws1.insert_window(101, Some(500)).unwrap();
-            ws1.add_floating(199, float_rect).unwrap();
         }
-        {
-            let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
-            ws2.insert_window(201, Some(1000)).unwrap();
-        }
-        state.previous_focused_hwnd = Some(199);
-
-        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
-        assert_eq!(state.active_workspace_idx(1), 1);
-        assert!(state.layout_transition.is_some());
-
-        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
-        assert_eq!(state.active_workspace_idx(1), 0);
-        assert!(state.layout_transition.is_some());
-        assert_eq!(state.previous_focused_hwnd, Some(199));
+        empty_ws_state.previous_focused_hwnd = Some(101);
         assert_eq!(
-            state.cursor_warp_targets.last().copied(),
-            Some(CursorWarpTarget::Rect(float_rect))
+            empty_ws_state.handle_command(IpcCommand::FocusDown),
+            IpcResponse::Ok
         );
-    }
+        assert_eq!(empty_ws_state.active_workspace_idx(1), 1);
+        assert_eq!(empty_ws_state.previous_focused_hwnd, None);
+        assert!(empty_ws_state.cursor_warp_targets.is_empty());
 
-    #[test]
-    fn cursor_warp_falls_back_when_paused_or_app_fullscreen_and_skips_unchanged_focus() {
-        // Paused falls back to OS window rect lookup.
-        let mut paused_state = test_state(Rect::new(0, 0, 1000, 800), true);
+        // Paused falls back to bounded live window rect lookup.
+        let mut paused_state = test_state(viewport, true);
         {
             let ws = paused_state.focused_workspace_mut().unwrap();
             ws.insert_window(101, Some(500)).unwrap();
@@ -4763,7 +5065,10 @@ mod cursor_warp_tests {
         );
         assert_eq!(
             paused_state.cursor_warp_targets,
-            vec![CursorWarpTarget::Window(102)]
+            vec![CursorWarpTarget::Window {
+                hwnd: 102,
+                bounds: Some(viewport),
+            }]
         );
 
         // No focus movement records no warp target.
@@ -4774,8 +5079,8 @@ mod cursor_warp_tests {
         );
         assert!(paused_state.cursor_warp_targets.is_empty());
 
-        // Application-fullscreen target falls back to OS window rect lookup.
-        let mut fs_state = test_state(Rect::new(0, 0, 1000, 800), false);
+        // Application-fullscreen target falls back to bounded live window rect lookup.
+        let mut fs_state = test_state(viewport, false);
         {
             let ws = fs_state.focused_workspace_mut().unwrap();
             ws.insert_window(101, Some(500)).unwrap();
@@ -4786,7 +5091,7 @@ mod cursor_warp_tests {
             102,
             ApplicationFullscreenState {
                 monitor_id: 1,
-                rect: Rect::new(0, 0, 1000, 800),
+                rect: viewport,
             },
         );
         fs_state.previous_focused_hwnd = Some(101);
@@ -4796,7 +5101,70 @@ mod cursor_warp_tests {
         );
         assert_eq!(
             fs_state.cursor_warp_targets,
-            vec![CursorWarpTarget::Window(102)]
+            vec![CursorWarpTarget::Window {
+                hwnd: 102,
+                bounds: Some(viewport),
+            }]
+        );
+    }
+
+    #[test]
+    fn cursor_warp_navigates_onto_and_across_negative_coordinate_monitor() {
+        let primary = Rect::new(0, 0, 1000, 1000);
+        let secondary = Rect::new(-1920, 0, 1920, 1080);
+        let mut state = test_state_with_monitors(
+            vec![
+                monitor_info(1, primary, true, "DISPLAY1"),
+                monitor_info(2, secondary, false, "DISPLAY2"),
+            ],
+            MotionMode::AnimationsOn,
+            false,
+        );
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(101, Some(1000))
+            .unwrap();
+        populate_two_workspace_layout(&mut state, 2, 1920, 201, 202, 203, 301);
+        let sec_ws1_bottom_right = rect_center(settled_rect_for(&state, 2, 0, 203));
+        let sec_ws2_center = rect_center(settled_rect_for(&state, 2, 1, 301));
+        assert_eq!(sec_ws1_bottom_right, (-480, 810));
+        assert_eq!(sec_ws2_center, (-960, 540));
+        assert_point_within(sec_ws1_bottom_right, secondary);
+        assert_point_within(sec_ws2_center, secondary);
+
+        state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            state.handle_command(IpcCommand::FocusMonitorLeft),
+            IpcResponse::Ok
+        );
+        assert_eq!(state.focused_monitor, 2);
+        assert_eq!(state.previous_focused_hwnd, Some(203));
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(
+                sec_ws1_bottom_right.0,
+                sec_ws1_bottom_right.1
+            )]
+        );
+
+        state.cursor_warp_targets.clear();
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(2), 1);
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(sec_ws2_center.0, sec_ws2_center.1)]
+        );
+
+        state.cursor_warp_targets.clear();
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(2), 0);
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(
+                sec_ws1_bottom_right.0,
+                sec_ws1_bottom_right.1
+            )]
         );
     }
 }
