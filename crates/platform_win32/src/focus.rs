@@ -2,7 +2,7 @@
 
 use crate::types::Win32Error;
 use crate::window_id_to_hwnd;
-use leopardwm_core_layout::WindowId;
+use leopardwm_core_layout::{Rect, WindowId};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,14 +46,34 @@ pub fn ms_since_last_user_input() -> Option<u32> {
     }
 }
 
+pub(crate) fn cursor_warp_center_for_rect(rect: Rect) -> Option<(i32, i32)> {
+    if rect.width <= 0
+        || rect.height <= 0
+        || crate::visibility::is_move_offscreen_sentinel_position(rect.x, rect.y)
+    {
+        return None;
+    }
+    Some((rect.x + rect.width / 2, rect.y + rect.height / 2))
+}
+
+/// Move the mouse cursor to the center of `rect` (the "mouse follows focus"
+/// behavior). Skips empty rects and MoveOffScreen sentinel coordinates.
+pub fn warp_cursor_to_rect(rect: Rect) {
+    if let Some((cx, cy)) = cursor_warp_center_for_rect(rect) {
+        unsafe {
+            let _ = SetCursorPos(cx, cy);
+        }
+    }
+}
+
 /// Move the mouse cursor to the center of `hwnd` (the "mouse follows focus"
-/// behavior). Best-effort: does nothing if the handle is invalid or its rect
-/// can't be read.
+/// behavior). Best-effort: does nothing if the handle is invalid, minimized,
+/// parked off-screen, or its rect can't be read.
 pub fn warp_cursor_to_window(hwnd: WindowId) {
     let Ok(hwnd) = window_id_to_hwnd(hwnd) else {
         return;
     };
-    unsafe {
+    let rect = unsafe {
         // A minimized window reports off-screen (-32000, -32000) coordinates,
         // so warping to its rect would fling the cursor into the void.
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
@@ -63,10 +83,14 @@ pub fn warp_cursor_to_window(hwnd: WindowId) {
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return;
         }
-        let cx = rect.left + (rect.right - rect.left) / 2;
-        let cy = rect.top + (rect.bottom - rect.top) / 2;
-        let _ = SetCursorPos(cx, cy);
-    }
+        Rect::new(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    };
+    warp_cursor_to_rect(rect);
 }
 
 /// Restore a minimized window without activating it.
@@ -709,5 +733,32 @@ mod tests {
         let result = close_window(0);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), Win32Error::WindowNotFound(0)));
+    }
+
+    #[test]
+    fn cursor_warp_center_handles_normal_negative_empty_and_sentinel_rects() {
+        let sentinel = crate::MOVE_OFFSCREEN_SENTINEL_COORD;
+        assert_eq!(
+            cursor_warp_center_for_rect(Rect::new(100, 200, 800, 600)),
+            Some((500, 500))
+        );
+        // Secondary monitors left of or above the primary carry negative origins
+        // that are valid desktop coordinates, not parked sentinel positions.
+        assert_eq!(
+            cursor_warp_center_for_rect(Rect::new(-1920, -100, 960, 1080)),
+            Some((-1440, 440))
+        );
+        assert_eq!(
+            cursor_warp_center_for_rect(Rect::new(100, 200, 0, 600)),
+            None
+        );
+        assert_eq!(
+            cursor_warp_center_for_rect(Rect::new(100, 200, 800, -1)),
+            None
+        );
+        assert_eq!(
+            cursor_warp_center_for_rect(Rect::new(sentinel, sentinel, 800, 600)),
+            None
+        );
     }
 }

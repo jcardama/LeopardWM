@@ -1289,12 +1289,56 @@ impl AppState {
         resp
     }
 
+    fn cursor_warp_target_rect(&self, hwnd: u64) -> Option<Rect> {
+        if self.paused || self.is_application_fullscreen(hwnd) {
+            return None;
+        }
+        if !self.monitors.contains_key(&self.focused_monitor) {
+            return None;
+        }
+        let workspace = self.focused_workspace()?;
+        let viewport = self.layout_viewport(self.focused_monitor);
+        // Horizontal scroll animations keep `row.scroll_offset` at the start
+        // until completion, so settle a clone before reading the target rect.
+        let placements = if workspace.is_animating() {
+            let mut settled = workspace.clone();
+            settled.stop_animation();
+            settled.compute_placements(viewport)
+        } else {
+            workspace.compute_placements(viewport)
+        };
+        placements
+            .into_iter()
+            .find(|p| p.window_id == hwnd && p.visibility == Visibility::Visible)
+            .map(|p| p.rect)
+            .filter(|rect| rect.width > 0 && rect.height > 0)
+    }
+
     // `before` is None when mouse_follows_focus does not apply to the command.
-    fn warp_cursor_if_focus_moved(&self, before: Option<Option<u64>>) {
-        if let (Some(before), Some(hwnd)) = (before, self.previous_focused_hwnd) {
-            if Some(hwnd) != before {
-                leopardwm_platform_win32::warp_cursor_to_window(hwnd);
-            }
+    fn warp_cursor_if_focus_moved(&mut self, before: Option<Option<u64>>) {
+        let Some(before) = before else {
+            return;
+        };
+        let Some(hwnd) = self.previous_focused_hwnd else {
+            return;
+        };
+        if Some(hwnd) == before {
+            return;
+        }
+        let target_rect = self.cursor_warp_target_rect(hwnd);
+        #[cfg(not(test))]
+        if let Some(rect) = target_rect {
+            leopardwm_platform_win32::warp_cursor_to_rect(rect);
+        } else {
+            leopardwm_platform_win32::warp_cursor_to_window(hwnd);
+        }
+        #[cfg(test)]
+        {
+            let target = target_rect.map_or(
+                crate::state::CursorWarpTarget::Window(hwnd),
+                crate::state::CursorWarpTarget::Rect,
+            );
+            self.cursor_warp_targets.push(target);
         }
     }
 
@@ -4535,5 +4579,224 @@ mod wrap_cycle_tests {
         assert_eq!(ws.columns()[0].width(), 300);
         assert!((ws.columns()[0].height_weights()[0] - 0.3).abs() < 1e-9);
         assert!(ws.is_fullscreen());
+    }
+}
+
+#[cfg(test)]
+mod cursor_warp_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::state::{ApplicationFullscreenState, CursorWarpTarget, TestApplyPlacementsBehavior};
+    use leopardwm_core_layout::Rect;
+    use leopardwm_platform_win32::MonitorInfo;
+    use std::time::Duration;
+
+    fn test_state(work_area: Rect, paused: bool) -> AppState {
+        let mut config = Config::default();
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.outer_gap_top = 0;
+        config.layout.outer_gap_bottom = 0;
+        config.appearance.active_border = false;
+        config.behavior.mouse_follows_focus = true;
+        config.behavior.workspace_edge_wrap = WorkspaceEdgeWrap::Wrap;
+        config.behavior.skip_empty_workspaces = true;
+        config.animation.reduce_motion_on_battery = false;
+        config.animation.scroll_duration_ms = 200;
+        config.animation.workspace_switch_duration_ms = 200;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: work_area,
+                work_area,
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            }],
+        );
+        state.paused = paused;
+        state.reduce_motion = false;
+        state.injected_foreground_hwnd = Some(None);
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        for ws in state.workspaces.get_mut(&1).unwrap() {
+            ws.set_reduce_motion(false);
+            ws.set_scroll_animation(200, leopardwm_core_layout::Easing::EaseOut);
+        }
+        state
+    }
+
+    fn settled_rect_for(state: &AppState, ws_idx: usize, hwnd: u64) -> Rect {
+        let mut ws = state.workspaces[&1][ws_idx].clone();
+        ws.stop_animation();
+        ws.compute_placements(state.layout_viewport(1))
+            .into_iter()
+            .find(|p| p.window_id == hwnd && p.visibility == Visibility::Visible)
+            .expect("expected visible placement")
+            .rect
+    }
+
+    #[test]
+    fn focus_down_workspace_wrap_warps_to_settled_rects_during_transition() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 1000), false);
+        state.ensure_workspace_exists(1, 1);
+
+        // Workspace 1: left 50% (101), right 50% stacked 25%/25% (102 top, 103 bottom).
+        {
+            let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+            ws1.insert_window(101, Some(500)).unwrap();
+            ws1.insert_window(102, Some(500)).unwrap();
+            ws1.insert_window_in_column(103, 1).unwrap();
+            ws1.set_focus(1, 1).unwrap();
+        }
+        // Workspace 2: single window (201).
+        {
+            let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+            ws2.insert_window(201, Some(1000)).unwrap();
+        }
+        let ws1_bottom_right = settled_rect_for(&state, 0, 103);
+        let ws2_rect = settled_rect_for(&state, 1, 201);
+        assert_eq!(ws1_bottom_right, Rect::new(500, 500, 500, 500));
+        assert_eq!(ws2_rect, Rect::new(0, 0, 1000, 1000));
+
+        state.previous_focused_hwnd = Some(103);
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert!(state.layout_transition.is_some());
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Rect(ws2_rect)]
+        );
+
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(1), 0);
+        assert!(state.layout_transition.is_some());
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![
+                CursorWarpTarget::Rect(ws2_rect),
+                CursorWarpTarget::Rect(ws1_bottom_right),
+            ]
+        );
+    }
+
+    #[test]
+    fn focus_right_during_scroll_animation_warps_to_settled_rect() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
+        {
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(600)).unwrap();
+            ws.insert_window(102, Some(600)).unwrap();
+            ws.insert_window(103, Some(600)).unwrap();
+            ws.set_focus(1, 0).unwrap();
+            ws.set_scroll_offset(200.0);
+        }
+        state.previous_focused_hwnd = Some(102);
+
+        assert_eq!(
+            state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        let ws = state.focused_workspace().unwrap();
+        assert!(ws.is_animating());
+        let animated = ws
+            .compute_placements_animated(state.layout_viewport(1))
+            .into_iter()
+            .find(|p| p.window_id == 103)
+            .unwrap();
+        assert_eq!(animated.visibility, Visibility::OffScreenRight);
+        let settled = settled_rect_for(&state, 0, 103);
+        assert_eq!(settled, Rect::new(400, 0, 600, 800));
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Rect(settled)]
+        );
+    }
+
+    #[test]
+    fn focus_down_return_to_floating_focus_warps_to_floating_rect() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
+        state.ensure_workspace_exists(1, 1);
+        let float_rect = Rect::new(120, 140, 420, 320);
+        {
+            let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+            ws1.insert_window(101, Some(500)).unwrap();
+            ws1.add_floating(199, float_rect).unwrap();
+        }
+        {
+            let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+            ws2.insert_window(201, Some(1000)).unwrap();
+        }
+        state.previous_focused_hwnd = Some(199);
+
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert!(state.layout_transition.is_some());
+
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(1), 0);
+        assert!(state.layout_transition.is_some());
+        assert_eq!(state.previous_focused_hwnd, Some(199));
+        assert_eq!(
+            state.cursor_warp_targets.last().copied(),
+            Some(CursorWarpTarget::Rect(float_rect))
+        );
+    }
+
+    #[test]
+    fn cursor_warp_falls_back_when_paused_or_app_fullscreen_and_skips_unchanged_focus() {
+        // Paused falls back to OS window rect lookup.
+        let mut paused_state = test_state(Rect::new(0, 0, 1000, 800), true);
+        {
+            let ws = paused_state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.insert_window(102, Some(500)).unwrap();
+            ws.set_focus(0, 0).unwrap();
+        }
+        paused_state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            paused_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            paused_state.cursor_warp_targets,
+            vec![CursorWarpTarget::Window(102)]
+        );
+
+        // No focus movement records no warp target.
+        paused_state.cursor_warp_targets.clear();
+        assert_eq!(
+            paused_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert!(paused_state.cursor_warp_targets.is_empty());
+
+        // Application-fullscreen target falls back to OS window rect lookup.
+        let mut fs_state = test_state(Rect::new(0, 0, 1000, 800), false);
+        {
+            let ws = fs_state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.insert_window(102, Some(500)).unwrap();
+            ws.set_focus(0, 0).unwrap();
+        }
+        fs_state.application_fullscreen.insert(
+            102,
+            ApplicationFullscreenState {
+                monitor_id: 1,
+                rect: Rect::new(0, 0, 1000, 800),
+            },
+        );
+        fs_state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            fs_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            fs_state.cursor_warp_targets,
+            vec![CursorWarpTarget::Window(102)]
+        );
     }
 }

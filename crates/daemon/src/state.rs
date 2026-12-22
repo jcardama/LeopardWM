@@ -289,6 +289,13 @@ pub(crate) struct WindowMoveRecheckAttempt {
     pub(crate) gave_up: bool,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorWarpTarget {
+    Rect(Rect),
+    Window(u64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ApplicationFullscreenState {
     pub(crate) monitor_id: MonitorId,
@@ -800,6 +807,8 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) foreground_sync_targets: Vec<Option<u64>>,
     #[cfg(test)]
+    pub(crate) cursor_warp_targets: Vec<CursorWarpTarget>,
+    #[cfg(test)]
     pub(crate) foreground_release_requests: Vec<(u64, Rect)>,
     #[cfg(test)]
     pub(crate) injected_foreground_is_valid: Option<bool>,
@@ -1064,9 +1073,39 @@ impl AppState {
         config
     }
 
-    pub(crate) fn new_with_config(config: Config, monitors: Vec<MonitorInfo>) -> Self {
+    fn build_initial_workspace(
+        config: &Config,
+        monitor: &MonitorInfo,
+        initial_reduce_motion: bool,
+    ) -> Workspace {
         use crate::helpers::ScaledLayoutParams;
 
+        let params = ScaledLayoutParams::from_config(
+            &config.layout,
+            &config.appearance,
+            monitor.scale_factor,
+            monitor.work_area.width,
+            monitor.is_primary,
+        );
+        let mut workspace = Workspace::with_directional_gaps(
+            params.gap,
+            params.outer_gap_left,
+            params.outer_gap_right,
+            params.outer_gap_top,
+            params.outer_gap_bottom,
+        );
+        params.apply_to(&mut workspace, 0);
+        workspace.set_centering_mode(config.layout.centering_mode.into());
+        workspace.set_center_past_edges(config.layout.center_past_edges);
+        workspace.set_fit_unfocused(config.layout.fit_unfocused);
+        workspace.set_center_columns(config.layout.center_columns.center_columns.into());
+        workspace.set_reduce_motion(initial_reduce_motion);
+        workspace
+            .set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
+        workspace
+    }
+
+    pub(crate) fn new_with_config(config: Config, monitors: Vec<MonitorInfo>) -> Self {
         let animations_enabled = leopardwm_platform_win32::are_animations_enabled();
         let on_battery_or_saver = leopardwm_platform_win32::is_on_battery_or_power_saver();
         let initial_reduce_motion = crate::transitions::reduce_motion_enabled(
@@ -1080,28 +1119,7 @@ impl AppState {
         let mut focused_monitor = 0;
 
         for monitor in monitors {
-            let params = ScaledLayoutParams::from_config(
-                &config.layout,
-                &config.appearance,
-                monitor.scale_factor,
-                monitor.work_area.width,
-                monitor.is_primary,
-            );
-            let mut workspace = Workspace::with_directional_gaps(
-                params.gap,
-                params.outer_gap_left,
-                params.outer_gap_right,
-                params.outer_gap_top,
-                params.outer_gap_bottom,
-            );
-            params.apply_to(&mut workspace, 0);
-            workspace.set_centering_mode(config.layout.centering_mode.into());
-            workspace.set_center_past_edges(config.layout.center_past_edges);
-            workspace.set_fit_unfocused(config.layout.fit_unfocused);
-            workspace.set_center_columns(config.layout.center_columns.center_columns.into());
-            workspace.set_reduce_motion(initial_reduce_motion);
-            workspace
-                .set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
+            let workspace = Self::build_initial_workspace(&config, &monitor, initial_reduce_motion);
 
             if monitor.is_primary {
                 focused_monitor = monitor.id;
@@ -1284,6 +1302,8 @@ impl AppState {
             layout_apply_count: 0,
             #[cfg(test)]
             foreground_sync_targets: Vec::new(),
+            #[cfg(test)]
+            cursor_warp_targets: Vec::new(),
             #[cfg(test)]
             foreground_release_requests: Vec::new(),
             #[cfg(test)]
