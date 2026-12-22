@@ -37974,3 +37974,268 @@ fn test_persisted_signature_detects_unfocused_row_changes() {
         "persisted_signature must hash all rows, not only focused_row"
     );
 }
+
+#[test]
+fn test_two_window_post_animation_deferral_nudges_only_the_deferred_window() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let landed_wid = u64::MAX - 199;
+    let deferred_wid = u64::MAX - 200;
+    for wid in [landed_wid, deferred_wid] {
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(wid, Some(480))
+            .unwrap();
+        assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
+    }
+    let placements = state.workspaces[&1][0].compute_placements(state.layout_viewport(1));
+    let rect_of = |wid: u64| placements.iter().find(|p| p.window_id == wid).unwrap().rect;
+    let landing = |wid: u64, deferred: bool| leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect_of(wid),
+        actual_visible_rect: (!deferred).then(|| rect_of(wid)),
+        actual_outer_rect: (!deferred).then(|| rect_of(wid)),
+        failed: false,
+        unreadable: false,
+        measurement_deferred: deferred,
+    };
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
+        // 1. Post-animation landing: one window lands, the other defers.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![landing(landed_wid, false), landing(deferred_wid, true)],
+            },
+        },
+        // 2. A later, ordinary (non post-animation) apply settles the deferred one.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![landing(landed_wid, true), landing(deferred_wid, false)],
+            },
+        },
+    ]));
+    state.post_animation_nudge_pending = true;
+    state.apply_layout().unwrap();
+    assert!(!state.post_animation_nudge_pending);
+    assert_eq!(
+        state.deferred_compositor_nudge_windows,
+        std::collections::HashSet::from([deferred_wid]),
+        "only the deferred window may carry a pending compositor repair"
+    );
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(
+        landed_wid
+    ));
+    assert!(leopardwm_platform_win32::compositor_repair_pending(
+        deferred_wid
+    ));
+
+    // The ordinary landing settles the deferred window; its repair intent is
+    // consumed by that landing without a post-animation flag.
+    state.apply_layout().unwrap();
+    assert!(state.deferred_compositor_nudge_windows.is_empty());
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(
+        deferred_wid
+    ));
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(
+        landed_wid
+    ));
+}
+
+#[test]
+fn normal_apply_tracks_a_repair_discovered_by_the_worker_until_minimize() {
+    if run_in_placement_test_process(
+        "tests::normal_apply_tracks_a_repair_discovered_by_the_worker_until_minimize",
+    ) {
+        return;
+    }
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let wid = u64::MAX - 202;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(480))
+        .unwrap();
+    assert!(state.deferred_compositor_nudge_windows.is_empty());
+    // The placement worker discovers the offscreen return after dispatch.
+    leopardwm_platform_win32::request_compositor_nudge(wid);
+    state.reconcile_compositor_repair_landings(
+        &[leopardwm_platform_win32::PlacementLanding {
+            window_id: wid,
+            requested_visibility: leopardwm_core_layout::Visibility::Visible,
+            requested_rect: Rect::new(0, 0, 480, 480),
+            actual_visible_rect: None,
+            actual_outer_rect: None,
+            failed: false,
+            unreadable: false,
+            measurement_deferred: true,
+        }],
+        false,
+    );
+    assert_eq!(
+        state.deferred_compositor_nudge_windows,
+        std::collections::HashSet::from([wid])
+    );
+    // A filtered batch omits this active, non-minimized window.
+    state.reconcile_compositor_repair_landings(&[], false);
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+    assert!(leopardwm_platform_win32::compositor_repair_pending(wid));
+    assert!(state.mark_minimized_and_reflow(wid).is_some());
+    assert!(state.deferred_compositor_nudge_windows.is_empty());
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
+}
+
+#[test]
+fn test_switch_to_empty_workspace_abandons_old_compositor_repair() {
+    if run_in_placement_test_process(
+        "tests::test_switch_to_empty_workspace_abandons_old_compositor_repair",
+    ) {
+        return;
+    }
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let wid = u64::MAX - 201;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(960))
+        .unwrap();
+    let rect = state.workspaces[&1][0]
+        .compute_placements(state.layout_viewport(1))
+        .into_iter()
+        .find(|p| p.window_id == wid)
+        .unwrap()
+        .rect;
+    let deferred = leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect,
+        actual_visible_rect: None,
+        actual_outer_rect: None,
+        failed: false,
+        unreadable: false,
+        measurement_deferred: true,
+    };
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![deferred],
+            },
+        },
+    ]));
+    state.post_animation_nudge_pending = true;
+    state.apply_layout().unwrap();
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+    assert!(leopardwm_platform_win32::compositor_repair_pending(wid));
+
+    state.injected_apply_placements_behavior = None;
+    // Exercise the production empty apply after switching away.
+    state.reduce_motion = true;
+    state.ensure_workspace_exists(1, 1).unwrap();
+    state.active_workspace.insert(1, 1);
+    assert!(state.workspaces[&1][0].contains_window(wid));
+    state.apply_layout().unwrap();
+    assert!(!state.deferred_compositor_nudge_windows.contains(&wid));
+    assert!(!leopardwm_platform_win32::compositor_repair_pending(wid));
+}
+
+#[test]
+fn test_deferred_post_animation_landing_preserves_compositor_nudge_until_finalized() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    let wid = u64::MAX - 99;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(wid, Some(960))
+        .unwrap();
+    let rect = state.workspaces[&1][0]
+        .compute_placements(state.layout_viewport(1))
+        .into_iter()
+        .find(|p| p.window_id == wid)
+        .unwrap()
+        .rect;
+    let deferred_landing = leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect,
+        actual_visible_rect: None,
+        actual_outer_rect: None,
+        failed: false,
+        unreadable: false,
+        measurement_deferred: true,
+    };
+    let confirmed_landing = leopardwm_platform_win32::PlacementLanding {
+        window_id: wid,
+        requested_visibility: leopardwm_core_layout::Visibility::Visible,
+        requested_rect: rect,
+        actual_visible_rect: Some(rect),
+        actual_outer_rect: Some(rect),
+        failed: false,
+        unreadable: false,
+        measurement_deferred: false,
+    };
+
+    state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
+        // 1. Post-animation landing is deferred while async moves drain.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![deferred_landing.clone()],
+            },
+        },
+        // 2. First finalize_landing fails: window must retain its pending nudge.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Fail,
+        },
+        // 3. Second finalize_landing is still deferred: re-insertion proves
+        //    finalize_landing re-armed post_animation_nudge_pending.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![deferred_landing],
+            },
+        },
+        // 4. Third finalize_landing confirms synchronously: pending nudge clears.
+        TestApplyPlacementsStep {
+            delay: Duration::ZERO,
+            outcome: TestApplyPlacementsOutcome::Succeed {
+                landings: vec![confirmed_landing],
+            },
+        },
+    ]));
+
+    // Step 1: initial post-animation landing deferred.
+    state.post_animation_nudge_pending = true;
+    state.apply_layout().unwrap();
+    assert!(!state.post_animation_nudge_pending);
+    assert!(state.deferred_physical_landings.contains(&wid));
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+
+    // Expire move suppression so recheck_deferred_window_moves can finalize.
+    let expired = std::time::Instant::now() - Duration::from_millis(1);
+    state.moved_or_resized_suppression.insert(wid, expired);
+
+    // Step 2: finalize_landing fails -> nudge stays queued for retry.
+    assert!(state.recheck_deferred_window_moves());
+    assert!(state.deferred_physical_landings.contains(&wid));
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+
+    // Step 3: finalize_landing re-arms post_animation_nudge_pending; still deferred
+    // so the window stays in deferred_compositor_nudge_windows.
+    state.moved_or_resized_suppression.insert(wid, expired);
+    assert!(state.recheck_deferred_window_moves());
+    assert!(!state.post_animation_nudge_pending);
+    assert!(state.deferred_physical_landings.contains(&wid));
+    assert!(state.deferred_compositor_nudge_windows.contains(&wid));
+
+    // Step 4: finalize_landing confirms synchronously -> both sets clear.
+    state.moved_or_resized_suppression.insert(wid, expired);
+    assert!(state.recheck_deferred_window_moves());
+    assert!(!state.deferred_physical_landings.contains(&wid));
+    assert!(!state.deferred_compositor_nudge_windows.contains(&wid));
+}

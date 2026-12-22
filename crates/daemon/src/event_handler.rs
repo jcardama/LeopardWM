@@ -3166,6 +3166,8 @@ impl AppState {
         if !(workspace.mark_minimized(hwnd) || cleared_fullscreen || is_floating) {
             return None;
         }
+        self.deferred_compositor_nudge_windows.remove(&hwnd);
+        leopardwm_platform_win32::clear_compositor_repair(hwnd);
         if is_floating && self.previous_focused_hwnd == Some(hwnd) {
             self.previous_focused_hwnd = None;
         }
@@ -4130,6 +4132,9 @@ impl AppState {
             }
             self.window_move_recheck_attempts.remove(hwnd);
             self.deferred_physical_landings.remove(hwnd);
+            if self.deferred_compositor_nudge_windows.remove(hwnd) {
+                leopardwm_platform_win32::clear_compositor_repair(*hwnd);
+            }
             false
         });
         let mut deferred = deferred.into_iter();
@@ -4147,6 +4152,9 @@ impl AppState {
             {
                 self.window_move_recheck_attempts.remove(&hwnd);
                 self.deferred_physical_landings.remove(&hwnd);
+                if self.deferred_compositor_nudge_windows.remove(&hwnd) {
+                    leopardwm_platform_win32::clear_compositor_repair(hwnd);
+                }
                 continue;
             }
             if !replay_windows.contains(&hwnd)
