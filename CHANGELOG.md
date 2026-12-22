@@ -6,25 +6,25 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
-- **During a live same-row tiled column reorder, the column highlight now moves with the focus border instead of jumping ahead to the final position.**
-- **During a live same-row tiled column reorder, neighboring windows now slide directly instead of animating as a topmost thumbnail copy over the dragged window and leaving a duplicate behind.**
-- **Pressing or releasing Shift after the last pointer move of a tiled drag now applies the final Shift state when dropping.**
-- **Focus follows mouse now retries a hover received just before a new window is managed.**
-- **A hotkey pressed just before a config reload no longer runs the action newly assigned to that key.** The queued press is discarded, and the reload hotkey now applies changed hotkeys immediately.
-- **Emergency recovery now restores the maximize button on slow windows even when other apps are unresponsive.**
-- **Emergency window recovery now checks that a window is still the same one before moving it, so it no longer moves a different window that reused a closed window's handle.**
-- **After a daemon crash, an unresponsive app no longer stops LeopardWM from restoring other hidden windows or restarting.** Recovery and restart now wait a bounded time, a few seconds at most, instead of indefinitely; an unresponsive app's window may stay hidden. LeopardWM does not start laying out windows while crash recovery is still running. Thanks to @bberka for the report. (#250)
-- **Starting a second LeopardWM while one is already running no longer drops the running one's floating windows out of always-on-top.**
-- **Quitting LeopardWM no longer resets the window border color that apps set for their own windows.**
-- **When a removed monitor's windows move to another monitor that becomes primary and changes size or display scaling, their columns now open at the new primary's default width instead of being scaled twice.**
-- **Re-admitting a temporarily ignored window on a replacement monitor that reuses a disconnected monitor's display name no longer moves it back when another disconnected monitor reconnects.**
-- **The startup summary now always shows whether motion is full or reduced and whether the system is on battery or power saver, on separate lines, and `lwm doctor` now shows whether motion is reduced along with the Windows animation effects setting the daemon last applied, battery or power saver state, and that preference.**
-- **Updated the `cookie` dependency to 0.18.3.** This update addresses GHSA-8wcq-xq25-7fhm.
+- **When you drag a column to reorder it within a row, the highlight now slides and lands with the focus border** instead of jumping ahead.
+- **Neighboring windows now slide behind the window you’re dragging** during a same-row reorder. A thumbnail no longer covers the dragged window or leaves a duplicate at the old position.
+- **Tiled drops within a row now respect the final Shift state** even if you press or release Shift after the last pointer movement.
+- **Focus follows mouse now retries a hover** if the pointer entered a new window just before LeopardWM started managing it.
+- **A hotkey pressed just before a config reload no longer runs the newly assigned action.** LeopardWM discards the queued press. The reload hotkey now applies changed bindings immediately.
+- **After a daemon crash, an unresponsive app no longer blocks recovery of other hidden windows.** The watchdog waits only a few seconds for recovery and won’t restart the daemon while recovery may still be running. An unresponsive app’s window may stay hidden. Thanks to @bberka for the report. (#250)
+- **Emergency recovery now retries restoring the maximize button on slow windows** even when other apps are unresponsive.
+- **Emergency recovery rechecks each window’s identity before moving it.** This protects a different window that Windows assigned the same handle after the original closed.
+- **Starting LeopardWM a second time no longer removes always-on-top from the running instance’s floating windows.**
+- **Quitting LeopardWM now preserves the border colors set by apps.**
+- **Columns moved from a disconnected monitor no longer scale twice** when the destination becomes primary and changes size or display scaling. They use the new primary monitor’s default column width.
+- **A temporarily ignored window can now return to tiling on a replacement monitor without being moved away on a later reconnect.** LeopardWM distinguishes monitors even when Windows reuses a display name.
+- **Updated `cookie` to 0.18.3** to address GHSA-8wcq-xq25-7fhm.
 
 ### Improvements
 
-- **Origin drift warnings in diagnostic logs and `lwm record` now include submitted and landed outer window bounds and used and derived frame insets.**
-- **Window rule options in Settings now explain that Max width only matches windows up to that outer width in whole logical pixels, and that Column width sets a new column's requested initial width as a fraction of the viewport (0.35 means 35%).**
+- **The startup summary now reports motion and power status separately.** `lwm doctor` shows whether motion is full or reduced, the Windows animation setting last applied by the daemon, whether the system is on battery or in power saver mode, and the Reduce motion on battery preference.
+- **Origin drift warnings in diagnostic logs and `lwm record` now show requested and measured outer window bounds.** They also show the frame insets used for placement and those derived from the result.
+- **Settings now explains the difference between two window rules.** Max width filters windows by their current outer width in whole logical pixels. Column width requests an initial width for a new tiled column as a fraction of the viewport (0.35 means 35%).
 
 ## 0.4.5
 
