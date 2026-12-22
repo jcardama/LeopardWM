@@ -3668,6 +3668,318 @@ fn test_layout_command_while_paused_registers_no_ghost() {
     assert!(state.ghost_sources_pending_safe_landing.is_empty());
 }
 
+struct LiveReorderGhostFixture {
+    source_hwnd: windows::Win32::Foundation::HWND,
+    source_id: u64,
+    dragged_id: u64,
+    _cloak_guard: GhostCloakGuard,
+    state: AppState,
+}
+
+impl Drop for LiveReorderGhostFixture {
+    fn drop(&mut self) {
+        self.state.stop_ghosting_window_visuals(self.source_id);
+        self.state.abort_active_ghost_transition();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.source_hwnd) };
+    }
+}
+
+fn live_reorder_ghost_fixture(
+    action: crate::config::DragAction,
+    reduce_motion: bool,
+) -> LiveReorderGhostFixture {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    const DRAGGED: u64 = u64::MAX - 86;
+
+    unsafe extern "system" fn source_wndproc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    // Registration reads the live window class and registers a DWM thumbnail,
+    // so only a real window of a ghost-animated class can be ghosted. This one
+    // is never shown.
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(source_wndproc),
+        lpszClassName: w!("HwndWrapper[LeopardWMLiveReorderGhostTest]"),
+        ..Default::default()
+    };
+    let source_hwnd = unsafe {
+        RegisterClassW(&class);
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class.lpszClassName,
+            None,
+            WINDOW_STYLE(WS_POPUP.0),
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let source_id = source_hwnd.0 as u64;
+    let cloak_guard = GhostCloakGuard(source_id);
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = reduce_motion;
+    state.config.behavior.swap_chain_ghost_animation = true;
+    state.config.behavior.plain_drag_action = action;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.injected_window_info.insert(
+        DRAGGED,
+        leopardwm_platform_win32::WindowInfo {
+            hwnd: DRAGGED,
+            title: "Dragged Test Window".to_string(),
+            class_name: "TestWindowClass".to_string(),
+            process_id: 1000,
+            rect: Rect::new(100, 100, 800, 600),
+            visible: true,
+        },
+    );
+    {
+        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        workspace.insert_window(DRAGGED, Some(800)).unwrap();
+        workspace.insert_window(source_id, Some(800)).unwrap();
+        workspace.focus_window(DRAGGED).unwrap();
+    }
+    state.previous_focused_hwnd = Some(DRAGGED);
+    state.drag_state = Some(DragState {
+        hwnd: DRAGGED,
+        is_tiled: true,
+        drop_toggled: false,
+        start_visible_rect: None,
+        source_monitor: 1,
+        source_workspace_idx: 0,
+        source_row: 0,
+        source_window_slot: 0,
+        current_row_index: 0,
+        current_column_index: 0,
+        last_drop_target: None,
+        last_hint_update: None,
+        preview_reorders: None,
+        removed_from_source: false,
+        preview_mode: crate::state::DragPreviewMode::None,
+        target_column_peers: Vec::new(),
+        source_column_peers: Vec::new(),
+        source_column_snapshot: None,
+        source_fallback_tab: None,
+        source_maximized_column: None,
+        source_left_neighbor: None,
+        source_column_width: None,
+    });
+
+    LiveReorderGhostFixture {
+        source_hwnd,
+        source_id,
+        dragged_id: DRAGGED,
+        _cloak_guard: cloak_guard,
+        state,
+    }
+}
+
+#[test]
+fn test_live_same_row_tiled_reorder_registers_no_ghost_and_keeps_neighbor_live() {
+    use crate::config::DragAction;
+
+    for (action, shift_held) in [(DragAction::Merge, true), (DragAction::Reorder, false)] {
+        let mut fixture = live_reorder_ghost_fixture(action, false);
+        let start_neighbor_rect = fixture.state.snapshot_layout()[&fixture.source_id];
+        let cursor = (
+            start_neighbor_rect.x + start_neighbor_rect.width / 2,
+            start_neighbor_rect.y + start_neighbor_rect.height / 2,
+        );
+
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+
+        let columns: Vec<Vec<u64>> = fixture.state.focused_workspace().unwrap().rows()[0]
+            .columns()
+            .iter()
+            .map(|c| c.windows().to_vec())
+            .collect();
+        assert_eq!(
+            columns,
+            vec![vec![fixture.source_id], vec![fixture.dragged_id]],
+            "{action:?}, shift_held={shift_held}: reorder must move neighbor into column 0"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .drag_state
+                .as_ref()
+                .unwrap()
+                .current_column_index,
+            1,
+            "{action:?}, shift_held={shift_held}"
+        );
+
+        let transition = fixture
+            .state
+            .layout_transition
+            .as_ref()
+            .expect("live reorder must start a layout transition");
+        assert!(
+            fixture.state.ghost_handles.is_empty(),
+            "{action:?}, shift_held={shift_held}: live reorder must register no ghost handle"
+        );
+        assert!(
+            transition.ghosted_wids.is_empty(),
+            "{action:?}, shift_held={shift_held}: live reorder must mark no ghosted window"
+        );
+        assert!(
+            !leopardwm_platform_win32::is_placement_cloaked(fixture.source_id),
+            "{action:?}, shift_held={shift_held}: neighbor must not be ghost-cloaked"
+        );
+
+        let viewport = fixture.state.layout_viewport(1);
+        let mut placements = fixture
+            .state
+            .focused_workspace()
+            .unwrap()
+            .compute_placements_animated(viewport);
+        let final_neighbor_rect = placements
+            .iter()
+            .find(|p| p.window_id == fixture.source_id)
+            .unwrap()
+            .rect;
+        AppState::apply_transition_interpolation(transition, &mut placements);
+        if let Some(ref drag) = fixture.state.drag_state {
+            placements.retain(|p| p.window_id != drag.hwnd && p.window_id != DRAG_PLACEHOLDER_HWND);
+        }
+        let (live, ghosts) = AppState::partition_for_animation(
+            placements,
+            Some(transition),
+            &fixture.state.ghost_handles,
+        );
+
+        assert!(
+            ghosts.is_empty(),
+            "{action:?}, shift_held={shift_held}: no ghost frame may be emitted"
+        );
+        assert!(
+            !live.iter().any(|p| p.window_id == fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: dragged window must not be repositioned"
+        );
+        let neighbor = live
+            .iter()
+            .find(|p| p.window_id == fixture.source_id)
+            .expect("moving neighbor must be animated in live placements");
+        assert_ne!(
+            neighbor.rect, start_neighbor_rect,
+            "{action:?}, shift_held={shift_held}: neighbor must advance from its start slot"
+        );
+        assert_ne!(
+            neighbor.rect, final_neighbor_rect,
+            "{action:?}, shift_held={shift_held}: neighbor must still be interpolating"
+        );
+    }
+}
+
+#[test]
+fn test_non_reorder_layout_transition_still_registers_ghost_for_neighbor() {
+    let mut fixture = live_reorder_ghost_fixture(crate::config::DragAction::Merge, false);
+    fixture.state.drag_state = None;
+
+    assert_eq!(
+        fixture
+            .state
+            .handle_command(IpcCommand::Resize { delta: 100 }),
+        IpcResponse::Ok
+    );
+
+    let transition = fixture
+        .state
+        .layout_transition
+        .as_ref()
+        .expect("resize must start a layout transition");
+    assert!(
+        fixture.state.ghost_handles.contains_key(&fixture.source_id),
+        "non-reorder layout transition must still register a ghost for the neighbor"
+    );
+    assert!(
+        transition.ghosted_wids.contains(&fixture.source_id),
+        "non-reorder layout transition must mark the neighbor as ghosted"
+    );
+
+    let viewport = fixture.state.layout_viewport(1);
+    let mut placements = fixture
+        .state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(viewport);
+    AppState::apply_transition_interpolation(transition, &mut placements);
+    let (live, ghosts) = AppState::partition_for_animation(
+        placements,
+        Some(transition),
+        &fixture.state.ghost_handles,
+    );
+
+    assert_eq!(
+        ghosts.len(),
+        1,
+        "ghosted neighbor must be routed to the ghost stream"
+    );
+    assert!(
+        !live.iter().any(|p| p.window_id == fixture.source_id),
+        "ghosted neighbor must be omitted from live placements"
+    );
+
+    fixture
+        .state
+        .stop_ghosting_window_visuals(fixture.source_id);
+    assert!(fixture.state.ghost_handles.is_empty());
+    assert!(!leopardwm_platform_win32::is_placement_cloaked(
+        fixture.source_id
+    ));
+}
+
+#[test]
+fn test_live_same_row_tiled_reorder_respects_reduce_motion() {
+    let mut fixture = live_reorder_ghost_fixture(crate::config::DragAction::Merge, true);
+    let start_neighbor_rect = fixture.state.snapshot_layout()[&fixture.source_id];
+    let cursor = (
+        start_neighbor_rect.x + start_neighbor_rect.width / 2,
+        start_neighbor_rect.y + start_neighbor_rect.height / 2,
+    );
+
+    fixture
+        .state
+        .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, true);
+
+    let columns: Vec<Vec<u64>> = fixture.state.focused_workspace().unwrap().rows()[0]
+        .columns()
+        .iter()
+        .map(|c| c.windows().to_vec())
+        .collect();
+    assert_eq!(
+        columns,
+        vec![vec![fixture.source_id], vec![fixture.dragged_id]]
+    );
+    assert!(
+        fixture.state.layout_transition.is_none(),
+        "reduce_motion must still suppress layout_transition during live reorder"
+    );
+    assert!(fixture.state.ghost_handles.is_empty());
+}
+
 #[test]
 fn test_abort_active_crossfade_clears_state_without_worker_panic() {
     // No animation_worker_control installed (None) — abort should be a

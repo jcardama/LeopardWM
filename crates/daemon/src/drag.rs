@@ -1133,7 +1133,7 @@ impl AppState {
             if let Some(ref mut drag) = self.drag_state {
                 drag.current_column_index = target_idx;
             }
-            self.start_layout_transition(snapshot);
+            self.start_layout_transition_without_ghosts(snapshot);
             if let Err(e) = self.apply_layout() {
                 warn!("Failed to apply layout during live drag reorder: {}", e);
             }

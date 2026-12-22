@@ -185,10 +185,35 @@ impl AppState {
         true
     }
 
+    /// Start a layout transition that animates live windows directly without
+    /// registering DWM ghost thumbnails (e.g., live tiled column reorder,
+    /// where a topmost thumbnail would draw over the OS-dragged window and
+    /// leave a stationary duplicate behind).
+    pub(crate) fn start_layout_transition_without_ghosts(
+        &mut self,
+        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+    ) -> bool {
+        if self.reduce_motion {
+            return false;
+        }
+        let duration = self.config.animation.layout_duration_ms;
+        self.start_layout_transition_inner(start_rects, duration, false);
+        true
+    }
+
     pub(crate) fn start_layout_transition_with_duration(
+        &mut self,
+        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+        duration_ms: u64,
+    ) {
+        self.start_layout_transition_inner(start_rects, duration_ms, true);
+    }
+
+    fn start_layout_transition_inner(
         &mut self,
         mut start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
+        allow_ghosts: bool,
     ) {
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
@@ -227,7 +252,7 @@ impl AppState {
         let mut ghosted_wids = std::collections::HashSet::new();
         // No frame animates or lands a ghost while tiling is paused, so a
         // source cloaked now would stay cloaked until tiling resumes.
-        if self.config.behavior.swap_chain_ghost_animation && !self.paused {
+        if allow_ghosts && self.config.behavior.swap_chain_ghost_animation && !self.paused {
             self.register_ghosts_for_transition(&start_rects, &mut ghosted_wids);
         }
 
