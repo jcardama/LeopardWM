@@ -378,6 +378,47 @@ pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> 
     Ok(())
 }
 
+/// Park a batch of windows at the placement sentinel after probing each
+/// unmarked owner GUI thread at most once. Owners that miss the probe are
+/// marked for the placement mover and sealed instead of blocking the caller.
+pub fn park_windows_for_placement(window_ids: &[WindowId]) {
+    let mut owner_answers: HashMap<u32, bool> = HashMap::new();
+    for &window_id in window_ids {
+        let Ok(hwnd) = window_id_to_hwnd(window_id) else {
+            continue;
+        };
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            continue;
+        }
+        let Some(identity) = capture_window_identity(hwnd) else {
+            continue;
+        };
+        if !mover::is_marked(window_id) {
+            let answered = match owner_answers.get(&identity.thread_id).copied() {
+                Some(answered) => answered,
+                None => {
+                    let answered = placement_owner_answers(hwnd, 50);
+                    if !window_identity_matches(hwnd, identity) {
+                        continue;
+                    }
+                    owner_answers.insert(identity.thread_id, answered);
+                    answered
+                }
+            };
+            if !window_identity_matches(hwnd, identity) {
+                continue;
+            }
+            if !answered {
+                mover::mark(window_id);
+            }
+        }
+        if !window_identity_matches(hwnd, identity) {
+            continue;
+        }
+        let _ = park_window_for_placement(window_id);
+    }
+}
+
 pub(crate) fn seal_marked_position(
     hwnd: HWND,
     window_id: WindowId,
@@ -2590,6 +2631,31 @@ pub fn pending_async_position(window_id: WindowId) -> bool {
             false
         }
     }
+}
+
+pub(crate) struct PendingAsyncTarget {
+    pub(crate) rect: Rect,
+    pub(crate) has_size: bool,
+}
+
+pub(crate) fn pending_async_target(
+    window_id: WindowId,
+    current: &Rect,
+) -> Option<PendingAsyncTarget> {
+    let submission = lock_async_positions()
+        .as_ref()
+        .and_then(|submissions| submissions.get(&window_id))
+        .copied()?;
+    let has_size = submission.size.is_some();
+    let (width, height) = submission.size.unwrap_or((current.width, current.height));
+    Some(PendingAsyncTarget {
+        rect: Rect::new(submission.x, submission.y, width, height),
+        has_size,
+    })
+}
+
+pub(crate) fn has_in_flight_mover(window_id: WindowId) -> bool {
+    mover::pending(window_id)
 }
 
 pub(crate) fn owner_wait_target(window_id: WindowId, current: &Rect) -> Option<Rect> {

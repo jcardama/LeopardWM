@@ -623,6 +623,7 @@ pub(crate) struct AppState {
     pub(crate) moved_or_resized_suppression: HashMap<u64, std::time::Instant>,
     pub(crate) deferred_moved_or_resized: HashSet<u64>,
     pub(crate) deferred_physical_landings: HashSet<u64>,
+    pub(crate) skip_orderly_quit_recovery: bool,
     pub(crate) size_ignored_windows: HashSet<u64>,
     pub(crate) shell_cloaked_at_admission: HashMap<u64, std::time::Instant>,
     pub(crate) window_move_recheck_attempts: HashMap<u64, WindowMoveRecheckAttempt>,
@@ -1225,6 +1226,7 @@ impl AppState {
             moved_or_resized_suppression: HashMap::new(),
             deferred_moved_or_resized: HashSet::new(),
             deferred_physical_landings: HashSet::new(),
+            skip_orderly_quit_recovery: false,
             size_ignored_windows: HashSet::new(),
             shell_cloaked_at_admission: HashMap::new(),
             window_move_recheck_attempts: HashMap::new(),
@@ -1781,6 +1783,14 @@ impl AppState {
         ws_vec.get_mut(idx)
     }
 
+    /// Partition managed windows into still-current and already-replaced
+    /// lifetimes using recorded admission tokens.
+    pub(crate) fn managed_window_ids_for_orderly_quit(&self) -> (Vec<u64>, Vec<u64>) {
+        self.all_managed_window_ids()
+            .into_iter()
+            .partition(|&wid| !self.managed_lifetime_replaced(wid))
+    }
+
     pub(crate) fn invalidate_display_change_constraints(&mut self, needs_full: bool) {
         self.clear_min_size_constraints(|workspace| {
             if needs_full {
@@ -1837,36 +1847,38 @@ pub(crate) fn merged_cleanup_window_ids(
     merged
 }
 
-pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_label: &str) {
-    leopardwm_platform_win32::stop_placement_mover();
-    use leopardwm_platform_win32::{
-        enumerate_windows, restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
-    };
-    use tracing::warn;
-
-    let discovered_window_ids = match enumerate_windows() {
-        Ok(windows) => windows.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+fn enumerate_recovery_window_ids(context_label: &str) -> Vec<u64> {
+    match leopardwm_platform_win32::enumerate_windows() {
+        Ok(windows) => windows.into_iter().map(|w| w.hwnd).collect(),
         Err(e) => {
-            warn!(
+            tracing::warn!(
                 "Failed to enumerate windows during {} recovery: {}",
-                context_label, e
+                context_label,
+                e
             );
             Vec::new()
         }
-    };
-    let recovery_window_ids = merged_cleanup_window_ids(managed_window_ids, &discovered_window_ids);
-
-    match restore_windows_moved_offscreen_and_uncloak(&recovery_window_ids) {
-        Ok(restored) => {
-            if restored > 0 {
-                info!(
-                    "Restored or queued restoration for {} off-screen windows",
-                    restored
-                );
-            }
-        }
-        Err(e) => warn!("MoveOffScreen recovery failed: {}", e),
     }
+}
+
+fn restore_offscreen_and_uncloak_logged(window_ids: &[u64]) {
+    match leopardwm_platform_win32::restore_windows_moved_offscreen_and_uncloak(window_ids) {
+        Ok(restored) if restored > 0 => {
+            info!(
+                "Restored or queued restoration for {} off-screen windows",
+                restored
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("MoveOffScreen recovery failed: {}", e),
+    }
+}
+
+pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_label: &str) {
+    leopardwm_platform_win32::stop_placement_mover();
+    let discovered_window_ids = enumerate_recovery_window_ids(context_label);
+    let recovery_window_ids = merged_cleanup_window_ids(managed_window_ids, &discovered_window_ids);
+    restore_offscreen_and_uncloak_logged(&recovery_window_ids);
 
     // Uncloak only managed windows. The panic-grade `uncloak_all_visible_windows()`
     // sweep — which yanks every top-level sentinel-parked window on the desktop
@@ -1874,5 +1886,47 @@ pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_l
     // apply timeouts (e.g. from CPU pressure during a heavy rebuild) should not
     // drag off-workspace windows onto the active one. Panic hooks still call
     // `uncloak_all_visible_windows()` directly for real crash recovery.
-    uncloak_all_managed_windows(managed_window_ids);
+    leopardwm_platform_win32::uncloak_all_managed_windows(managed_window_ids);
+}
+
+/// Visibility recovery for orderly quit.
+///
+/// Managed windows are restored asynchronously (never blocking on an unmarked
+/// hung sentinel or leaving a non-sentinel off-screen window stranded). Known
+/// replaced managed handles are excluded from both managed restore and
+/// unmanaged discovery.
+pub(crate) fn run_orderly_quit_visibility_recovery(
+    managed_window_ids: &[u64],
+    stale_managed_ids: &[u64],
+    context_label: &str,
+) {
+    use std::collections::HashSet;
+
+    let excluded: HashSet<u64> = managed_window_ids
+        .iter()
+        .chain(stale_managed_ids.iter())
+        .copied()
+        .collect();
+    let mut unmanaged_window_ids: Vec<u64> = enumerate_recovery_window_ids(context_label)
+        .into_iter()
+        .filter(|id| !excluded.contains(id))
+        .collect();
+    unmanaged_window_ids.sort_unstable();
+    unmanaged_window_ids.dedup();
+
+    match leopardwm_platform_win32::restore_managed_windows_for_orderly_quit(managed_window_ids) {
+        Ok(restored) if restored > 0 => {
+            info!(
+                "Queued orderly-quit restoration for {} managed window(s)",
+                restored
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Orderly-quit managed window recovery failed: {}", e),
+    }
+
+    restore_offscreen_and_uncloak_logged(&unmanaged_window_ids);
+    if unmanaged_window_ids.is_empty() {
+        leopardwm_platform_win32::dwm_uncloak_all();
+    }
 }

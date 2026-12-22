@@ -735,6 +735,7 @@ async fn run_shutdown_cleanup(
 
     let (managed_window_ids, pending_apply_workers, apply_timeout) = {
         let mut state = state.lock().await;
+        state.skip_orderly_quit_recovery = mode == ShutdownMode::PanicRevert;
         // Restore WS_MAXIMIZEBOX before visibility recovery so Windows allows resize
         state.restore_snap_for_all_windows();
         let pending_apply_workers = state.begin_shutdown_or_revert();
@@ -774,7 +775,16 @@ async fn run_shutdown_cleanup(
         );
         leopardwm_platform_win32::restore_maximizebox_panic_recovery();
     }
-    run_visibility_recovery_pass(&managed_window_ids, mode.label());
+    let run_recovery = async |label: &str| {
+        if mode == ShutdownMode::Graceful {
+            let (current_managed, stale_managed) =
+                state.lock().await.managed_window_ids_for_orderly_quit();
+            run_orderly_quit_visibility_recovery(&current_managed, &stale_managed, label);
+        } else {
+            run_visibility_recovery_pass(&managed_window_ids, label);
+        }
+    };
+    run_recovery(mode.label()).await;
 
     if !pending_workers.is_empty() {
         for attempt in 1..=SHUTDOWN_RECOVERY_RETRY_ATTEMPTS {
@@ -790,7 +800,7 @@ async fn run_shutdown_cleanup(
                 SHUTDOWN_RECOVERY_RETRY_ATTEMPTS,
                 timed_out_workers.max(pending_workers.len())
             );
-            run_visibility_recovery_pass(&managed_window_ids, mode.label());
+            run_recovery(mode.label()).await;
             if pending_workers.is_empty() {
                 break;
             }
@@ -807,7 +817,7 @@ async fn run_shutdown_cleanup(
             let _ = join_with_timeout(worker, SHUTDOWN_FINAL_JOIN_TIMEOUT);
         }
         pending_workers.retain(Option::is_some);
-        run_visibility_recovery_pass(&managed_window_ids, mode.label());
+        run_recovery(mode.label()).await;
         if !pending_workers.is_empty() {
             warn!(
                 "{} timed-out apply worker(s) still running after final {} bounded joins ({} ms each); exiting without detached recovery threads",
@@ -841,8 +851,25 @@ async fn stop_animation_worker_and_run_recovery(
     // dequeue buffered frames — those are no-ops only because
     // begin_shutdown_or_revert latched apply_worker_cancelled. Async
     // SWP_ASYNCWINDOWPOS work and timed-out apply workers may still complete.
-    let managed_window_ids = state.lock().await.all_managed_window_ids();
-    run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
+    let (orderly_quit, managed_window_ids, stale_managed_ids) = {
+        let state = state.lock().await;
+        let orderly_quit = !state.skip_orderly_quit_recovery;
+        if orderly_quit {
+            let (current, stale) = state.managed_window_ids_for_orderly_quit();
+            (true, current, stale)
+        } else {
+            (false, state.all_managed_window_ids(), Vec::new())
+        }
+    };
+    if orderly_quit {
+        run_orderly_quit_visibility_recovery(
+            &managed_window_ids,
+            &stale_managed_ids,
+            "post-animation-worker",
+        );
+    } else {
+        run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
+    }
 }
 
 /// Reposition the resize overlay directly on a DwmFlush-aligned thread to avoid
@@ -4755,6 +4782,7 @@ async fn main() -> Result<()> {
 
     loop {
         let Some(event) = event_rx.recv().await else {
+            state.lock().await.skip_orderly_quit_recovery = true;
             break;
         };
         let topmost = floating_topmost::AfterEvent::before(&event, *ctx.animation_active);

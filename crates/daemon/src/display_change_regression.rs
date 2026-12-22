@@ -1,5 +1,7 @@
 #[path = "display_change_regression/parked_frame_refresh.rs"]
 mod parked_frame_refresh;
+#[path = "display_change_regression/slide_completion_parking.rs"]
+mod slide_completion_parking;
 
 use super::*;
 use leopardwm_core_layout::{Visibility, WindowPlacement};

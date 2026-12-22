@@ -87,10 +87,10 @@ pub use placement::{
     clear_inset_cache, drain_ghost_cloaked, dwm_cloak_window, dwm_uncloak_all, dwm_uncloak_window,
     forget_offscreen_placement, get_window_frame_insets, get_window_invisible_insets,
     get_window_style_bits, is_placement_cloaked, is_placement_parked, mark_ghost_cloaked,
-    offscreen_placement_matches, park_window_for_placement, pending_async_position,
-    set_dwm_transitions_disabled, stop_placement_mover, unmark_ghost_cloaked,
-    visible_rect_to_frame_rect, wait_for_animation_positions, ApplyPlacementsResult,
-    HeightViolation, PlacementCache, PlacementLanding, WidthViolation,
+    offscreen_placement_matches, park_window_for_placement, park_windows_for_placement,
+    pending_async_position, set_dwm_transitions_disabled, stop_placement_mover,
+    unmark_ghost_cloaked, visible_rect_to_frame_rect, wait_for_animation_positions,
+    ApplyPlacementsResult, HeightViolation, PlacementCache, PlacementLanding, WidthViolation,
 };
 pub use system::{
     are_animations_enabled, current_session_logon_epoch_seconds, get_system_highlight_color_bgr,
@@ -103,9 +103,10 @@ pub use visibility::{
     cascade_windows, emergency_restore_windows, is_move_offscreen_sentinel_position,
     is_move_offscreen_sentinel_rect, move_window_offscreen, position_window,
     queue_window_offscreen, restore_all_windows_moved_offscreen_best_effort,
-    restore_parked_windows_before_exit, restore_window_moved_offscreen,
-    restore_windows_moved_offscreen, restore_windows_moved_offscreen_and_uncloak,
-    uncloak_all_managed_windows, uncloak_all_visible_windows, ParkedRestore,
+    restore_managed_windows_for_orderly_quit, restore_parked_windows_before_exit,
+    restore_window_moved_offscreen, restore_windows_moved_offscreen,
+    restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
+    uncloak_all_visible_windows, ParkedRestore,
 };
 pub use window_identity::{
     clear_window_lifetime_token, read_managed_lifetime_token, read_window_lifetime_token,

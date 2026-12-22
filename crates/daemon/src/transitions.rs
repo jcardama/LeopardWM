@@ -98,9 +98,12 @@ impl AppState {
             .as_mut()
             .is_some_and(|transition| !transition.tick(delta_ms));
         if transition_complete {
-            for wid in self.layout_transition_exit_windows_to_park() {
-                let _ = leopardwm_platform_win32::park_window_for_placement(wid);
-            }
+            let exit_windows: Vec<u64> = self
+                .layout_transition_exit_windows_to_park()
+                .into_iter()
+                .filter(|&wid| !self.managed_lifetime_replaced(wid))
+                .collect();
+            leopardwm_platform_win32::park_windows_for_placement(&exit_windows);
             self.complete_layout_transition();
             // The slide is done; cloak any settled off-workspace windows
             // that were skipped while animating so their taskbar buttons go.

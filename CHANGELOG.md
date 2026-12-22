@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Avoid stalling on unresponsive apps when a workspace slide finishes or during orderly quit.** When an outgoing window does not answer a quick responsiveness check, it stays hidden and is handed to the placement mover so peers and later commands can continue, then returns when the app responds. Orderly quit queues asynchronous restoration for off-screen managed windows—including non-sentinel positions and pending off-screen moves while still visible—leaving minimized and partially visible windows unchanged.
 - **With `mouse_follows_focus` enabled, focusing a window across a workspace switch or horizontal scroll animation now moves the pointer to its settled position instead of the top-left corner of the screen.** (#265)
 - **The watchdog now starts and supervises the daemon even when its log folder or a log file is redirected or cannot be opened.** Redirected paths are still refused, working log files keep recording, and daemon stderr is discarded only when its error log cannot be opened.
 
