@@ -110,11 +110,15 @@ fn init_logging(log_paths: &WatchdogLogPaths) -> Result<()> {
 
 fn reset_daemon_error_log(path: &Path) {
     if let Err(error) = error_file(path, true) {
-        let path_text = log_text::path(path.display());
-        let error_text = log_text::text(error);
-        warn!(path = %path_text, error = %error_text, "Cannot reset daemon error log");
+        warn!(
+            path = %log_text::path(path.display()),
+            error = %log_text::text(&error),
+            "Cannot reset daemon error log"
+        );
         write_stderr_best_effort(&log_text::error_record(format_args!(
-            "Cannot reset daemon error log {path_text}: {error_text}"
+            "Cannot reset daemon error log {}: {}",
+            log_text::path(path.display()),
+            log_text::text(&error)
         )));
     }
 }
@@ -123,15 +127,15 @@ fn open_daemon_stderr(path: &Path) -> Stdio {
     match error_file(path, false) {
         Ok(file) => Stdio::from(file),
         Err(error) => {
-            let path_text = log_text::path(path.display());
-            let error_text = log_text::text(error);
             warn!(
-                path = %path_text,
-                error = %error_text,
+                path = %log_text::path(path.display()),
+                error = %log_text::text(&error),
                 "Cannot open daemon error log; discarding daemon stderr"
             );
             write_stderr_best_effort(&log_text::error_record(format_args!(
-                "Cannot open daemon error log {path_text}: {error_text}"
+                "Cannot open daemon error log {}: {}",
+                log_text::path(path.display()),
+                log_text::text(&error)
             )));
             Stdio::null()
         }
