@@ -1336,7 +1336,7 @@ impl AppState {
         if let Some((cx, cy)) = target_point {
             leopardwm_platform_win32::warp_cursor_to_point(cx, cy);
         } else {
-            leopardwm_platform_win32::warp_cursor_to_window_in_bounds(hwnd, viewport);
+            leopardwm_platform_win32::warp_cursor_to_window(hwnd, viewport);
         }
         #[cfg(test)]
         {

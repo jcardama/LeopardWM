@@ -79,20 +79,10 @@ pub fn warp_cursor_to_point(x: i32, y: i32) {
     }
 }
 
-/// Move the mouse cursor to the center of `rect` (the "mouse follows focus"
-/// behavior). Skips empty rects and MoveOffScreen sentinel coordinates.
-pub fn warp_cursor_to_rect(rect: Rect) {
-    if let Some((cx, cy)) = cursor_warp_center_for_rect(rect) {
-        unsafe {
-            let _ = SetCursorPos(cx, cy);
-        }
-    }
-}
-
 /// Move the mouse cursor to the center of `hwnd`, optionally clamped inside
 /// `bounds`. Best-effort: does nothing if the handle is invalid, minimized,
 /// parked off-screen, or its rect can't be read.
-pub fn warp_cursor_to_window_in_bounds(hwnd: WindowId, bounds: Option<Rect>) {
+pub fn warp_cursor_to_window(hwnd: WindowId, bounds: Option<Rect>) {
     let Ok(hwnd) = window_id_to_hwnd(hwnd) else {
         return;
     };
@@ -118,13 +108,6 @@ pub fn warp_cursor_to_window_in_bounds(hwnd: WindowId, bounds: Option<Rect>) {
             let _ = SetCursorPos(cx, cy);
         }
     }
-}
-
-/// Move the mouse cursor to the center of `hwnd` (the "mouse follows focus"
-/// behavior). Best-effort: does nothing if the handle is invalid, minimized,
-/// parked off-screen, or its rect can't be read.
-pub fn warp_cursor_to_window(hwnd: WindowId) {
-    warp_cursor_to_window_in_bounds(hwnd, None);
 }
 
 /// Restore a minimized window without activating it.
