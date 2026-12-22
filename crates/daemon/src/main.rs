@@ -3955,12 +3955,15 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                     state.show_border(hwnd);
                 }
             }
+            state.refresh_live_reorder_drag_hint();
         }
-        if running || state.is_animating() {
+        let still_animating = if running || state.is_animating() {
             matches!(state.send_animation_frame(ctx.animation_worker), Ok(true))
         } else {
             false
-        }
+        };
+        flush_drag_hint(&mut state, ctx.snap_hint_overlay);
+        still_animating
     };
     if !still_animating {
         *ctx.animation_active = false;

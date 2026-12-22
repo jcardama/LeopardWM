@@ -3783,6 +3783,7 @@ fn live_reorder_ghost_fixture(
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     LiveReorderGhostFixture {
@@ -3933,6 +3934,225 @@ fn test_live_same_row_tiled_reorder_registers_no_ghost_and_keeps_neighbor_live()
         assert_ne!(
             neighbor.rect, final_neighbor_rect,
             "{action:?}, shift_held={shift_held}: neighbor must still be interpolating"
+        );
+    }
+}
+
+#[test]
+fn test_live_same_row_tiled_reorder_highlight_tracks_transition_and_stops_on_mode_change() {
+    use crate::config::DragAction;
+
+    // Protects live same-row tiled column reorder highlight synchronization:
+    // the hint must start at the transition's initial interpolated rect
+    // (elapsed_ms=16, matching the focus border rect, not the final rect),
+    // advance with the interpolated column union on each animation frame and on
+    // repeated pointer updates without a new reorder, land at the exact final
+    // rect when the transition ends while dragging, and stop refreshing after a
+    // mode switch or drop toggle.
+    // Fails if reorder hints use un-interpolated bounds, miss frame/landing
+    // refreshes, pollute the union with exit rects, or leak the active flag.
+    for (action, shift_held) in [(DragAction::Merge, true), (DragAction::Reorder, false)] {
+        let mut fixture = live_reorder_ghost_fixture(action, false);
+        let ghost_rect = |state: &AppState| match state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => Some(rect),
+            _ => None,
+        };
+        let viewport = fixture.state.layout_viewport(1);
+        let start_layout = fixture.state.snapshot_layout();
+        let start_dragged_rect = start_layout[&fixture.dragged_id];
+        let start_neighbor_rect = start_layout[&fixture.source_id];
+        let cursor = (
+            start_neighbor_rect.x + start_neighbor_rect.width / 2,
+            start_neighbor_rect.y + start_neighbor_rect.height / 2,
+        );
+
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+
+        let final_dragged_rect = fixture
+            .state
+            .focused_workspace()
+            .unwrap()
+            .compute_placements_animated(viewport)
+            .into_iter()
+            .find(|p| {
+                p.window_id == fixture.dragged_id
+                    && p.visibility == leopardwm_core_layout::Visibility::Visible
+            })
+            .expect("dragged window must have a final placement")
+            .rect;
+        assert_ne!(
+            start_dragged_rect, final_dragged_rect,
+            "{action:?}, shift_held={shift_held}: fixture must move the dragged column"
+        );
+        let interpolated_col_rect = |state: &AppState| {
+            let transition = state
+                .layout_transition
+                .as_ref()
+                .expect("transition must be active");
+            let mut placements = state
+                .focused_workspace()
+                .unwrap()
+                .compute_placements_animated(viewport);
+            AppState::interpolate_existing_placements(transition, &mut placements);
+            let dragged_col = state.drag_state.as_ref().unwrap().current_column_index;
+            placements
+                .iter()
+                .find(|p| {
+                    p.row_index == 0
+                        && p.column_index == dragged_col
+                        && p.visibility == leopardwm_core_layout::Visibility::Visible
+                })
+                .expect("dragged column must have an interpolated placement")
+                .rect
+        };
+        let expected_initial_rect = interpolated_col_rect(&fixture.state);
+        let initial_rect =
+            ghost_rect(&fixture.state).expect("initial reorder hint must emit ShowGhost");
+        assert_ne!(
+            initial_rect, final_dragged_rect,
+            "{action:?}, shift_held={shift_held}: initial reorder hint must not jump to final rect"
+        );
+        assert_eq!(
+            initial_rect, expected_initial_rect,
+            "{action:?}, shift_held={shift_held}: initial reorder hint must match transition's initial interpolated rect"
+        );
+        assert_eq!(
+            Some(initial_rect),
+            fixture.state.compute_window_layout_rect(fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: initial reorder hint must match focus border rect"
+        );
+
+        fixture.state.pending_drag_hint = None;
+        let duration = fixture.state.config.animation.layout_duration_ms;
+        assert!(
+            fixture.state.tick_animations((duration / 2).max(1)),
+            "{action:?}, shift_held={shift_held}: transition must still be running at midpoint"
+        );
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let worker = animation_worker::AnimationWorkerHandle::spawn(
+            event_tx,
+            fixture.state.apply_worker_cancelled.clone(),
+        )
+        .expect("spawn animation worker");
+        let release = worker.block_for_test();
+        assert!(
+            fixture
+                .state
+                .send_animation_frame(&worker)
+                .expect("live reorder animation frame must not error"),
+            "{action:?}, shift_held={shift_held}: live reorder must dispatch an animation frame"
+        );
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        drop(worker);
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(false, Ordering::SeqCst);
+
+        let expected_mid_rect = interpolated_col_rect(&fixture.state);
+        let Some(DragHintAction::ShowGhost { rect: mid_rect }) = fixture.state.pending_drag_hint
+        else {
+            panic!(
+                "{action:?}, shift_held={shift_held}: send_animation_frame must refresh reorder ShowGhost"
+            );
+        };
+        assert_ne!(
+            mid_rect, start_dragged_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must advance past start"
+        );
+        assert_ne!(
+            mid_rect, initial_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must advance past initial frame"
+        );
+        assert_ne!(
+            mid_rect, final_dragged_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must not jump to final"
+        );
+        assert_eq!(
+            mid_rect, expected_mid_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must match interpolated column placements"
+        );
+        assert_eq!(
+            Some(mid_rect),
+            fixture.state.compute_window_layout_rect(fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: midpoint hint must match focus border rect"
+        );
+
+        // Repeated pointer update over the same target must keep current progress.
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+        assert_eq!(
+            ghost_rect(&fixture.state),
+            Some(mid_rect),
+            "{action:?}, shift_held={shift_held}: repeated pointer update must not jump ahead to final"
+        );
+
+        // Landing refresh (direct AppState call; main.rs landing branch needs EventLoopCtx).
+        // The completing tick clears layout_transition and requests one final frame.
+        fixture.state.tick_animations(duration.max(1));
+        assert!(
+            fixture.state.layout_transition.is_none(),
+            "{action:?}, shift_held={shift_held}: finished transition must be cleared"
+        );
+        assert!(
+            !fixture.state.tick_animations(1) && !fixture.state.is_animating(),
+            "{action:?}, shift_held={shift_held}: landing tick must report animation stopped"
+        );
+        assert!(
+            fixture.state.drag_state.is_some(),
+            "{action:?}, shift_held={shift_held}: drag must remain held at landing"
+        );
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert_eq!(
+            ghost_rect(&fixture.state),
+            Some(final_dragged_rect),
+            "{action:?}, shift_held={shift_held}: landing refresh must yield exact final column rect"
+        );
+
+        // No stale resurrection after drop toggle (both toggled on and back off).
+        fixture.state.toggle_drag_drop(fixture.dragged_id);
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert!(
+            fixture.state.pending_drag_hint.is_none(),
+            "{action:?}, shift_held={shift_held}: drop toggle must suppress reorder hint refresh"
+        );
+        fixture.state.toggle_drag_drop(fixture.dragged_id);
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert!(
+            fixture.state.pending_drag_hint.is_none(),
+            "{action:?}, shift_held={shift_held}: toggling drop back off must not resurrect stale reorder hint"
+        );
+
+        // Re-enter reorder, then switch to non-reorder mode: no stale resurrection.
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+        assert!(
+            matches!(
+                fixture.state.pending_drag_hint,
+                Some(DragHintAction::ShowGhost { .. })
+            ),
+            "{action:?}, shift_held={shift_held}: re-entering reorder must re-enable hint"
+        );
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, !shift_held);
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert!(
+            fixture.state.pending_drag_hint.is_none(),
+            "{action:?}, shift_held={shift_held}: switching to non-reorder mode must stop reorder hint refresh"
         );
     }
 }
@@ -4594,6 +4814,7 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
     if let Some(ws) = state
         .workspaces
@@ -4640,6 +4861,7 @@ fn safe_band_drag_fixture() -> AppState {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
     state
 }
@@ -5297,6 +5519,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5372,6 +5595,7 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5453,6 +5677,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5710,6 +5935,7 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5840,6 +6066,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5962,6 +6189,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let source_layout = state.snapshot_layout();
@@ -6124,6 +6352,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -6203,6 +6432,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -6270,6 +6500,7 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     // Body-preview onto the target column (below its safe band) so the
@@ -6365,6 +6596,7 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
 
     let target_rect = *state.snapshot_layout().get(&200).unwrap();
@@ -7104,6 +7336,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        reorder_highlight_active: false,
     });
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
     state.reconcile_monitors(vec![primary, returning, destination]);
@@ -7451,6 +7684,7 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(420),
+        reorder_highlight_active: false,
     });
     state
 }
@@ -18242,6 +18476,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             source_maximized_column: None,
                             source_left_neighbor: None,
                             source_column_width: Some(500),
+                            reorder_highlight_active: false,
                         };
                         let rect = Rect::new(3840, 0, 500, 500);
                         if mode == "float_drop" {
@@ -23605,6 +23840,7 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     source_maximized_column: None,
                     source_left_neighbor: None,
                     source_column_width: None,
+                    reorder_highlight_active: false,
                 });
             }
             "transition" => state.start_layout_transition_with_duration(
@@ -33296,6 +33532,7 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(500),
+        reorder_highlight_active: false,
     };
     assert!(state.restore_drag_source(&drag));
     let ws = state.focused_workspace().unwrap();
@@ -33365,6 +33602,7 @@ fn test_drag_window_to_empty_row_creates_column() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        reorder_highlight_active: false,
     });
 
     // Move cursor to row 1 (y = 700)
@@ -33419,6 +33657,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -33480,6 +33719,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -33548,6 +33788,7 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -33618,6 +33859,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(550),
+        reorder_highlight_active: false,
     });
 
     // Move cursor to empty row 1 (y = 700)
@@ -37698,6 +37940,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(600),
+        reorder_highlight_active: false,
     };
 
     // Window rect center y = 100 + 900/2 = 550 (row 1 on 1040p work_area), but cursor target_row is 0

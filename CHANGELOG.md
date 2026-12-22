@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **During a live same-row tiled column reorder, the column highlight now moves with the focus border instead of jumping ahead to the final position.**
 - **During a live same-row tiled column reorder, neighboring windows now slide directly instead of animating as a topmost thumbnail copy over the dragged window and leaving a duplicate behind.**
 - **Pressing or releasing Shift after the last pointer move of a tiled drag now applies the final Shift state when dropping.**
 - **Focus follows mouse now retries a hover received just before a new window is managed.**

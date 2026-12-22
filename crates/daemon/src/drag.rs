@@ -260,9 +260,12 @@ impl AppState {
     pub(crate) fn toggle_drag_drop(&mut self, hwnd: u64) {
         let Some(drag) = self
             .drag_state
-            .as_ref()
+            .as_mut()
             .filter(|drag| drag.hwnd == hwnd)
-            .cloned()
+            .map(|drag| {
+                drag.reorder_highlight_active = false;
+                drag.clone()
+            })
         else {
             return;
         };
@@ -715,11 +718,14 @@ impl AppState {
     ) {
         // Read drag state fields.
         let (current_col, source_monitor, source_ws_idx) = match self.drag_state {
-            Some(ref d) => (
-                d.current_column_index,
-                d.source_monitor,
-                d.source_workspace_idx,
-            ),
+            Some(ref mut d) => {
+                d.reorder_highlight_active = false;
+                (
+                    d.current_column_index,
+                    d.source_monitor,
+                    d.source_workspace_idx,
+                )
+            }
             None => return,
         };
 
@@ -1087,7 +1093,7 @@ impl AppState {
             return;
         }
         let viewport = self.layout_viewport(source_monitor);
-        let (target_idx, current_rect) = {
+        let target_idx = {
             let Some(workspace) = self
                 .workspaces
                 .get(&source_monitor)
@@ -1097,10 +1103,7 @@ impl AppState {
             };
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, source_row);
-            (
-                compute_target_column_index(&column_bounds, cursor_x),
-                compute_column_rect(workspace, viewport, source_row, current_col),
-            )
+            compute_target_column_index(&column_bounds, cursor_x)
         };
         let Some(target_idx) = target_idx else {
             // Cursor is in the gap between columns — keep current position.
@@ -1111,7 +1114,15 @@ impl AppState {
                     warn!("Failed to restore layout before reorder drag: {}", e);
                 }
             }
-            if let Some(rect) = current_rect {
+            if let Some(rect) = self.compute_live_reorder_column_rect(
+                source_monitor,
+                source_ws_idx,
+                source_row,
+                current_col,
+            ) {
+                if let Some(ref mut drag) = self.drag_state {
+                    drag.reorder_highlight_active = true;
+                }
                 self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
             }
             return;
@@ -1145,19 +1156,60 @@ impl AppState {
         }
 
         // Show ghost at the dragged column's new position.
-        let workspace = match self
-            .workspaces
-            .get(&source_monitor)
-            .and_then(|v| v.get(source_ws_idx))
-        {
-            Some(ws) => ws,
-            None => return,
-        };
         let new_col_idx = match self.drag_state {
             Some(ref d) => d.current_column_index,
             None => return,
         };
-        if let Some(rect) = compute_column_rect(workspace, viewport, source_row, new_col_idx) {
+        if let Some(rect) = self.compute_live_reorder_column_rect(
+            source_monitor,
+            source_ws_idx,
+            source_row,
+            new_col_idx,
+        ) {
+            if let Some(ref mut drag) = self.drag_state {
+                drag.reorder_highlight_active = true;
+            }
+            self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
+        }
+    }
+
+    fn compute_live_reorder_column_rect(
+        &self,
+        monitor_id: MonitorId,
+        workspace_idx: usize,
+        row_index: usize,
+        column_index: usize,
+    ) -> Option<Rect> {
+        if !self.monitors.contains_key(&monitor_id)
+            || workspace_idx != self.active_workspace_idx(monitor_id)
+        {
+            return None;
+        }
+        let viewport = self.layout_viewport(monitor_id);
+        let workspace = self.workspaces.get(&monitor_id)?.get(workspace_idx)?;
+        let mut placements = workspace.compute_placements_animated(viewport);
+        if let Some(ref transition) = self.layout_transition {
+            Self::interpolate_existing_placements(transition, &mut placements);
+        }
+        column_rect_from_placements(&placements, row_index, column_index)
+    }
+
+    pub(crate) fn refresh_live_reorder_drag_hint(&mut self) {
+        if self.paused {
+            return;
+        }
+        let Some(ref drag) = self.drag_state else {
+            return;
+        };
+        if !drag.is_tiled || drag.drop_toggled || !drag.reorder_highlight_active {
+            return;
+        }
+        if let Some(rect) = self.compute_live_reorder_column_rect(
+            drag.source_monitor,
+            drag.source_workspace_idx,
+            drag.source_row,
+            drag.current_column_index,
+        ) {
             self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
         }
     }
@@ -2387,20 +2439,17 @@ fn compute_target_column_index(bounds: &[ColumnBound], screen_x: i32) -> Option<
         .map(|b| b.column_index)
 }
 
-/// Compute the bounding rect of a column from its placements.
-fn compute_column_rect(
-    workspace: &leopardwm_core_layout::Workspace,
-    viewport: Rect,
+fn column_rect_from_placements(
+    placements: &[leopardwm_core_layout::WindowPlacement],
     row_index: usize,
     column_index: usize,
 ) -> Option<Rect> {
-    let placements = workspace.compute_placements_animated(viewport);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_right = i32::MIN;
     let mut max_bottom = i32::MIN;
     let mut found = false;
-    for p in &placements {
+    for p in placements {
         if p.row_index == row_index
             && p.column_index == column_index
             && p.visibility == Visibility::Visible
@@ -2422,6 +2471,17 @@ fn compute_column_rect(
     } else {
         None
     }
+}
+
+/// Compute the bounding rect of a column from its placements.
+fn compute_column_rect(
+    workspace: &leopardwm_core_layout::Workspace,
+    viewport: Rect,
+    row_index: usize,
+    column_index: usize,
+) -> Option<Rect> {
+    let placements = workspace.compute_placements_animated(viewport);
+    column_rect_from_placements(&placements, row_index, column_index)
 }
 
 pub(crate) fn is_safe_drag_band(target_rect: &Rect, cursor_y: i32) -> bool {

@@ -3572,6 +3572,7 @@ impl AppState {
             source_maximized_column: None,
             source_left_neighbor: None,
             source_column_width,
+            reorder_highlight_active: false,
         });
         if !self.paused && self.find_window_workspace(hwnd).is_some() {
             if let Some(capture) = start_capture {
@@ -5597,6 +5598,7 @@ mod failed_drop_lookup_tests {
             source_fallback_tab: None,
             source_maximized_column: None,
             source_left_neighbor: None,
+            reorder_highlight_active: false,
         });
         state
     }
