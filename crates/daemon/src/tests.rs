@@ -3831,6 +3831,57 @@ fn test_live_same_row_tiled_reorder_registers_no_ghost_and_keeps_neighbor_live()
             "{action:?}, shift_held={shift_held}"
         );
 
+        // During a live reorder, layout_transition is active so apply_layout()
+        // returns early and frames flow through send_animation_frame(). Drive
+        // that real production path with a blocked worker so no Win32 moves run,
+        // and verify the production drag filter excludes the dragged window.
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let worker = animation_worker::AnimationWorkerHandle::spawn(
+            event_tx,
+            fixture.state.apply_worker_cancelled.clone(),
+        )
+        .expect("spawn animation worker");
+        let release = worker.block_for_test();
+        assert!(
+            fixture
+                .state
+                .send_animation_frame(&worker)
+                .expect("live reorder animation frame must not error"),
+            "{action:?}, shift_held={shift_held}: live reorder must dispatch an animation frame"
+        );
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        drop(worker);
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(false, Ordering::SeqCst);
+
+        assert!(
+            fixture
+                .state
+                .pending_physical_presentations
+                .contains_key(&fixture.source_id),
+            "{action:?}, shift_held={shift_held}: live reorder frame must include moving neighbor"
+        );
+        assert!(
+            !fixture
+                .state
+                .pending_physical_presentations
+                .contains_key(&fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: dragged window must not be repositioned"
+        );
+        assert!(
+            !fixture
+                .state
+                .pending_physical_presentations
+                .contains_key(&DRAG_PLACEHOLDER_HWND),
+            "{action:?}, shift_held={shift_held}: drag placeholder must not be repositioned"
+        );
+
         let transition = fixture
             .state
             .layout_transition
@@ -3861,9 +3912,6 @@ fn test_live_same_row_tiled_reorder_registers_no_ghost_and_keeps_neighbor_live()
             .unwrap()
             .rect;
         AppState::apply_transition_interpolation(transition, &mut placements);
-        if let Some(ref drag) = fixture.state.drag_state {
-            placements.retain(|p| p.window_id != drag.hwnd && p.window_id != DRAG_PLACEHOLDER_HWND);
-        }
         let (live, ghosts) = AppState::partition_for_animation(
             placements,
             Some(transition),
@@ -3873,10 +3921,6 @@ fn test_live_same_row_tiled_reorder_registers_no_ghost_and_keeps_neighbor_live()
         assert!(
             ghosts.is_empty(),
             "{action:?}, shift_held={shift_held}: no ghost frame may be emitted"
-        );
-        assert!(
-            !live.iter().any(|p| p.window_id == fixture.dragged_id),
-            "{action:?}, shift_held={shift_held}: dragged window must not be repositioned"
         );
         let neighbor = live
             .iter()
