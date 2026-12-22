@@ -15,7 +15,7 @@ use leopardwm_ipc::{
 };
 use leopardwm_platform_win32::uncloak_all_visible_windows;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -28,7 +28,7 @@ fn watchdog_binary_name() -> &'static str {
     }
 }
 
-fn daemon_binary_name() -> &'static str {
+pub(crate) fn daemon_binary_name() -> &'static str {
     if cfg!(windows) {
         "leopardwm.exe"
     } else {
@@ -149,6 +149,32 @@ fn find_watchdog_binary() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogLaunch {
+    Watchdog,
+    BuildDaemon,
+    DirectDaemon(String),
+}
+
+pub(crate) fn plan_watchdog_launch(
+    watchdog_path: &Path,
+    found_daemon: Option<&Path>,
+) -> WatchdogLaunch {
+    let watchdog_dir = watchdog_path.parent().unwrap_or_else(|| Path::new("."));
+    if watchdog_dir.join(daemon_binary_name()).exists() {
+        return WatchdogLaunch::Watchdog;
+    }
+    if found_daemon.is_some() {
+        return WatchdogLaunch::DirectDaemon(format!(
+            "{} not found alongside leopardwm-watchdog in {}; \
+             falling back to direct daemon spawn (no crash recovery).",
+            daemon_binary_name(),
+            watchdog_dir.display()
+        ));
+    }
+    WatchdogLaunch::BuildDaemon
+}
+
 fn spawn_watchdog(safe_mode: bool) -> Result<u32> {
     let Some(watchdog_path) = find_watchdog_binary() else {
         // Partial workspace builds may omit the watchdog; allow direct daemon startup.
@@ -159,8 +185,18 @@ fn spawn_watchdog(safe_mode: bool) -> Result<u32> {
         return spawn_daemon(safe_mode);
     };
 
-    // Build the daemon if it is missing; the watchdog itself only looks beside its own binary.
-    ensure_daemon_binary()?;
+    // The watchdog only looks for the daemon beside its own binary.
+    let plan = match plan_watchdog_launch(&watchdog_path, find_daemon_binary().as_deref()) {
+        WatchdogLaunch::BuildDaemon => {
+            let built = ensure_daemon_binary()?;
+            plan_watchdog_launch(&watchdog_path, Some(&built))
+        }
+        plan => plan,
+    };
+    if let WatchdogLaunch::DirectDaemon(message) = plan {
+        eprintln!("{message}");
+        return spawn_daemon(safe_mode);
+    }
 
     let log_dir = leopardwm_ipc::log_dir();
     std::fs::create_dir_all(&log_dir).context("Failed to create log directory")?;

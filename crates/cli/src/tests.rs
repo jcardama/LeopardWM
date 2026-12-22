@@ -1829,3 +1829,60 @@ fn daemon_log_path_uses_reported_paths_and_explains_fallbacks() {
         )
     );
 }
+
+#[test]
+fn plan_watchdog_launch_checks_watchdog_dir_for_daemon() {
+    let root = std::env::temp_dir().join(format!(
+        "leopardwm-test-watchdog-launch-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let other_dir = root.join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_daemon = other_dir.join(daemon_binary_name());
+    fs::write(&other_daemon, b"").unwrap();
+
+    for (name, has_daemon_beside_watchdog, found_daemon) in [
+        (
+            "same_folder_with_daemon_elsewhere",
+            true,
+            Some(other_daemon.as_path()),
+        ),
+        (
+            "daemon_in_other_folder_only",
+            false,
+            Some(other_daemon.as_path()),
+        ),
+        ("daemon_missing", false, None),
+    ] {
+        let watchdog_dir = root.join(name);
+        fs::create_dir_all(&watchdog_dir).unwrap();
+        let watchdog_path = watchdog_dir.join("leopardwm-watchdog.exe");
+        fs::write(&watchdog_path, b"").unwrap();
+        if has_daemon_beside_watchdog {
+            fs::write(watchdog_dir.join(daemon_binary_name()), b"").unwrap();
+        }
+
+        let plan = plan_watchdog_launch(&watchdog_path, found_daemon);
+        match name {
+            "same_folder_with_daemon_elsewhere" => assert_eq!(plan, WatchdogLaunch::Watchdog),
+            "daemon_in_other_folder_only" => match plan {
+                WatchdogLaunch::DirectDaemon(message) => {
+                    assert!(
+                        message.contains(&watchdog_dir.display().to_string()),
+                        "expected watchdog dir in message: {message}"
+                    );
+                    assert!(
+                        message.contains("no crash recovery"),
+                        "expected no crash recovery note in message: {message}"
+                    );
+                }
+                other => panic!("expected DirectDaemon for {name}, got {other:?}"),
+            },
+            "daemon_missing" => assert_eq!(plan, WatchdogLaunch::BuildDaemon),
+            _ => unreachable!(),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
