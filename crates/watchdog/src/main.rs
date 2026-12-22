@@ -30,6 +30,7 @@ const TOAST_AUMID: &str = "jcardama.LeopardWM.Watchdog";
 const TOAST_APP_NAME: &str = "LeopardWM";
 
 const DAEMON_BIN_NAME: &str = "leopardwm.exe";
+const WATCHDOG_LOG_NAME: &str = "leopardwm-watchdog.log";
 const DAEMON_ERROR_LOG_NAME: &str = "leopardwm-daemon.err.log";
 const WATCHDOG_ERROR_LOG_NAME: &str = "leopardwm-watchdog.err.log";
 const RECOVER_WINDOWS_FLAG: &str = "--leopardwm-recover-windows";
@@ -59,29 +60,81 @@ static CONSOLE_CTRL_RECEIVED: AtomicBool = AtomicBool::new(false);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CRASHES_PER_WINDOW: usize = 3;
 
+fn open_watchdog_log(
+    log_dir: &Path,
+) -> Option<std::sync::Mutex<leopardwm_ipc::bounded_log::BoundedLogFile>> {
+    let path = log_dir.join(WATCHDOG_LOG_NAME);
+    match leopardwm_ipc::bounded_log::BoundedLogFile::open(
+        log_dir,
+        WATCHDOG_LOG_NAME,
+        leopardwm_ipc::bounded_log::LOG_FILE_MAX_BYTES,
+    ) {
+        Ok(file) => Some(std::sync::Mutex::new(file)),
+        Err(error) => {
+            eprint!(
+                "{}",
+                log_text::error_record(format_args!(
+                    "Cannot open watchdog log {}: {}",
+                    log_text::path(path.display()),
+                    log_text::text(error)
+                ))
+            );
+            None
+        }
+    }
+}
+
 fn init_tracing(log_dir: &Path) -> Result<()> {
     use tracing_subscriber::prelude::*;
 
-    let file_appender = std::sync::Mutex::new(
-        leopardwm_ipc::bounded_log::BoundedLogFile::open(
-            log_dir,
-            "leopardwm-watchdog.log",
-            leopardwm_ipc::bounded_log::LOG_FILE_MAX_BYTES,
-        )
-        .context("Failed to open watchdog log")?,
-    );
+    let file_appender = open_watchdog_log(log_dir);
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout))
-        .with(log_text::file_layer(
-            file_appender,
-            tracing_subscriber::filter::LevelFilter::TRACE,
-        ))
+        .with(file_appender.map(|writer| {
+            log_text::file_layer(writer, tracing_subscriber::filter::LevelFilter::TRACE)
+        }))
         .try_init()
         .map_err(|err| anyhow::anyhow!("Failed to set tracing subscriber: {err}"))
+}
+
+fn reset_daemon_error_log(path: &Path) {
+    if let Err(error) = error_file(path, true) {
+        let path_text = log_text::path(path.display());
+        let error_text = log_text::text(error);
+        warn!(path = %path_text, error = %error_text, "Cannot reset daemon error log");
+        eprint!(
+            "{}",
+            log_text::error_record(format_args!(
+                "Cannot reset daemon error log {path_text}: {error_text}"
+            ))
+        );
+    }
+}
+
+fn open_daemon_stderr(path: &Path) -> Stdio {
+    match error_file(path, false) {
+        Ok(file) => Stdio::from(file),
+        Err(error) => {
+            let path_text = log_text::path(path.display());
+            let error_text = log_text::text(error);
+            warn!(
+                path = %path_text,
+                error = %error_text,
+                "Cannot open daemon error log; discarding daemon stderr"
+            );
+            eprint!(
+                "{}",
+                log_text::error_record(format_args!(
+                    "Cannot open daemon error log {path_text}: {error_text}"
+                ))
+            );
+            Stdio::null()
+        }
+    }
 }
 
 fn error_file(path: &Path, truncate: bool) -> io::Result<File> {
@@ -154,13 +207,6 @@ fn main() -> ExitCode {
         });
     }
     let log_paths = WatchdogLogPaths::new();
-    if let Err(err) = leopardwm_ipc::anchored_fs::AnchoredDir::for_path(&log_paths.dir)
-        .context("Failed to create log directory")
-    {
-        report_fatal_error(&log_paths.watchdog_error, &err);
-        return ExitCode::FAILURE;
-    }
-
     install_panic_hook(log_paths.watchdog_error.clone());
 
     match run(&log_paths) {
@@ -174,8 +220,8 @@ fn main() -> ExitCode {
 }
 
 fn run(log_paths: &WatchdogLogPaths) -> Result<()> {
-    error_file(&log_paths.daemon_error, true).context("Failed to reset daemon error log")?;
     init_tracing(&log_paths.dir)?;
+    reset_daemon_error_log(&log_paths.daemon_error);
 
     info!("leopardwm-watchdog starting");
 
@@ -360,11 +406,7 @@ fn record_crash_and_decide(
     }
 }
 
-fn find_daemon_binary() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("current_exe failed")?;
-    let dir = exe
-        .parent()
-        .context("watchdog binary has no parent directory")?;
+fn find_daemon_binary_in(dir: &Path) -> Result<PathBuf> {
     let candidate = dir.join(DAEMON_BIN_NAME);
     if !candidate.exists() {
         anyhow::bail!(
@@ -373,6 +415,14 @@ fn find_daemon_binary() -> Result<PathBuf> {
         );
     }
     Ok(candidate)
+}
+
+fn find_daemon_binary() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("current_exe failed")?;
+    let dir = exe
+        .parent()
+        .context("watchdog binary has no parent directory")?;
+    find_daemon_binary_in(dir)
 }
 
 fn daemon_command(path: &Path, args: &[String], restart_attempt: Option<usize>) -> Command {
@@ -395,12 +445,12 @@ fn spawn_daemon(
     error_log_path: &Path,
     restart_attempt: Option<usize>,
 ) -> Result<ExitStatus> {
-    let stderr = error_file(error_log_path, false).context("failed to open daemon error log")?;
+    let stderr = open_daemon_stderr(error_log_path);
     let mut child = daemon_command(path, args, restart_attempt)
         // The daemon writes its own tracing log. Keep stdout nulled and retain
         // bootstrap stderr and early panics across every supervised restart.
         .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr))
+        .stderr(stderr)
         .spawn()
         .with_context(|| format!("failed to spawn {}", path.display()))?;
     child.wait().context("failed to wait on daemon child")
@@ -867,5 +917,257 @@ mod tests {
                 record_crash_and_decide(&mut crashes, t(i * 120), Duration::from_secs(60), 3);
             assert_eq!(decision, CrashDecision::Restart { attempt: 1 });
         }
+    }
+
+    struct TestRoot {
+        root: PathBuf,
+        junction: Option<PathBuf>,
+    }
+
+    impl TestRoot {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("lwm-watchdog-{label}-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            Self {
+                root,
+                junction: None,
+            }
+        }
+
+        fn create_junction(&mut self, link_name: &str, target: &Path) -> PathBuf {
+            let link = self.root.join(link_name);
+            let output = Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            self.junction = Some(link.clone());
+            link
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            if let Some(link) = self.junction.take() {
+                let _ = std::fs::remove_dir(&link);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn crash_child_args() -> Vec<String> {
+        [
+            "/D",
+            "/C",
+            "echo",
+            "stderr-marker",
+            "1>&2",
+            "&",
+            "exit",
+            "/B",
+            "1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    struct RealSpawnSupervisor<'a> {
+        daemon_path: &'a Path,
+        daemon_args: &'a [String],
+        error_log: &'a Path,
+        attempts: Vec<Option<usize>>,
+    }
+
+    impl Supervisor for RealSpawnSupervisor<'_> {
+        fn spawn_and_wait(&mut self, attempt: Option<usize>) -> Result<ExitStatus> {
+            self.attempts.push(attempt);
+            spawn_daemon(self.daemon_path, self.daemon_args, self.error_log, attempt)
+        }
+
+        fn recover(&mut self) -> RecoveryReport {
+            RecoveryReport::Complete
+        }
+
+        fn console_stop(&mut self) -> bool {
+            false
+        }
+
+        fn notify(&mut self, _title: &str, _body: &str, _blocking: bool) {}
+
+        fn now(&mut self) -> Instant {
+            t(0)
+        }
+    }
+
+    #[test]
+    fn refused_log_folder_still_starts_restarts_and_stops_at_crash_limit() {
+        leopardwm_ipc::anchored_fs::force_refuse_for_tests();
+        let mut temp = TestRoot::new("junction-supervise");
+        let target = temp.root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = temp.create_junction("logs", &target);
+        let daemon_error = link.join(DAEMON_ERROR_LOG_NAME);
+
+        assert!(open_watchdog_log(&link).is_none());
+        reset_daemon_error_log(&daemon_error);
+
+        let args = crash_child_args();
+        let mut supervisor = RealSpawnSupervisor {
+            daemon_path: Path::new("cmd"),
+            daemon_args: &args,
+            error_log: &daemon_error,
+            attempts: Vec::new(),
+        };
+        let err = supervise(&mut supervisor).expect_err("crash limit must stop supervision");
+        assert_eq!(supervisor.attempts, vec![None, Some(1), Some(2)]);
+        assert!(
+            err.to_string().contains(&format!(
+                "{MAX_CRASHES_PER_WINDOW} daemon crashes within {}s",
+                CRASH_WINDOW.as_secs()
+            )),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "junction target must stay untouched"
+        );
+    }
+
+    #[test]
+    fn hard_linked_daemon_error_log_keeps_watchdog_log_working() {
+        use tracing_subscriber::prelude::*;
+
+        leopardwm_ipc::anchored_fs::force_refuse_for_tests();
+        let temp = TestRoot::new("partial-daemon-err");
+        let dir = temp.root.join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = temp.root.join("outside");
+        std::fs::write(&outside, b"preserve").unwrap();
+        let daemon_error = dir.join(DAEMON_ERROR_LOG_NAME);
+        std::fs::hard_link(&outside, &daemon_error).unwrap();
+
+        let file = open_watchdog_log(&dir).expect("watchdog log should remain writable");
+        let subscriber = tracing_subscriber::registry().with(log_text::file_layer(
+            file,
+            tracing_subscriber::filter::LevelFilter::TRACE,
+        ));
+        let args = crash_child_args();
+        let status = tracing::subscriber::with_default(subscriber, || {
+            reset_daemon_error_log(&daemon_error);
+            spawn_daemon(Path::new("cmd"), &args, &daemon_error, None)
+        })
+        .expect("daemon should still launch when daemon error log is refused");
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
+
+        let watchdog_log = std::fs::read_to_string(dir.join(WATCHDOG_LOG_NAME)).unwrap();
+        assert!(
+            watchdog_log.contains("Cannot reset daemon error log"),
+            "watchdog log missing reset warning: {watchdog_log}"
+        );
+        assert!(
+            watchdog_log.contains("Cannot open daemon error log"),
+            "watchdog log missing spawn warning: {watchdog_log}"
+        );
+    }
+
+    #[test]
+    fn hard_linked_watchdog_log_keeps_daemon_error_log_working() {
+        leopardwm_ipc::anchored_fs::force_refuse_for_tests();
+        let temp = TestRoot::new("partial-watchdog-log");
+        let dir = temp.root.join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = temp.root.join("outside");
+        std::fs::write(&outside, b"preserve").unwrap();
+        let watchdog_log = dir.join(WATCHDOG_LOG_NAME);
+        std::fs::hard_link(&outside, &watchdog_log).unwrap();
+
+        let daemon_error = dir.join(DAEMON_ERROR_LOG_NAME);
+        std::fs::write(&daemon_error, b"stale stderr\n").unwrap();
+
+        assert!(open_watchdog_log(&dir).is_none());
+        reset_daemon_error_log(&daemon_error);
+        assert_eq!(std::fs::metadata(&daemon_error).unwrap().len(), 0);
+
+        let args = crash_child_args();
+        let status = spawn_daemon(Path::new("cmd"), &args, &daemon_error, None)
+            .expect("daemon should launch with working daemon error log");
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
+
+        let stderr_contents = std::fs::read_to_string(&daemon_error).unwrap();
+        assert!(
+            stderr_contents.contains("stderr-marker"),
+            "daemon stderr not captured: {stderr_contents}"
+        );
+    }
+
+    #[test]
+    fn normal_log_folder_creates_and_populates_watchdog_and_daemon_logs() {
+        use tracing_subscriber::prelude::*;
+
+        let temp = TestRoot::new("normal-logs");
+        let dir = temp.root.join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon_error = dir.join(DAEMON_ERROR_LOG_NAME);
+        std::fs::write(&daemon_error, b"stale previous run\n").unwrap();
+
+        let file = open_watchdog_log(&dir).expect("watchdog log should open");
+        let subscriber = tracing_subscriber::registry().with(log_text::file_layer(
+            file,
+            tracing_subscriber::filter::LevelFilter::TRACE,
+        ));
+        tracing::subscriber::with_default(subscriber, || {
+            reset_daemon_error_log(&daemon_error);
+            info!("leopardwm-watchdog starting");
+        });
+
+        let args = crash_child_args();
+        assert_eq!(
+            spawn_daemon(Path::new("cmd"), &args, &daemon_error, None)
+                .unwrap()
+                .code(),
+            Some(1)
+        );
+        assert_eq!(
+            spawn_daemon(Path::new("cmd"), &args, &daemon_error, Some(1))
+                .unwrap()
+                .code(),
+            Some(1)
+        );
+
+        let watchdog_log = std::fs::read_to_string(dir.join(WATCHDOG_LOG_NAME)).unwrap();
+        assert!(watchdog_log.contains("[lwm-log-v1] "));
+        assert!(watchdog_log.contains("leopardwm-watchdog starting"));
+
+        let stderr_contents = std::fs::read_to_string(&daemon_error).unwrap();
+        assert!(!stderr_contents.contains("stale previous run"));
+        assert_eq!(
+            stderr_contents.matches("stderr-marker").count(),
+            2,
+            "daemon stderr must be appended across restarts: {stderr_contents}"
+        );
+    }
+
+    #[test]
+    fn missing_daemon_binary_reports_expected_fatal_error() {
+        let temp = TestRoot::new("missing-daemon");
+        let expected = format!(
+            "daemon binary not found alongside watchdog at {}",
+            temp.root.join(DAEMON_BIN_NAME).display()
+        );
+        let err = find_daemon_binary_in(&temp.root).expect_err("missing daemon must be fatal");
+        assert_eq!(err.to_string(), expected);
     }
 }
