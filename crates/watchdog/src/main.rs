@@ -60,6 +60,10 @@ static CONSOLE_CTRL_RECEIVED: AtomicBool = AtomicBool::new(false);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CRASHES_PER_WINDOW: usize = 3;
 
+fn write_stderr_best_effort(record: &str) {
+    let _ = io::stderr().write_all(record.as_bytes());
+}
+
 fn open_watchdog_log(
     log_dir: &Path,
 ) -> Option<std::sync::Mutex<leopardwm_ipc::bounded_log::BoundedLogFile>> {
@@ -71,14 +75,11 @@ fn open_watchdog_log(
     ) {
         Ok(file) => Some(std::sync::Mutex::new(file)),
         Err(error) => {
-            eprint!(
-                "{}",
-                log_text::error_record(format_args!(
-                    "Cannot open watchdog log {}: {}",
-                    log_text::path(path.display()),
-                    log_text::text(error)
-                ))
-            );
+            write_stderr_best_effort(&log_text::error_record(format_args!(
+                "Cannot open watchdog log {}: {}",
+                log_text::path(path.display()),
+                log_text::text(error)
+            )));
             None
         }
     }
@@ -101,17 +102,20 @@ fn init_tracing(log_dir: &Path) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("Failed to set tracing subscriber: {err}"))
 }
 
+fn init_logging(log_paths: &WatchdogLogPaths) -> Result<()> {
+    init_tracing(&log_paths.dir)?;
+    reset_daemon_error_log(&log_paths.daemon_error);
+    Ok(())
+}
+
 fn reset_daemon_error_log(path: &Path) {
     if let Err(error) = error_file(path, true) {
         let path_text = log_text::path(path.display());
         let error_text = log_text::text(error);
         warn!(path = %path_text, error = %error_text, "Cannot reset daemon error log");
-        eprint!(
-            "{}",
-            log_text::error_record(format_args!(
-                "Cannot reset daemon error log {path_text}: {error_text}"
-            ))
-        );
+        write_stderr_best_effort(&log_text::error_record(format_args!(
+            "Cannot reset daemon error log {path_text}: {error_text}"
+        )));
     }
 }
 
@@ -126,12 +130,9 @@ fn open_daemon_stderr(path: &Path) -> Stdio {
                 error = %error_text,
                 "Cannot open daemon error log; discarding daemon stderr"
             );
-            eprint!(
-                "{}",
-                log_text::error_record(format_args!(
-                    "Cannot open daemon error log {path_text}: {error_text}"
-                ))
-            );
+            write_stderr_best_effort(&log_text::error_record(format_args!(
+                "Cannot open daemon error log {path_text}: {error_text}"
+            )));
             Stdio::null()
         }
     }
@@ -220,8 +221,7 @@ fn main() -> ExitCode {
 }
 
 fn run(log_paths: &WatchdogLogPaths) -> Result<()> {
-    init_tracing(&log_paths.dir)?;
-    reset_daemon_error_log(&log_paths.daemon_error);
+    init_logging(log_paths)?;
 
     info!("leopardwm-watchdog starting");
 
@@ -1009,23 +1009,29 @@ mod tests {
         }
     }
 
+    static LOGGING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn refused_log_folder_still_starts_restarts_and_stops_at_crash_limit() {
+        let _guard = LOGGING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         leopardwm_ipc::anchored_fs::force_refuse_for_tests();
         let mut temp = TestRoot::new("junction-supervise");
         let target = temp.root.join("target");
         std::fs::create_dir_all(&target).unwrap();
         let link = temp.create_junction("logs", &target);
-        let daemon_error = link.join(DAEMON_ERROR_LOG_NAME);
+        let log_paths = WatchdogLogPaths {
+            daemon_error: link.join(DAEMON_ERROR_LOG_NAME),
+            watchdog_error: link.join(WATCHDOG_ERROR_LOG_NAME),
+            dir: link,
+        };
 
-        assert!(open_watchdog_log(&link).is_none());
-        reset_daemon_error_log(&daemon_error);
+        init_logging(&log_paths).expect("refused log folder must not prevent watchdog startup");
 
         let args = crash_child_args();
         let mut supervisor = RealSpawnSupervisor {
             daemon_path: Path::new("cmd"),
             daemon_args: &args,
-            error_log: &daemon_error,
+            error_log: &log_paths.daemon_error,
             attempts: Vec::new(),
         };
         let err = supervise(&mut supervisor).expect_err("crash limit must stop supervision");
@@ -1048,6 +1054,7 @@ mod tests {
     fn hard_linked_daemon_error_log_keeps_watchdog_log_working() {
         use tracing_subscriber::prelude::*;
 
+        let _guard = LOGGING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         leopardwm_ipc::anchored_fs::force_refuse_for_tests();
         let temp = TestRoot::new("partial-daemon-err");
         let dir = temp.root.join("logs");
@@ -1064,6 +1071,7 @@ mod tests {
         ));
         let args = crash_child_args();
         let status = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             reset_daemon_error_log(&daemon_error);
             spawn_daemon(Path::new("cmd"), &args, &daemon_error, None)
         })
@@ -1084,6 +1092,7 @@ mod tests {
 
     #[test]
     fn hard_linked_watchdog_log_keeps_daemon_error_log_working() {
+        let _guard = LOGGING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         leopardwm_ipc::anchored_fs::force_refuse_for_tests();
         let temp = TestRoot::new("partial-watchdog-log");
         let dir = temp.root.join("logs");
@@ -1117,6 +1126,7 @@ mod tests {
     fn normal_log_folder_creates_and_populates_watchdog_and_daemon_logs() {
         use tracing_subscriber::prelude::*;
 
+        let _guard = LOGGING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = TestRoot::new("normal-logs");
         let dir = temp.root.join("logs");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1129,6 +1139,7 @@ mod tests {
             tracing_subscriber::filter::LevelFilter::TRACE,
         ));
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             reset_daemon_error_log(&daemon_error);
             info!("leopardwm-watchdog starting");
         });
