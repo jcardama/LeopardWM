@@ -811,6 +811,8 @@ pub(crate) fn should_skip_window_by_class(class_name: &str) -> bool {
         "LeopardWMThumbnailHost",      // Our own DWM thumbnail host
         "LeopardWMOverview",           // Our own overview overlay
         "LeopardWMOverviewMask",       // Our own overview corner-cap mask layer
+        "LeopardWMOverviewStrip",      // Our own strip overview overlay
+        "LeopardWMOverviewPicture",    // Picture of a border or tab strip for it
     ];
 
     SKIP_CLASSES.contains(&class_name)

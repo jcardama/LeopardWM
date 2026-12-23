@@ -3607,7 +3607,7 @@ pub fn visible_rect_to_frame_rect(
     )
 }
 
-fn frame_rect_to_visible_rect(
+pub(crate) fn frame_rect_to_visible_rect(
     frame_rect: Rect,
     insets: (i32, i32, i32, i32),
     high_contrast: bool,

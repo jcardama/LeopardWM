@@ -323,7 +323,7 @@ impl AppState {
         self.show_border(wid);
         #[cfg(not(test))]
         {
-            let _ = leopardwm_platform_win32::set_foreground_window(wid);
+            let _ = self.activate_window(wid);
         }
         true
     }

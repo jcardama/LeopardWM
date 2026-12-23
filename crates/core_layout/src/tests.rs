@@ -7832,6 +7832,39 @@ mod tests {
     }
 
     #[test]
+    fn settled_placements_are_where_a_running_scroll_ends() {
+        let viewport = Rect::new(0, 0, 1000, 600);
+        let mut ws = Workspace::with_gaps(10, 10);
+        ws.set_row_layout(&[0.5, 0.5]);
+        for row in 0..2 {
+            ws.focus_row(row);
+            for column in 0..3 {
+                let wid = (row * 10 + column + 1) as u64;
+                ws.insert_window(wid, Some(600)).unwrap();
+            }
+        }
+        ws.set_scroll_offset_for_row(0, 100.0);
+        ws.set_scroll_offset_for_row(1, 200.0);
+        let summary = |placements: Vec<WindowPlacement>| -> Vec<_> {
+            placements
+                .into_iter()
+                .map(|p| (p.window_id, p.rect, p.visibility))
+                .collect()
+        };
+        assert_eq!(
+            summary(ws.compute_settled_placements(viewport)),
+            summary(ws.compute_placements(viewport))
+        );
+
+        ws.animate_scroll_to_for_row(1, 600.0, Some(200), Some(Easing::Linear));
+        ws.tick_animation(50);
+        let settled = summary(ws.compute_settled_placements(viewport));
+        assert_ne!(settled, summary(ws.compute_placements_animated(viewport)));
+        ws.tick_animation(150);
+        assert_eq!(settled, summary(ws.compute_placements_animated(viewport)));
+    }
+
+    #[test]
     fn preset_resize_preview_matches_release_scroll_without_mutating_workspace() {
         let mut previews = Vec::new();
         let mut landings = Vec::new();

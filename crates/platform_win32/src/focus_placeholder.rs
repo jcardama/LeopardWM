@@ -234,6 +234,19 @@ impl FocusPlaceholder {
         transfer_foreground(expected_hwnd, hwnd)
     }
 
+    /// Make the placeholder what Windows activates when the foreground window
+    /// closes, without activating it now.
+    pub fn stand_by(&self, work_area: Rect) -> Result<(), Win32Error> {
+        let hwnd = HWND(self.hwnd as *mut c_void);
+        let (x, y) = work_area_center(work_area);
+        let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        crate::window_ops::record_set_window_pos("focus_placeholder::stand_by", hwnd, flags);
+        let after = crate::focus::behind_foreground(hwnd);
+        unsafe { SetWindowPos(hwnd, Some(after), x, y, 1, 1, flags) }.map_err(|error| {
+            Win32Error::SetPositionFailed(format!("Could not position focus placeholder: {error}"))
+        })
+    }
+
     /// The caller checked that this placeholder owns foreground. Recheck at
     /// transfer time; on cancellation hide only our own window and let Windows
     /// choose a visible fallback rather than forcing another app to the front.

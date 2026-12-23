@@ -328,6 +328,11 @@ impl BorderFrame {
         }
     }
 
+    /// Whether the frame is always on top, as it is around a window that is.
+    pub fn is_topmost(&self) -> bool {
+        window_is_topmost(self.hwnd)
+    }
+
     fn live_target(&self, target_hwnd: u64) -> Option<HWND> {
         let target = HWND(target_hwnd as *mut c_void);
         if target.is_invalid() || unsafe { !IsWindow(Some(target)).as_bool() } {
@@ -471,9 +476,7 @@ impl BorderFrame {
         width: u32,
         position: BorderPosition,
     ) {
-        let bw = width as f32;
-
-        let (color_bgr, base_radius) = {
+        let (color_bgr, corner_radius) = {
             let mut state = BORDER_STATE.lock().unwrap();
             state.cached_w = w;
             state.cached_h = h;
@@ -483,129 +486,157 @@ impl BorderFrame {
             state.cached_corner_radius = state.corner_radius;
             (state.color_bgr, state.corner_radius)
         };
+        let overlay = leopardwm_core_layout::Rect::new(x, y, w, h);
+        paint_frame(
+            self.hwnd,
+            overlay,
+            width,
+            position,
+            color_bgr,
+            corner_radius,
+        );
+    }
+}
 
-        let cb = ((color_bgr >> 16) & 0xFF) as u8;
-        let cg = ((color_bgr >> 8) & 0xFF) as u8;
-        let cr = (color_bgr & 0xFF) as u8;
+/// Move the layered window `hwnd` to `overlay` (screen coordinates) and draw a
+/// frame along its edges. `corner_radius` is that of the window it surrounds.
+pub(crate) fn paint_frame(
+    hwnd: HWND,
+    overlay: leopardwm_core_layout::Rect,
+    width: u32,
+    position: BorderPosition,
+    color_bgr: u32,
+    corner_radius: f32,
+) {
+    let leopardwm_core_layout::Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = overlay;
+    let bw = width as f32;
 
-        let (outer_r, inner_r) = match position {
-            BorderPosition::Outside => {
-                // Rect was shrunk by 1px, so visual radius is base - 1.
-                let visual_r = (base_radius - 1.0).max(0.0);
-                let outer = visual_r + bw;
-                let inner = visual_r;
-                (outer, inner)
-            }
-            BorderPosition::Inside => {
-                let outer = base_radius;
-                let inner = (base_radius - bw).max(0.0);
-                (outer, inner)
-            }
+    let cb = ((color_bgr >> 16) & 0xFF) as u8;
+    let cg = ((color_bgr >> 8) & 0xFF) as u8;
+    let cr = (color_bgr & 0xFF) as u8;
+
+    let (outer_r, inner_r) = match position {
+        BorderPosition::Outside => {
+            // Rect was shrunk by 1px, so visual radius is base - 1.
+            let visual_r = (corner_radius - 1.0).max(0.0);
+            let outer = visual_r + bw;
+            let inner = visual_r;
+            (outer, inner)
+        }
+        BorderPosition::Inside => {
+            let outer = corner_radius;
+            let inner = (corner_radius - bw).max(0.0);
+            (outer, inner)
+        }
+    };
+
+    let wf = w as f32;
+    let hf = h as f32;
+
+    unsafe {
+        // Create a 32-bit top-down DIB section for per-pixel alpha
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // negative = top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
         };
 
-        let wf = w as f32;
-        let hf = h as f32;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(hbitmap) = hbitmap else {
+            return;
+        };
 
-        unsafe {
-            // Create a 32-bit top-down DIB section for per-pixel alpha
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // negative = top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
 
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-            let Ok(hbitmap) = hbitmap else {
-                return;
-            };
+        // Only iterate over pixels near the border edges (optimization).
+        // The band must be wide enough to capture corner rounding where the
+        // inner SDF curves away, extending border pixels further inward.
+        let margin = 1.5f32;
+        let band = bw + inner_r + margin;
 
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        for py in 0..h {
+            let pyf = py as f32 + 0.5;
+            let in_top_band = pyf < band;
+            let in_bottom_band = pyf > hf - band;
+            let in_vert_band = in_top_band || in_bottom_band;
 
-            // Only iterate over pixels near the border edges (optimization).
-            // The band must be wide enough to capture corner rounding where the
-            // inner SDF curves away, extending border pixels further inward.
-            let margin = 1.5f32;
-            let band = bw + inner_r + margin;
+            for px in 0..w {
+                let pxf = px as f32 + 0.5;
 
-            for py in 0..h {
-                let pyf = py as f32 + 0.5;
-                let in_top_band = pyf < band;
-                let in_bottom_band = pyf > hf - band;
-                let in_vert_band = in_top_band || in_bottom_band;
-
-                for px in 0..w {
-                    let pxf = px as f32 + 0.5;
-
-                    if !in_vert_band {
-                        let in_left_band = pxf < band;
-                        let in_right_band = pxf > wf - band;
-                        if !in_left_band && !in_right_band {
-                            continue;
-                        }
-                    }
-
-                    let sdf_outer = rounded_rect_sdf(pxf, pyf, 0.0, 0.0, wf, hf, outer_r);
-                    let sdf_inner =
-                        rounded_rect_sdf(pxf, pyf, bw, bw, wf - 2.0 * bw, hf - 2.0 * bw, inner_r);
-
-                    // Anti-aliased alpha: smooth transition at both edges
-                    let alpha_outer = clamp(0.5 - sdf_outer, 0.0, 1.0);
-                    let alpha_inner = clamp(sdf_inner + 0.5, 0.0, 1.0);
-                    let alpha = alpha_outer * alpha_inner;
-
-                    if alpha > 0.0 {
-                        let a = (alpha * 255.0) as u8;
-                        // Premultiplied alpha (required by UpdateLayeredWindow + AC_SRC_ALPHA)
-                        let pr = (cr as u32 * a as u32 / 255) as u8;
-                        let pg = (cg as u32 * a as u32 / 255) as u8;
-                        let pb = (cb as u32 * a as u32 / 255) as u8;
-                        // BGRA pixel (little-endian: B, G, R, A)
-                        pixels[(py * w + px) as usize] =
-                            (a as u32) << 24 | (pr as u32) << 16 | (pg as u32) << 8 | pb as u32;
+                if !in_vert_band {
+                    let in_left_band = pxf < band;
+                    let in_right_band = pxf > wf - band;
+                    if !in_left_band && !in_right_band {
+                        continue;
                     }
                 }
+
+                let sdf_outer = rounded_rect_sdf(pxf, pyf, 0.0, 0.0, wf, hf, outer_r);
+                let sdf_inner =
+                    rounded_rect_sdf(pxf, pyf, bw, bw, wf - 2.0 * bw, hf - 2.0 * bw, inner_r);
+
+                // Anti-aliased alpha: smooth transition at both edges
+                let alpha_outer = clamp(0.5 - sdf_outer, 0.0, 1.0);
+                let alpha_inner = clamp(sdf_inner + 0.5, 0.0, 1.0);
+                let alpha = alpha_outer * alpha_inner;
+
+                if alpha > 0.0 {
+                    let a = (alpha * 255.0) as u8;
+                    // Premultiplied alpha (required by UpdateLayeredWindow + AC_SRC_ALPHA)
+                    let pr = (cr as u32 * a as u32 / 255) as u8;
+                    let pg = (cg as u32 * a as u32 / 255) as u8;
+                    let pb = (cb as u32 * a as u32 / 255) as u8;
+                    // BGRA pixel (little-endian: B, G, R, A)
+                    pixels[(py * w + px) as usize] =
+                        (a as u32) << 24 | (pr as u32) << 16 | (pg as u32) << 8 | pb as u32;
+                }
             }
-
-            let hdc_screen = GetDC(None);
-            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-            let old = SelectObject(hdc_mem, hbitmap.into());
-
-            let pt_dst = POINT { x, y };
-            let sz = SIZE { cx: w, cy: h };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            crate::window_ops::record_update_layered_window("border::paint", self.hwnd);
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                Some(hdc_screen),
-                Some(&pt_dst),
-                Some(&sz),
-                Some(hdc_mem),
-                Some(&pt_src),
-                windows::Win32::Foundation::COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-
-            SelectObject(hdc_mem, old);
-            let _ = DeleteDC(hdc_mem);
-            ReleaseDC(None, hdc_screen);
-            let _ = DeleteObject(hbitmap.into());
         }
+
+        let hdc_screen = GetDC(None);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let old = SelectObject(hdc_mem, hbitmap.into());
+
+        let pt_dst = POINT { x, y };
+        let sz = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        crate::window_ops::record_update_layered_window("border::paint", hwnd);
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(hdc_screen),
+            Some(&pt_dst),
+            Some(&sz),
+            Some(hdc_mem),
+            Some(&pt_src),
+            windows::Win32::Foundation::COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+
+        SelectObject(hdc_mem, old);
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
+        let _ = DeleteObject(hbitmap.into());
     }
 }
 

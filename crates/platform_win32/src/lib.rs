@@ -20,6 +20,7 @@ pub mod keyboard_hook;
 pub mod mouse_hook;
 pub mod overlay;
 pub mod overview;
+pub mod overview_strip;
 mod raw_touchpad;
 pub mod shell;
 pub mod snapshot;
@@ -78,7 +79,7 @@ pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, Wi
 pub use focus::{
     close_window, current_event_time_ms, get_foreground_window, ms_since_last_user_input,
     raise_window_no_activate, restore_window_no_activate, set_foreground_window,
-    warp_cursor_to_window,
+    stack_behind_foreground, warp_cursor_to_window,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;

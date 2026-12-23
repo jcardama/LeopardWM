@@ -62,7 +62,7 @@ fn marked(window: HWND) -> bool {
     !unsafe { GetPropW(window, RECORD) }.0.is_null()
 }
 
-fn is_topmost(window: HWND) -> bool {
+pub(crate) fn is_topmost(window: HWND) -> bool {
     unsafe { GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
@@ -181,7 +181,8 @@ fn emergency_demote(id: WindowId) {
     }
 }
 
-fn z_order() -> Vec<WindowId> {
+/// Every top-level window, front to back.
+pub fn z_order() -> Vec<WindowId> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     let mut next = unsafe { GetTopWindow(None).ok() };

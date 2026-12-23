@@ -1102,7 +1102,7 @@ impl AppState {
     /// follow only if the window is still in a workspace. The border stays hidden:
     /// monocle fullscreen has no focus ring, matching `focus_in_fullscreen`.
     fn reassert_fullscreen_focus(&mut self, fs_wid: u64) {
-        if let Err(e) = leopardwm_platform_win32::set_foreground_window(fs_wid) {
+        if let Err(e) = self.activate_window(fs_wid) {
             debug!(
                 "Could not raise fullscreen window {} to the top: {:?}",
                 fs_wid, e
@@ -2161,11 +2161,14 @@ impl AppState {
             };
         };
         // During an Overview reveal the placeholder holds foreground for the
-        // selected tile. It is not a replacement that can take over on close.
+        // selected tile, and the open strip overview holds it for the focused
+        // window. Neither is a replacement that can take over on close.
         let foreground = foreground.filter(|&id| {
-            self.focus_placeholder
-                .as_ref()
-                .is_none_or(|placeholder| placeholder.window_id() != id)
+            self.open_strip.is_none()
+                && self
+                    .focus_placeholder
+                    .as_ref()
+                    .is_none_or(|placeholder| placeholder.window_id() != id)
         });
         // Foreground evidence naming this HWND is the live replacement, not the
         // window that just left. Do not recover onto another managed window,
@@ -2315,7 +2318,7 @@ impl AppState {
         self.move_origins.remove(&hwnd);
         self.focused_monitor = to_mid;
         self.previous_focused_hwnd = Some(hwnd);
-        if let Err(e) = leopardwm_platform_win32::set_foreground_window(hwnd) {
+        if let Err(e) = self.activate_window(hwnd) {
             debug!("Could not foreground pulled window {}: {:?}", hwnd, e);
         }
         self.start_layout_transition(snapshot);
@@ -2446,7 +2449,7 @@ impl AppState {
         // reduced, otherwise hide the leaving windows immediately so they
         // don't linger as ghosts (reduce_motion skips the transition that
         // would otherwise move them off-screen).
-        let animating = !start_rects.is_empty() && !self.reduce_motion;
+        let animating = !start_rects.is_empty() && self.desktop_may_animate();
         for placement in &old_placements {
             if !animating || placement.visibility != leopardwm_core_layout::Visibility::Visible {
                 #[cfg(not(test))]
@@ -2538,6 +2541,9 @@ impl AppState {
     /// Also release live hidden unmanaged foregrounds and transient console hosts,
     /// so their exit cannot return focus to a parked window and switch back.
     pub(crate) fn release_parked_foreground(&mut self) {
+        if self.strip_keeps_foreground() {
+            return;
+        }
         #[cfg(test)]
         let foreground = self.injected_foreground_hwnd.flatten();
         #[cfg(not(test))]
@@ -2571,6 +2577,11 @@ impl AppState {
             }
         };
 
+        self.hand_foreground_to_placeholder(hwnd, reason);
+    }
+
+    /// `hwnd` must hold the foreground now.
+    pub(crate) fn hand_foreground_to_placeholder(&mut self, hwnd: u64, reason: &str) {
         info!(
             "Attempting foreground handoff for window {} to the focus placeholder: {}",
             hwnd, reason
@@ -2756,6 +2767,10 @@ impl AppState {
     }
 
     fn on_window_focused(&mut self, hwnd: u64, event_time_ms: u32) {
+        if self.strip_ignores_focus_of(hwnd) {
+            debug!("Ignoring focus of {} under the strip overview", hwnd);
+            return;
+        }
         let skip_reveal = self
             .left_insert_focus_reveal_guards
             .remove(&hwnd)
@@ -5021,7 +5036,9 @@ impl AppState {
     }
 
     fn apply_focus_follows_mouse_inner(&mut self, hwnd: u64, hover_id: Option<u64>) -> bool {
-        if leopardwm_platform_win32::focus_placeholder::is_focus_placeholder(hwnd) {
+        if leopardwm_platform_win32::focus_placeholder::is_focus_placeholder(hwnd)
+            || self.open_strip.is_some()
+        {
             return false;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {

@@ -460,6 +460,12 @@ impl AppState {
         // tiling is paused, when apply_layout is a no-op.
         self.position_scratchpad_window(wid, rect, frame_insets);
         let _ = self.apply_layout();
+        if self.open_strip.is_some() {
+            // No focus event comes while the strip overview keeps the foreground.
+            self.previous_focused_hwnd = Some(wid);
+            self.sync_foreground_window();
+            return true;
+        }
         // Deliberately do NOT pre-set previous_focused_hwnd here. Setting
         // the OS foreground fires EVENT_SYSTEM_FOREGROUND; the Focused
         // handler then shows the border once the window has composited at
@@ -551,7 +557,7 @@ impl AppState {
             let _ = ws.focus_window(wid);
         }
         self.previous_focused_hwnd = Some(wid);
-        crate::ui_sync::restore_minimized_for_focus(wid);
+        self.restore_minimized_for_focus(wid);
         Some(wid)
     }
 }

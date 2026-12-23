@@ -177,7 +177,7 @@ impl AppState {
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
-        if self.reduce_motion {
+        if !self.desktop_may_animate() {
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -193,7 +193,7 @@ impl AppState {
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
-        if self.reduce_motion {
+        if !self.desktop_may_animate() {
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -282,7 +282,7 @@ impl AppState {
         exit_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
     ) {
-        if self.reduce_motion {
+        if !self.desktop_may_animate() {
             return;
         }
         self.abort_active_ghost_transition();
@@ -712,6 +712,20 @@ impl AppState {
         (live, ghosts)
     }
 
+    /// Whether windows on the desktop may animate now. Under the strip overview
+    /// they go straight to their final positions: only its camera moves, and a
+    /// ghost's second DWM thumbnail of a window can break the overlay's own.
+    pub(crate) fn desktop_may_animate(&self) -> bool {
+        !self.reduce_motion && self.covered_monitor.is_none()
+    }
+
+    pub(crate) fn sync_workspace_motion(&mut self) {
+        let reduce = !self.desktop_may_animate();
+        for ws in self.workspaces.values_mut().flatten() {
+            ws.set_reduce_motion(reduce);
+        }
+    }
+
     pub(crate) fn refresh_reduce_motion(&mut self) {
         let windows_animations_enabled = leopardwm_platform_win32::are_animations_enabled();
         self.windows_animations_enabled = windows_animations_enabled;
@@ -722,11 +736,7 @@ impl AppState {
         );
         if should_reduce != self.reduce_motion {
             self.reduce_motion = should_reduce;
-            for ws_vec in self.workspaces.values_mut() {
-                for ws in ws_vec.iter_mut() {
-                    ws.set_reduce_motion(should_reduce);
-                }
-            }
+            self.sync_workspace_motion();
             info!(
                 "Animations {}",
                 if should_reduce { "disabled" } else { "enabled" }
