@@ -3634,6 +3634,10 @@ async fn handle_overview_event(
         }
         // Carries no action: the after-event reconcile releases overlay suppression.
         OverviewEvent::CloseFinished => {}
+        // Only the strip layout sends these.
+        OverviewEvent::Navigate { .. }
+        | OverviewEvent::FocusWorkspace(_)
+        | OverviewEvent::Close { .. } => {}
     }
     let mut state = ctx.state.lock().await;
     if state.is_animating() && !*ctx.animation_active {
