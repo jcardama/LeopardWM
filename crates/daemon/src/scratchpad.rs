@@ -94,6 +94,22 @@ where
     })
 }
 
+#[cfg(not(test))]
+fn scratchpad_identity_matches(wid: u64, expected_token: Option<u64>) -> bool {
+    if !leopardwm_platform_win32::is_window_valid(wid) {
+        return false;
+    }
+    match expected_token {
+        Some(token) => {
+            leopardwm_platform_win32::read_managed_lifetime_token(wid)
+                .ok()
+                .flatten()
+                == Some(token)
+        }
+        None => true,
+    }
+}
+
 impl AppState {
     fn depart_stale_stashed_scratchpad(&mut self) {
         if let Some(pad) = self.scratchpad.filter(|pad| !pad.shown) {
@@ -230,18 +246,28 @@ impl AppState {
         }
     }
 
-    fn position_scratchpad_window(&self, wid: u64, rect: Rect, frame_insets: Option<FrameInsets>) {
+    fn position_scratchpad_window(
+        &self,
+        wid: u64,
+        rect: Rect,
+        frame_insets: Option<FrameInsets>,
+    ) -> leopardwm_platform_win32::PositionOutcome {
         #[cfg(not(test))]
         {
+            let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
             let frame_rect = scratchpad_direct_frame_rect(
                 rect,
                 frame_insets,
                 leopardwm_platform_win32::is_high_contrast_enabled(),
             );
-            let _ = leopardwm_platform_win32::position_window(wid, frame_rect);
+            leopardwm_platform_win32::position_window_with_identity(wid, frame_rect, expected_token)
+                .unwrap_or(leopardwm_platform_win32::PositionOutcome::SkippedIdentity)
         }
         #[cfg(test)]
-        let _ = (wid, rect, frame_insets);
+        {
+            let _ = (wid, rect, frame_insets);
+            leopardwm_platform_win32::PositionOutcome::Positioned
+        }
     }
 
     /// Designate the focused window as the scratchpad and hide it. If a
@@ -379,7 +405,11 @@ impl AppState {
             .is_some_and(|ws| ws.is_minimized(wid));
         self.detach_window_from_workspace(wid);
         #[cfg(not(test))]
-        leopardwm_platform_win32::dwm_uncloak_window(wid);
+        let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+        #[cfg(not(test))]
+        if scratchpad_identity_matches(wid, expected_token) {
+            leopardwm_platform_win32::dwm_uncloak_window(wid);
+        }
         let reinserted = self
             .focused_workspace_mut()
             .map(|ws| {
@@ -400,6 +430,13 @@ impl AppState {
             .unwrap_or(false);
         if reinserted {
             self.forget_stashed_windows(&[wid]);
+            #[cfg(not(test))]
+            {
+                let _ = leopardwm_platform_win32::mark_placement_owner_if_unresponsive(
+                    wid,
+                    expected_token,
+                );
+            }
         } else {
             // Reattach failed (no workspace, or a duplicate that detach
             // somehow missed). The window is uncloaked but may still be
@@ -410,7 +447,7 @@ impl AppState {
                 wid
             );
             let rect = self.centered_float_rect();
-            self.position_scratchpad_window(wid, rect, frame_insets);
+            let _ = self.position_scratchpad_window(wid, rect, frame_insets);
         }
     }
 
@@ -424,8 +461,12 @@ impl AppState {
         self.detach_window_from_workspace(wid);
         #[cfg(not(test))]
         {
-            leopardwm_platform_win32::dwm_cloak_window(wid);
-            let _ = leopardwm_platform_win32::move_window_offscreen(wid);
+            let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+            if leopardwm_platform_win32::move_window_offscreen_with_identity(wid, expected_token)
+                .unwrap_or(false)
+            {
+                leopardwm_platform_win32::dwm_cloak_window(wid);
+            }
         }
     }
 
@@ -436,7 +477,11 @@ impl AppState {
     fn scratchpad_show(&mut self, wid: u64, rect: Rect, frame_insets: Option<FrameInsets>) -> bool {
         self.detach_window_from_workspace(wid);
         #[cfg(not(test))]
-        leopardwm_platform_win32::dwm_uncloak_window(wid);
+        let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+        #[cfg(not(test))]
+        if scratchpad_identity_matches(wid, expected_token) {
+            leopardwm_platform_win32::dwm_uncloak_window(wid);
+        }
         let floated = self
             .focused_workspace_mut()
             .map(|ws| {
@@ -451,14 +496,14 @@ impl AppState {
             // Uncloaked but not attached to a workspace. Pull it on-screen so
             // the now-visible window is not stranded at its off-screen park.
             warn!("Scratchpad: could not float window {} on summon", wid);
-            self.position_scratchpad_window(wid, rect, frame_insets);
+            let _ = self.position_scratchpad_window(wid, rect, frame_insets);
             return false;
         }
         self.forget_stashed_windows(&[wid]);
         // Rehome the parked HWND from the pre-hide inset record before layout
         // can query frame metrics. This is also the positioning path while
         // tiling is paused, when apply_layout is a no-op.
-        self.position_scratchpad_window(wid, rect, frame_insets);
+        let outcome = self.position_scratchpad_window(wid, rect, frame_insets);
         let _ = self.apply_layout();
         // Deliberately do NOT pre-set previous_focused_hwnd here. Setting
         // the OS foreground fires EVENT_SYSTEM_FOREGROUND; the Focused
@@ -469,8 +514,24 @@ impl AppState {
         // track the stale rect — the "no border on first summon" bug.
         #[cfg(not(test))]
         {
-            let _ = leopardwm_platform_win32::set_foreground_window(wid);
+            match outcome {
+                leopardwm_platform_win32::PositionOutcome::Positioned => {
+                    if scratchpad_identity_matches(wid, expected_token) {
+                        let _ = leopardwm_platform_win32::set_foreground_window(wid);
+                    }
+                }
+                leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked => {
+                    let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(
+                        wid,
+                        expected_token,
+                    );
+                }
+                leopardwm_platform_win32::PositionOutcome::DeferredUnresponsive
+                | leopardwm_platform_win32::PositionOutcome::SkippedIdentity => {}
+            }
         }
+        #[cfg(test)]
+        let _ = outcome;
         true
     }
 

@@ -367,6 +367,33 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
     }
 }
 
+/// Set the foreground window only when `window_id` still matches
+/// `expected_token` and its owner thread answers a 50 ms responsiveness probe.
+/// Returns `Ok(false)` without restoring, attaching input queues, or raising
+/// when the identity changed or the owner appears hung.
+pub fn set_foreground_window_if_responsive(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<bool, Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    let Some(identity) = crate::window_identity::capture_window_identity(hwnd) else {
+        return Ok(false);
+    };
+    if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
+        return Ok(false);
+    }
+    if !crate::placement::placement_owner_answers(hwnd, 50) {
+        return Ok(false);
+    }
+    if !crate::window_identity::window_identity_matches(hwnd, identity) {
+        return Ok(false);
+    }
+    set_foreground_window(window_id)
+}
+
 const RAISE_WINDOW_FLAGS: SET_WINDOW_POS_FLAGS =
     SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
 

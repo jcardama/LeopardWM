@@ -84,17 +84,101 @@ fn move_window_offscreen_with_flags(
     Ok(false)
 }
 
-/// Synchronously move and resize a window to `rect` AND raise it to the
-/// top of the normal (non-topmost) window band. No activation, no async.
-///
-/// Raising matters for a freshly-summoned scratchpad: the focus border
-/// tracks the window at its own z-level, so the window must be above the
-/// previously-focused window for the border to be visible. The move is
-/// synchronous so the window's rect is correct immediately (the async
-/// layout pass would otherwise leave it stale).
-pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error> {
+/// Outcome of [`position_window_with_identity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionOutcome {
+    Positioned,
+    DeferredAlreadyMarked,
+    DeferredUnresponsive,
+    SkippedIdentity,
+}
+
+/// Move a window to the off-screen sentinel position only when its handle still
+/// matches `expected_token`. Unresponsive owners are marked and sealed on the
+/// placement mover instead of blocking the caller. Returns `Ok(false)` when
+/// skipped due to an identity mismatch.
+pub fn move_window_offscreen_with_identity(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<bool, Win32Error> {
+    let check = crate::placement::check_and_mark_placement_owner(window_id, expected_token)?;
+    let (identity, marked) = match check {
+        crate::placement::PlacementOwnerCheck::IdentityMismatch => return Ok(false),
+        crate::placement::PlacementOwnerCheck::AlreadyMarked(identity)
+        | crate::placement::PlacementOwnerCheck::JustMarked(identity) => (identity, true),
+        crate::placement::PlacementOwnerCheck::Responsive(identity) => (identity, false),
+    };
     let hwnd = window_id_to_hwnd(window_id)?;
-    crate::placement::note_synchronous_move(window_id);
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(false);
+    }
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    if marked {
+        crate::placement::seal_marked_position(
+            hwnd,
+            window_id,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            flags,
+        );
+        return Ok(true);
+    }
+    crate::window_ops::record_set_window_pos("visibility::move_window_offscreen", hwnd, flags);
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(false);
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            0,
+            0,
+            flags,
+        )
+        .map_err(|e| {
+            Win32Error::SetPositionFailed(format!(
+                "Failed to move window {} offscreen: {}",
+                window_id, e
+            ))
+        })?;
+    }
+    Ok(true)
+}
+
+/// Move and resize a window to `rect` AND raise it to the top of the normal
+/// (non-topmost) window band without activation.
+///
+/// Raising matters for a freshly-summoned scratchpad: the focus border tracks
+/// the window at its own z-level, so the window must be above the
+/// previously-focused window for the border to be visible. Responsive owners
+/// move synchronously; unresponsive owners are marked and sealed on the
+/// placement mover so the caller does not block.
+pub fn position_window_with_identity(
+    window_id: WindowId,
+    rect: Rect,
+    expected_token: Option<u64>,
+) -> Result<PositionOutcome, Win32Error> {
+    let check = crate::placement::check_and_mark_placement_owner(window_id, expected_token)?;
+    let (identity, outcome) = match check {
+        crate::placement::PlacementOwnerCheck::IdentityMismatch => {
+            return Ok(PositionOutcome::SkippedIdentity);
+        }
+        crate::placement::PlacementOwnerCheck::AlreadyMarked(identity) => {
+            (identity, PositionOutcome::DeferredAlreadyMarked)
+        }
+        crate::placement::PlacementOwnerCheck::JustMarked(identity) => {
+            (identity, PositionOutcome::DeferredUnresponsive)
+        }
+        crate::placement::PlacementOwnerCheck::Responsive(identity) => {
+            (identity, PositionOutcome::Positioned)
+        }
+    };
+    let hwnd = window_id_to_hwnd(window_id)?;
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(PositionOutcome::SkippedIdentity);
+    }
     let frame_refresh = crate::window_style::frame_refresh(window_id, hwnd);
     let flags = SWP_NOACTIVATE
         | if frame_refresh.is_some() {
@@ -102,7 +186,15 @@ pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error
         } else {
             SET_WINDOW_POS_FLAGS(0)
         };
+    if outcome != PositionOutcome::Positioned {
+        crate::placement::seal_marked_rect(hwnd, window_id, rect, flags, frame_refresh);
+        return Ok(outcome);
+    }
+    crate::placement::note_synchronous_move(window_id);
     crate::window_ops::record_set_window_pos("visibility::position_window", hwnd, flags);
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(PositionOutcome::SkippedIdentity);
+    }
     unsafe {
         SetWindowPos(
             hwnd,
@@ -120,7 +212,14 @@ pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error
     if let Some(mark) = frame_refresh {
         crate::placement::clear_frame_refresh_at_target(window_id, hwnd, mark, rect, flags);
     }
-    Ok(())
+    Ok(PositionOutcome::Positioned)
+}
+
+/// Move and resize a window to `rect` AND raise it to the top of the normal
+/// (non-topmost) window band without activation. Unresponsive owners are
+/// marked and sealed on the placement mover.
+pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error> {
+    position_window_with_identity(window_id, rect, None).map(|_| ())
 }
 
 fn compute_restore_rect_from_offscreen(current_rect: &Rect, work_area: &Rect) -> Rect {

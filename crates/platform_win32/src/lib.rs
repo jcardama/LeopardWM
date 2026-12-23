@@ -78,7 +78,8 @@ pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, Wi
 pub use focus::{
     close_window, current_event_time_ms, cursor_warp_point_in_bounds, get_foreground_window,
     ms_since_last_user_input, raise_window_no_activate, restore_window_no_activate,
-    set_foreground_window, warp_cursor_to_point, warp_cursor_to_window,
+    set_foreground_window, set_foreground_window_if_responsive, warp_cursor_to_point,
+    warp_cursor_to_window,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;
@@ -87,10 +88,11 @@ pub use placement::{
     clear_inset_cache, drain_ghost_cloaked, dwm_cloak_window, dwm_uncloak_all, dwm_uncloak_window,
     forget_offscreen_placement, get_window_frame_insets, get_window_invisible_insets,
     get_window_style_bits, is_placement_cloaked, is_placement_parked, mark_ghost_cloaked,
-    offscreen_placement_matches, park_window_for_placement, park_windows_for_placement,
-    pending_async_position, set_dwm_transitions_disabled, stop_placement_mover,
-    unmark_ghost_cloaked, visible_rect_to_frame_rect, wait_for_animation_positions,
-    ApplyPlacementsResult, HeightViolation, PlacementCache, PlacementLanding, WidthViolation,
+    mark_placement_owner_if_unresponsive, offscreen_placement_matches, park_window_for_placement,
+    park_windows_for_placement, pending_async_position, set_dwm_transitions_disabled,
+    stop_placement_mover, unmark_ghost_cloaked, visible_rect_to_frame_rect,
+    wait_for_animation_positions, ApplyPlacementsResult, HeightViolation, PlacementCache,
+    PlacementLanding, WidthViolation,
 };
 pub use system::{
     are_animations_enabled, current_session_logon_epoch_seconds, get_system_highlight_color_bgr,
@@ -101,12 +103,12 @@ pub use types::{MonitorId, MonitorInfo, PlatformConfig, Win32Error, WindowInfo};
 pub use virtual_desktop::{is_window_on_current_virtual_desktop, warm_virtual_desktop_queries};
 pub use visibility::{
     cascade_windows, emergency_restore_windows, is_move_offscreen_sentinel_position,
-    is_move_offscreen_sentinel_rect, move_window_offscreen, position_window,
-    queue_window_offscreen, restore_all_windows_moved_offscreen_best_effort,
-    restore_managed_windows_for_orderly_quit, restore_parked_windows_before_exit,
-    restore_window_moved_offscreen, restore_windows_moved_offscreen,
-    restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
-    uncloak_all_visible_windows, ParkedRestore,
+    is_move_offscreen_sentinel_rect, move_window_offscreen, move_window_offscreen_with_identity,
+    position_window, position_window_with_identity, queue_window_offscreen,
+    restore_all_windows_moved_offscreen_best_effort, restore_managed_windows_for_orderly_quit,
+    restore_parked_windows_before_exit, restore_window_moved_offscreen,
+    restore_windows_moved_offscreen, restore_windows_moved_offscreen_and_uncloak,
+    uncloak_all_managed_windows, uncloak_all_visible_windows, ParkedRestore, PositionOutcome,
 };
 pub use window_identity::{
     clear_window_lifetime_token, read_managed_lifetime_token, read_window_lifetime_token,

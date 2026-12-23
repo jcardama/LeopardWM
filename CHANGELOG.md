@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **A frozen app no longer stalls LeopardWM when you show, hide, stash, or release its scratchpad.** Other windows and commands keep working, and the scratchpad catches up when it responds.
 - **A frozen app no longer stalls LeopardWM when you switch workspaces or quit.** Other windows and commands keep working, and the app's window catches up when it responds. Quitting also brings back windows that were still off-screen, even when their app is frozen.
 - **With `mouse_follows_focus` enabled, focusing a window across a workspace switch or horizontal scroll animation now moves the pointer to its settled position instead of the top-left corner of the screen.** (#265)
 - **The watchdog now starts and supervises the daemon even when its log folder or a log file is redirected or cannot be opened.** Redirected paths are still refused, working log files keep recording, and daemon stderr is discarded only when its error log cannot be opened.

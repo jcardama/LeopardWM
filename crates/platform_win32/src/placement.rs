@@ -454,6 +454,90 @@ pub(crate) fn seal_marked_position(
     true
 }
 
+pub(crate) fn seal_marked_rect(
+    hwnd: HWND,
+    window_id: WindowId,
+    rect: Rect,
+    flags: SET_WINDOW_POS_FLAGS,
+    frame_refresh: Option<u64>,
+) -> bool {
+    if !mover::is_marked(window_id) {
+        return false;
+    }
+    let entry = DeferEntry {
+        hwnd,
+        window_id,
+        x: rect.x,
+        y: rect.y,
+        w: rect.width,
+        h: rect.height,
+        layout_w: rect.width,
+        layout_h: rect.height,
+        insets: (0, 0, 0, 0),
+        inset_source: InsetSource::Fresh,
+        inset_generation: 0,
+        visibility: Visibility::Visible,
+        flags: flags & !SWP_NOSIZE,
+        column_index: usize::MAX,
+        offscreen_rect: None,
+        frame_refresh,
+    };
+    mover::seal(&entry);
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementOwnerCheck {
+    Responsive(WindowIdentity),
+    AlreadyMarked(WindowIdentity),
+    JustMarked(WindowIdentity),
+    IdentityMismatch,
+}
+
+pub(crate) fn check_and_mark_placement_owner(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<PlacementOwnerCheck, Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    let Some(identity) = capture_window_identity(hwnd) else {
+        return Ok(PlacementOwnerCheck::IdentityMismatch);
+    };
+    if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
+        return Ok(PlacementOwnerCheck::IdentityMismatch);
+    }
+    if mover::is_marked(window_id) {
+        return Ok(PlacementOwnerCheck::AlreadyMarked(identity));
+    }
+    let answered = placement_owner_answers(hwnd, 50);
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(PlacementOwnerCheck::IdentityMismatch);
+    }
+    if !answered {
+        mover::mark(window_id);
+        if !window_identity_matches(hwnd, identity) {
+            return Ok(PlacementOwnerCheck::IdentityMismatch);
+        }
+        return Ok(PlacementOwnerCheck::JustMarked(identity));
+    }
+    Ok(PlacementOwnerCheck::Responsive(identity))
+}
+
+/// Check a window's identity and mark its owner for the placement mover if it
+/// does not answer the 50 ms responsiveness probe. Returns `Ok(true)` when the
+/// window matches `expected_token` and is marked (already or just now).
+pub fn mark_placement_owner_if_unresponsive(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<bool, Win32Error> {
+    Ok(matches!(
+        check_and_mark_placement_owner(window_id, expected_token)?,
+        PlacementOwnerCheck::AlreadyMarked(_) | PlacementOwnerCheck::JustMarked(_)
+    ))
+}
+
 pub(crate) fn is_marked_placement_owner(window_id: WindowId) -> bool {
     mover::is_marked(window_id)
 }
