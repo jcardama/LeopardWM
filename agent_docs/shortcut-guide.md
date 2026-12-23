@@ -130,6 +130,11 @@ PowerToys does not expose fields for LeopardWM's F13-F24-as-modifier extension.
 Those chords are skipped with a warning until compatibility is verified.
 F13-F24 remain valid when used as the terminal trigger key.
 
+PowerToys also cannot represent side-specific modifiers (`LCtrl`, `RCtrl`,
+`RAlt`, `LShift`, `RShift`, `LWin`, `RWin`, or `Alt+RAlt`/`LAlt+RAlt`). Those
+chords are skipped with a warning rather than emitted as misleading generic
+shortcuts. `LAlt` normalizes to `Alt` and remains exportable.
+
 YAML is rendered deterministically using double-quoted, JSON-escaped scalar
 values. This avoids a new serialization dependency while remaining valid YAML.
 Installation writes a sibling temporary file and replaces the destination.

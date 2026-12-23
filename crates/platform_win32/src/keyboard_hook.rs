@@ -6,8 +6,8 @@
 //! Right Alt on international layouts) does not fire Ctrl+Alt binds.
 
 use crate::{
-    fn_mod_bit, recover_poisoned_mutex, HotkeyEvent, HotkeyId, Modifiers, Win32Error,
-    WM_QUIT_LLHOOK_THREAD,
+    fn_mod_bit, recover_poisoned_mutex, HeldModifiers, HotkeyEvent, HotkeyId, Modifiers,
+    Win32Error, WM_QUIT_LLHOOK_THREAD,
 };
 use std::cell::Cell;
 use std::sync::{
@@ -328,14 +328,34 @@ fn is_modifier_vk(vk: i32) -> bool {
     )
 }
 
-/// Find the bind matching exactly the held modifiers and key. Exact
-/// match means a superset (extra modifier held) does not fire it, matching
-/// `RegisterHotKey` semantics.
-fn find_bind(binds: &[HotkeyBind], held: Modifiers, vk: u32) -> Option<HotkeyBind> {
+fn find_bind_where(
+    binds: &[HotkeyBind],
+    held: HeldModifiers,
+    vk: u32,
+    predicate: impl Fn(&HotkeyBind) -> bool,
+) -> Option<HotkeyBind> {
     binds
         .iter()
-        .find(|b| b.vk == vk && b.modifiers == held)
+        .filter(|b| b.vk == vk && predicate(b) && b.modifiers.matches(held))
+        .max_by_key(|b| (b.modifiers.specificity(), b.modifiers.sides.bits()))
         .copied()
+}
+
+/// Find the best bind matching the held modifiers and key. Exact observed
+/// chord runs first (most specific side pattern wins regardless of order). Only
+/// when unmatched and both RAlt and LCtrl are held, retry after dropping ONLY
+/// LCtrl and only against bindings that explicitly require RAlt, so AltGr
+/// synthetic LCtrl never triggers non-RAlt bindings.
+fn find_bind(binds: &[HotkeyBind], held: HeldModifiers, vk: u32) -> Option<HotkeyBind> {
+    if let Some(bind) = find_bind_where(binds, held, vk, |_| true) {
+        return Some(bind);
+    }
+    if held.ralt && held.lctrl {
+        return find_bind_where(binds, held.without_lctrl(), vk, |b| {
+            b.modifiers.requires_ralt()
+        });
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +428,7 @@ pub(crate) fn pending_focus_lock_mask(vk: u32) -> Option<u16> {
         shift: down(VK_SHIFT),
         win: down(VK_LWIN) || down(VK_RWIN),
         fn_mods: 0,
+        ..Default::default()
     };
     focus_lock_mask(vk, held, live)
 }
@@ -418,28 +439,45 @@ pub(crate) fn mask_focus_lock(vk: u32) {
     }
 }
 
-fn menu_mask(modifiers: Modifiers) -> Option<u16> {
-    if modifiers.win && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+fn menu_mask_flags(ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<u16> {
+    if win && !ctrl && !alt && !shift {
         Some(VK_CONTROL as u16)
-    } else if modifiers.alt && !modifiers.ctrl {
+    } else if alt && !ctrl {
         Some(VK_MENU_MASK)
     } else {
         None
     }
 }
 
+fn menu_mask(modifiers: Modifiers) -> Option<u16> {
+    menu_mask_flags(
+        modifiers.ctrl,
+        modifiers.alt,
+        modifiers.shift,
+        modifiers.win,
+    )
+}
+
+fn menu_mask_for_held(held: HeldModifiers) -> Option<u16> {
+    menu_mask_flags(
+        held.lctrl || held.rctrl,
+        held.lalt || held.ralt,
+        held.lshift || held.rshift,
+        held.lwin || held.rwin,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decide(
     msg: KeyMsg,
     vk: u32,
-    held: Modifiers,
+    held: HeldModifiers,
     recording: bool,
     bindings: &HookBindings,
     fn_mask: u16,
     fn_held: u16,
     recording_fn_held: u16,
     is_new_press: bool,
-    alt_gr: bool,
     pending_recorded_vk: Option<u32>,
 ) -> Action {
     if msg == KeyMsg::Up {
@@ -475,14 +513,15 @@ fn decide(
         if fn_mod_bit(vk).is_some() {
             return Action::Swallow;
         }
-        if is_recording_control(vk, held) {
+        let generic = held.to_generic_modifiers();
+        if is_recording_control(vk, generic) {
             return Action::RecordingControl;
         }
-        return if is_new_press && crate::format_hotkey(held, vk).is_some() {
+        return if is_new_press && crate::format_hotkey(generic, vk).is_some() {
             Action::SwallowRecorded {
-                modifiers: held,
+                modifiers: generic,
                 vk,
-                mask: menu_mask(held),
+                mask: menu_mask_for_held(held),
             }
         } else {
             Action::Swallow
@@ -500,16 +539,12 @@ fn decide(
         return Action::Swallow;
     }
 
-    if alt_gr {
-        return Action::Pass;
-    }
-
     if let Some(bind) = find_bind(&bindings.binds, held, vk) {
         return Action::SwallowHotkey {
             event: HotkeyEvent { id: bind.id },
             emit: is_new_press,
             mask: if is_new_press {
-                menu_mask(bind.modifiers)
+                menu_mask_for_held(held)
             } else {
                 None
             },
@@ -875,34 +910,34 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
     // Only decides whether stale overview press ownership is dropped. Routing
     // looks the overview up again once matching is done.
     let overview_open_at_match = crate::overview::input_target().is_some();
-    let (held, alt_gr) = if msg == KeyMsg::Down {
-        (
-            Modifiers {
-                ctrl: GetAsyncKeyState(VK_LCONTROL) < 0 || GetAsyncKeyState(VK_RCONTROL) < 0,
-                alt: GetAsyncKeyState(VK_LMENU) < 0,
-                shift: GetAsyncKeyState(VK_LSHIFT) < 0 || GetAsyncKeyState(VK_RSHIFT) < 0,
-                win: GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0,
-                fn_mods: 0,
-            },
-            GetAsyncKeyState(VK_RMENU) < 0,
-        )
+    let held = if msg == KeyMsg::Down {
+        HeldModifiers {
+            lctrl: GetAsyncKeyState(VK_LCONTROL) < 0,
+            rctrl: GetAsyncKeyState(VK_RCONTROL) < 0,
+            lalt: GetAsyncKeyState(VK_LMENU) < 0,
+            ralt: GetAsyncKeyState(VK_RMENU) < 0,
+            lshift: GetAsyncKeyState(VK_LSHIFT) < 0,
+            rshift: GetAsyncKeyState(VK_RSHIFT) < 0,
+            lwin: GetAsyncKeyState(VK_LWIN) < 0,
+            rwin: GetAsyncKeyState(VK_RWIN) < 0,
+            fn_mods: 0,
+        }
     } else {
-        (Modifiers::default(), false)
+        HeldModifiers::default()
     };
     let mut overview_target = None;
-    let routed =
-        decide_key_if_owner(msg, kb, held, alt_gr, overview_open_at_match).and_then(|matched| {
-            route_key_if_owner(
-                msg,
-                kb.vkCode,
-                wparam.0 as u32 == WM_KEYDOWN,
-                matched,
-                || {
-                    overview_target = crate::overview::input_target();
-                    overview_target.is_some()
-                },
-            )
-        });
+    let routed = decide_key_if_owner(msg, kb, held, overview_open_at_match).and_then(|matched| {
+        route_key_if_owner(
+            msg,
+            kb.vkCode,
+            wparam.0 as u32 == WM_KEYDOWN,
+            matched,
+            || {
+                overview_target = crate::overview::input_target();
+                overview_target.is_some()
+            },
+        )
+    });
     match routed {
         Some(action) => {
             // Logging can block on I/O, so never under the owner lock `retire` waits for.
@@ -930,18 +965,16 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
 fn decide_key_if_owner(
     msg: KeyMsg,
     kb: &KBDLLHOOKSTRUCT,
-    held: Modifiers,
-    alt_gr: bool,
+    held: HeldModifiers,
     overview_open: bool,
 ) -> Option<Action> {
-    KEYBOARD_OWNER.commit(|| decide_key(msg, kb, held, alt_gr, overview_open))
+    KEYBOARD_OWNER.commit(|| decide_key(msg, kb, held, overview_open))
 }
 
 fn decide_key(
     msg: KeyMsg,
     kb: &KBDLLHOOKSTRUCT,
-    held: Modifiers,
-    alt_gr: bool,
+    held: HeldModifiers,
     overview_open: bool,
 ) -> Action {
     let recording = HOOK_RECORDING.load(Ordering::SeqCst);
@@ -950,7 +983,7 @@ fn decide_key(
     }
     match msg {
         KeyMsg::Up => decide_key_up(kb, recording),
-        KeyMsg::Down => decide_key_down(kb, recording, held, alt_gr),
+        KeyMsg::Down => decide_key_down(kb, recording, held),
         KeyMsg::Other => Action::Pass,
     }
 }
@@ -1006,13 +1039,12 @@ fn decide_key_up(kb: &KBDLLHOOKSTRUCT, recording: bool) -> Action {
     let action = decide(
         KeyMsg::Up,
         vk,
-        Modifiers::default(),
+        HeldModifiers::default(),
         recording,
         &HookBindings::EMPTY,
         0,
         fn_held,
         recording_fn_held,
-        false,
         false,
         pending_recorded_vk,
     );
@@ -1036,12 +1068,7 @@ fn decide_key_up(kb: &KBDLLHOOKSTRUCT, recording: bool) -> Action {
     action
 }
 
-fn decide_key_down(
-    kb: &KBDLLHOOKSTRUCT,
-    recording: bool,
-    mut held: Modifiers,
-    alt_gr: bool,
-) -> Action {
+fn decide_key_down(kb: &KBDLLHOOKSTRUCT, recording: bool, mut held: HeldModifiers) -> Action {
     let vk = kb.vkCode;
     let injected = kb.flags.contains(LLKHF_INJECTED);
     let fn_mask = *HOOK_FN_MOD_MASK
@@ -1097,7 +1124,6 @@ fn decide_key_down(
         fn_held,
         recording_fn_held,
         is_new_press,
-        alt_gr,
         pending_recorded_vk,
     );
     drop(bindings);
@@ -1451,8 +1477,7 @@ mod tests {
             decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(0x48),
-                modifiers,
-                false,
+                held_from(modifiers),
                 false,
             )
         });
@@ -1462,8 +1487,7 @@ mod tests {
         let first_press = decide_key_if_owner(
             KeyMsg::Down,
             &self_injected_key(0x48),
-            modifiers,
-            false,
+            held_from(modifiers),
             false,
         );
 
@@ -1665,8 +1689,7 @@ mod tests {
             let matched = decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(0x48),
-                modifiers,
-                false,
+                held_from(modifiers),
                 open_at_match,
             )
             .unwrap();
@@ -1696,8 +1719,7 @@ mod tests {
         let matched = decide_key_if_owner(
             KeyMsg::Down,
             &self_injected_key(0x48),
-            modifiers,
-            false,
+            held_from(modifiers),
             true,
         )
         .unwrap();
@@ -1850,8 +1872,7 @@ mod tests {
             decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(0x48),
-                modifiers,
-                false,
+                held_from(modifiers),
                 false,
             )
         };
@@ -1901,8 +1922,7 @@ mod tests {
             decide_key_if_owner(
                 KeyMsg::Down,
                 &self_injected_key(vk),
-                modifiers,
-                false,
+                held_from(modifiers),
                 false,
             )
         };
@@ -2074,8 +2094,21 @@ mod tests {
     }
 
     fn release_key(kb: &KBDLLHOOKSTRUCT) {
-        let action = decide_key_if_owner(KeyMsg::Up, kb, Modifiers::default(), false, false);
+        let action = decide_key_if_owner(KeyMsg::Up, kb, HeldModifiers::default(), false);
         assert!(action.is_some(), "the test thread must own the hook");
+    }
+
+    /// Convert a generic `Modifiers` test fixture to left-side `HeldModifiers`.
+    fn held_from(m: Modifiers) -> HeldModifiers {
+        HeldModifiers {
+            lctrl: m.ctrl,
+            lalt: m.alt && !m.sides.ralt,
+            ralt: m.alt && m.sides.ralt,
+            lshift: m.shift,
+            lwin: m.win,
+            fn_mods: m.fn_mods,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2089,16 +2122,17 @@ mod tests {
             alt: true,
             ..Default::default()
         };
+        let held = held_from(modifiers);
         let bind = bind(modifiers, 0x48);
         set_binds(vec![bind]);
         let physical = test_key(0x48, false);
         let injected = test_key(0x48, true);
         assert_eq!(
-            decide_key_down(&physical, false, Modifiers::default(), false),
+            decide_key_down(&physical, false, HeldModifiers::default()),
             Action::Pass
         );
         assert_eq!(
-            decide_key_down(&injected, false, modifiers, false),
+            decide_key_down(&injected, false, held),
             Action::SwallowHotkey {
                 event: HotkeyEvent { id: bind.id },
                 emit: true,
@@ -2109,21 +2143,21 @@ mod tests {
         );
         release_key(&physical);
         assert!(matches!(
-            decide_key_down(&injected, false, modifiers, false),
+            decide_key_down(&injected, false, held),
             Action::SwallowHotkey { emit: false, .. }
         ));
         release_key(&injected);
         assert!(matches!(
-            decide_key_down(&injected, false, modifiers, false),
+            decide_key_down(&injected, false, held),
             Action::SwallowHotkey { emit: true, .. }
         ));
         release_key(&injected);
         assert_eq!(
-            decide_key_down(&injected, false, Modifiers::default(), false),
+            decide_key_down(&injected, false, HeldModifiers::default()),
             Action::Pass
         );
         assert!(matches!(
-            decide_key_down(&injected, false, modifiers, false),
+            decide_key_down(&injected, false, held),
             Action::SwallowHotkey { emit: false, .. }
         ));
         set_binds(Vec::new());
@@ -2141,27 +2175,28 @@ mod tests {
             alt: true,
             ..Default::default()
         };
+        let held = held_from(modifiers);
         set_binds(vec![bind(modifiers, 0x48)]);
         let physical = test_key(0x48, false);
         let injected = test_key(0x48, true);
         assert!(matches!(
-            decide_key_down(&physical, false, modifiers, false),
+            decide_key_down(&physical, false, held),
             Action::SwallowHotkey { emit: true, .. }
         ));
         for _ in 0..2 {
             assert!(matches!(
-                decide_key_down(&physical, false, modifiers, false),
+                decide_key_down(&physical, false, held),
                 Action::SwallowHotkey { emit: false, .. }
             ));
         }
         release_key(&injected);
         assert!(matches!(
-            decide_key_down(&physical, false, modifiers, false),
+            decide_key_down(&physical, false, held),
             Action::SwallowHotkey { emit: false, .. }
         ));
         release_key(&physical);
         assert!(matches!(
-            decide_key_down(&physical, false, modifiers, false),
+            decide_key_down(&physical, false, held),
             Action::SwallowHotkey { emit: true, .. }
         ));
         set_binds(Vec::new());
@@ -2223,14 +2258,13 @@ mod tests {
             let action = decide(
                 KeyMsg::Down,
                 0x48,
-                modifiers,
+                held_from(modifiers),
                 false,
                 &bindings(&binds),
                 0,
                 0,
                 0,
                 is_new_press,
-                false,
                 None,
             );
             let routed = route_overview_action(true, 0x48, action, false);
@@ -2336,6 +2370,7 @@ mod tests {
             shift,
             win,
             fn_mods: 0,
+            ..Default::default()
         };
         let none = mods(false, false, false, false);
         for (vk, held, live, expected) in [
@@ -2500,7 +2535,7 @@ mod tests {
 
     /// A physical key-down as the hook decides it, with the overview closed.
     fn key_down(vk: u32, held: Modifiers) -> Action {
-        decide_key_if_owner(KeyMsg::Down, &test_key(vk, false), held, false, false)
+        decide_key_if_owner(KeyMsg::Down, &test_key(vk, false), held_from(held), false)
             .expect("the test thread must own the hook")
     }
 
@@ -2567,8 +2602,7 @@ mod tests {
         let release = decide_key_if_owner(
             KeyMsg::Up,
             &test_key(0x7C, false),
-            Modifiers::default(),
-            false,
+            HeldModifiers::default(),
             false,
         );
         let fresh = key_down(0x7C, Modifiers::default());
@@ -2616,7 +2650,7 @@ mod tests {
         let enter = test_key(0x0D, false);
         // Match and route Enter as the hook callback does with the overview open.
         let route = |msg: KeyMsg, held: Modifiers| {
-            let decided = decide_key_if_owner(msg, &enter, held, false, true).unwrap();
+            let decided = decide_key_if_owner(msg, &enter, held_from(held), true).unwrap();
             route_key_if_owner(msg, 0x0D, msg == KeyMsg::Down, decided, || true).unwrap()
         };
 
@@ -2719,14 +2753,13 @@ mod tests {
         let first = decide(
             KeyMsg::Down,
             0x25,
-            modifiers,
+            held_from(modifiers),
             false,
             &bindings(&binds),
             0,
             0,
             0,
             true,
-            false,
             None,
         );
         assert!(matches!(
@@ -2737,13 +2770,12 @@ mod tests {
             let repeat = decide(
                 KeyMsg::Down,
                 0x25,
-                held,
+                held_from(held),
                 false,
                 &bindings(&binds),
                 0,
                 0,
                 0,
-                false,
                 false,
                 None,
             );
@@ -2810,7 +2842,7 @@ mod tests {
     #[test]
     fn exact_match_fires() {
         let binds = vec![bind(win_ctrl(), 0x25)]; // Win+Ctrl+Left
-        let found = find_bind(&binds, win_ctrl(), 0x25);
+        let found = find_bind(&binds, held_from(win_ctrl()), 0x25);
         assert!(found.is_some());
         assert_eq!(
             found.unwrap().id,
@@ -2827,19 +2859,19 @@ mod tests {
             shift: true, // extra modifier held
             ..Default::default()
         };
-        assert!(find_bind(&binds, held, 0x25).is_none());
+        assert!(find_bind(&binds, held_from(held), 0x25).is_none());
     }
 
     #[test]
     fn wrong_key_or_mods_does_not_match() {
         let binds = vec![bind(win_ctrl(), 0x25)];
-        assert!(find_bind(&binds, win_ctrl(), 0x27).is_none()); // Right, not Left
+        assert!(find_bind(&binds, held_from(win_ctrl()), 0x27).is_none()); // Right, not Left
         assert!(find_bind(
             &binds,
-            Modifiers {
+            held_from(Modifiers {
                 ctrl: true,
                 ..Default::default()
-            },
+            }),
             0x25
         )
         .is_none());
@@ -2862,21 +2894,21 @@ mod tests {
         };
         let binds = vec![bind(f13, 0x48)]; // F13+H
                                            // Exact F-modifier held -> fires.
-        assert!(find_bind(&binds, f13, 0x48).is_some());
-        assert!(find_bind(&binds, Modifiers::default(), 0x48).is_none());
+        assert!(find_bind(&binds, held_from(f13), 0x48).is_some());
+        assert!(find_bind(&binds, HeldModifiers::default(), 0x48).is_none());
         // A superset F-modifier (F13+F14) does not fire an F13-only bind.
         let f13_f14 = Modifiers {
             fn_mods: fn_mod_bit(0x7C).unwrap() | fn_mod_bit(0x7D).unwrap(),
             ..Default::default()
         };
-        assert!(find_bind(&binds, f13_f14, 0x48).is_none());
+        assert!(find_bind(&binds, held_from(f13_f14), 0x48).is_none());
         // A standard modifier held instead of the F-key does not fire.
         assert!(find_bind(
             &binds,
-            Modifiers {
+            held_from(Modifiers {
                 ctrl: true,
                 ..Default::default()
-            },
+            }),
             0x48
         )
         .is_none());
@@ -2890,14 +2922,13 @@ mod tests {
             decide(
                 KeyMsg::Down,
                 0x48,
-                held,
+                held_from(held),
                 true,
                 &bindings(&binds),
                 0,
                 0,
                 0,
                 true,
-                false,
                 None,
             ),
             Action::SwallowRecorded {
@@ -2910,13 +2941,12 @@ mod tests {
             decide(
                 KeyMsg::Down,
                 0x48,
-                held,
+                held_from(held),
                 true,
                 &bindings(&binds),
                 0,
                 0,
                 0,
-                false,
                 false,
                 None,
             ),
@@ -2926,7 +2956,7 @@ mod tests {
 
     #[test]
     fn recording_passes_modifiers_and_bare_controls() {
-        let empty = Modifiers::default();
+        let empty = HeldModifiers::default();
         assert_eq!(
             decide(
                 KeyMsg::Down,
@@ -2937,7 +2967,6 @@ mod tests {
                 0,
                 0,
                 0,
-                false,
                 false,
                 None
             ),
@@ -2955,14 +2984,13 @@ mod tests {
                     0,
                     0,
                     true,
-                    false,
                     None,
                 ),
                 Action::RecordingControl
             );
         }
-        let shift = Modifiers {
-            shift: true,
+        let shift = HeldModifiers {
+            lshift: true,
             ..Default::default()
         };
         assert!(matches!(
@@ -2976,13 +3004,12 @@ mod tests {
                 0,
                 0,
                 true,
-                false,
                 None,
             ),
             Action::SwallowRecorded { .. }
         ));
-        let ctrl = Modifiers {
-            ctrl: true,
+        let ctrl = HeldModifiers {
+            lctrl: true,
             ..Default::default()
         };
         assert!(matches!(
@@ -2996,7 +3023,6 @@ mod tests {
                 0,
                 0,
                 true,
-                false,
                 None,
             ),
             Action::Swallow
@@ -3005,7 +3031,43 @@ mod tests {
 
     #[test]
     fn recording_chords_mask_start_and_alt_menus() {
-        for (held, vk, mask) in [(win(), 0x24, Some(0x11)), (alt(), 0x4A, Some(0xE8))] {
+        let ralt = HeldModifiers {
+            ralt: true,
+            ..Default::default()
+        };
+        let altgr = HeldModifiers {
+            lctrl: true,
+            ralt: true,
+            ..Default::default()
+        };
+        let rwin = HeldModifiers {
+            rwin: true,
+            ..Default::default()
+        };
+        for (held, expected_mods, vk, mask) in [
+            (held_from(win()), win(), 0x24, Some(0x11)),
+            (
+                HeldModifiers {
+                    lalt: true,
+                    ralt: true,
+                    ..Default::default()
+                },
+                alt(),
+                0x4A,
+                Some(0xE8),
+            ),
+            (ralt, Modifiers::default(), 0x4A, Some(0xE8)),
+            (
+                altgr,
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                0x4A,
+                None,
+            ),
+            (rwin, win(), 0x4A, Some(0x11)),
+        ] {
             assert_eq!(
                 decide(
                     KeyMsg::Down,
@@ -3017,15 +3079,15 @@ mod tests {
                     0,
                     0,
                     true,
-                    true,
                     None,
                 ),
                 Action::SwallowRecorded {
-                    modifiers: held,
+                    modifiers: expected_mods,
                     vk,
                     mask,
                 }
             );
+            assert!(!expected_mods.has_side_specific());
         }
     }
 
@@ -3072,14 +3134,13 @@ mod tests {
                     decide(
                         KeyMsg::Down,
                         0x4A,
-                        modifiers,
+                        held_from(modifiers),
                         false,
                         &bindings(&binds),
                         0,
                         0,
                         0,
                         is_new_press,
-                        false,
                         None,
                     ),
                     Action::SwallowHotkey {
@@ -3106,14 +3167,13 @@ mod tests {
             decide(
                 KeyMsg::Down,
                 0x48,
-                held,
+                held_from(held),
                 true,
                 &HookBindings::EMPTY,
                 0,
                 0,
                 f13,
                 true,
-                false,
                 None,
             ),
             Action::SwallowRecorded {
@@ -3126,13 +3186,12 @@ mod tests {
             decide(
                 KeyMsg::Up,
                 0x7C,
-                held,
+                held_from(held),
                 true,
                 &HookBindings::EMPTY,
                 0,
                 0,
                 f13,
-                false,
                 false,
                 None,
             ),
@@ -3145,7 +3204,7 @@ mod tests {
 
     #[test]
     fn recorded_key_repeat_stays_swallowed_until_key_up() {
-        let held = win();
+        let held = held_from(win());
         assert_eq!(
             decide(
                 KeyMsg::Down,
@@ -3156,7 +3215,6 @@ mod tests {
                 0,
                 0,
                 0,
-                false,
                 false,
                 Some(0x24),
             ),
@@ -3173,7 +3231,6 @@ mod tests {
                 0,
                 0,
                 true,
-                false,
                 Some(0x24),
             ),
             Action::Pass
@@ -3182,13 +3239,12 @@ mod tests {
             decide(
                 KeyMsg::Up,
                 0x24,
-                Modifiers::default(),
+                HeldModifiers::default(),
                 false,
                 &HookBindings::EMPTY,
                 0,
                 0,
                 0,
-                false,
                 false,
                 Some(0x24),
             ),
@@ -3205,7 +3261,6 @@ mod tests {
                 0,
                 0,
                 true,
-                false,
                 None,
             ),
             Action::Pass
@@ -3219,13 +3274,15 @@ mod tests {
             decide(
                 KeyMsg::Down,
                 0x48,
-                win_ctrl(),
+                HeldModifiers {
+                    ralt: true,
+                    ..held_from(win_ctrl())
+                },
                 false,
                 &bindings(&binds),
                 0,
                 0,
                 0,
-                true,
                 true,
                 None
             ),
@@ -3235,17 +3292,314 @@ mod tests {
             decide(
                 KeyMsg::Down,
                 0x48,
-                win_ctrl(),
+                held_from(win_ctrl()),
                 false,
                 &bindings(&binds),
                 0,
                 0,
                 0,
                 true,
-                false,
                 None
             ),
             Action::SwallowHotkey { .. }
         ));
+    }
+
+    fn parse_bind(chord: &str) -> HotkeyBind {
+        let (mods, vk) = crate::parse_hotkey_string(chord).unwrap();
+        bind(mods, vk)
+    }
+
+    fn decide_h(binds: &[HotkeyBind], held: HeldModifiers, is_new_press: bool) -> Action {
+        decide(
+            KeyMsg::Down,
+            0x48,
+            held,
+            false,
+            &bindings(binds),
+            0,
+            0,
+            0,
+            is_new_press,
+            None,
+        )
+    }
+
+    fn swallow_h(id: HotkeyId, emit: bool, mask: Option<u16>) -> Action {
+        Action::SwallowHotkey {
+            event: HotkeyEvent { id },
+            emit,
+            mask,
+            generation: 0,
+            overview_action: None,
+        }
+    }
+
+    #[test]
+    fn side_specific_modifiers_match_their_side_and_beat_general() {
+        let held = HeldModifiers::default();
+        let lctrl = HeldModifiers {
+            lctrl: true,
+            ..held
+        };
+        let rctrl = HeldModifiers {
+            rctrl: true,
+            ..held
+        };
+        let lalt = HeldModifiers { lalt: true, ..held };
+        let ralt = HeldModifiers { ralt: true, ..held };
+        let lshift = HeldModifiers {
+            lshift: true,
+            ..held
+        };
+        let rshift = HeldModifiers {
+            rshift: true,
+            ..held
+        };
+        let lwin = HeldModifiers { lwin: true, ..held };
+        let rwin = HeldModifiers { rwin: true, ..held };
+        let lalt_ralt = HeldModifiers {
+            lalt: true,
+            ralt: true,
+            ..held
+        };
+
+        for (general, specific, match_held, other_held, mask) in [
+            ("Ctrl+H", "LCtrl+H", lctrl, rctrl, None),
+            ("Ctrl+H", "RCtrl+H", rctrl, lctrl, None),
+            ("Shift+H", "LShift+H", lshift, rshift, None),
+            ("Shift+H", "RShift+H", rshift, lshift, None),
+            ("Win+H", "LWin+H", lwin, rwin, Some(VK_CONTROL as u16)),
+            ("Win+H", "RWin+H", rwin, lwin, Some(VK_CONTROL as u16)),
+        ] {
+            let (gen_b, spec_b) = (parse_bind(general), parse_bind(specific));
+            for order in [[gen_b, spec_b], [spec_b, gen_b]] {
+                assert_eq!(
+                    decide_h(&order, match_held, true),
+                    swallow_h(spec_b.id, true, mask),
+                    "{general} vs {specific} matching side"
+                );
+                assert_eq!(
+                    decide_h(&order, other_held, true),
+                    swallow_h(gen_b.id, true, mask),
+                    "{general} vs {specific} other side"
+                );
+            }
+        }
+
+        let (alt_b, lalt_b) = (parse_bind("Alt+H"), parse_bind("LAlt+H"));
+        let (ralt_b, both_alt_b) = (parse_bind("RAlt+H"), parse_bind("LAlt+RAlt+H"));
+        assert_eq!(alt_b.id, lalt_b.id);
+        let alt_binds = [alt_b, ralt_b, both_alt_b];
+        for (alt_held, id) in [
+            (lalt, alt_b.id),
+            (ralt, ralt_b.id),
+            (lalt_ralt, both_alt_b.id),
+        ] {
+            assert_eq!(
+                decide_h(&alt_binds, alt_held, true),
+                swallow_h(id, true, Some(VK_MENU_MASK))
+            );
+        }
+    }
+
+    #[test]
+    fn ralt_and_rwin_mask_once_and_pass_on_release() {
+        let base = HeldModifiers::default();
+        let cases = [
+            (
+                "RAlt+H",
+                HeldModifiers { ralt: true, ..base },
+                Some(VK_MENU_MASK),
+            ),
+            (
+                "RWin+H",
+                HeldModifiers { rwin: true, ..base },
+                Some(VK_CONTROL as u16),
+            ),
+        ];
+        for (chord, held, first_mask) in cases {
+            let b = parse_bind(chord);
+            let first = decide_h(&[b], held, true);
+            let repeat = decide_h(&[b], held, false);
+            assert_eq!(first, swallow_h(b.id, true, first_mask), "first {chord}");
+            assert_eq!(repeat, swallow_h(b.id, false, None), "repeat {chord}");
+            {
+                let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+                let _owner = OwnedHook::claim();
+                let (mut first_sent, mut repeat_sent) = (None, None);
+                assert_eq!(
+                    resolve_action(first, None, |_| {}, |m| first_sent = Some(m)),
+                    Verdict::Swallow
+                );
+                assert_eq!(
+                    resolve_action(repeat, None, |_| {}, |m| repeat_sent = Some(m)),
+                    Verdict::Swallow
+                );
+                assert_eq!(first_sent, first_mask, "delivered mask {chord}");
+                assert_eq!(repeat_sent, None, "repeat mask {chord}");
+            }
+            assert_eq!(
+                decide(
+                    KeyMsg::Up,
+                    0x48,
+                    base,
+                    false,
+                    &bindings(&[b]),
+                    0,
+                    0,
+                    0,
+                    false,
+                    None
+                ),
+                Action::Pass,
+                "release {chord}"
+            );
+        }
+    }
+
+    #[test]
+    fn altgr_retry_matches_only_ralt_bindings() {
+        struct Case<'a> {
+            label: &'a str,
+            binds: &'a [HotkeyBind],
+            held: HeldModifiers,
+            expected: Option<HotkeyId>,
+        }
+
+        let base = HeldModifiers::default();
+        let ralt = HeldModifiers { ralt: true, ..base };
+        let altgr = HeldModifiers {
+            lctrl: true,
+            ralt: true,
+            ..base
+        };
+        let us_ralt_shift = HeldModifiers {
+            ralt: true,
+            lshift: true,
+            ..base
+        };
+        let altgr_shift = HeldModifiers {
+            lshift: true,
+            ..altgr
+        };
+        let lalt_ralt = HeldModifiers { lalt: true, ..ralt };
+        let altgr_lalt = HeldModifiers {
+            lalt: true,
+            ..altgr
+        };
+        let lctrl_rctrl_ralt = HeldModifiers {
+            rctrl: true,
+            ..altgr
+        };
+
+        let ralt_b = parse_bind("RAlt+H");
+        let ralt_shift_b = parse_bind("RAlt+Shift+H");
+        let rctrl_ralt_b = parse_bind("RCtrl+RAlt+H");
+        let ctrl_ralt_b = parse_bind("Ctrl+RAlt+H");
+        let ralt_only = [ralt_b];
+        let ralt_and_shift = [ralt_b, ralt_shift_b];
+        let ralt_and_rctrl = [ralt_b, rctrl_ralt_b];
+        let ralt_and_ctrl = [ralt_b, ctrl_ralt_b];
+        let non_ralt = [
+            parse_bind("Ctrl+H"),
+            parse_bind("LCtrl+H"),
+            parse_bind("Ctrl+Alt+H"),
+            parse_bind("Ctrl+Shift+H"),
+            parse_bind("Alt+H"),
+        ];
+
+        let cases = [
+            Case {
+                label: "non-RAlt pass on US RAlt",
+                binds: &non_ralt,
+                held: ralt,
+                expected: None,
+            },
+            Case {
+                label: "non-RAlt pass on AltGr",
+                binds: &non_ralt,
+                held: altgr,
+                expected: None,
+            },
+            Case {
+                label: "non-RAlt pass on US RAlt+Shift",
+                binds: &non_ralt,
+                held: us_ralt_shift,
+                expected: None,
+            },
+            Case {
+                label: "non-RAlt pass on AltGr+Shift",
+                binds: &non_ralt,
+                held: altgr_shift,
+                expected: None,
+            },
+            Case {
+                label: "non-RAlt pass on LAlt+RAlt",
+                binds: &non_ralt,
+                held: lalt_ralt,
+                expected: None,
+            },
+            Case {
+                label: "non-RAlt pass on AltGr+LAlt",
+                binds: &non_ralt,
+                held: altgr_lalt,
+                expected: None,
+            },
+            Case {
+                label: "RAlt+Shift works with synthetic LCtrl",
+                binds: &ralt_and_shift,
+                held: altgr_shift,
+                expected: Some(ralt_shift_b.id),
+            },
+            Case {
+                label: "RAlt alone rejects US RAlt+Shift",
+                binds: &ralt_only,
+                held: us_ralt_shift,
+                expected: None,
+            },
+            Case {
+                label: "RAlt alone rejects AltGr+Shift",
+                binds: &ralt_only,
+                held: altgr_shift,
+                expected: None,
+            },
+            Case {
+                label: "RAlt alone works with synthetic LCtrl without mask",
+                binds: &ralt_only,
+                held: altgr,
+                expected: Some(ralt_b.id),
+            },
+            Case {
+                label: "LCtrl+RCtrl+RAlt matches RCtrl+RAlt via retry",
+                binds: &ralt_and_rctrl,
+                held: lctrl_rctrl_ralt,
+                expected: Some(rctrl_ralt_b.id),
+            },
+            Case {
+                label: "LCtrl+RCtrl+RAlt rejects RAlt alone",
+                binds: &ralt_only,
+                held: lctrl_rctrl_ralt,
+                expected: None,
+            },
+            Case {
+                label: "Ctrl+RAlt beats RAlt when synthetic LCtrl observed",
+                binds: &ralt_and_ctrl,
+                held: altgr,
+                expected: Some(ctrl_ralt_b.id),
+            },
+        ];
+
+        for case in cases {
+            let expected = case
+                .expected
+                .map_or(Action::Pass, |id| swallow_h(id, true, None));
+            assert_eq!(
+                decide_h(case.binds, case.held, true),
+                expected,
+                "{}",
+                case.label
+            );
+        }
     }
 }

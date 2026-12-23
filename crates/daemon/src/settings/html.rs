@@ -2422,17 +2422,51 @@ function addHotkeyRow(key, cmd, extra, category, implicit) {
   attachRecorder(tr.querySelector('.hk-key'));
 }
 
-/* Canonicalize a combo so equivalent orderings collide: modifiers in a fixed
-   order (Ctrl, Alt, Win, Shift) with the non-modifier key last. Without this,
-   "Win+Ctrl+Escape" and "Ctrl+Win+Escape" bucket as distinct and a real clash
-   slips through. */
+/* Canonicalize a combo so equivalent orderings, aliases, and Alt/LAlt
+   collide while keeping distinct side-specific modifiers separate. */
 function normalizeCombo(v) {
-  var order = { Ctrl: 0, Alt: 1, Win: 2, Shift: 3 };
-  for (var n = 13; n <= 24; n++) { order['F' + n] = n - 9; } /* F13..F24 sort after Shift */
+  var aliases = {
+    CTRL: 'Ctrl', CONTROL: 'Ctrl', LCTRL: 'LCtrl', RCTRL: 'RCtrl',
+    ALT: 'Alt', LALT: 'Alt', RALT: 'RAlt',
+    WIN: 'Win', SUPER: 'Win', META: 'Win', LWIN: 'LWin', RWIN: 'RWin',
+    SHIFT: 'Shift', LSHIFT: 'LShift', RSHIFT: 'RShift'
+  };
   var parts = v.split('+').map(function(p) { return p.trim(); }).filter(Boolean);
-  var mods = parts.filter(function(p) { return p in order; }).sort(function(a, b) { return order[a] - order[b]; });
-  var keys = parts.filter(function(p) { return !(p in order); });
-  return mods.concat(keys).join('+');
+  if (!parts.length) return '';
+  var keyRaw = parts.pop();
+  var keyUpper = keyRaw.toUpperCase();
+  var key = KEY_SYMBOLS[keyUpper] || keyUpper;
+  var has = Object.create(null);
+  var extra = [];
+  parts.forEach(function(p) {
+    var upper = p.toUpperCase();
+    if (aliases[upper]) {
+      if (upper === 'LALT' || upper === 'ALT') has.LAlt = true;
+      else has[aliases[upper]] = true;
+    } else if (/^F(1[3-9]|2[0-4])$/.test(upper)) {
+      has[upper] = true;
+    } else {
+      extra.push(p);
+    }
+  });
+  var mods = [];
+  if (has.LCtrl) mods.push('LCtrl');
+  if (has.RCtrl) mods.push('RCtrl');
+  if (has.Ctrl && !has.LCtrl && !has.RCtrl) mods.push('Ctrl');
+  if (has.LAlt && has.RAlt) { mods.push('LAlt', 'RAlt'); }
+  else if (has.RAlt) mods.push('RAlt');
+  else if (has.LAlt) mods.push('Alt');
+  if (has.LWin) mods.push('LWin');
+  if (has.RWin) mods.push('RWin');
+  if (has.Win && !has.LWin && !has.RWin) mods.push('Win');
+  if (has.LShift) mods.push('LShift');
+  if (has.RShift) mods.push('RShift');
+  if (has.Shift && !has.LShift && !has.RShift) mods.push('Shift');
+  for (var f = 13; f <= 24; f++) {
+    var fn = 'F' + f;
+    if (has[fn]) mods.push(fn);
+  }
+  return mods.concat(extra, key).join('+');
 }
 
 /* Flag any combo bound to more than one command. Pure client-side check run
@@ -3751,6 +3785,36 @@ for (const spelling of ['Ctrl+Alt+Bracket_Left', 'ctrl+alt+Bracket_Left',
     assert.deepStrictEqual(saved.disabled, []);
   });
 }
+for (const spelling of ['rctrl+lshift+Bracket_Left', ' LAlt + H ', 'RWin+LShift+[', 'lctrl+ralt+h']) {
+  const user = {[spelling]:'focus_left'};
+  const commands = new Set(Object.values(user));
+  const merged = Object.assign(
+    Object.fromEntries(Object.entries(DEFAULT_HOTKEYS).filter(([, cmd]) => !commands.has(cmd))),
+    user
+  );
+  loadHotkeysSorted(merged, 'Ctrl+Alt', []);
+  check('non-occupying side-specific ' + spelling, () => {
+    const saved = readConfig().hotkeys;
+    assert.equal(saved[spelling], 'focus_left');
+    assert.equal(rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key').value, humanizeKey(spelling));
+    assert(Object.values(saved).includes('move_window_left'));
+    assert.deepStrictEqual(saved.disabled, []);
+  });
+}
+check('side-specific normalizeCombo and recorder stay generic', () => {
+  assert.equal(normalizeCombo('Alt+H'), normalizeCombo('lalt+h'));
+  assert.equal(normalizeCombo('Alt+RAlt+H'), normalizeCombo('lalt+ralt+h'));
+  assert.equal(normalizeCombo('Ctrl+LCtrl+H'), normalizeCombo('lctrl+h'));
+  assert.equal(normalizeCombo('Ctrl+LCtrl+RCtrl+H'), normalizeCombo('lctrl+rctrl+h'));
+  assert.notEqual(normalizeCombo('Ctrl+H'), normalizeCombo('LCtrl+H'));
+  assert.notEqual(normalizeCombo('Alt+H'), normalizeCombo('RAlt+H'));
+  assert.notEqual(normalizeCombo('Shift+H'), normalizeCombo('RShift+H'));
+  assert.notEqual(normalizeCombo('Win+H'), normalizeCombo('LWin+H'));
+  loadHotkeysSorted(mergedBindings({'Alt+H':'focus_left', 'lalt+h':'focus_right', 'Ctrl+J':'focus_up', 'LCtrl+J':'focus_down'}), 'Ctrl+Alt', []);
+  assert(rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-dup-note').textContent.length > 0);
+  assert.equal(rows.find(row => row.dataset.cmd === 'focus_up').querySelector('.hk-dup-note').textContent, '');
+  assert.deepStrictEqual(chordParts({ctrl:true, alt:true, win:true, shift:true}), ['Ctrl', 'Alt', 'Win', 'Shift']);
+});
 loadHotkeysSorted(DEFAULT_HOTKEYS, 'Ctrl+Alt', []);
 check('full defaults', () => {
   assert(!rows.some(row => row.dataset.implicit));

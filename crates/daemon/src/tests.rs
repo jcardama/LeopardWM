@@ -15419,6 +15419,27 @@ fn test_cmd_query_hotkeys_f_key_issue_preserves_loaded_action_identifier() {
 }
 
 #[test]
+fn test_cmd_query_hotkeys_merges_defaults_with_side_specific_spelling_retained() {
+    let config = parse_hotkey_test_config(
+        "[hotkeys]\n\"rctrl+lalt+h\" = \"focus_right\"\n\"Ctrl+LAlt+[\" = \"focus_up\"\n",
+    );
+    let mut state = AppState::new_with_config(config, test_monitors());
+    let IpcResponse::HotkeyList {
+        hotkeys, issues, ..
+    } = state.handle_command(IpcCommand::QueryHotkeys)
+    else {
+        panic!("Expected HotkeyList");
+    };
+    let find = |id: &str| hotkeys.iter().find(|h| h.action_id == id).unwrap();
+    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+    assert_eq!(find("focus_right").bindings, vec!["rctrl+lalt+h"]);
+    assert_eq!(find("focus_left").bindings, vec!["Ctrl+Alt+H"]);
+    assert_eq!(find("focus_up").bindings, vec!["Ctrl+LAlt+["]);
+    assert!(find("move_window_left").bindings.is_empty());
+    assert!(!find("move_window_left").enabled);
+}
+
+#[test]
 fn test_cmd_focus_up_empty() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
     let resp = state.handle_command(IpcCommand::FocusUp);

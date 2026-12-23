@@ -19,6 +19,9 @@ pub(crate) struct ResolvedHotkeys {
     /// Keeping those inputs preserves the hook's configured modifier mask.
     pub bindings: Vec<ResolvedHotkey>,
     pub issues: Vec<HotkeyIssue>,
+    /// Informational notes for distinct bindings whose modifier patterns overlap
+    /// (for example, `Ctrl+H` and `LCtrl+H`). Never logged as warnings or IPC issues.
+    pub overlaps: Vec<String>,
 }
 
 /// Resolve loaded configuration without installing a hook or mutating the config.
@@ -114,13 +117,36 @@ pub(crate) fn resolve_hotkeys(config: &HotkeyConfig) -> ResolvedHotkeys {
             });
         }
     }
+    let mut overlaps = Vec::new();
+    for i in 0..bindings.len() {
+        for j in (i + 1)..bindings.len() {
+            let left = &bindings[i];
+            let right = &bindings[j];
+            if left.hook_binding.vk == right.hook_binding.vk
+                && left
+                    .hook_binding
+                    .modifiers
+                    .overlaps(&right.hook_binding.modifiers)
+            {
+                overlaps.push(format!(
+                    "overlapping hotkeys '{}' ({}) and '{}' ({}); the more specific match wins",
+                    left.binding, left.action_id, right.binding, right.action_id
+                ));
+            }
+        }
+    }
+
     issues.sort_by(|left, right| {
         left.binding
             .cmp(&right.binding)
             .then_with(|| left.action_id.cmp(&right.action_id))
             .then_with(|| left.message.cmp(&right.message))
     });
-    ResolvedHotkeys { bindings, issues }
+    ResolvedHotkeys {
+        bindings,
+        issues,
+        overlaps,
+    }
 }
 
 #[cfg(test)]
@@ -256,5 +282,57 @@ mod tests {
         assert_eq!(resolved.bindings[0].command, IpcCommand::CycleWidthUp);
         assert_eq!(resolved.issues.len(), 1);
         assert_eq!(resolved.issues[0].binding, "F13+H");
+    }
+
+    #[test]
+    fn side_specific_resolution_deduplicates_only_identical_and_records_overlaps() {
+        // Identical normalized shortcuts (including Alt/LAlt and Alt+RAlt/LAlt+RAlt) duplicate.
+        for (winner, loser) in [
+            ("Alt+H", "LAlt+H"),
+            ("Alt+RAlt+H", "LAlt+RAlt+H"),
+            ("LCtrl+H", "lctrl+h"),
+        ] {
+            let resolved = resolve_hotkeys(&config_with(&[
+                (winner, "focus_left"),
+                (loser, "focus_right"),
+            ]));
+            assert_eq!(resolved.bindings.len(), 1, "{winner} vs {loser}");
+            assert_eq!(resolved.issues.len(), 1, "{winner} vs {loser}");
+            assert!(resolved.overlaps.is_empty(), "{winner} vs {loser}");
+        }
+
+        // General + specific bindings stay distinct, produce no issues, and record info overlap.
+        for (general, specific) in [
+            ("Ctrl+H", "LCtrl+H"),
+            ("Ctrl+H", "RCtrl+H"),
+            ("Shift+H", "LShift+H"),
+            ("Shift+H", "RShift+H"),
+            ("Win+H", "LWin+H"),
+            ("Win+H", "RWin+H"),
+        ] {
+            let resolved = resolve_hotkeys(&config_with(&[
+                (general, "focus_left"),
+                (specific, "focus_right"),
+            ]));
+            assert_eq!(resolved.bindings.len(), 2, "{general} + {specific}");
+            assert!(resolved.issues.is_empty(), "{general} + {specific}");
+            assert_eq!(resolved.overlaps.len(), 1, "{general} + {specific}");
+        }
+
+        // Opposite sides do not duplicate or overlap.
+        for (left, right) in [
+            ("LCtrl+H", "RCtrl+H"),
+            ("Alt+H", "RAlt+H"),
+            ("LShift+H", "RShift+H"),
+            ("LWin+H", "RWin+H"),
+        ] {
+            let resolved = resolve_hotkeys(&config_with(&[
+                (left, "focus_left"),
+                (right, "focus_right"),
+            ]));
+            assert_eq!(resolved.bindings.len(), 2, "{left} + {right}");
+            assert!(resolved.issues.is_empty(), "{left} + {right}");
+            assert!(resolved.overlaps.is_empty(), "{left} + {right}");
+        }
     }
 }

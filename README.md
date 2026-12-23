@@ -180,6 +180,8 @@ Most hotkeys use `Ctrl+Alt` as the base modifier. Layered pattern: base = focus,
 
 Punctuation bindings accept `-`, `=`, `,`, `.`, `[`, `]`, `;`, `/`, `` ` ``, `\`, and `'`, or the word tokens `Minus`, `Equals`, `Comma`, `Period`, `Bracket_Left`, `Bracket_Right`, `Semicolon`, `Slash`, `Backtick`, `Backslash`, and `Apostrophe`. Each punctuation binding matches the Windows virtual key for that symbol on a US English layout. On other keyboard layouts, that key can be in a different place. The Settings shortcut recorder saves the key you press on any layout, using its US-layout symbol as the saved name.
 
+In `[hotkeys]`, you can also bind side-specific modifiers using `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin`, and `RWin` (case-insensitive). Generic `Ctrl`, `Shift`, and `Win` still match either side (with more specific bindings winning when both overlap), while `Alt` and `LAlt` both match left Alt only. On layouts where AltGr synthesizes `LCtrl` with `RAlt`, an unmatched `LCtrl+RAlt` chord retries without `LCtrl` against `RAlt` bindings, which also means a real `LCtrl+RAlt` press on a US layout fires an `RAlt` binding if no matching `Ctrl` binding exists. The Settings shortcut recorder continues to emit generic modifiers, and PowerToys Shortcut Guide exports omit side-specific bindings (other than `LAlt`, which normalizes to `Alt`) with a warning.
+
 | Key | Action |
 |---|---|
 | `Ctrl+Alt+H/L/J/K` | Focus left / right / down / up |

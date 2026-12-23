@@ -122,6 +122,14 @@ fn render_manifest(hotkeys: &[HotkeyBindingInfo]) -> RenderedManifest {
                 continue;
             }
 
+            if modifiers.has_side_specific() {
+                warnings.push(format!(
+                    "skipped '{}' for {} because PowerToys cannot represent side-specific modifiers",
+                    binding, hotkey.action_id
+                ));
+                continue;
+            }
+
             shortcuts.push(PowerToysShortcut {
                 name: hotkey.label.clone(),
                 chord: PowerToysChord {
@@ -350,6 +358,35 @@ Shortcuts:
         assert!(rendered.warnings[0].contains("F13-F24 modifiers"));
         assert!(rendered.yaml.contains("Ctrl: true"));
         assert!(rendered.yaml.contains("- 124"));
+        assert!(!rendered.yaml.contains("- 72"));
+    }
+
+    #[test]
+    fn skips_side_specific_modifiers_with_warning_and_keeps_lalt() {
+        let rendered = render_manifest(&[hotkey(
+            "focus_left",
+            "Focus left",
+            "Focus",
+            &[
+                "LCtrl+H",
+                "RCtrl+H",
+                "RAlt+H",
+                "LShift+H",
+                "RShift+H",
+                "LWin+H",
+                "RWin+H",
+                "Alt+RAlt+H",
+                "LAlt+J",
+            ],
+        )]);
+
+        assert_eq!(rendered.warnings.len(), 8);
+        assert!(rendered
+            .warnings
+            .iter()
+            .all(|w| w.contains("side-specific modifiers")));
+        assert!(rendered.yaml.contains("Alt: true"));
+        assert!(rendered.yaml.contains("- 74"));
         assert!(!rendered.yaml.contains("- 72"));
     }
 

@@ -634,6 +634,9 @@ fn resolve_hotkey_binds(config: &Config) -> ResolvedHotkeys {
             log_text::text(&issue.message)
         );
     }
+    for overlap in &resolved.overlaps {
+        info!("Hotkey overlap: {}", log_text::text(overlap));
+    }
     // Include blocked F-key triggers to preserve the hook's modifier mask.
     // Resolution already deduplicated physical IDs, including across aliases.
     for entry in resolved.bindings {
