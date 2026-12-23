@@ -1630,6 +1630,23 @@ impl AppState {
         }
     }
 
+    /// Whether prev/next stop at workspace `idx`. With `skip_empty_workspaces`
+    /// that takes a window there other than a sticky one.
+    pub(crate) fn prev_next_stops_at(&self, monitor: MonitorId, idx: usize) -> bool {
+        if !self.config.behavior.skip_empty_workspaces {
+            return true;
+        }
+        let sticky_followers = self.sticky_followers();
+        self.workspaces
+            .get(&monitor)
+            .and_then(|workspaces| workspaces.get(idx))
+            .is_some_and(|ws| {
+                ws.all_window_ids()
+                    .iter()
+                    .any(|hwnd| !sticky_followers.contains(hwnd))
+            })
+    }
+
     fn handle_workspace_prev_next(&mut self, cmd: IpcCommand, wrap: bool) -> IpcResponse {
         const COUNT: usize = 9;
         let monitor = self.focused_monitor;
@@ -1639,7 +1656,6 @@ impl AppState {
             IpcCommand::WorkspaceNext => true,
             _ => unreachable!(),
         };
-        let sticky_followers = self.sticky_followers();
         let target = (1..COUNT).find_map(|distance| {
             let idx = if wrap {
                 if forward {
@@ -1652,17 +1668,7 @@ impl AppState {
             } else {
                 current.checked_sub(distance)?
             };
-            let occupied = || {
-                self.workspaces
-                    .get(&monitor)
-                    .and_then(|workspaces| workspaces.get(idx))
-                    .is_some_and(|ws| {
-                        ws.all_window_ids()
-                            .iter()
-                            .any(|hwnd| !sticky_followers.contains(hwnd))
-                    })
-            };
-            (!self.config.behavior.skip_empty_workspaces || occupied()).then_some(idx)
+            self.prev_next_stops_at(monitor, idx).then_some(idx)
         });
         let Some(target) = target else {
             return IpcResponse::Ok;
