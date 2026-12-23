@@ -596,6 +596,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,

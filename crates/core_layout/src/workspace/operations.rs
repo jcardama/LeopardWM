@@ -3,12 +3,17 @@ use crate::*;
 use crate::workspace::Workspace;
 
 impl Workspace {
-    pub fn column_x(&self, column_index: usize) -> i32 {
-        self.column_x_for_row(self.focused_row, column_index)
+    pub fn column_x(&self, column_index: usize, viewport_width: i32) -> i32 {
+        self.column_x_for_row(self.focused_row, column_index, viewport_width)
     }
 
-    pub fn column_x_for_row(&self, row_idx: usize, column_index: usize) -> i32 {
-        self.column_x_with_minimized_handling_for_row(row_idx, column_index, true)
+    pub fn column_x_for_row(
+        &self,
+        row_idx: usize,
+        column_index: usize,
+        viewport_width: i32,
+    ) -> i32 {
+        self.column_x_with_minimized_handling_for_row(row_idx, column_index, true, viewport_width)
     }
 
     /// Compute the X position of a column in the focused row, optionally skipping minimized columns.
@@ -16,11 +21,13 @@ impl Workspace {
         &self,
         column_index: usize,
         skip_minimized: bool,
+        viewport_width: i32,
     ) -> i32 {
         self.column_x_with_minimized_handling_for_row(
             self.focused_row,
             column_index,
             skip_minimized,
+            viewport_width,
         )
     }
 
@@ -30,6 +37,7 @@ impl Workspace {
         row_idx: usize,
         column_index: usize,
         skip_minimized: bool,
+        viewport_width: i32,
     ) -> i32 {
         let gap = self.gap.max(0);
         let Some(row) = self.rows.get(row_idx) else {
@@ -45,19 +53,19 @@ impl Workspace {
                 continue;
             }
             x = x
-                .saturating_add(self.effective_column_width(col))
+                .saturating_add(self.effective_column_width(row_idx, col, viewport_width))
                 .saturating_add(gap);
         }
         x
     }
 
     /// Get the x-coordinate and width of the focused column in the focused row.
-    fn focused_column_bounds(&self) -> Option<(i32, i32)> {
+    fn focused_column_bounds(&self, viewport_width: i32) -> Option<(i32, i32)> {
         let fr = self.focused_row;
         let row = self.rows.get(fr)?;
         row.columns.get(row.focused_column).map(|col| {
-            let x = self.column_x_for_row(fr, row.focused_column);
-            (x, self.effective_column_width(col))
+            let x = self.column_x_for_row(fr, row.focused_column, viewport_width);
+            (x, self.effective_column_width(fr, col, viewport_width))
         })
     }
 
@@ -84,14 +92,14 @@ impl Workspace {
         if active.next().is_some() {
             return None;
         }
-        let width = self.effective_column_width(column);
+        let width = self.effective_column_width(row_idx, column, viewport_width);
         let visible = self.visible_width(viewport_width);
         let target = row
             .active_animation
             .as_ref()
             .map_or(row.scroll_offset, |a| a.target());
         (width < visible
-            && i64::from(self.column_x_for_row(row_idx, index)) + i64::from(width)
+            && i64::from(self.column_x_for_row(row_idx, index, viewport_width)) + i64::from(width)
                 - i64::from(target.round() as i32)
                 == i64::from(visible))
         .then_some(index)
@@ -111,9 +119,9 @@ impl Workspace {
         else {
             return false;
         };
-        let x = i64::from(self.column_x_for_row(row_idx, column_idx))
+        let x = i64::from(self.column_x_for_row(row_idx, column_idx, viewport_width))
             - i64::from(self.effective_scroll_offset_for_row(row_idx).round() as i32);
-        let width = self.effective_column_width(column);
+        let width = self.effective_column_width(row_idx, column, viewport_width);
         x >= 0 && x + i64::from(width) <= i64::from(self.visible_width(viewport_width))
     }
 
@@ -136,17 +144,20 @@ impl Workspace {
             .active_animation
             .as_ref()
             .map_or(row.scroll_offset, |a| a.target());
-        let old_x = self.column_x_for_row(row_idx, column_idx);
+        let old_x = self.column_x_for_row(row_idx, column_idx, viewport_width);
         if take_focus {
             self.insert_window_at_row_column(window_id, row_idx, width, column_idx)?;
         } else {
             self.insert_window_at_row_column_no_focus(window_id, row_idx, width, column_idx)?;
         }
-        let new_x = self.column_x_for_row(row_idx, column_idx + 1);
+        let new_x = self.column_x_for_row(row_idx, column_idx + 1, viewport_width);
         let offset = target + f64::from(new_x - old_x);
         self.rows[row_idx].active_animation = None;
         self.rows[row_idx].scroll_offset = offset;
-        if keep_fit && self.total_width_for_row(row_idx) <= self.visible_width(viewport_width) {
+        if keep_fit
+            && self.total_width_for_row(row_idx, viewport_width)
+                <= self.visible_width(viewport_width)
+        {
             let signature = self.fit_signature(row_idx, viewport_width, crate::row::FitEdge::Right);
             *self.rows[row_idx].fit_release.borrow_mut() = Some(signature);
         }
@@ -168,7 +179,7 @@ impl Workspace {
                 if self.fullscreen_window.is_none() {
                     let free_space = self
                         .visible_width(viewport_width)
-                        .saturating_sub(self.total_width_for_row(row_idx));
+                        .saturating_sub(self.total_width_for_row(row_idx, viewport_width));
                     let offset = match edge {
                         crate::row::FitEdge::Left => 0.0,
                         crate::row::FitEdge::Right => -(free_space as f64),
@@ -193,7 +204,8 @@ impl Workspace {
             if count > 0 {
                 width = width.saturating_add(self.gap.max(0));
             }
-            width = width.saturating_add(self.effective_column_width(column));
+            width =
+                width.saturating_add(self.effective_column_width(row_idx, column, viewport_width));
             count += 1;
         }
         let visible_width = self.visible_width(viewport_width);
@@ -246,7 +258,7 @@ impl Workspace {
             .map(|column| {
                 (
                     column.windows().to_vec(),
-                    self.effective_column_width(column),
+                    self.effective_column_width(row_idx, column, viewport_width),
                 )
             })
             .collect();
@@ -314,12 +326,12 @@ impl Workspace {
         let Some(col) = row.columns.get(row.focused_column) else {
             return;
         };
-        let col_x = self.column_x_for_row(row_idx, row.focused_column);
-        let col_width = self.effective_column_width(col);
+        let col_x = self.column_x_for_row(row_idx, row.focused_column, viewport_width);
+        let col_width = self.effective_column_width(row_idx, col, viewport_width);
         let vis_w = self.visible_width(viewport_width);
 
         let should_center = self.should_center(col_width, vis_w);
-        let row_total_w = self.total_width_for_row(row_idx);
+        let row_total_w = self.total_width_for_row(row_idx, viewport_width);
         let current_scroll = self.rows[row_idx].scroll_offset;
 
         let unconstrained_offset = if should_center {
@@ -354,7 +366,7 @@ impl Workspace {
         );
     }
 
-    pub fn resize_focused_column(&mut self, delta: i32) -> bool {
+    pub fn resize_focused_column(&mut self, delta: i32, viewport_width: i32) -> bool {
         if delta == 0 {
             return false;
         }
@@ -364,11 +376,14 @@ impl Workspace {
         let mut changed = restored;
         if let Some(column) = self.rows[fr].columns.get(foc) {
             let prev_width = column.width();
-            let eff_w = self.effective_column_width(column);
-            let new_width = eff_w.saturating_add(delta);
+            let eff_w = self.effective_column_width(fr, column, viewport_width);
+            let new_width = eff_w.saturating_add(delta).max(MIN_COLUMN_WIDTH);
+            if new_width != eff_w || new_width != prev_width {
+                self.mark_single_column_manual(fr, foc);
+            }
             let column = &mut self.rows[fr].columns[foc];
             column.set_width(new_width);
-            if column.width() != prev_width {
+            if column.width() != prev_width || column.width() != eff_w {
                 changed = true;
             }
             for wid in column.windows() {
@@ -501,6 +516,7 @@ impl Workspace {
 
     /// Remove an entire column from a specific row and return it.
     pub fn remove_column_in_row(&mut self, row_idx: usize, index: usize) -> Option<Column> {
+        self.single_column_manual_for_row(row_idx);
         let row = self.rows.get_mut(row_idx)?;
         if index >= row.columns.len() {
             return None;
@@ -531,7 +547,7 @@ impl Workspace {
             // Outside fullscreen, centering needs a viewport; defer bounds repair
             // to reveal/reconcile so removal preserves the animation's start.
             if self.center_columns == CenterColumns::Off || self.fullscreen_window.is_some() {
-                let max_scroll = self.total_width_for_row(row_idx).max(0) as f64;
+                let max_scroll = self.row_strip_width(row_idx, None).max(0) as f64;
                 let row = &mut self.rows[row_idx];
                 row.scroll_offset = row.scroll_offset.clamp(0.0, max_scroll);
             }
@@ -604,6 +620,7 @@ impl Workspace {
         {
             return;
         }
+        self.single_column_manual_for_row(row_idx);
         let Some(row) = self.rows.get_mut(row_idx) else {
             return;
         };
@@ -622,6 +639,7 @@ impl Workspace {
     /// removed.
     pub fn move_window_left(&mut self) -> bool {
         let fr = self.focused_row;
+        self.single_column_manual_for_row(fr);
         if self.rows[fr].columns.is_empty() {
             return false;
         }
@@ -652,6 +670,7 @@ impl Workspace {
     /// In a Tabbed receiver, the moved window becomes the new active tab.
     pub fn move_window_right(&mut self) -> bool {
         let fr = self.focused_row;
+        self.single_column_manual_for_row(fr);
         if self.rows[fr].columns.is_empty() {
             return false;
         }
@@ -680,6 +699,7 @@ impl Workspace {
     /// Push the focused window out to a new column on the left.
     pub fn expel_to_left(&mut self) -> bool {
         let fr = self.focused_row;
+        self.single_column_manual_for_row(fr);
         let row = &mut self.rows[fr];
         if row.columns.is_empty() || row.columns[row.focused_column].len() <= 1 {
             return false;
@@ -713,6 +733,7 @@ impl Workspace {
     /// Push the focused window out to a new column on the right.
     pub fn expel_to_right(&mut self) -> bool {
         let fr = self.focused_row;
+        self.single_column_manual_for_row(fr);
         let row = &mut self.rows[fr];
         if row.columns.is_empty() || row.columns[row.focused_column].len() <= 1 {
             return false;
@@ -772,6 +793,7 @@ impl Workspace {
 
     fn consume_from_column(&mut self, source: usize) -> bool {
         let fr = self.focused_row;
+        self.single_column_manual_for_row(fr);
         let row = &mut self.rows[fr];
         let Some(window_index) = row.columns[source]
             .windows()
@@ -881,7 +903,7 @@ impl Workspace {
 
     /// Scroll a specific row's strip by a pixel delta.
     pub fn scroll_row_by(&mut self, row_idx: usize, delta: f64, viewport_width: i32) {
-        let row_total_w = self.total_width_for_row(row_idx);
+        let row_total_w = self.total_width_for_row(row_idx, viewport_width);
         let vis_w = self.visible_width(viewport_width);
         let Some(row) = self.rows.get_mut(row_idx) else {
             return;
@@ -902,9 +924,11 @@ impl Workspace {
         );
     }
 
-    fn past_edge_scroll_bounds_for_row(&self, row_idx: usize, vis_w: i32) -> (f64, f64) {
+    fn past_edge_scroll_bounds_for_row(&self, row_idx: usize, viewport_width: i32) -> (f64, f64) {
+        let vis_w = self.visible_width(viewport_width);
         let mut min_scroll = 0.0_f64;
-        let mut max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0) as f64;
+        let mut max_scroll =
+            (self.total_width_for_row(row_idx, viewport_width) - vis_w).max(0) as f64;
         let row = &self.rows[row_idx];
         let mut active = row
             .columns
@@ -913,18 +937,25 @@ impl Workspace {
             .filter(|(_, column)| self.is_column_active(column));
         if let Some((first_idx, first)) = active.next() {
             let (last_idx, last) = active.next_back().unwrap_or((first_idx, first));
-            let first_width = self.effective_column_width(first);
+            let first_width = self.effective_column_width(row_idx, first, viewport_width);
             let first_center = first_width / 2;
-            let last_x = self.column_x_for_row(row_idx, last_idx);
-            let last_center = last_x.saturating_add(self.effective_column_width(last) / 2);
+            let last_x = self.column_x_for_row(row_idx, last_idx, viewport_width);
+            let last_center = last_x
+                .saturating_add(self.effective_column_width(row_idx, last, viewport_width) / 2);
             min_scroll = min_scroll.min(first_center.saturating_sub(vis_w / 2) as f64);
             max_scroll = max_scroll.max(last_center.saturating_sub(vis_w / 2) as f64);
         }
         (min_scroll, max_scroll)
     }
 
-    fn edge_alignment_scroll_bounds_for_row(&self, row_idx: usize, vis_w: i32) -> (f64, f64) {
-        let (mut min_scroll, mut max_scroll) = self.past_edge_scroll_bounds_for_row(row_idx, vis_w);
+    fn edge_alignment_scroll_bounds_for_row(
+        &self,
+        row_idx: usize,
+        viewport_width: i32,
+    ) -> (f64, f64) {
+        let vis_w = self.visible_width(viewport_width);
+        let (mut min_scroll, mut max_scroll) =
+            self.past_edge_scroll_bounds_for_row(row_idx, viewport_width);
         let mut active = self.rows[row_idx]
             .columns
             .iter()
@@ -932,9 +963,12 @@ impl Workspace {
             .filter(|(_, column)| self.is_column_active(column));
         if let Some((first_idx, first)) = active.next() {
             let (last_idx, _) = active.next_back().unwrap_or((first_idx, first));
-            min_scroll =
-                min_scroll.min(self.effective_column_width(first).saturating_sub(vis_w) as f64);
-            max_scroll = max_scroll.max(self.column_x_for_row(row_idx, last_idx) as f64);
+            min_scroll = min_scroll.min(
+                self.effective_column_width(row_idx, first, viewport_width)
+                    .saturating_sub(vis_w) as f64,
+            );
+            max_scroll =
+                max_scroll.max(self.column_x_for_row(row_idx, last_idx, viewport_width) as f64);
         }
         (min_scroll, max_scroll)
     }
@@ -1009,11 +1043,15 @@ impl Workspace {
                                     {
                                         return None;
                                     }
-                                    let x = self.column_x_for_row(row_idx, idx);
+                                    let x = self.column_x_for_row(row_idx, idx, viewport_width);
                                     let edge = match intent.edge {
                                         crate::row::FitEdge::Left => x,
                                         crate::row::FitEdge::Right => x
-                                            .saturating_add(self.effective_column_width(column))
+                                            .saturating_add(self.effective_column_width(
+                                                row_idx,
+                                                column,
+                                                viewport_width,
+                                            ))
                                             .saturating_sub(vis_w),
                                     };
                                     (target == edge as f64).then_some(idx)
@@ -1032,7 +1070,7 @@ impl Workspace {
             }
             let (min_scroll, max_scroll) = if self.center_past_edges {
                 let (mut min_scroll, mut max_scroll) =
-                    self.past_edge_scroll_bounds_for_row(row_idx, vis_w);
+                    self.past_edge_scroll_bounds_for_row(row_idx, viewport_width);
                 if authorized {
                     min_scroll = min_scroll.min(target);
                     max_scroll = max_scroll.max(target);
@@ -1041,7 +1079,7 @@ impl Workspace {
             } else {
                 (
                     0.0,
-                    (self.total_width_for_row(row_idx) - vis_w).max(0) as f64,
+                    (self.total_width_for_row(row_idx, viewport_width) - vis_w).max(0) as f64,
                 )
             };
             let (min_scroll, max_scroll) =
@@ -1128,7 +1166,7 @@ impl Workspace {
         easing: Option<Easing>,
     ) {
         let vis_w = self.visible_width(viewport_width);
-        let max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0);
+        let max_scroll = (self.total_width_for_row(row_idx, viewport_width) - vis_w).max(0);
         let clamped_target = self.clamp_scroll_offset_for_row(
             row_idx,
             target,
@@ -1230,7 +1268,7 @@ impl Workspace {
             return;
         }
 
-        let Some((col_x, col_width)) = self.focused_column_bounds() else {
+        let Some((col_x, col_width)) = self.focused_column_bounds(viewport_width) else {
             return;
         };
 
@@ -1252,7 +1290,8 @@ impl Workspace {
             } else if col_right > scroll_right {
                 col_right.saturating_sub(vis_w) as f64
             } else {
-                let max_scroll = (self.total_width_for_row(fr) - vis_w).max(0) as f64;
+                let max_scroll =
+                    (self.total_width_for_row(fr, viewport_width) - vis_w).max(0) as f64;
                 if current < -0.5 && !self.center_past_edges {
                     0.0
                 } else if current > max_scroll + 0.5 {
@@ -1265,7 +1304,7 @@ impl Workspace {
             }
         };
 
-        let max_scroll = (self.total_width_for_row(fr) - vis_w).max(0) as f64;
+        let max_scroll = (self.total_width_for_row(fr, viewport_width) - vis_w).max(0) as f64;
         let min_scroll = if self.center_past_edges {
             f64::NEG_INFINITY
         } else {
@@ -1300,7 +1339,7 @@ impl Workspace {
             return;
         }
 
-        let Some((col_x, col_width)) = self.focused_column_bounds() else {
+        let Some((col_x, col_width)) = self.focused_column_bounds(viewport_width) else {
             return;
         };
 
@@ -1325,7 +1364,9 @@ impl Workspace {
         if self.center_columns == CenterColumns::Fit {
             if alignment == ColumnAlignment::Center {
                 *self.rows[fr].fit_release.borrow_mut() = None;
-            } else if self.fullscreen_window.is_none() && self.total_width_for_row(fr) <= vis_w {
+            } else if self.fullscreen_window.is_none()
+                && self.total_width_for_row(fr, viewport_width) <= vis_w
+            {
                 let edge = if alignment == ColumnAlignment::Left {
                     crate::row::FitEdge::Left
                 } else {
@@ -1345,7 +1386,7 @@ impl Workspace {
         };
         let (min_scroll, max_scroll) =
             if self.center_past_edges && alignment != ColumnAlignment::Center {
-                self.edge_alignment_scroll_bounds_for_row(fr, vis_w)
+                self.edge_alignment_scroll_bounds_for_row(fr, viewport_width)
             } else {
                 (f64::NEG_INFINITY, f64::INFINITY)
             };
@@ -1366,7 +1407,7 @@ impl Workspace {
         } else {
             if self.reduce_motion {
                 self.stop_animation();
-                let max_scroll = (self.total_width_for_row(fr) - vis_w).max(0);
+                let max_scroll = (self.total_width_for_row(fr, viewport_width) - vis_w).max(0);
                 self.rows[fr].scroll_offset = self.clamp_scroll_offset_for_row(
                     fr,
                     target,

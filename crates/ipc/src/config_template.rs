@@ -69,6 +69,9 @@ center_columns = "off"
 # Shrink partially visible, unfocused columns to the visible viewport width.
 # fit_unfocused = false
 
+# Fill a row with one active tiled column without changing its saved width.
+# single_column_full_width = false
+
 [appearance]
 # Settings, tray, and daemon notification language: bundled locale filename stem (default "en")
 language = "en"

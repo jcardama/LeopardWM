@@ -67,6 +67,9 @@ impl Workspace {
 
     /// Mark a window as restored (no longer minimized).
     pub fn mark_restored(&mut self, window_id: WindowId) -> bool {
+        if let Some((row_idx, _, _)) = self.find_window_location_rc(window_id) {
+            self.single_column_manual_for_row(row_idx);
+        }
         self.window_min_widths.remove(&window_id);
         self.window_min_heights.remove(&window_id);
         if self.minimized_windows.contains(&window_id) {

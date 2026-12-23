@@ -121,6 +121,8 @@ pub struct Workspace {
     /// Shrink partially visible, unfocused columns to the visible part of the viewport.
     #[serde(skip)]
     pub(crate) fit_unfocused: bool,
+    #[serde(skip)]
+    pub(crate) single_column_full_width: bool,
     /// Pixels reserved at the top of each Tabbed column for the tab strip
     /// overlay. The daemon sets this from `appearance.tab_strip_height` scaled
     /// by the focused monitor's DPI so the strip has room to render above
@@ -221,6 +223,7 @@ impl From<WorkspaceRepr> for Workspace {
                 active_animation: None,
                 maximized_column: None,
                 fit_release: Default::default(),
+                single_column_manual: Default::default(),
                 edge_alignment: None,
             };
             (vec![row], 0, vec![1.0])
@@ -296,6 +299,7 @@ impl Default for Workspace {
             center_past_edges: false,
             center_columns: CenterColumns::Off,
             fit_unfocused: false,
+            single_column_full_width: false,
             tab_strip_reserve_px: 0,
         }
     }
@@ -538,40 +542,42 @@ impl Workspace {
     /// Get the total width of the widest row's strip (sum of all column widths + gaps).
     ///
     /// Note: Negative gaps are treated as zero for calculation purposes.
-    pub fn total_width(&self) -> i32 {
+    pub fn total_width(&self, viewport_width: i32) -> i32 {
         (0..self.rows.len())
-            .map(|r| self.total_width_for_row(r))
+            .map(|r| self.total_width_for_row(r, viewport_width))
             .max()
             .unwrap_or(0)
     }
 
     /// Get the total width of a specific row's strip.
-    pub fn total_width_for_row(&self, row_idx: usize) -> i32 {
+    pub fn total_width_for_row(&self, row_idx: usize, viewport_width: i32) -> i32 {
+        self.single_column_manual_for_row(row_idx);
+        self.row_strip_width(row_idx, Some(viewport_width))
+    }
+
+    fn row_strip_width(&self, row_idx: usize, viewport_width: Option<i32>) -> i32 {
         let Some(row) = self.rows.get(row_idx) else {
             return 0;
         };
-
-        // Only count columns that have at least one non-minimized window
-        let active_columns: Vec<&Column> = row
+        let mut active = row
             .columns
             .iter()
-            .filter(|c| self.is_column_active(c))
-            .collect();
-
-        if active_columns.is_empty() {
-            return 0;
+            .filter(|column| self.is_column_active(column))
+            .peekable();
+        let mut total = 0_i32;
+        while let Some(column) = active.next() {
+            let width = match viewport_width {
+                Some(viewport_width) => {
+                    self.effective_column_width(row_idx, column, viewport_width)
+                }
+                None => column.width().max(self.column_effective_min_width(column)),
+            };
+            total = total.saturating_add(width);
+            if active.peek().is_some() {
+                total = total.saturating_add(self.gap.max(0));
+            }
         }
-
-        let gap = self.gap.max(0);
-
-        // Outer gaps are viewport padding, not strip content.
-        let column_widths: i32 = active_columns
-            .iter()
-            .map(|c| self.effective_column_width(c))
-            .fold(0i32, |acc, w| acc.saturating_add(w));
-        let gaps = gap.saturating_mul(active_columns.len().saturating_sub(1) as i32);
-
-        column_widths.saturating_add(gaps)
+        total
     }
 
     /// Get the current scroll offset of the focused row.
@@ -781,6 +787,9 @@ impl Workspace {
         };
         let new_count = shares.len();
         let cur_count = self.rows.len();
+        for row_idx in 0..cur_count {
+            self.single_column_manual_for_row(row_idx);
+        }
 
         if new_count > cur_count {
             for _ in cur_count..new_count {
@@ -793,6 +802,19 @@ impl Workspace {
                 .flatten();
             let removed_rows: Vec<WorkspaceRow> = self.rows.drain(new_count..).collect();
             for mut removed in removed_rows {
+                let target_has_active = self.rows[target_row_idx]
+                    .columns
+                    .iter()
+                    .any(|column| self.is_column_active(column));
+                if !target_has_active
+                    && self.rows[target_row_idx]
+                        .single_column_manual
+                        .borrow()
+                        .is_none()
+                {
+                    *self.rows[target_row_idx].single_column_manual.borrow_mut() =
+                        removed.single_column_manual.get_mut().take();
+                }
                 if let Some(state) = removed.maximized_column.take() {
                     if self.rows[target_row_idx].maximized_column.is_none()
                         && removed
@@ -814,6 +836,7 @@ impl Workspace {
                     .columns
                     .append(&mut removed.columns);
             }
+            self.single_column_manual_for_row(target_row_idx);
             if let Some(wid) = merged_focused_window {
                 if let Some((col_idx, win_idx)) =
                     self.rows[target_row_idx].find_window_location(wid)
@@ -953,6 +976,19 @@ impl Workspace {
     /// instead of letting them overflow past the viewport edge.
     pub fn set_fit_unfocused(&mut self, fit: bool) {
         self.fit_unfocused = fit;
+    }
+
+    pub fn set_single_column_full_width(&mut self, enabled: bool) {
+        if self.single_column_full_width != enabled {
+            for row in &mut self.rows {
+                *row.single_column_manual.get_mut() = None;
+            }
+        }
+        self.single_column_full_width = enabled;
+    }
+
+    pub fn single_column_full_width(&self) -> bool {
+        self.single_column_full_width
     }
 
     /// A column is active when at least one window is not minimized.

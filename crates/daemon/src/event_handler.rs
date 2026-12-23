@@ -3561,6 +3561,12 @@ impl AppState {
                 None,
             )
         };
+        let source_single_column_manual = is_tiled
+            && self
+                .workspaces
+                .get(&source_monitor)
+                .and_then(|workspaces| workspaces.get(source_ws_idx))
+                .is_some_and(|workspace| workspace.single_column_is_manual(source_row, col_idx));
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
@@ -3582,6 +3588,7 @@ impl AppState {
             source_column_snapshot: None,
             source_fallback_tab: None,
             source_maximized_column: None,
+            source_single_column_manual,
             source_left_neighbor: None,
             source_column_width,
             reorder_highlight_active: false,
@@ -5611,6 +5618,7 @@ mod failed_drop_lookup_tests {
             source_column_snapshot: None,
             source_fallback_tab: None,
             source_maximized_column: None,
+            source_single_column_manual: false,
             source_left_neighbor: None,
             reorder_highlight_active: false,
         });

@@ -1246,7 +1246,7 @@ mod tests {
             for resize_delta in [0, -100] {
                 let snapshot = state.snapshot_layout();
                 assert_eq!(snapshot.get(&200), Some(&logical));
-                state.workspaces.get_mut(&2).unwrap()[0].resize_focused_column(resize_delta);
+                state.workspaces.get_mut(&2).unwrap()[0].resize_focused_column(resize_delta, 1000);
                 state.start_layout_transition_with_duration(snapshot, 100);
                 let unchanged = state.compute_window_layout_rect(200).unwrap();
                 assert_eq!(unchanged, logical);
@@ -1494,7 +1494,7 @@ mod tests {
             let workspace = &state.workspaces[&1][0];
             (
                 workspace.columns()[0].width(),
-                workspace.effective_column_width(&workspace.columns()[0]),
+                workspace.effective_column_width(0, &workspace.columns()[0], 1000),
             )
         };
 
@@ -1524,7 +1524,7 @@ mod tests {
             let workspace = &state.workspaces[&1][0];
             assert_eq!(workspace.columns()[0].width(), widths.0, "{name}");
             assert_eq!(
-                workspace.effective_column_width(&workspace.columns()[0]),
+                workspace.effective_column_width(0, &workspace.columns()[0], 1000),
                 widths.1,
                 "{name}"
             );
@@ -1543,7 +1543,7 @@ mod tests {
         let workspace = &state.workspaces[&1][0];
         assert_eq!(workspace.columns()[0].width(), widths.0);
         assert_eq!(
-            workspace.effective_column_width(&workspace.columns()[0]),
+            workspace.effective_column_width(0, &workspace.columns()[0], 1000),
             widths.1
         );
     }
@@ -1579,7 +1579,7 @@ mod tests {
             let workspace = &negative.workspaces[&1][0];
             (
                 workspace.columns()[0].width(),
-                workspace.effective_column_width(&workspace.columns()[0]),
+                workspace.effective_column_width(0, &workspace.columns()[0], 1920),
             )
         };
         let negative_physical = negative.apply_physical_projection(vec![negative_logical.clone()]);
@@ -1592,7 +1592,7 @@ mod tests {
         let workspace = &negative.workspaces[&1][0];
         assert_eq!(workspace.columns()[0].width(), negative_widths.0);
         assert_eq!(
-            workspace.effective_column_width(&workspace.columns()[0]),
+            workspace.effective_column_width(0, &workspace.columns()[0], 1920),
             negative_widths.1
         );
 
@@ -1611,7 +1611,7 @@ mod tests {
                 let workspace = &state.workspaces[&1][0];
                 (
                     workspace.columns()[0].width(),
-                    workspace.effective_column_width(&workspace.columns()[0]),
+                    workspace.effective_column_width(0, &workspace.columns()[0], 1000),
                 )
             };
             let logical = placement(100, Rect::new(800, 100, 400, 400), Visibility::Visible);
@@ -1635,7 +1635,7 @@ mod tests {
             let workspace = &state.workspaces[&1][0];
             assert_eq!(workspace.columns()[0].width(), widths.0, "{name}");
             assert_eq!(
-                workspace.effective_column_width(&workspace.columns()[0]),
+                workspace.effective_column_width(0, &workspace.columns()[0], 1000),
                 widths.1,
                 "{name}"
             );
@@ -2244,6 +2244,7 @@ mod tests {
             source_column_snapshot: None,
             source_fallback_tab: None,
             source_maximized_column: None,
+            source_single_column_manual: false,
             source_left_neighbor: None,
             source_column_width: None,
             reorder_highlight_active: false,

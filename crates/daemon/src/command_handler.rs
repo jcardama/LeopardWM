@@ -1260,7 +1260,7 @@ impl AppState {
             }
             IpcCommand::Resize { delta } => {
                 self.execute_checked_workspace_command(false, |ws, vw| {
-                    let changed = ws.resize_focused_column(delta);
+                    let changed = ws.resize_focused_column(delta, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
                         info!("Resized column by {}", delta);
@@ -2108,7 +2108,7 @@ impl AppState {
                 focused_column: workspace.focused_column_index(),
                 focused_window: workspace.focused_window_index_in_column(),
                 scroll_offset: workspace.scroll_offset(),
-                total_width: workspace.total_width(),
+                total_width: workspace.total_width(self.viewport_width_for(self.focused_monitor)),
                 active_workspace: active_idx as u8 + 1,
                 active_workspace_name,
                 focused_row: workspace.focused_row(),

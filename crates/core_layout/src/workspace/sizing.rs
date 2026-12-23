@@ -102,9 +102,102 @@ impl Workspace {
             .unwrap_or(0)
     }
 
+    pub(crate) fn single_column_manual_for_row(&self, row_idx: usize) -> bool {
+        let Some(row) = self.rows.get(row_idx) else {
+            return false;
+        };
+        let mut marker = row.single_column_manual.borrow_mut();
+        let Some(previous) = marker.as_ref() else {
+            return false;
+        };
+        let mut active = row
+            .columns
+            .iter()
+            .filter(|column| self.is_column_active(column));
+        let Some(column) = active.next() else {
+            *marker = None;
+            return false;
+        };
+        if active.next().is_some()
+            || !previous
+                .iter()
+                .any(|window| column.windows().contains(window))
+        {
+            *marker = None;
+            return false;
+        }
+        *marker = Some(column.windows().to_vec());
+        true
+    }
+
+    pub(crate) fn mark_single_column_manual(&mut self, row_idx: usize, col_idx: usize) {
+        if !self.single_column_full_width {
+            return;
+        }
+        let Some(row) = self.rows.get(row_idx) else {
+            return;
+        };
+        let mut active = row
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| self.is_column_active(column));
+        let Some((index, column)) = active.next() else {
+            return;
+        };
+        if index == col_idx && active.next().is_none() {
+            *row.single_column_manual.borrow_mut() = Some(column.windows().to_vec());
+        }
+    }
+
+    pub fn single_column_is_manual(&self, row_idx: usize, col_idx: usize) -> bool {
+        self.single_column_manual_for_row(row_idx)
+            && self
+                .rows
+                .get(row_idx)
+                .and_then(|row| row.columns.get(col_idx))
+                .is_some_and(|column| self.is_column_active(column))
+    }
+
+    pub fn restore_single_column_manual(&mut self, row_idx: usize, col_idx: usize) {
+        self.mark_single_column_manual(row_idx, col_idx);
+    }
+
+    fn single_column_fills(&self, row_idx: usize, column: &Column) -> bool {
+        let manual = self.single_column_manual_for_row(row_idx);
+        if !self.single_column_full_width || manual {
+            return false;
+        }
+        let Some(row) = self.rows.get(row_idx) else {
+            return false;
+        };
+        if row
+            .maximized_column
+            .as_ref()
+            .is_some_and(|state| column.contains(state.sentinel_window))
+        {
+            return false;
+        }
+        let mut active = row
+            .columns
+            .iter()
+            .filter(|candidate| self.is_column_active(candidate));
+        self.is_column_active(column) && active.next().is_some() && active.next().is_none()
+    }
+
     /// Native minima affect strip geometry, never the requested/persisted width.
-    pub fn effective_column_width(&self, column: &Column) -> i32 {
-        column.width.max(self.column_effective_min_width(column))
+    pub fn effective_column_width(
+        &self,
+        row_idx: usize,
+        column: &Column,
+        viewport_width: i32,
+    ) -> i32 {
+        let width = if self.single_column_fills(row_idx, column) {
+            self.visible_width(viewport_width)
+        } else {
+            column.width
+        };
+        width.max(self.column_effective_min_width(column))
     }
 
     // ========================================================================
@@ -152,13 +245,14 @@ impl Workspace {
     pub fn set_column_width(&mut self, column_index: usize, width: i32) -> Result<(), LayoutError> {
         let fr = self.focused_row;
         self.restore_maximized_column_in_row(fr, Some(column_index));
-        let row = &mut self.rows[fr];
-        if column_index >= row.columns.len() {
+        if column_index >= self.rows[fr].columns.len() {
             return Err(LayoutError::ColumnOutOfBounds(
                 column_index,
-                row.columns.len().saturating_sub(1),
+                self.rows[fr].columns.len().saturating_sub(1),
             ));
         }
+        self.mark_single_column_manual(fr, column_index);
+        let row = &mut self.rows[fr];
         row.columns[column_index].set_width(width);
         for wid in row.columns[column_index].windows() {
             self.window_min_widths.remove(wid);
@@ -273,14 +367,17 @@ impl Workspace {
         let fraction = fraction.clamp(0.1, 1.0);
         let new_width = self.column_width_for_fraction(fraction, viewport_width);
 
-        let row = &mut self.rows[fr];
-        if let Some(column) = row.columns.get_mut(row.focused_column) {
-            let prev_width = column.width();
-            column.set_width(new_width);
-            restored || column.width() != prev_width
-        } else {
-            restored
-        }
+        let Some(column) = self.rows[fr].columns.get(foc) else {
+            return restored;
+        };
+        let prev_width = column.width();
+        let prev_effective = self.effective_column_width(fr, column, viewport_width);
+        self.mark_single_column_manual(fr, foc);
+        self.rows[fr].columns[foc].set_width(new_width);
+        let column = &self.rows[fr].columns[foc];
+        restored
+            || column.width() != prev_width
+            || self.effective_column_width(fr, column, viewport_width) != prev_effective
     }
 
     /// Equalize all column widths in the focused row to share the viewport equally.
@@ -306,6 +403,12 @@ impl Workspace {
         if active_count == 0 {
             return;
         }
+        if active_count == 1 {
+            self.mark_single_column_manual(
+                fr,
+                active_flags.iter().position(|&active| active).unwrap(),
+            );
+        }
 
         let outer_left = i64::from(self.outer_gap_left.max(0));
         let outer_right = i64::from(self.outer_gap_right.max(0));
@@ -325,7 +428,7 @@ impl Workspace {
         }
         self.rows[fr].active_animation = None;
         let vis_w = self.visible_width(viewport_width);
-        let max_scroll = (self.total_width_for_row(fr) - vis_w).max(0);
+        let max_scroll = (self.total_width_for_row(fr, viewport_width) - vis_w).max(0);
         self.rows[fr].scroll_offset = self.clamp_scroll_offset_for_row(
             fr,
             self.rows[fr].scroll_offset,
@@ -385,7 +488,8 @@ impl Workspace {
 
         let vis_w = self.visible_width(new_viewport_width);
         for row_idx in 0..self.rows.len() {
-            let max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0) as f64;
+            let max_scroll =
+                (self.total_width_for_row(row_idx, new_viewport_width) - vis_w).max(0) as f64;
             let min_scroll = if self.center_past_edges {
                 f64::NEG_INFINITY
             } else {
@@ -487,13 +591,17 @@ impl Workspace {
             return restored;
         }
         let prev_width = column.width();
-        let current_frac =
-            (i64::from(self.effective_column_width(column)) + i64::from(gap)) as f64 / base as f64;
+        let prev_effective = self.effective_column_width(fr, column, viewport_width);
+        let current_frac = (i64::from(prev_effective) + i64::from(gap)) as f64 / base as f64;
 
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
             let new_width = self.column_width_for_fraction(frac, viewport_width);
+            self.mark_single_column_manual(fr, foc);
             self.rows[fr].columns[foc].set_width(new_width);
-            restored || self.rows[fr].columns[foc].width() != prev_width
+            let column = &self.rows[fr].columns[foc];
+            restored
+                || column.width() != prev_width
+                || self.effective_column_width(fr, column, viewport_width) != prev_effective
         } else {
             restored
         }
@@ -521,6 +629,7 @@ impl Workspace {
         if let Some(new_w) =
             self.nearest_preset_width_in_row(row_idx, col_idx, new_width, presets, viewport_width)
         {
+            self.mark_single_column_manual(row_idx, col_idx);
             if let Some(row) = self.rows.get_mut(row_idx) {
                 if let Some(column) = row.columns.get_mut(col_idx) {
                     if row
@@ -792,25 +901,48 @@ impl Workspace {
         Some((width, weight))
     }
 
+    fn is_height_only_filled_resize(
+        &self,
+        row_idx: usize,
+        col_idx: usize,
+        width: i32,
+        viewport_width: i32,
+    ) -> bool {
+        let column = &self.rows[row_idx].columns[col_idx];
+        self.single_column_fills(row_idx, column)
+            && (i64::from(width)
+                - i64::from(self.effective_column_width(row_idx, column, viewport_width)))
+            .abs()
+                <= 2
+    }
+
     pub fn resize_free(&mut self, window_id: WindowId, width: i32, height: i32, viewport: Rect) {
         let Some((row_idx, col_idx, win_idx)) = self.find_window_location_rc(window_id) else {
             return;
         };
+        let height_only =
+            self.is_height_only_filled_resize(row_idx, col_idx, width, viewport.width);
         let Some((width, weight)) =
             self.free_resize_target(row_idx, col_idx, width, height, viewport)
         else {
             return;
         };
+        if !height_only {
+            self.mark_single_column_manual(row_idx, col_idx);
+        }
         let row = &mut self.rows[row_idx];
-        if row
-            .maximized_column
-            .as_ref()
-            .is_some_and(|state| row.columns[col_idx].contains(state.sentinel_window))
+        if !height_only
+            && row
+                .maximized_column
+                .as_ref()
+                .is_some_and(|state| row.columns[col_idx].contains(state.sentinel_window))
         {
             row.maximized_column = None;
         }
         let column = &mut row.columns[col_idx];
-        column.set_width(width);
+        if !height_only {
+            column.set_width(width);
+        }
         if let Some(weight) = weight {
             column.set_height_weight(win_idx, weight);
         }
@@ -851,13 +983,15 @@ impl Workspace {
         let Some((row_idx, col_idx, win_idx)) = self.find_window_location_rc(window_id) else {
             return;
         };
-        self.snap_column_width_to_preset_in_row(
-            row_idx,
-            col_idx,
-            width,
-            width_presets,
-            viewport.width,
-        );
+        if !self.is_height_only_filled_resize(row_idx, col_idx, width, viewport.width) {
+            self.snap_column_width_to_preset_in_row(
+                row_idx,
+                col_idx,
+                width,
+                width_presets,
+                viewport.width,
+            );
+        }
         if self.rows[row_idx].columns[col_idx].len() > 1 {
             self.snap_window_height_to_preset_in_row(
                 row_idx,

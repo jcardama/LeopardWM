@@ -58,6 +58,7 @@ impl Workspace {
         }
 
         let target_row = row_idx.min(self.rows.len().saturating_sub(1));
+        self.single_column_manual_for_row(target_row);
         let column_width = width
             .unwrap_or(self.default_column_width)
             .max(MIN_COLUMN_WIDTH);
@@ -144,6 +145,7 @@ impl Workspace {
             return Err(LayoutError::DuplicateWindow(window_id));
         }
         let target_row = row_idx.min(self.rows.len().saturating_sub(1));
+        self.single_column_manual_for_row(target_row);
         let column_width = width
             .unwrap_or(self.default_column_width)
             .max(MIN_COLUMN_WIDTH);
@@ -209,6 +211,7 @@ impl Workspace {
             return Err(LayoutError::DuplicateWindow(window_id));
         }
         let target_row = row_idx.min(self.rows.len().saturating_sub(1));
+        self.single_column_manual_for_row(target_row);
         let column_width = width
             .unwrap_or(self.default_column_width)
             .max(MIN_COLUMN_WIDTH);
@@ -357,6 +360,9 @@ impl Workspace {
     /// Remove a window from the workspace (searches all rows).
     /// If removing the last window from a column, the column is removed.
     pub fn remove_window(&mut self, window_id: WindowId) -> Result<(), LayoutError> {
+        if let Some((row_idx, _, _)) = self.find_window_location_rc(window_id) {
+            self.single_column_manual_for_row(row_idx);
+        }
         for row in self.rows.iter_mut() {
             for (col_idx, column) in row.columns.iter_mut().enumerate() {
                 if let Some(removed_idx) = column.remove_window(window_id) {
@@ -712,6 +718,8 @@ impl Workspace {
         if source_row == target_row {
             return Ok(());
         }
+        self.single_column_manual_for_row(source_row);
+        self.single_column_manual_for_row(target_row);
 
         let maximized_source = self.rows[source_row]
             .maximized_column

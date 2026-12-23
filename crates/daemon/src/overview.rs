@@ -427,7 +427,10 @@ impl AppState {
         selected_wid: Option<u64>,
         is_active: bool,
     ) -> (Vec<OverviewCard>, Rect, Option<i32>) {
-        let full_w = ws.total_width().saturating_add(work_area.width).max(1);
+        let full_w = ws
+            .total_width(work_area.width)
+            .saturating_add(work_area.width)
+            .max(1);
         let virtual_viewport = Rect::new(0, 0, full_w, work_area.height);
         let scroll = ws.scroll_offset().round() as i32;
         let viewport_region = Rect::new(scroll, 0, work_area.width, work_area.height);
@@ -441,7 +444,7 @@ impl AppState {
         let sources: Vec<(u64, Rect, Option<usize>)> = if let Some(fs_wid) = fullscreen {
             vec![(fs_wid, viewport_region, None)]
         } else {
-            ws.placements_for_full_strip(virtual_viewport)
+            ws.placements_for_full_strip(virtual_viewport, work_area.width)
                 .into_iter()
                 .filter(|p| {
                     p.visibility == Visibility::Visible
@@ -2085,6 +2088,19 @@ mod tests {
             row.viewport.width, 0,
             "viewport marker hidden (it would coincide with the card)"
         );
+    }
+
+    #[test]
+    fn single_column_overview_uses_real_work_area_width() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        ws.set_outer_gaps(0, 0, 0, 0);
+        ws.set_single_column_full_width(true);
+        let (_, model) = state.build_overview_model().expect("model");
+        let card = &model.rows[0].cards[0];
+        let aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        assert!((aspect - 1920.0 / 1040.0).abs() < 0.05);
     }
 
     #[test]

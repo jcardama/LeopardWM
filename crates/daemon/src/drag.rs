@@ -65,7 +65,7 @@ impl AppState {
                     .map(|(_, col, _)| col)
             })
         };
-        match resolved_col {
+        let inserted = match resolved_col {
             Some(col) => {
                 let source_column = ws.rows()[row].column(col).unwrap();
                 let selected_peer = tracked_focus.filter(|&hwnd| source_column.contains(hwnd));
@@ -162,7 +162,13 @@ impl AppState {
                 }
                 inserted
             }
+        };
+        if inserted && drag.source_single_column_manual {
+            if let Some((row, col, _)) = ws.find_window_location_rc(drag.hwnd) {
+                ws.restore_single_column_manual(row, col);
+            }
         }
+        inserted
     }
 
     pub(crate) fn restore_removed_drag_source(

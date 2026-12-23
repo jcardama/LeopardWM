@@ -1190,7 +1190,7 @@ fn test_deferred_minimum_clear_reconciles_apply_and_animation_boundaries() {
                 }
                 let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
                 assert_eq!(
-                    workspace.effective_column_width(&workspace.columns()[column]),
+                    workspace.effective_column_width(0, &workspace.columns()[column], 1000),
                     467
                 );
                 if animated {
@@ -1203,7 +1203,7 @@ fn test_deferred_minimum_clear_reconciles_apply_and_animation_boundaries() {
                 assert!(focused.rect.x >= 10 && focused.rect.x + focused.rect.width <= 990);
                 let inactive = &state.workspaces[&1][1];
                 assert_eq!(
-                    inactive.effective_column_width(&inactive.columns()[column]),
+                    inactive.effective_column_width(0, &inactive.columns()[column], 1000),
                     467
                 );
                 assert_eq!(inactive.scroll_offset(), 137.0);
@@ -1321,7 +1321,7 @@ fn test_width_feedback_retargets_an_existing_scroll_animation() {
     let workspace = &state.workspaces.get(&monitor).unwrap()[0];
     assert_eq!(workspace.columns()[2].width(), 300);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[2]),
+        workspace.effective_column_width(0, &workspace.columns()[2], 1920),
         usable_width - 1
     );
     assert!(workspace.is_animating(), "the existing pump is retargeted");
@@ -1392,7 +1392,7 @@ fn test_width_feedback_widens_inactive_workspace_without_changing_scroll() {
     let workspace = &state.workspaces.get(&monitor).unwrap()[1];
     assert_eq!(workspace.columns()[2].width(), 300);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[2]),
+        workspace.effective_column_width(0, &workspace.columns()[2], 1920),
         1_500
     );
     assert_eq!(workspace.scroll_offset(), 137.0);
@@ -1464,7 +1464,7 @@ fn test_sync_size_violation_reapplies_once_and_reveals_widened_focus() {
     let workspace = &state.workspaces.get(&monitor).unwrap()[0];
     assert_eq!(workspace.columns()[2].width(), 300);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[2]),
+        workspace.effective_column_width(0, &workspace.columns()[2], 1920),
         usable_width - 1
     );
     assert!(
@@ -2545,7 +2545,7 @@ fn test_invalidated_animation_result_releases_only_matching_latch() {
     );
     let workspace = state.focused_workspace().unwrap();
     assert!(
-        workspace.effective_column_width(&workspace.columns()[0]) < 1900,
+        workspace.effective_column_width(0, &workspace.columns()[0], 1920) < 1900,
         "an invalidated acknowledgement must not teach the old frame's minimum"
     );
 }
@@ -2651,7 +2651,7 @@ fn test_primary_feedback_survives_ordinary_contained_landing() {
     assert!(state.apply_layout().is_ok());
     let workspace = &state.workspaces[&2][0];
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[0]),
+        workspace.effective_column_width(0, &workspace.columns()[0], 1920),
         1200
     );
 }
@@ -2977,7 +2977,7 @@ fn test_animation_size_violations_use_usable_width_and_retarget_transition() {
     let workspace = &state.workspaces.get(&monitor).unwrap()[0];
     assert_eq!(workspace.columns()[2].width(), 300);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[2]),
+        workspace.effective_column_width(0, &workspace.columns()[2], 1920),
         usable_width - 1
     );
     assert!(
@@ -3784,6 +3784,7 @@ fn live_reorder_ghost_fixture(
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -4817,6 +4818,7 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -4864,6 +4866,7 @@ fn safe_band_drag_fixture() -> AppState {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -5522,6 +5525,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -5602,6 +5606,7 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -5939,6 +5944,7 @@ fn live_reorder_three_column_drag_fixture(reduce_motion: bool) -> (AppState, (i3
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -6201,6 +6207,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -6312,7 +6319,8 @@ fn assert_drag_to_other_workspace_repairs_source_scroll(
     }
 
     let source = &state.workspaces[&1][0];
-    let max_scroll = (source.total_width() - source.visible_width(viewport_width)).max(0) as f64;
+    let max_scroll =
+        (source.total_width(viewport_width) - source.visible_width(viewport_width)).max(0) as f64;
     assert!(!source.contains_window(0));
     assert!(state.workspaces[&target_monitor][target_idx].contains_window(0));
     assert!(old_offset > max_scroll);
@@ -6459,6 +6467,7 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -6590,6 +6599,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -6713,6 +6723,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -6880,6 +6891,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -6960,6 +6972,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -7028,6 +7041,7 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -7124,6 +7138,7 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -7864,6 +7879,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -8212,6 +8228,7 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(420),
         reorder_highlight_active: false,
@@ -9698,6 +9715,32 @@ fn single_column_drag_restore_keeps_new_focus() {
 }
 
 #[test]
+fn single_column_cancelled_drag_restores_manual_width() {
+    let mut config = test_config();
+    config.layout.single_column_full_width = true;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let fixture = ResizeTestWindow::new(400);
+    let hwnd = fixture.id();
+    let mut state = AppState::new_with_config(config, test_monitors());
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(hwnd, Some(400)).unwrap();
+    ws.set_column_width(0, 400).unwrap();
+    seed_drag_session(&mut state, hwnd);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(hwnd).unwrap();
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.removed_from_source = true;
+    drag.source_column_width = Some(400);
+    drag.source_single_column_manual = true;
+    assert!(state.cancel_drag_for_workspace_switch());
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.columns()[0].width(), 400);
+    assert_eq!(ws.effective_column_width(0, &ws.columns()[0], 1920), 400);
+}
+
+#[test]
 fn minimized_during_floating_drag_stays_minimized_after_tiled_drop() {
     use crate::state::{DragPreviewMode, DropTarget};
 
@@ -10793,7 +10836,8 @@ fn test_resize_narrowing_clamps_scroll_reveals_column_and_syncs_taskbar() {
     let mut state = resize_scroll_state(fixture.id(), false);
     let viewport_width = state.viewport_width_for(state.focused_monitor);
     let workspace = state.focused_workspace_mut().unwrap();
-    let max_scroll = (workspace.total_width() - workspace.visible_width(viewport_width)).max(0);
+    let max_scroll =
+        (workspace.total_width(viewport_width) - workspace.visible_width(viewport_width)).max(0);
     workspace.set_scroll_offset(max_scroll as f64);
     assert!(max_scroll > 0);
 
@@ -10801,7 +10845,8 @@ fn test_resize_narrowing_clamps_scroll_reveals_column_and_syncs_taskbar() {
     state.handle_window_event(WindowEvent::MoveSizeEnd(fixture.id()));
 
     let workspace = state.focused_workspace().unwrap();
-    let landing_max = (workspace.total_width() - workspace.visible_width(viewport_width)).max(0);
+    let landing_max =
+        (workspace.total_width(viewport_width) - workspace.visible_width(viewport_width)).max(0);
     assert_eq!(landing_max, 0, "narrowed workspace now fits the viewport");
     assert_eq!(workspace.scroll_offset(), landing_max as f64);
     let previous_column = state
@@ -14549,7 +14594,7 @@ fn assert_rule_removal_repairs_scroll(action: crate::config::WindowAction) {
     state.reapply_window_rules(&previous_rules, state.config.behavior.fixed_size_windows);
 
     let workspace = &state.workspaces[&1][0];
-    let max_scroll = (workspace.total_width() - workspace.visible_width(width)).max(0) as f64;
+    let max_scroll = (workspace.total_width(width) - workspace.visible_width(width)).max(0) as f64;
     assert!(old_offset > max_scroll);
     assert!((0.0..=max_scroll).contains(&workspace.scroll_offset()));
     let floated = action == crate::config::WindowAction::Float;
@@ -16678,12 +16723,15 @@ fn column_transfer_clears_only_departed_window_minimum_state() {
     let source = &mut state.workspaces.get_mut(&1).unwrap()[0];
     for window in [0, 100] {
         assert_eq!(
-            source.effective_column_width(&Column::new(window, 100)),
+            source.effective_column_width(0, &Column::new(window, 100), 1920),
             100
         );
         assert_eq!(source.window_min_height(window), None);
     }
-    assert_eq!(source.effective_column_width(&Column::new(101, 100)), 1100);
+    assert_eq!(
+        source.effective_column_width(0, &Column::new(101, 100), 1920),
+        1100
+    );
     assert_eq!(source.window_min_height(101), Some(800));
     let pending = source.take_pending_min_size_clears();
     assert_eq!(pending.len(), 1);
@@ -16992,7 +17040,7 @@ fn test_move_to_monitor_restores_source_scroll_when_window_leaves() {
     let workspace = &mut state.workspaces.get_mut(&2).unwrap()[0];
     workspace.insert_window(200, Some(800)).unwrap();
     workspace.insert_window(300, Some(800)).unwrap();
-    assert!(workspace.total_width() <= 1920);
+    assert!(workspace.total_width(1920) <= 1920);
     assert_eq!(workspace.scroll_offset(), 0.0);
 
     assert_eq!(
@@ -17016,7 +17064,7 @@ fn test_move_to_monitor_restores_source_scroll_when_window_leaves() {
     assert_eq!(workspace.window_count(), 2);
     assert!(workspace.contains_window(200));
     assert!(workspace.contains_window(300));
-    assert!(workspace.total_width() <= 1920);
+    assert!(workspace.total_width(1920) <= 1920);
     assert_eq!(
         workspace.scroll_offset(),
         0.0,
@@ -17530,7 +17578,7 @@ fn test_reconcile_promoted_primary_just_in_view_scroll_boundaries() {
             .find_window_location(case.expected_focus)
             .unwrap_or_else(|| panic!("case {}: missing focus {}", case.name, case.expected_focus));
         let vis_w = ws.visible_width(1280);
-        let col_x = ws.column_x_for_row(0, focus_col);
+        let col_x = ws.column_x_for_row(0, focus_col, 1280);
         let col_right = col_x + ws.column(focus_col).unwrap().width();
         let scroll_left = ws.scroll_offset().round() as i32;
         let scroll_right = scroll_left + vis_w;
@@ -19025,6 +19073,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             source_column_snapshot: None,
                             source_fallback_tab: None,
                             source_maximized_column: None,
+                            source_single_column_manual: false,
                             source_left_neighbor: None,
                             source_column_width: Some(500),
                             reorder_highlight_active: false,
@@ -19948,7 +19997,7 @@ fn test_minimize_reconciles_geometry_after_native_minimum_removal() {
     assert!(workspace.is_minimized(200));
     assert_eq!(workspace.columns()[1].width(), 467);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[1]),
+        workspace.effective_column_width(0, &workspace.columns()[1], 1920),
         467
     );
     workspace.tick_animation(1000);
@@ -24391,6 +24440,7 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     source_column_snapshot: None,
                     source_fallback_tab: None,
                     source_maximized_column: None,
+                    source_single_column_manual: false,
                     source_left_neighbor: None,
                     source_column_width: None,
                     reorder_highlight_active: false,
@@ -24535,7 +24585,7 @@ fn test_visible_replay_bounds_fresh_resizes_but_allows_changed_targets_and_live_
         assert_eq!(owner.rect().width, 200);
     }
 
-    state.workspaces.get_mut(&1).unwrap()[0].resize_focused_column(50);
+    state.workspaces.get_mut(&1).unwrap()[0].resize_focused_column(50, 800);
     state.apply_layout().unwrap();
     assert_eq!(owner.rect(), Rect::new(0, 0, 350, 560));
     owner.resize(0, 200);
@@ -24678,7 +24728,7 @@ fn test_visible_replay_clears_stale_target_after_successful_intervening_landing(
     assert!(state.recheck_deferred_window_moves());
     assert_eq!(owner.rect().width, 300);
 
-    state.workspaces.get_mut(&1).unwrap()[0].resize_focused_column(50);
+    state.workspaces.get_mut(&1).unwrap()[0].resize_focused_column(50, 800);
     state.apply_layout().unwrap();
     assert_eq!(owner.rect(), Rect::new(0, 0, 350, 560));
     state.handle_window_event(WindowEvent::MovedOrResized(owner.hwnd));
@@ -24687,7 +24737,7 @@ fn test_visible_replay_clears_stale_target_after_successful_intervening_landing(
     assert!(!state.recheck_deferred_window_moves());
     assert_eq!(state.physical_request_seq, at_b);
 
-    state.workspaces.get_mut(&1).unwrap()[0].resize_focused_column(-50);
+    state.workspaces.get_mut(&1).unwrap()[0].resize_focused_column(-50, 800);
     state.apply_layout().unwrap();
     assert_eq!(owner.rect(), Rect::new(0, 0, 300, 560));
     owner.resize(0, 200);
@@ -25770,7 +25820,7 @@ fn right_aligned_focus_fixture(focus_new: bool) -> (AppState, i32) {
     workspace.insert_window(1, Some(300)).unwrap();
     workspace
         .align_focused_column_animated(leopardwm_core_layout::ColumnAlignment::Right, viewport);
-    let old_x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
+    let old_x = workspace.column_x(0, 1920) - workspace.scroll_offset().round() as i32;
     state
         .injected_window_info
         .insert(100, make_test_window_info(100));
@@ -25787,7 +25837,7 @@ fn right_aligned_focus_fixture(focus_new: bool) -> (AppState, i32) {
     let workspace = &state.workspaces[&monitor][0];
     assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
     assert_eq!(
-        workspace.column_x(1) - workspace.scroll_offset().round() as i32,
+        workspace.column_x(1, 1920) - workspace.scroll_offset().round() as i32,
         old_x
     );
     state.previous_focused_hwnd = Some(1);
@@ -25809,7 +25859,7 @@ fn right_aligned_focus_uses_activation_time_not_delivery_time() {
             state.handle_window_event(WindowEvent::Focused(100, event_time));
             let workspace = &state.workspaces[&state.focused_monitor][0];
             assert_eq!(workspace.focused_window(), Some(100));
-            let x = workspace.column_x(1) - workspace.scroll_offset().round() as i32;
+            let x = workspace.column_x(1, 1920) - workspace.scroll_offset().round() as i32;
             assert_eq!(
                 x == old_x,
                 timely,
@@ -25827,7 +25877,7 @@ fn right_aligned_focus_reveals_if_newcomer_was_clipped() {
     state.workspaces.get_mut(&monitor).unwrap()[0].set_scroll_offset(100.0);
     state.handle_window_event(WindowEvent::Focused(100, 1001));
     let workspace = &state.workspaces[&monitor][0];
-    let x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
+    let x = workspace.column_x(0, 1920) - workspace.scroll_offset().round() as i32;
     assert!(x >= 0);
 }
 
@@ -25873,8 +25923,9 @@ fn oversized_left_admission_reveals_new_column() {
     );
     let workspace = &state.workspaces[&monitor][0];
     assert_eq!(workspace.column_for_row(0, 0).unwrap().windows(), &[100]);
-    let x = workspace.column_x(0) - workspace.scroll_offset().round() as i32;
-    let width = workspace.effective_column_width(workspace.column_for_row(0, 0).unwrap());
+    let x = workspace.column_x(0, 1920) - workspace.scroll_offset().round() as i32;
+    let width =
+        workspace.effective_column_width(0, workspace.column_for_row(0, 0).unwrap(), viewport);
     assert!(x >= 0 && x + width <= workspace.visible_width(viewport));
 }
 
@@ -25917,7 +25968,8 @@ fn rule_switch_preserves_right_aligned_admission_and_reveals_non_fitting_tile() 
             workspace.set_default_column_width(new_width);
             workspace.insert_window(1, Some(300)).unwrap();
             workspace.align_focused_column_animated(ColumnAlignment::Right, viewport);
-            let old_right = workspace.column_x(0) - workspace.scroll_offset().round() as i32 + 300;
+            let old_right =
+                workspace.column_x(0, viewport) - workspace.scroll_offset().round() as i32 + 300;
             assert_eq!(old_right, 1000);
             state
                 .injected_window_info
@@ -25939,7 +25991,8 @@ fn rule_switch_preserves_right_aligned_admission_and_reveals_non_fitting_tile() 
             assert_eq!(workspace.column_for_row(0, 0).unwrap().width(), new_width);
             assert_eq!(workspace.column_for_row(0, 1).unwrap().windows(), &[1]);
             assert!(workspace.column_is_fully_visible_for_row(0, 0, viewport));
-            let right = workspace.column_x(1) - workspace.scroll_offset().round() as i32 + 300;
+            let right =
+                workspace.column_x(1, viewport) - workspace.scroll_offset().round() as i32 + 300;
             if new_width == 200 {
                 assert_eq!(right, old_right, "explicit_switch={explicit_switch}");
             } else {
@@ -25956,7 +26009,8 @@ fn rule_switch_preserves_right_aligned_admission_and_reveals_non_fitting_tile() 
             assert!(workspace.column_is_fully_visible_for_row(0, 0, viewport));
             if new_width == 200 {
                 assert_eq!(
-                    workspace.column_x(1) - workspace.scroll_offset().round() as i32 + 300,
+                    workspace.column_x(1, viewport) - workspace.scroll_offset().round() as i32
+                        + 300,
                     old_right,
                     "focus settlement moved the old column; explicit_switch={explicit_switch}"
                 );
@@ -27173,7 +27227,7 @@ fn test_explicit_readmission_reapplies_rule_width_instead_of_remembered_width() 
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(200);
+        .resize_focused_column(200, 1000);
     let remembered_width = state.focused_workspace().unwrap().columns()[0].width();
     state.window_managed_at.insert(
         100,
@@ -27213,7 +27267,7 @@ fn test_automatic_reshow_preserves_remembered_width_over_rule() {
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(200);
+        .resize_focused_column(200, 1920);
     let remembered_width = state.focused_workspace().unwrap().columns()[0].width();
     assert_ne!(remembered_width, rule_width);
     state.window_managed_at.insert(
@@ -27302,7 +27356,7 @@ fn pulling_window_repairs_visible_source_workspace_scroll() {
 
     assert!(state.pull_window_to_workspace(0, 2, 0, 1, 0));
     let source = &state.workspaces[&2][0];
-    let max_scroll = (source.total_width() - source.visible_width(width)).max(0) as f64;
+    let max_scroll = (source.total_width(width) - source.visible_width(width)).max(0) as f64;
     assert!(old_offset > max_scroll);
     assert!((0.0..=max_scroll).contains(&source.scroll_offset()));
 }
@@ -27792,9 +27846,9 @@ fn test_workspace_switch_defers_incoming_focus_border_and_does_not_rescroll() {
         "focused column is the wide one: {widths:?}"
     );
     assert!(
-        home.total_width() <= home.visible_width(viewport_width),
+        home.total_width(viewport_width) <= home.visible_width(viewport_width),
         "ws1 fits the viewport without scrolling: total {} visible {}",
-        home.total_width(),
+        home.total_width(viewport_width),
         home.visible_width(viewport_width)
     );
     assert_eq!(home.scroll_offset(), 0.0);
@@ -31260,7 +31314,7 @@ fn test_move_to_workspace_preserves_column_width() {
     {
         let ws = state.focused_workspace_mut().unwrap();
         ws.set_all_column_widths(other_width);
-        ws.resize_focused_column(custom_width - other_width);
+        ws.resize_focused_column(custom_width - other_width, 1920);
     }
 
     let width_of = |state: &AppState, ws_idx: usize, hwnd: u64| -> i32 {
@@ -31689,7 +31743,7 @@ fn test_hidden_window_restores_column_width_on_reshow() {
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(250);
+        .resize_focused_column(250, 1920);
     let width_before = state.focused_workspace().unwrap().columns()[0].width();
 
     // Backdate so the hide isn't treated as transient (transient windows are
@@ -32684,7 +32738,7 @@ fn scratchpad_stash_repairs_scroll_bounds() {
     state.scratchpad_stash();
 
     let workspace = &state.workspaces[&1][0];
-    let max_scroll = (workspace.total_width() - workspace.visible_width(width)).max(0) as f64;
+    let max_scroll = (workspace.total_width(width) - workspace.visible_width(width)).max(0) as f64;
     assert_eq!(state.scratchpad.unwrap().window_id, 0);
     assert!(old_offset > max_scroll);
     assert!((0.0..=max_scroll).contains(&workspace.scroll_offset()));
@@ -34083,6 +34137,7 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(500),
         reorder_highlight_active: false,
@@ -34153,6 +34208,7 @@ fn test_drag_window_to_empty_row_creates_column() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(400),
         reorder_highlight_active: false,
@@ -34208,6 +34264,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(400),
         reorder_highlight_active: false,
@@ -34270,6 +34327,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(400),
         reorder_highlight_active: false,
@@ -34339,6 +34397,7 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(400),
         reorder_highlight_active: false,
@@ -34410,6 +34469,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(550),
         reorder_highlight_active: false,
@@ -35716,6 +35776,219 @@ fn center_columns_reload_animates_enabling_and_disabling() {
 }
 
 #[test]
+fn single_column_reload_updates_all_rows_and_inactive_workspaces() {
+    use crate::config::CenterColumnsConfig;
+    use leopardwm_core_layout::ColumnAlignment;
+
+    for centered in [false, true] {
+        let mut config = test_config();
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.center_past_edges = true;
+        config.layout.rows.split = vec!["50%".into(), "50%".into()];
+        if centered {
+            config.layout.center_columns.center_columns = CenterColumnsConfig::Single;
+        }
+        let mut monitors = test_monitors();
+        monitors[0].work_area.width = 1000;
+        let mut state = AppState::new_with_config(config.clone(), monitors);
+        state.ensure_workspace_exists(1, 1).unwrap();
+        for workspace_idx in 0..2 {
+            let ws = &mut state.workspaces.get_mut(&1).unwrap()[workspace_idx];
+            ws.set_reduce_motion(true);
+            for row in 0..2 {
+                ws.insert_window_in_row(100 + (workspace_idx * 2 + row) as u64, row, Some(400))
+                    .unwrap();
+                ws.focus_row(row);
+                if centered {
+                    ws.ensure_focused_visible(1000);
+                } else {
+                    ws.align_focused_column_animated(ColumnAlignment::Right, 1000);
+                }
+                assert_ne!(ws.scroll_offset_for_row(row), 0.0);
+            }
+        }
+        config.layout.single_column_full_width = true;
+        state.apply_config(config.clone());
+        for ws in &state.workspaces[&1][..2] {
+            for row in 0..2 {
+                assert_eq!(ws.scroll_offset_for_row(row), 0.0);
+                assert_eq!(ws.column_for_row(row, 0).unwrap().width(), 400);
+                assert_eq!(
+                    ws.effective_column_width(row, ws.column_for_row(row, 0).unwrap(), 1000),
+                    1000
+                );
+            }
+        }
+        config.layout.single_column_full_width = false;
+        state.apply_config(config);
+        for ws in &state.workspaces[&1][..2] {
+            for row in 0..2 {
+                assert_eq!(ws.column_for_row(row, 0).unwrap().width(), 400);
+                assert_eq!(
+                    ws.effective_column_width(row, ws.column_for_row(row, 0).unwrap(), 1000),
+                    400
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn single_column_queries_commands_and_persistence_use_correct_width() {
+    let mut config = test_config();
+    config.layout.single_column_full_width = true;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let mut monitors = test_monitors();
+    monitors[0].work_area.width = 1000;
+    let mut state = AppState::new_with_config(config.clone(), monitors.clone());
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window(100, Some(400))
+        .unwrap();
+    let filled_signature = state.focused_layout_signature();
+    assert_eq!(state.focused_layout_rows()[0].columns[0].width_px, 1000);
+    assert_eq!(state.focused_layout_columns()[0].width_px, 1000);
+    match state.handle_command(IpcCommand::QueryWorkspace) {
+        IpcResponse::WorkspaceState { total_width, .. } => assert_eq!(total_width, 1000),
+        other => panic!("unexpected query response: {other:?}"),
+    }
+    let json = state.build_state_json().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        saved["workspaces"][0]["workspace"]["columns"][0]["width"],
+        400
+    );
+    let snapshot: StateSnapshot = serde_json::from_str(&json).unwrap();
+    let mut restored = AppState::new_with_config(config, monitors);
+    restored.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+    assert_eq!(
+        restored
+            .focused_workspace()
+            .unwrap()
+            .compute_placements(Rect::new(0, 0, 1000, 1040))[0]
+            .rect
+            .width,
+        1000
+    );
+    assert_eq!(
+        restored.focused_workspace().unwrap().columns()[0].width(),
+        400
+    );
+    assert_eq!(
+        state.handle_command(IpcCommand::SetColumnWidth { fraction: 0.4 }),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_layout_columns()[0].width_px, 400);
+    assert_ne!(state.focused_layout_signature(), filled_signature);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_single_column_full_width(false);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_single_column_full_width(true);
+    assert_eq!(
+        state.handle_command(IpcCommand::Resize { delta: -100 }),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_layout_columns()[0].width_px, 900);
+    assert_eq!(state.focused_workspace().unwrap().columns()[0].width(), 900);
+}
+
+#[test]
+fn single_column_new_workspace_and_transfers_keep_saved_width() {
+    let mut config = test_config();
+    config.layout.single_column_full_width = true;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let monitors = two_monitors();
+    let mut state = AppState::new_with_config(config, monitors);
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.ensure_workspace_exists(1, 1).unwrap();
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(400))
+        .unwrap();
+    assert_eq!(state.focused_layout_columns()[0].width_px, 1920);
+    assert_eq!(
+        state.handle_command(IpcCommand::MoveToWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    let moved = &state.workspaces[&1][1];
+    assert_eq!(moved.columns()[0].width(), 400);
+    assert_eq!(
+        moved.effective_column_width(0, &moved.columns()[0], 1920),
+        1920
+    );
+    state.active_workspace.insert(1, 1);
+    assert_eq!(
+        state
+            .move_focused_column_to_monitor_transactional(2, true)
+            .unwrap(),
+        Some(100)
+    );
+    let moved = &state.workspaces[&2][0];
+    assert_eq!(moved.columns()[0].width(), 400);
+    assert_eq!(
+        moved.effective_column_width(0, &moved.columns()[0], 1920),
+        1920
+    );
+}
+
+#[test]
+fn single_column_minimized_sticky_group_does_not_cancel_manual_width() {
+    let mut config = test_config();
+    config.layout.single_column_full_width = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.ensure_workspace_exists(1, 1).unwrap();
+    let target = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    target.insert_window(100, Some(400)).unwrap();
+    target.set_column_width(0, 400).unwrap();
+    let source = &mut state.workspaces.get_mut(&1).unwrap()[1];
+    source.insert_window(200, Some(300)).unwrap();
+    source.insert_window_in_column(201, 0).unwrap();
+    source.toggle_focused_column_tabbed_mode();
+    source.mark_minimized(200);
+    source.mark_minimized(201);
+    state.sticky_windows.insert(200);
+    state.rehome_sticky_windows();
+    let ws = &state.workspaces[&1][0];
+    assert!(ws.is_minimized(200));
+    assert!(ws.is_minimized(201));
+    assert_eq!(ws.effective_column_width(0, &ws.columns()[0], 1920), 400);
+}
+
+#[test]
+fn single_column_returned_monitor_reapplies_config() {
+    let mut config = test_config();
+    config.layout.single_column_full_width = true;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let mut monitors = two_monitors();
+    let mut state = AppState::new_with_config(config, monitors.clone());
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(100, Some(400))
+        .unwrap();
+    state.reconcile_monitors(vec![monitors[0].clone()]);
+    assert!(!state.stashed_monitor_layouts.is_empty());
+    monitors[1].id = 99;
+    state.reconcile_monitors(monitors);
+    let ws = &state.workspaces[&99][0];
+    assert_eq!(ws.columns()[0].width(), 400);
+    assert_eq!(ws.effective_column_width(0, &ws.columns()[0], 1920), 1920);
+}
+
+#[test]
 fn center_columns_reload_off_animates_when_gap_changes() {
     use crate::config::{CenterColumnsConfig, CenteringModeConfig};
 
@@ -35808,7 +36081,7 @@ fn center_columns_reload_off_slides_when_gap_makes_fit_row_exactly_full() {
     state.apply_config(config);
 
     let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
-    assert_eq!(ws.total_width(), ws.visible_width(1000));
+    assert_eq!(ws.total_width(1000), ws.visible_width(1000));
     assert_eq!(ws.effective_scroll_offset(), -35.0);
     assert!(ws.is_animating());
     ws.tick_animation(u64::MAX);
@@ -36030,7 +36303,7 @@ fn center_columns_reload_updates_existing_workspace() {
     );
     assert_eq!(
         ws.scroll_offset(),
-        -((ws.visible_width(1000) - ws.total_width()) / 2) as f64
+        -((ws.visible_width(1000) - ws.total_width(1000)) / 2) as f64
     );
     config.layout.center_columns.center_columns = CenterColumnsConfig::Single;
     state.apply_config(config);
@@ -37449,7 +37722,7 @@ fn test_width_only_persistence_tracks_requested_not_native_width() {
     let workspace = state.focused_workspace_mut().unwrap();
     workspace.set_window_min_width(window_id, 1200);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[0]),
+        workspace.effective_column_width(0, &workspace.columns()[0], 1920),
         1200
     );
     state.request_save_if_changed();
@@ -37463,7 +37736,7 @@ fn test_width_only_persistence_tracks_requested_not_native_width() {
     let requested_width = workspace.columns()[0].width();
     assert_ne!(requested_width, 300);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[0]),
+        workspace.effective_column_width(0, &workspace.columns()[0], 1920),
         1200
     );
     state.request_save_if_changed();
@@ -37509,7 +37782,7 @@ fn test_width_only_persistence_command_saves_unchanged_placements() {
     let workspace = state.focused_workspace().unwrap();
     assert_ne!(workspace.columns()[0].width(), 300);
     assert_eq!(
-        workspace.effective_column_width(&workspace.columns()[0]),
+        workspace.effective_column_width(0, &workspace.columns()[0], 1920),
         1200
     );
     assert_eq!(workspace.scroll_offset(), 0.0);
@@ -37672,7 +37945,7 @@ fn test_taskbar_work_area_invalidation_clears_heights_and_preserves_widths() {
         );
         workspace.set_all_column_widths(400);
         assert_eq!(
-            workspace.effective_column_width(&workspace.columns()[0]),
+            workspace.effective_column_width(0, &workspace.columns()[0], 1920),
             600,
             "width remains constrained in workspace {workspace_idx}"
         );
@@ -37718,7 +37991,7 @@ fn test_full_display_invalidation_clears_widths_and_heights() {
         );
         workspace.set_all_column_widths(400);
         assert_eq!(
-            workspace.effective_column_width(&workspace.columns()[0]),
+            workspace.effective_column_width(0, &workspace.columns()[0], 1920),
             400,
             "width clears in workspace {workspace_idx}"
         );
@@ -38491,6 +38764,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: Some(600),
         reorder_highlight_active: false,

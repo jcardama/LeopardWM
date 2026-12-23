@@ -733,6 +733,7 @@ fn removed_tiled_drag(hwnd: u64) -> DragState {
         source_column_snapshot: None,
         source_fallback_tab: None,
         source_maximized_column: None,
+        source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
         reorder_highlight_active: false,
@@ -1379,7 +1380,7 @@ fn hidden_then_recycled_missing_token_uses_default_column_width() {
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(400);
+        .resize_focused_column(400, 1920);
     state.injected_live_hwnds.insert(10);
     backdate_admission(&mut state, 10);
 
@@ -1409,7 +1410,7 @@ fn hidden_then_recycled_different_token_uses_default_column_width() {
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(400);
+        .resize_focused_column(400, 1920);
     state.injected_live_hwnds.insert(10);
     backdate_admission(&mut state, 10);
     state.handle_window_event(WindowEvent::Hidden(10, 0));
@@ -1432,7 +1433,7 @@ fn same_lifetime_hidden_restores_column_width() {
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(400);
+        .resize_focused_column(400, 1920);
     let width = focused_column_width(&state, 10);
     assert_ne!(
         width,

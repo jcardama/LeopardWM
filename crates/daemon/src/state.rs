@@ -61,6 +61,7 @@ pub(crate) struct DragState {
     pub(crate) source_column_snapshot: Option<leopardwm_core_layout::Column>,
     pub(crate) source_fallback_tab: Option<u64>,
     pub(crate) source_maximized_column: Option<(leopardwm_core_layout::MaximizedColumnState, i32)>,
+    pub(crate) source_single_column_manual: bool,
     /// Left neighbor of a detached single-window source column.
     pub(crate) source_left_neighbor: Option<u64>,
     /// Column width of the dragged window at drag start, used to preserve
@@ -1109,6 +1110,7 @@ impl AppState {
         workspace.set_centering_mode(config.layout.centering_mode.into());
         workspace.set_center_past_edges(config.layout.center_past_edges);
         workspace.set_fit_unfocused(config.layout.fit_unfocused);
+        workspace.set_single_column_full_width(config.layout.single_column_full_width);
         workspace.set_center_columns(config.layout.center_columns.center_columns.into());
         workspace.set_reduce_motion(initial_reduce_motion);
         workspace
@@ -1513,6 +1515,7 @@ impl AppState {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.focused_monitor.hash(&mut hasher);
         let ws_idx = self.active_workspace_idx(self.focused_monitor);
+        let viewport_width = self.viewport_width_for(self.focused_monitor);
         ws_idx.hash(&mut hasher);
         if let Some(ws) = self
             .workspaces
@@ -1526,7 +1529,8 @@ impl AppState {
                 row.focused_column().hash(&mut hasher);
                 row.columns().len().hash(&mut hasher);
                 for col in row.columns() {
-                    ws.effective_column_width(col).hash(&mut hasher);
+                    ws.effective_column_width(row_idx, col, viewport_width)
+                        .hash(&mut hasher);
                     col.windows().len().hash(&mut hasher);
                     for &w in col.windows() {
                         w.hash(&mut hasher);
@@ -1558,13 +1562,15 @@ impl AppState {
     /// Build the row summary list for a `LayoutChanged` event or `WorkspaceState` query payload.
     pub(crate) fn focused_layout_rows(&self) -> Vec<leopardwm_ipc::RowSummary> {
         let ws_idx = self.active_workspace_idx(self.focused_monitor);
+        let viewport_width = self.viewport_width_for(self.focused_monitor);
         self.workspaces
             .get(&self.focused_monitor)
             .and_then(|list| list.get(ws_idx))
             .map(|ws| {
                 ws.rows()
                     .iter()
-                    .map(|row| leopardwm_ipc::RowSummary {
+                    .enumerate()
+                    .map(|(row_idx, row)| leopardwm_ipc::RowSummary {
                         focused_column: if row.is_empty() {
                             None
                         } else {
@@ -1576,7 +1582,7 @@ impl AppState {
                             .iter()
                             .map(|col| leopardwm_ipc::ColumnSummary {
                                 window_ids: col.windows().to_vec(),
-                                width_px: ws.effective_column_width(col),
+                                width_px: ws.effective_column_width(row_idx, col, viewport_width),
                                 height_weights: col.height_weights().to_vec(),
                                 mode: match col.mode() {
                                     leopardwm_core_layout::ColumnMode::Vertical => {
@@ -1599,6 +1605,7 @@ impl AppState {
     /// Build the column summary list for a `LayoutChanged` event payload.
     pub(crate) fn focused_layout_columns(&self) -> Vec<leopardwm_ipc::ColumnSummary> {
         let ws_idx = self.active_workspace_idx(self.focused_monitor);
+        let viewport_width = self.viewport_width_for(self.focused_monitor);
         self.workspaces
             .get(&self.focused_monitor)
             .and_then(|list| list.get(ws_idx))
@@ -1607,7 +1614,7 @@ impl AppState {
                     .iter()
                     .map(|col| leopardwm_ipc::ColumnSummary {
                         window_ids: col.windows().to_vec(),
-                        width_px: ws.effective_column_width(col),
+                        width_px: ws.effective_column_width(ws.focused_row(), col, viewport_width),
                         height_weights: col.height_weights().to_vec(),
                         mode: match col.mode() {
                             leopardwm_core_layout::ColumnMode::Vertical => {
@@ -1787,6 +1794,7 @@ impl AppState {
             ws.set_centering_mode(config.layout.centering_mode.into());
             ws.set_center_past_edges(config.layout.center_past_edges);
             ws.set_fit_unfocused(config.layout.fit_unfocused);
+            ws.set_single_column_full_width(config.layout.single_column_full_width);
             ws.set_center_columns(config.layout.center_columns.center_columns.into());
             ws.set_reduce_motion(self.reduce_motion);
             ws.set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);

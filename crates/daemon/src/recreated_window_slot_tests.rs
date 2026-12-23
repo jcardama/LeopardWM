@@ -105,7 +105,7 @@ fn recreated_single_window_restores_index_and_width_over_monitor_and_rules() {
     state
         .focused_workspace_mut()
         .unwrap()
-        .resize_focused_column(173);
+        .resize_focused_column(173, 1920);
     let width = state.focused_workspace().unwrap().columns()[1].width();
     create(&mut state, 30, 300, "OtherClass");
     cycle(&mut state);

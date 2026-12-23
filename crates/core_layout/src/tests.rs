@@ -15,6 +15,205 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    #[test]
+    fn single_column_full_width_tracks_active_columns_without_changing_saved_width() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 400);
+        ws.set_single_column_full_width(true);
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 1000);
+        assert_eq!(ws.total_width(1000), 1000);
+        assert_eq!(ws.columns()[0].width(), 400);
+        ws.insert_window(2, Some(400)).unwrap();
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 400);
+        assert!(ws.mark_minimized(2));
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 1000);
+        assert!(ws.mark_restored(2));
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 400);
+        ws.remove_window(2).unwrap();
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 1000);
+        assert_eq!(ws.columns()[0].width(), 400);
+    }
+
+    #[test]
+    fn single_column_manual_width_expires_only_after_an_active_column_change() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.set_single_column_full_width(true);
+        assert!(ws.set_focused_column_width_fraction(0.4, 1000));
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 400);
+        assert_eq!(ws.columns()[0].width(), 400);
+        ws.insert_column_at_row(Column::new(3, 300), 0, 1);
+        assert!(ws.mark_minimized(3));
+        ws.remove_column_in_row(0, 1).unwrap();
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 400);
+        ws.insert_window(2, Some(300)).unwrap();
+        ws.remove_window(2).unwrap();
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 1000);
+        assert!(!ws.cycle_width_up(&[0.4, 0.8, 1.0], 1000));
+        assert_eq!(ws.columns()[0].width(), 400);
+        assert!(ws.cycle_width_down(&[0.4, 0.8, 1.0], 1000));
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 800);
+        assert_eq!(ws.columns()[0].width(), 800);
+        assert!(ws.toggle_maximize_column(1000));
+        assert!(!ws.toggle_maximize_column(1000));
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 800);
+        ws.set_single_column_full_width(false);
+        ws.set_single_column_full_width(true);
+        assert_eq!(ws.compute_placements(viewport)[0].rect.width, 1000);
+    }
+
+    #[test]
+    fn single_column_height_only_mouse_resize_preserves_derived_width() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        for snap in [false, true] {
+            for mode in [0, 1, 2] {
+                let mut ws = Workspace::with_gaps(0, 0);
+                ws.insert_window(1, Some(400)).unwrap();
+                if mode != 0 {
+                    ws.insert_window_in_column(2, 0).unwrap();
+                    if mode == 2 {
+                        ws.focus_window(1).unwrap();
+                        ws.toggle_focused_column_tabbed_mode();
+                    }
+                }
+                ws.set_single_column_full_width(true);
+                let preview = if snap {
+                    ws.preview_resize_snap(1, 999, 300, &[0.5, 0.75], &[0.4, 0.6], viewport)
+                        .unwrap()
+                } else {
+                    ws.preview_resize_free(1, 999, 300, viewport).unwrap()
+                };
+                if snap {
+                    ws.resize_snap(1, 999, 300, &[0.5, 0.75], &[0.4, 0.6], viewport);
+                } else {
+                    ws.resize_free(1, 999, 300, viewport);
+                }
+                ws.ensure_focused_visible_animated(1000);
+                ws.stop_animation();
+                let landing = ws
+                    .compute_placements(viewport)
+                    .into_iter()
+                    .find(|p| p.window_id == 1)
+                    .unwrap()
+                    .rect;
+                assert_eq!(preview, landing);
+                assert_eq!(landing.width, 1000);
+                assert_eq!(ws.columns()[0].width(), 400);
+            }
+        }
+    }
+
+    #[test]
+    fn single_column_rows_minimum_centering_and_maximize_are_independent() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        for center in [CenterColumns::Single, CenterColumns::Fit] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.set_row_layout(&[0.5, 0.5]);
+            ws.set_center_columns(center);
+            ws.insert_window(1, Some(400)).unwrap();
+            ws.focus_row(1);
+            ws.insert_window(2, Some(300)).unwrap();
+            ws.set_single_column_full_width(true);
+            ws.reconcile_scroll_bounds(1000);
+            assert_eq!(ws.scroll_offset_for_row(0), 0.0);
+            assert_eq!(ws.scroll_offset_for_row(1), 0.0);
+            assert_eq!(
+                ws.compute_placements(viewport)
+                    .iter()
+                    .map(|p| p.rect.width)
+                    .collect::<Vec<_>>(),
+                vec![1000, 1000]
+            );
+            assert!(ws.toggle_maximize_column(1000));
+            assert!(!ws.toggle_maximize_column(1000));
+            assert_eq!(ws.columns()[0].width(), 300);
+            ws.set_window_min_width(2, 1200);
+            assert_eq!(
+                ws.compute_placements(viewport)
+                    .iter()
+                    .find(|p| p.window_id == 2)
+                    .unwrap()
+                    .rect
+                    .width,
+                1200
+            );
+            assert_eq!(ws.rows()[0].columns()[0].width(), 400);
+        }
+    }
+    #[test]
+    fn filled_column_mouse_width_resize_matches_preview_and_maximize_round_trip() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        for snap in [false, true] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.insert_window(1, Some(400)).unwrap();
+            ws.set_single_column_full_width(true);
+            let cloned = ws.columns()[0].clone();
+            assert_eq!(ws.effective_column_width(0, &cloned, 1000), 1000);
+            assert!(ws.toggle_maximize_column(1000));
+            assert!(!ws.toggle_maximize_column(1000));
+            assert_eq!(ws.compute_placements(viewport)[0].rect.width, 1000);
+            assert_eq!(ws.columns()[0].width(), 400);
+            let preview = if snap {
+                ws.preview_resize_snap(1, 700, 800, &[0.5, 0.75], &[0.5], viewport)
+                    .unwrap()
+            } else {
+                ws.preview_resize_free(1, 700, 800, viewport).unwrap()
+            };
+            if snap {
+                ws.resize_snap(1, 700, 800, &[0.5, 0.75], &[0.5], viewport);
+            } else {
+                ws.resize_free(1, 700, 800, viewport);
+            }
+            ws.ensure_focused_visible_animated(1000);
+            ws.stop_animation();
+            assert_eq!(ws.compute_placements(viewport)[0].rect, preview);
+            let width = ws.columns()[0].width();
+            assert_eq!(width, if snap { 750 } else { 700 });
+            assert!(ws.toggle_maximize_column(1000));
+            assert!(!ws.toggle_maximize_column(1000));
+            assert_eq!(ws.compute_placements(viewport)[0].rect.width, width);
+        }
+    }
+
+    #[test]
+    fn filled_column_active_window_and_row_merge_preserve_widths() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.mark_minimized(2);
+        ws.focus_row(1);
+        ws.insert_window(3, Some(300)).unwrap();
+        ws.set_single_column_full_width(true);
+        assert_eq!(
+            ws.compute_placements(viewport)
+                .iter()
+                .map(|p| p.rect.width)
+                .collect::<Vec<_>>(),
+            vec![1000, 1000]
+        );
+        ws.set_row_layout(&[1.0]);
+        assert_eq!(
+            ws.compute_placements(viewport)
+                .iter()
+                .map(|p| p.rect.width)
+                .collect::<Vec<_>>(),
+            vec![400, 300]
+        );
+        ws.set_single_column_full_width(false);
+        assert_eq!(
+            ws.compute_placements(viewport)
+                .iter()
+                .map(|p| p.rect.width)
+                .collect::<Vec<_>>(),
+            vec![400, 300]
+        );
+    }
+
     fn placement_geometry(
         placements: Vec<WindowPlacement>,
     ) -> Vec<(WindowId, Rect, Visibility, usize)> {
@@ -58,7 +257,7 @@ mod tests {
         ws.insert_window(1, Some(400)).unwrap();
         ws.insert_window(2, Some(400)).unwrap();
         ws.set_gap(i32::MAX);
-        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600));
+        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600), 1000);
         assert_eq!(placements.last().unwrap().rect.x, i32::MAX);
     }
 
@@ -67,7 +266,7 @@ mod tests {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
         ws.set_outer_gaps(i32::MAX, 0, 0, 0);
-        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600));
+        let placements = ws.placements_for_full_strip(Rect::new(120, 40, 1000, 600), 1000);
         assert_eq!(placements[0].rect.x, i32::MAX);
     }
 
@@ -218,7 +417,7 @@ mod tests {
                 assert!(!ws.is_animating());
                 ws.reconcile_scroll_bounds(1000);
                 assert_eq!(ws.scroll_offset(), -490.0);
-                assert_eq!(ws.column_x(1) - ws.scroll_offset() as i32, 700);
+                assert_eq!(ws.column_x(1, 1920) - ws.scroll_offset() as i32, 700);
                 assert_eq!(ws.lone_right_aligned_column(0, 1000), None);
             }
         }
@@ -1321,7 +1520,7 @@ mod tests {
         let ws = Workspace::new();
         assert!(ws.is_empty());
         assert_eq!(ws.column_count(), 0);
-        assert_eq!(ws.total_width(), 0);
+        assert_eq!(ws.total_width(1920), 0);
     }
 
     #[test]
@@ -1368,7 +1567,7 @@ mod tests {
         assert_eq!(ws.focused_window(), Some(3));
 
         // Strip width excludes outer gaps, which pad the viewport.
-        assert_eq!(ws.total_width(), 1420);
+        assert_eq!(ws.total_width(1920), 1420);
     }
 
     #[test]
@@ -1626,13 +1825,13 @@ mod tests {
 
         assert_eq!(ws.columns()[0].width(), 400);
 
-        ws.resize_focused_column(100);
+        ws.resize_focused_column(100, 1920);
         assert_eq!(ws.columns()[0].width(), 500);
 
-        ws.resize_focused_column(-200);
+        ws.resize_focused_column(-200, 1920);
         assert_eq!(ws.columns()[0].width(), 300);
 
-        ws.resize_focused_column(-500);
+        ws.resize_focused_column(-500, 1920);
         assert_eq!(ws.columns()[0].width(), 100);
     }
 
@@ -1859,7 +2058,7 @@ mod tests {
         assert_eq!(ws.scroll_offset(), 100.0);
 
         ws.scroll_by(2000.0, viewport_width);
-        let max_scroll = (ws.total_width() - vis_w).max(0) as f64;
+        let max_scroll = (ws.total_width(1920) - vis_w).max(0) as f64;
         assert_eq!(ws.scroll_offset(), max_scroll);
 
         ws.scroll_by(-5000.0, viewport_width);
@@ -1969,8 +2168,11 @@ mod tests {
             assert_eq!(ws.visible_width(viewport.width), 800);
             ws.set_window_min_width(3, 900);
             assert_eq!(ws.columns()[2].width(), 300);
-            assert_eq!(ws.effective_column_width(&ws.columns()[2]), 900);
-            assert_eq!(ws.total_width(), 1700);
+            assert_eq!(
+                ws.effective_column_width(ws.focused_row(), &ws.columns()[2], 1920),
+                900
+            );
+            assert_eq!(ws.total_width(1920), 1700);
             assert_eq!(
                 ws.compute_placements(viewport)[2].visibility,
                 Visibility::OffScreenRight,
@@ -2142,7 +2344,7 @@ mod tests {
             ws.insert_window(i, Some(i32::MAX / 100)).unwrap();
         }
 
-        let width = ws.total_width();
+        let width = ws.total_width(1920);
         assert!(width > 0);
         assert_eq!(width, i32::MAX);
     }
@@ -2420,7 +2622,7 @@ mod tests {
         ws.insert_window(3, Some(200)).unwrap();
 
         ws.test_set_focus_unchecked(2, 0);
-        ws.resize_focused_column(500);
+        ws.resize_focused_column(500, 1920);
         assert_eq!(ws.columns()[2].width(), 700);
 
         ws.ensure_focused_visible(500);
@@ -2479,7 +2681,7 @@ mod tests {
         assert_eq!(ws.focused_column_index(), 0);
         assert_eq!(ws.columns()[0].width(), 300);
 
-        ws.resize_focused_column(100);
+        ws.resize_focused_column(100, 1920);
         assert_eq!(ws.columns()[0].width(), 400);
     }
 
@@ -2565,10 +2767,10 @@ mod tests {
     fn test_resize_on_empty_workspace() {
         let mut ws = Workspace::new();
 
-        ws.resize_focused_column(100);
-        ws.resize_focused_column(-100);
-        ws.resize_focused_column(i32::MAX);
-        ws.resize_focused_column(i32::MIN);
+        ws.resize_focused_column(100, 1920);
+        ws.resize_focused_column(-100, 1920);
+        ws.resize_focused_column(i32::MAX, 1920);
+        ws.resize_focused_column(i32::MIN, 1920);
 
         assert!(ws.is_empty());
     }
@@ -2586,7 +2788,7 @@ mod tests {
         ws.focus_left();
         ws.focus_down();
         ws.move_column_right();
-        ws.resize_focused_column(100);
+        ws.resize_focused_column(100, 1920);
         ws.focus_right();
         ws.focus_up();
         ws.remove_window(4).unwrap();
@@ -3431,7 +3633,10 @@ mod tests {
 
         assert_eq!(ws.columns()[0].width(), 400);
 
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 400);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            400
+        );
     }
 
     #[test]
@@ -3919,7 +4124,7 @@ mod tests {
         let old_offset = ws.scroll_offset();
 
         assert_eq!(ws.toggle_floating(viewport), Some(4));
-        let max_scroll = (ws.total_width() - ws.visible_width(viewport.width)).max(0) as f64;
+        let max_scroll = (ws.total_width(1920) - ws.visible_width(viewport.width)).max(0) as f64;
         assert!(old_offset > max_scroll);
         assert!((0.0..=max_scroll).contains(&ws.scroll_offset()));
     }
@@ -4024,8 +4229,8 @@ mod tests {
             ws.insert_window(2, Some(467)).unwrap();
             ws.insert_window(3, Some(467)).unwrap();
             ws.set_window_min_width(2, 842);
-            assert_eq!(ws.total_width(), 1796);
-            let full = ws.placements_for_full_strip(Rect::new(0, 0, 1816, 600));
+            assert_eq!(ws.total_width(1920), 1796);
+            let full = ws.placements_for_full_strip(Rect::new(0, 0, 1816, 600), 1816);
             assert_eq!(
                 full.iter()
                     .map(|p| (p.rect.x, p.rect.width))
@@ -4264,19 +4469,19 @@ mod tests {
         ws.insert_window(1, Some(467)).unwrap();
         ws.set_window_min_width(1, 842);
         ws.set_window_min_height(1, 700);
-        ws.resize_focused_column(0);
+        ws.resize_focused_column(0, 1920);
         assert_eq!(ws.columns()[0].width(), 467);
         assert_eq!(ws.window_min_widths.get(&1), Some(&842));
         assert_eq!(ws.window_min_heights.get(&1), Some(&700));
         for (delta, expected) in [(10, 852), (-10, 832), (i32::MIN, MIN_COLUMN_WIDTH)] {
             let mut resized = ws.clone();
-            resized.resize_focused_column(delta);
+            resized.resize_focused_column(delta, 1920);
             assert_eq!(resized.columns()[0].width(), expected);
             assert!(resized.window_min_widths.is_empty());
             assert!(resized.window_min_heights.is_empty());
         }
         ws.toggle_maximize_column(1920);
-        ws.resize_focused_column(0);
+        ws.resize_focused_column(0, 1920);
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.columns()[0].width(), 467);
     }
@@ -4295,10 +4500,16 @@ mod tests {
         );
         ws.cycle_width_down(&presets, 1000);
         assert_eq!(ws.columns()[0].width(), 732);
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 842);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            842
+        );
         ws.set_focused_column_width_fraction(0.25, 1000);
         assert_eq!(ws.columns()[0].width(), 237);
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 842);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            842
+        );
         ws.snap_column_width_to_preset(0, 850, &presets, 1920);
         assert_eq!(ws.columns()[0].width(), 945);
         assert!(ws.window_min_widths.is_empty());
@@ -4309,7 +4520,10 @@ mod tests {
         ws.rescale_column_widths(10, 10, 10, 5120, 2560);
         assert!(!ws.toggle_maximize_column(2560));
         assert_eq!(ws.columns()[0].width(), 627);
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 1500);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            1500
+        );
         ws.equalize_column_widths(1000);
         assert_eq!(ws.columns()[0].width(), 980);
         assert!(ws.window_min_widths.is_empty());
@@ -4327,16 +4541,31 @@ mod tests {
         assert_eq!(saved["columns"][0]["width"], 467);
         assert!(saved.get("window_min_widths").is_none());
         let restored: Workspace = serde_json::from_value(saved).unwrap();
-        assert_eq!(restored.effective_column_width(&restored.columns()[0]), 467);
+        assert_eq!(
+            restored.effective_column_width(restored.focused_row(), &restored.columns()[0], 1920),
+            467
+        );
         assert!(ws.mark_minimized(1));
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 467);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            467
+        );
         assert!(ws.mark_restored(1));
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 467);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            467
+        );
         ws.set_window_min_width(1, 842);
         ws.insert_window_in_column(3, 0).unwrap();
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 842);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            842
+        );
         assert!(ws.commit_pending_min_size_clears());
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 467);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            467
+        );
     }
 
     #[test]
@@ -4412,12 +4641,12 @@ mod tests {
         let final_halves: Vec<_> = halves.columns().iter().map(|c| c.width()).collect();
         assert_eq!(final_halves, original_halves);
         assert_eq!(final_halves.iter().sum::<i32>() + halves.gap(), 5100);
-        assert!(halves.total_width() <= 5120 - 20);
+        assert!(halves.total_width(1920) <= 5120 - 20);
 
         let final_quarters: Vec<_> = quarters.columns().iter().map(|c| c.width()).collect();
         assert_eq!(final_quarters, original_quarters);
         assert!(final_quarters.iter().sum::<i32>() + quarters.gap() * 3 <= 5100);
-        assert!(quarters.total_width() <= 5120 - 20);
+        assert!(quarters.total_width(1920) <= 5120 - 20);
     }
 
     #[test]
@@ -4476,7 +4705,7 @@ mod tests {
         ws.insert_window(1, Some(600)).unwrap();
         assert!(ws.rescale_column_widths(10, 10, 10, 1920, 1280));
 
-        ws.resize_focused_column(100);
+        ws.resize_focused_column(100, 1920);
         let resized_width = ws.columns()[0].width();
         assert_eq!(resized_width, 496);
 
@@ -5068,7 +5297,7 @@ mod tests {
         }
 
         let scroll = ws.effective_scroll_offset();
-        let max_scroll = (ws.total_width() - vp_width).max(0) as f64;
+        let max_scroll = (ws.total_width(1920) - vp_width).max(0) as f64;
         assert!(
             scroll <= max_scroll + 0.5,
             "scroll {} should be <= max_scroll {} after minimize",
@@ -5989,7 +6218,10 @@ mod tests {
         assert_eq!(ws.columns()[0].width(), 750);
         ws.cycle_width(&[0.25, 0.5, 0.75], 1000);
         assert_eq!(ws.columns()[0].width(), 250);
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 600);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            600
+        );
         assert!(ws.toggle_maximize_column(1000));
         ws.cycle_width(&[0.25, 0.5, 0.75], 1000);
         assert_eq!(ws.columns()[0].width(), 250);
@@ -6735,7 +6967,10 @@ mod tests {
         let ws: Workspace = serde_json::from_str(legacy).unwrap();
         assert!(matches!(ws.columns()[0].mode(), ColumnMode::Vertical));
         assert_eq!(ws.columns()[0].width(), 800);
-        assert_eq!(ws.effective_column_width(&ws.columns()[0]), 800);
+        assert_eq!(
+            ws.effective_column_width(ws.focused_row(), &ws.columns()[0], 1920),
+            800
+        );
     }
 
     #[test]
@@ -7801,7 +8036,7 @@ mod tests {
 
     #[test]
     fn resize_restores_other_maximized_column() {
-        sizing_with_other_maximized_column(|ws| ws.resize_focused_column(100), 600);
+        sizing_with_other_maximized_column(|ws| ws.resize_focused_column(100, 1920), 600);
     }
 
     #[test]
@@ -7843,7 +8078,7 @@ mod tests {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
         assert!(ws.toggle_maximize_column(1000));
-        ws.resize_focused_column(-100);
+        ws.resize_focused_column(-100, 1920);
         assert_eq!(ws.columns()[0].width(), 900);
         assert!(ws.toggle_maximize_column(1000));
         assert!(!ws.toggle_maximize_column(1000));

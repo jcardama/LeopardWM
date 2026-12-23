@@ -172,6 +172,9 @@ pub struct LayoutConfig {
     #[serde(default = "default_false")]
     pub fit_unfocused: bool,
 
+    #[serde(default = "default_false")]
+    pub single_column_full_width: bool,
+
     #[serde(default)]
     pub mouse_resize: MouseResize,
 
@@ -518,6 +521,7 @@ impl Default for LayoutConfig {
             centering_mode: CenteringModeConfig::default(),
             center_past_edges: false,
             fit_unfocused: false,
+            single_column_full_width: false,
             center_columns: CenterColumnsSetting::default(),
             mouse_resize: MouseResize::default(),
             offscreen_mode: OffscreenMode::default(),
@@ -2911,6 +2915,27 @@ fn dirs_home() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_column_full_width_config_defaults_and_round_trips() {
+        let default: Config = toml::from_str("").unwrap();
+        let default_value = toml::Value::try_from(default).unwrap();
+        assert_eq!(
+            default_value["layout"]["single_column_full_width"].as_bool(),
+            Some(false)
+        );
+
+        for enabled in [false, true] {
+            let input = format!("[layout]\nsingle_column_full_width = {enabled}");
+            let config: Config = toml::from_str(&input).unwrap();
+            let saved = toml::to_string(&config).unwrap();
+            let restored: toml::Value = toml::from_str(&saved).unwrap();
+            assert_eq!(
+                restored["layout"]["single_column_full_width"].as_bool(),
+                Some(enabled)
+            );
+        }
+    }
 
     #[test]
     fn plain_drag_action_defaults_and_round_trips() {

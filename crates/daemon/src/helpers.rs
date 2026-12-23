@@ -267,6 +267,8 @@ impl AppState {
                 let old_gap = workspace.gap();
                 let (old_ol, old_or, _, _) = workspace.outer_gaps();
                 let old_center_columns = workspace.center_columns();
+                let full_width_changed = workspace.single_column_full_width()
+                    != self.config.layout.single_column_full_width;
                 let new_center_columns = self.config.layout.center_columns.center_columns.into();
                 let leaving_column_centering = old_center_columns != CenterColumns::Off
                     && new_center_columns == CenterColumns::Off;
@@ -280,6 +282,7 @@ impl AppState {
                 workspace.set_centering_mode(self.config.layout.centering_mode.into());
                 workspace.set_center_past_edges(self.config.layout.center_past_edges);
                 workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
+                workspace.set_single_column_full_width(self.config.layout.single_column_full_width);
                 if !leaving_column_centering {
                     workspace.set_center_columns(new_center_columns);
                 }
@@ -299,7 +302,15 @@ impl AppState {
                     workspace.reconcile_scroll_bounds(viewport_width);
                 }
 
-                workspace.ensure_focused_visible_animated(viewport_width);
+                if full_width_changed {
+                    workspace.stop_animation();
+                    workspace.reconcile_scroll_bounds(viewport_width);
+                    for row_idx in 0..workspace.rows().len() {
+                        workspace.ensure_focused_visible_for_row(row_idx, viewport_width);
+                    }
+                } else {
+                    workspace.ensure_focused_visible_animated(viewport_width);
+                }
             }
         }
 
