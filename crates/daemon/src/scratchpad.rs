@@ -260,8 +260,17 @@ impl AppState {
                 frame_insets,
                 leopardwm_platform_win32::is_high_contrast_enabled(),
             );
-            leopardwm_platform_win32::position_window_with_identity(wid, frame_rect, expected_token)
-                .unwrap_or(leopardwm_platform_win32::PositionOutcome::SkippedIdentity)
+            match leopardwm_platform_win32::position_window_with_identity(
+                wid,
+                frame_rect,
+                expected_token,
+            ) {
+                Ok(outcome) => outcome,
+                Err(leopardwm_platform_win32::Win32Error::WindowNotFound(_)) => {
+                    leopardwm_platform_win32::PositionOutcome::SkippedIdentity
+                }
+                Err(_) => leopardwm_platform_win32::PositionOutcome::Positioned,
+            }
         }
         #[cfg(test)]
         {
@@ -467,10 +476,10 @@ impl AppState {
         #[cfg(not(test))]
         {
             let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
-            if leopardwm_platform_win32::move_window_offscreen_with_identity(wid, expected_token)
-                .unwrap_or(false)
+            match leopardwm_platform_win32::move_window_offscreen_with_identity(wid, expected_token)
             {
-                leopardwm_platform_win32::dwm_cloak_window(wid);
+                Ok(false) | Err(leopardwm_platform_win32::Win32Error::WindowNotFound(_)) => {}
+                Ok(true) | Err(_) => leopardwm_platform_win32::dwm_cloak_window(wid),
             }
         }
     }
@@ -592,6 +601,44 @@ impl AppState {
                 );
             }
         }
+    }
+
+    /// Re-seal the off-screen park for a hidden scratchpad whose earlier
+    /// deferred correction expired while its app stayed hung.
+    pub(crate) fn recheck_hidden_scratchpad_park(&mut self) -> bool {
+        let Some(pad) = self.scratchpad else {
+            return false;
+        };
+        if pad.shown {
+            return false;
+        }
+        if self
+            .apply_worker_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let wid = pad.window_id;
+        if !leopardwm_platform_win32::is_window_valid(wid) || self.managed_lifetime_replaced(wid) {
+            return false;
+        }
+        if leopardwm_platform_win32::pending_async_position(wid) {
+            return false;
+        }
+        if leopardwm_platform_win32::window_minimized_state(wid) == Some(true) {
+            return false;
+        }
+        let Some(rect) = leopardwm_platform_win32::get_window_chrome_rect(wid) else {
+            return false;
+        };
+        if leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&rect) {
+            return false;
+        }
+        let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+        matches!(
+            leopardwm_platform_win32::move_window_offscreen_with_identity(wid, expected_token),
+            Ok(true)
+        )
     }
 
     pub(crate) fn scratchpad_on_window_destroyed(&mut self, wid: u64) {

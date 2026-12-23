@@ -753,3 +753,177 @@ fn scratchpad_deferred_mover_skips_target_when_identity_changes_before_wake() {
         "mover moved a replaced handle on deferred hide"
     );
 }
+
+// Behavior: a hidden scratchpad whose off-screen park expired in mover after
+// 2 s while its owner stayed hung is re-sealed by
+// recheck_hidden_scratchpad_park (under both active and paused tiling) and
+// parks at the sentinel once the owner wakes; parked, shown, cancelled,
+// minimized, absent, and token-mismatched states are no-ops.
+// Regression: fails if recheck_hidden_scratchpad_park is missing or gated out,
+// leaving a long-hung hidden scratchpad stranded on-screen after waking.
+#[test]
+fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
+    if run_in_placement_test_process("tests::display_change_regression::scratchpad_hung_owner::scratchpad_hidden_park_past_expiry_replays_via_periodic_check") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let original = Rect::new(120, 90, 240, 180);
+    for paused in [false, true] {
+        let hung = paused_scratchpad(original);
+        let mut state = placement_state(&[]);
+        state.paused = paused;
+        state.scratchpad = Some(crate::state::ScratchpadState {
+            window_id: hung.window_id,
+            shown: false,
+            saved_rect: None,
+            frame_insets: None,
+            origin_row: 0,
+            origin_column: 0,
+            origin_sibling: None,
+        });
+        state
+            .managed_lifetime_tokens
+            .insert(hung.window_id, hung.token);
+
+        let started = Instant::now();
+        assert!(
+            platform::move_window_offscreen_with_identity(hung.window_id, Some(hung.token))
+                .unwrap()
+        );
+        assert!(
+            wait_for_fixture(
+                || !platform::pending_async_position(hung.window_id),
+                Duration::from_secs(4),
+            ),
+            "mover correction never expired while hidden scratchpad stayed paused (paused={paused})"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(1800),
+            "correction cleared too early (paused={paused}): {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            platform::get_window_chrome_rect(hung.window_id),
+            Some(original)
+        );
+
+        hung.resume();
+        assert!(
+            state.recheck_hidden_scratchpad_park(),
+            "expired hidden scratchpad park was not replayed (paused={paused})"
+        );
+        assert!(
+            wait_for_fixture(|| is_at_sentinel(hung.window_id), Duration::from_secs(3)),
+            "replayed hidden scratchpad did not park at sentinel (paused={paused})"
+        );
+        assert!(
+            !state.recheck_hidden_scratchpad_park(),
+            "already-parked hidden scratchpad should not be re-sealed"
+        );
+    }
+
+    // Verify guard conditions return false without moving.
+    let guard_rect = Rect::new(100, 80, 260, 180);
+    let owner = ScratchpadOwner::spawn(guard_rect, true, 0, false);
+    let mut state = placement_state(&[]);
+    assert!(!state.recheck_hidden_scratchpad_park());
+
+    state.scratchpad = Some(crate::state::ScratchpadState {
+        window_id: owner.window_id,
+        shown: true,
+        saved_rect: None,
+        frame_insets: None,
+        origin_row: 0,
+        origin_column: 0,
+        origin_sibling: None,
+    });
+    state
+        .managed_lifetime_tokens
+        .insert(owner.window_id, owner.token);
+    assert!(!state.recheck_hidden_scratchpad_park());
+
+    state.scratchpad.as_mut().unwrap().shown = false;
+    state.apply_worker_cancelled.store(true, Ordering::SeqCst);
+    assert!(!state.recheck_hidden_scratchpad_park());
+    state.apply_worker_cancelled.store(false, Ordering::SeqCst);
+
+    state
+        .managed_lifetime_tokens
+        .insert(owner.window_id, owner.token.wrapping_add(1));
+    assert!(!state.recheck_hidden_scratchpad_park());
+    state
+        .managed_lifetime_tokens
+        .insert(owner.window_id, owner.token);
+
+    let hwnd = HWND(owner.window_id as usize as *mut _);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+    assert!(wait_for_fixture(
+        || unsafe { IsIconic(hwnd).as_bool() },
+        Duration::from_secs(3),
+    ));
+    assert!(!state.recheck_hidden_scratchpad_park());
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+}
+
+// Behavior: a shown floating scratchpad whose mover correction expired after
+// 2 s while its owner stayed hung is replayed by recheck_deferred_window_moves
+// and lands at its target rect once the owner wakes.
+// Regression: fails if a deferred shown scratchpad is dropped from
+// deferred_physical_landings before its long-hung owner responds.
+#[test]
+fn scratchpad_shown_past_expiry_replays_via_deferred_move_check() {
+    if run_in_placement_test_process("tests::display_change_regression::scratchpad_hung_owner::scratchpad_shown_past_expiry_replays_via_deferred_move_check") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let sentinel = platform::MOVE_OFFSCREEN_SENTINEL_COORD;
+    let target = Rect::new(140, 100, 340, 240);
+    let hung = paused_scratchpad(Rect::new(sentinel, sentinel, 160, 120));
+    let mut state = placement_state(&[]);
+    state.paused = false;
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .add_floating(hung.window_id, target)
+        .unwrap();
+
+    let started = Instant::now();
+    assert_eq!(
+        platform::position_window_with_identity(hung.window_id, target, Some(hung.token)).unwrap(),
+        PositionOutcome::DeferredUnresponsive
+    );
+    state.apply_layout().unwrap();
+    assert_eq!(
+        platform::position_window_with_identity(hung.window_id, target, Some(hung.token)).unwrap(),
+        PositionOutcome::DeferredAlreadyMarked
+    );
+    assert!(state.deferred_physical_landings.contains(&hung.window_id));
+
+    assert!(
+        wait_for_fixture(
+            || !platform::pending_async_position(hung.window_id),
+            Duration::from_secs(4),
+        ),
+        "mover correction never expired while shown scratchpad stayed paused"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1800),
+        "correction cleared too early: {:?}",
+        started.elapsed()
+    );
+    assert!(is_at_sentinel(hung.window_id));
+
+    hung.resume();
+    assert!(state.recheck_deferred_window_moves());
+    assert!(
+        wait_for_fixture(
+            || platform::get_window_chrome_rect(hung.window_id) == Some(target),
+            Duration::from_secs(3),
+        ),
+        "replayed shown scratchpad did not land at target after wake"
+    );
+}
