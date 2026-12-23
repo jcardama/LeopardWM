@@ -444,14 +444,52 @@ impl AppState {
         if self.os_foreground().is_none() {
             return self.close_strip(false);
         }
-        self.open_strip = None;
+        let Some(strip) = self.open_strip.take() else {
+            return false;
+        };
         self.overview_open = false;
         if let Some(overlay) = &self.overview_overlay {
             overlay.hide();
         }
         self.reconcile_border_without_stealing_focus();
         self.uncover_desktop();
+        self.line_up_strip_focus(&strip.model);
         true
+    }
+
+    /// Navigating raised nothing, so once the window that interrupted the strip
+    /// overview closes, Windows would activate the one focused before it opened,
+    /// and following that would undo the navigation. Put the one marked last next.
+    fn line_up_strip_focus(&self, last: &StripModel) {
+        let interrupted_by = self.os_foreground();
+        if interrupted_by.is_none_or(|hwnd| self.find_window_workspace(hwnd).is_some()) {
+            return;
+        }
+        let active = (
+            self.focused_monitor,
+            self.active_workspace_idx(self.focused_monitor),
+        );
+        let mut shown = last.workspaces.iter().flat_map(|ws| &ws.windows);
+        // The daemon has already dropped the focus for the other window.
+        let next = shown
+            .find(|window| window.focused)
+            .map(|window| window.window_id)
+            .filter(|&wid| self.find_window_workspace(wid) == Some(active))
+            .or_else(|| self.focused_workspace()?.focused_visible_window());
+        #[cfg(test)]
+        tests::LINED_UP.with_borrow_mut(|lined_up| lined_up.push(next));
+        #[cfg(not(test))]
+        {
+            let work_area = self.monitors.get(&self.focused_monitor);
+            let result = match (next, &self.focus_placeholder, work_area) {
+                (Some(hwnd), ..) => leopardwm_platform_win32::stack_behind_foreground(hwnd),
+                (None, Some(placeholder), Some(monitor)) => placeholder.stand_by(monitor.work_area),
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                warn!("Failed to line up the focus after the strip overview: {error}");
+            }
+        }
     }
 
     pub(crate) fn strip_window_id(&self) -> Option<u64> {
@@ -732,12 +770,15 @@ mod tests {
     };
 
     thread_local! {
+        /// Windows put next in line for the foreground, `None` for the placeholder.
+        pub(super) static LINED_UP: RefCell<Vec<Option<u64>>> = const { RefCell::new(Vec::new()) };
         /// Front to back.
         pub(super) static STACKING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
         pub(super) static BORDER_IS_TOPMOST: Cell<bool> = const { Cell::new(false) };
     }
 
     fn test_state() -> AppState {
+        LINED_UP.take();
         STACKING.take();
         BORDER_IS_TOPMOST.set(false);
         let mut config = Config::default();
@@ -1783,14 +1824,32 @@ mod tests {
         assert!(!state.overview_open);
         assert_eq!(state.active_workspace_idx(1), 1);
         assert!(state.foreground_sync_targets.is_empty());
+        assert!(LINED_UP.take().is_empty());
 
         // Not one of ours, like the Start menu.
-        open(&mut state);
-        state.injected_foreground_hwnd = Some(Some(700));
-        assert!(state.dismiss_strip());
-        assert!(state.foreground_sync_targets.is_empty());
-        assert!(state.foreground_release_requests.is_empty());
-        assert!(!state.dismiss_strip());
+        self::workspace(&mut state, 1)
+            .add_floating(301, Rect::new(2000, 100, 400, 300))
+            .unwrap();
+        for (index, focused, next) in [
+            (1, None, Some(101)),
+            (2, Some(301), Some(301)),
+            (3, None, None),
+        ] {
+            open(&mut state);
+            command(&mut state, IpcCommand::SwitchWorkspace { index });
+            if let Some(wid) = focused {
+                state.previous_focused_hwnd = Some(wid);
+                state.settle_strip_after_event();
+            }
+            // As its focus event leaves it.
+            state.previous_focused_hwnd = None;
+            state.injected_foreground_hwnd = Some(Some(700));
+            assert!(state.dismiss_strip());
+            assert!(state.foreground_sync_targets.is_empty());
+            assert!(state.foreground_release_requests.is_empty());
+            assert!(!state.dismiss_strip());
+            assert_eq!(LINED_UP.take(), [next]);
+        }
     }
 
     #[test]

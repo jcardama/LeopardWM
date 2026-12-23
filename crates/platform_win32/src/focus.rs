@@ -3,13 +3,14 @@
 use crate::types::Win32Error;
 use crate::window_id_to_hwnd;
 use leopardwm_core_layout::WindowId;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WS_EX_TOPMOST,
 };
 
 /// The current OS foreground window as a `WindowId`, if any. This is
@@ -351,6 +352,53 @@ pub fn raise_window_no_activate(window_id: WindowId) -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// The window to insert `hwnd` after so that it comes next once the foreground
+/// window closes.
+pub(crate) fn behind_foreground(hwnd: HWND) -> HWND {
+    let topmost = |id: WindowId| crate::floating_topmost::is_topmost(HWND(id as usize as *mut _));
+    let own_id = hwnd.0 as usize as WindowId;
+    // It would lose that behind an ordinary window.
+    if topmost(own_id) {
+        return HWND_TOP;
+    }
+    let windows = crate::floating_topmost::z_order();
+    let windows = windows.into_iter().filter(|&id| id != own_id);
+    last_in_front(windows.map(|id| (id, topmost(id))), get_foreground_window())
+        .map_or(HWND_TOP, |id| HWND(id as usize as *mut _))
+}
+
+/// Which of `windows`, (id, always on top) front to back, an ordinary window
+/// next in line goes behind: `foreground`, or all always-on-top ones if that is
+/// one of them. `HWND_TOP` does not get past the ordinary windows of other apps
+/// from the background.
+fn last_in_front(
+    windows: impl Iterator<Item = (WindowId, bool)>,
+    foreground: Option<WindowId>,
+) -> Option<WindowId> {
+    let mut last_topmost = None;
+    for (id, topmost) in windows {
+        if topmost {
+            last_topmost = Some(id);
+        } else if Some(id) == foreground {
+            return foreground;
+        }
+    }
+    last_topmost
+}
+
+/// Make a window the one Windows activates when the foreground window closes,
+/// without activating it now.
+pub fn stack_behind_foreground(window_id: WindowId) -> Result<(), Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    let flags = RAISE_WINDOW_FLAGS | SWP_ASYNCWINDOWPOS;
+    crate::window_ops::record_set_window_pos("focus::stack_behind_foreground", hwnd, flags);
+    unsafe { SetWindowPos(hwnd, Some(behind_foreground(hwnd)), 0, 0, 0, 0, flags) }.map_err(|e| {
+        Win32Error::SetPositionFailed(format!(
+            "Failed to stack window {window_id} behind the foreground window: {e}"
+        ))
+    })
+}
+
 /// Close a window by posting WM_CLOSE.
 ///
 /// This is a graceful close that allows the application to handle cleanup.
@@ -374,6 +422,18 @@ pub fn close_window(hwnd: WindowId) -> Result<(), Win32Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn next_in_line_goes_behind_the_foreground_and_everything_always_on_top() {
+        let behind = |windows: &[(u64, bool)], foreground| {
+            super::last_in_front(windows.iter().copied(), foreground)
+        };
+        let windows = [(1, true), (2, true), (3, false), (4, false)];
+        assert_eq!(behind(&windows, Some(3)), Some(3));
+        assert_eq!(behind(&windows, Some(4)), Some(4));
+        assert_eq!(behind(&windows, Some(1)), Some(2));
+        assert_eq!(behind(&windows, None), Some(2));
+        assert_eq!(behind(&[(3, false)], None), None);
+    }
 
     #[test]
     fn floating_above_tiled_raise_flags_preserve_focus_and_geometry() {
