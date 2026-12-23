@@ -1673,6 +1673,7 @@ mod tests {
                     if !cleared {
                         assert!(report.retry && report.set.is_empty());
                     }
+                    assert!(set || report.retry);
                     cleared && set
                 });
                 assert!(is_topmost(window(a)) && marked(window(a)));
@@ -1925,9 +1926,23 @@ mod tests {
                 !RESUMED.load(Ordering::SeqCst),
                 "recover waited for the owner"
             );
+            owner.miss_next_probe();
             RELEASE.store(true, Ordering::SeqCst);
             let report = promoted.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(report.set.contains(&a.id));
+            let mut cleared = report.cleared.contains(&a.id);
+            assert!(cleared || report.retry);
+            if !cleared {
+                pump_until(|| {
+                    if cleared {
+                        return true;
+                    }
+                    let r = reconcile(&[], false, "test");
+                    cleared = r.cleared.contains(&a.id);
+                    assert!(cleared || r.retry);
+                    cleared
+                });
+            }
             assert!(!is_topmost(window(a)) && !marked(window(a)));
             assert!(GATE.lock().unwrap().owned.is_empty());
         });
