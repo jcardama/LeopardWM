@@ -576,8 +576,7 @@ impl TabStripOverlay {
         }
 
         let close_min_tab_w_px = (CLOSE_BTN_MIN_TAB_W_LOGICAL as f64 * scale_factor).round() as i32;
-        let title_min_tab_w_px =
-            (TITLE_VISIBLE_MIN_TAB_W_LOGICAL as f64 * scale_factor).round() as i32;
+        let title_min_tab_w_px = title_min_tab_width(scale_factor);
 
         // Empty close-hit geometry makes narrow tabs' close-first click path a no-op.
         // Match render_strip_inner's geometry: parity matching keeps the pill and
@@ -1170,6 +1169,20 @@ fn render_strip_now(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         content.close_min,
         content.title_min,
     );
+    // Pin the strip to the top of the z-order on every paint.
+    // Without this, OS-driven SetWindowPos calls during a drag
+    // (the dragged window gets raised to HWND_TOP) push the
+    // strip behind the active window, making it appear to vanish
+    // mid-drag and only re-appear on the next focus change.
+    // Visibility is handled by show_overlay_rect; timer and hover
+    // repaints must not resurrect a strip after an asynchronous hide.
+    let pin_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if rendered {
+        crate::window_ops::record_set_window_pos("tab_strip::pin_on_paint", hwnd, pin_flags);
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, pin_flags);
+        }
+    }
     let mut reg = registry();
     if let Some(s) = reg.states.get_mut(&(hwnd.0 as isize)) {
         // Overlapping paints cannot certify which bitmap won the race.
@@ -1180,6 +1193,10 @@ fn render_strip_now(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             None
         };
     }
+}
+
+fn title_min_tab_width(scale_factor: f64) -> i32 {
+    (TITLE_VISIBLE_MIN_TAB_W_LOGICAL as f64 * scale_factor).round() as i32
 }
 
 /// Render from a state snapshot without holding the registry lock.
@@ -1531,17 +1548,6 @@ fn render_strip_inner(
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
         let _ = DeleteObject(hbitmap.into());
-
-        // Pin the strip to the top of the z-order on every paint.
-        // Without this, OS-driven SetWindowPos calls during a drag
-        // (the dragged window gets raised to HWND_TOP) push the
-        // strip behind the active window, making it appear to vanish
-        // mid-drag and only re-appear on the next focus change.
-        // Visibility is handled by show_overlay_rect; timer and hover
-        // repaints must not resurrect a strip after an asynchronous hide.
-        let pin_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        crate::window_ops::record_set_window_pos("tab_strip::pin_on_paint", hwnd, pin_flags);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, pin_flags);
         rendered.is_ok()
     }
 }
