@@ -166,11 +166,9 @@ focus_follows_mouse = false
 # focus_crosses_monitors = false
 # move_crosses_monitors = false
 
-# Wrap horizontal focus left/right between the first and last visible column in
-# the current row (or opposite visible floating windows by center). When
-# focus_crosses_monitors is also true, tiled columns cross to a neighboring
-# monitor first and wrap only when none exists in that direction, while
-# floating windows always wrap within the floating layer.
+# Wrap focus left/right between the ends of the current row, or between floating
+# windows. With focus_crosses_monitors on, a tiled column goes to a neighboring
+# monitor first.
 # focus_wrap = false
 
 # Floating move and keyboard or wheel nudge distance in logical pixels (1-1000).
