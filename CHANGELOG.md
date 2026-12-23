@@ -7,7 +7,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Features
 
 - **Focus left and right can now wrap around.** Set `focus_wrap = true` under `[behavior]`, or turn on **Wrap horizontal focus** in Settings, to go from the last column to the first and back. Floating windows wrap among themselves. If `focus_crosses_monitors` is also on, focus from a tiled column goes to a neighboring monitor first. Off by default. (#263)
-- **Hotkeys in `[hotkeys]` now support side-specific modifiers.** Use `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin`, or `RWin` (case-insensitive). Generic `Ctrl`, `Shift`, and `Win` match either side while more specific bindings win; `Alt` and `LAlt` match left Alt only; unmatched `LCtrl+RAlt` retries without `LCtrl` against `RAlt` bindings for AltGr layouts. PowerToys Shortcut Guide exports skip unrepresentable side-specific bindings with a warning. (#135)
+- **Hotkeys in the config file can now name the left or right modifier key.** Use `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin` or `RWin` under `[hotkeys]`, for example `RAlt+H`. Existing hotkeys work as before. If a general and a one-sided hotkey match the same keys, the one-sided one wins. (#135)
 
 ### Fixes
 

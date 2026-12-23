@@ -180,7 +180,11 @@ Most hotkeys use `Ctrl+Alt` as the base modifier. Layered pattern: base = focus,
 
 Punctuation bindings accept `-`, `=`, `,`, `.`, `[`, `]`, `;`, `/`, `` ` ``, `\`, and `'`, or the word tokens `Minus`, `Equals`, `Comma`, `Period`, `Bracket_Left`, `Bracket_Right`, `Semicolon`, `Slash`, `Backtick`, `Backslash`, and `Apostrophe`. Each punctuation binding matches the Windows virtual key for that symbol on a US English layout. On other keyboard layouts, that key can be in a different place. The Settings shortcut recorder saves the key you press on any layout, using its US-layout symbol as the saved name.
 
-In `[hotkeys]`, you can also bind side-specific modifiers using `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin`, and `RWin` (case-insensitive). Generic `Ctrl`, `Shift`, and `Win` still match either side (with more specific bindings winning when both overlap), while `Alt` and `LAlt` both match left Alt only. On layouts where AltGr synthesizes `LCtrl` with `RAlt`, an unmatched `LCtrl+RAlt` chord retries without `LCtrl` against `RAlt` bindings, which also means a real `LCtrl+RAlt` press on a US layout fires an `RAlt` binding if no matching `Ctrl` binding exists. The Settings shortcut recorder continues to emit generic modifiers, and PowerToys Shortcut Guide exports omit side-specific bindings (other than `LAlt`, which normalizes to `Alt`) with a warning.
+In the config file, a hotkey can also name one side of a modifier: `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin` or `RWin`, for example `RAlt+H`. `Ctrl`, `Shift` and `Win` match either side, and `Alt` means left Alt, the same as `LAlt`. If a general and a one-sided hotkey match the same keys, the one-sided one wins.
+
+On keyboard layouts with AltGr, Windows reports AltGr as left Ctrl plus right Alt. `RAlt+H` still works there, but if `Ctrl+RAlt+H` is also set, that one wins. When an `RAlt` hotkey matches, it runs instead of typing the AltGr character. On other layouts, left Ctrl plus right Alt also triggers an `RAlt` hotkey when no hotkey with `Ctrl` matches.
+
+The Settings shortcut recorder does not record which side you press, and it ignores right Alt, so set these hotkeys in the config file. The PowerToys Shortcut Guide export skips one-sided hotkeys with a warning, except `LAlt`, which it exports as `Alt`.
 
 | Key | Action |
 |---|---|
