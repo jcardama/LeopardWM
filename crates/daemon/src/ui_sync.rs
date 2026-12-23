@@ -1,5 +1,7 @@
 use crate::state::*;
+use leopardwm_core_layout::{Column, Workspace};
 use leopardwm_platform_win32::get_process_executable;
+use leopardwm_platform_win32::tab_strip::{TabLabel, TabStripColors};
 use tracing::{debug, info};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -462,6 +464,63 @@ impl AppState {
         }
     }
 
+    pub(crate) fn tab_strip_colors(&self) -> TabStripColors {
+        // GDI COLORREF uses 0xBBGGRR, while config hex strings are RGB.
+        let app = &self.config.appearance;
+        TabStripColors {
+            bg: hex_rgb_to_bgr(&app.tab_strip_bg).unwrap_or(0x1F1F1F),
+            active_bg: hex_rgb_to_bgr(&app.tab_strip_active_bg).unwrap_or(0x303030),
+            active_text: hex_rgb_to_bgr(&app.tab_strip_active_text).unwrap_or(0xFFFFFF),
+            inactive_text: hex_rgb_to_bgr(&app.tab_strip_inactive_text).unwrap_or(0xA0A0A0),
+            opacity: app.tab_strip_opacity,
+        }
+    }
+
+    /// Physical height of a tab strip and its distance to the window below.
+    pub(crate) fn tab_strip_height_and_gap(&self, scale: f64) -> (i32, i32) {
+        let height = (self.config.appearance.tab_strip_height as f64 * scale).round() as i32;
+        let gap = (self.config.layout.gap.max(0) as f64 * scale).round() as i32;
+        (height, gap)
+    }
+
+    /// The tabs of a tabbed column with the window each stands for, and the
+    /// index of the active one.
+    pub(crate) fn column_tabs(
+        &self,
+        ws: &Workspace,
+        col: &Column,
+        visible_tab: usize,
+        mut icon: impl FnMut(u64) -> Option<isize>,
+    ) -> (Vec<(u64, TabLabel)>, usize) {
+        let stored_active = col.active_tab_idx().unwrap_or(visible_tab);
+        let active_idx = if col.get(stored_active).is_some_and(|w| !ws.is_minimized(w)) {
+            stored_active
+        } else {
+            visible_tab
+        };
+        let tabs = col
+            .windows()
+            .iter()
+            .filter(|&&w| w != crate::state::DRAG_PLACEHOLDER_HWND)
+            .map(|&w| {
+                let title = self
+                    .tab_title_overrides
+                    .get(&w)
+                    .cloned()
+                    .or_else(|| self.lookup_window_info(w).map(|info| info.title))
+                    .unwrap_or_default();
+                (
+                    w,
+                    TabLabel {
+                        title,
+                        icon: icon(w),
+                    },
+                )
+            })
+            .collect();
+        (tabs, active_idx)
+    }
+
     /// Strips persist across focus changes; changing focus only changes highlights.
     pub(crate) fn update_tab_strip(&mut self) {
         self.update_tab_strip_icons(true);
@@ -472,8 +531,6 @@ impl AppState {
     }
 
     fn update_tab_strip_icons(&mut self, refresh_icons: bool) {
-        use leopardwm_platform_win32::tab_strip::{TabLabel, TabStripColors};
-
         #[cfg(test)]
         self.tab_strip_update_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -508,15 +565,7 @@ impl AppState {
         let mut icon_cache = std::mem::take(&mut self.tab_icon_cache);
         let mut scoped_icons = self.refresh_icon_observations.take();
 
-        // GDI COLORREF uses 0xBBGGRR, while config hex strings are RGB.
-        let app = &self.config.appearance;
-        let colors = TabStripColors {
-            bg: hex_rgb_to_bgr(&app.tab_strip_bg).unwrap_or(0x1F1F1F),
-            active_bg: hex_rgb_to_bgr(&app.tab_strip_active_bg).unwrap_or(0x303030),
-            active_text: hex_rgb_to_bgr(&app.tab_strip_active_text).unwrap_or(0xFFFFFF),
-            inactive_text: hex_rgb_to_bgr(&app.tab_strip_inactive_text).unwrap_or(0xA0A0A0),
-            opacity: app.tab_strip_opacity,
-        };
+        let colors = self.tab_strip_colors();
         let close_action = match self.config.behavior.tab_close_action {
             crate::config::TabCloseAction::CloseWindow => {
                 leopardwm_platform_win32::TabCloseAction::CloseWindow
@@ -578,9 +627,7 @@ impl AppState {
                     let content_rect = self
                         .expected_physical_rect(visible_hwnd)
                         .unwrap_or(content_rect);
-                    let strip_height =
-                        (self.config.appearance.tab_strip_height as f64 * scale).round() as i32;
-                    let bottom_gap = (self.config.layout.gap.max(0) as f64 * scale).round() as i32;
+                    let (strip_height, bottom_gap) = self.tab_strip_height_and_gap(scale);
                     let strip_rect = crate::physical_placement::tab_strip_rect(
                         content_rect,
                         strip_height,
@@ -589,33 +636,16 @@ impl AppState {
                     let Some(rect) = self.project_decoration_rect(visible_hwnd, strip_rect) else {
                         continue;
                     };
-                    let stored_active = col.active_tab_idx().unwrap_or(visible_tab);
-                    let active_idx = if col.get(stored_active).is_some_and(|w| !ws.is_minimized(w))
-                    {
-                        stored_active
-                    } else {
-                        visible_tab
-                    };
-                    let tabs: Vec<TabLabel> = col
-                        .windows()
-                        .iter()
-                        .filter(|&&w| w != crate::state::DRAG_PLACEHOLDER_HWND)
-                        .map(|&w| TabLabel {
-                            title: self
-                                .tab_title_overrides
-                                .get(&w)
-                                .cloned()
-                                .or_else(|| self.lookup_window_info(w).map(|info| info.title))
-                                .unwrap_or_default(),
-                            icon: tab_icon_with_scope(
-                                &mut icon_cache,
-                                scoped_icons.as_mut(),
-                                w,
-                                refresh_icons,
-                                leopardwm_platform_win32::get_window_icon,
-                            ),
-                        })
-                        .collect();
+                    let (tabs, active_idx) = self.column_tabs(ws, col, visible_tab, |w| {
+                        tab_icon_with_scope(
+                            &mut icon_cache,
+                            scoped_icons.as_mut(),
+                            w,
+                            refresh_icons,
+                            leopardwm_platform_win32::get_window_icon,
+                        )
+                    });
+                    let tabs = tabs.into_iter().map(|(_, label)| label).collect();
                     desired.insert(
                         (monitor, ws_idx, row_idx, col_idx),
                         StripShow {

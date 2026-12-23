@@ -296,25 +296,8 @@ impl AppState {
         if non_empty.is_empty() {
             return None;
         }
-        // Fill the icon cache before the row loop re-borrows the
-        // workspaces: a `get_window_icon` miss costs up to three 50ms
-        // `SendMessageTimeoutW` probes against a hung app, so rebuilds
-        // (one per window event while the overview is open) must not
-        // re-probe every card. Reuse an observation only when it came from
-        // the current synchronous refresh scope.
-        for wid in icon_wids {
-            if self.overview_icon_cache.contains_key(&wid) {
-                continue;
-            }
-            let icon = if let Some(scoped) = self.refresh_icon_observations.as_mut() {
-                *scoped
-                    .entry(wid)
-                    .or_insert_with(|| leopardwm_platform_win32::get_window_icon(wid))
-            } else {
-                leopardwm_platform_win32::get_window_icon(wid)
-            };
-            self.overview_icon_cache.insert(wid, icon);
-        }
+        // Fill the icon cache before the row loop re-borrows the workspaces.
+        self.fill_overview_icon_cache(icon_wids);
         let ws_vec = self.workspaces.get(&monitor)?;
 
         let geoms = layout_overview_rows(work_area.width, work_area.height, non_empty.len());
@@ -751,6 +734,26 @@ impl AppState {
         self.overview_open = false;
         if was_open {
             self.sync_foreground_window();
+        }
+    }
+
+    /// A `get_window_icon` miss costs up to three 50ms `SendMessageTimeoutW`
+    /// probes against a hung app, so rebuilds (one per window event while the
+    /// overview is open) must not probe every window again. Reuse an
+    /// observation only when it came from the current synchronous refresh scope.
+    pub(crate) fn fill_overview_icon_cache(&mut self, wids: Vec<u64>) {
+        for wid in wids {
+            if self.overview_icon_cache.contains_key(&wid) {
+                continue;
+            }
+            let icon = if let Some(scoped) = self.refresh_icon_observations.as_mut() {
+                *scoped
+                    .entry(wid)
+                    .or_insert_with(|| leopardwm_platform_win32::get_window_icon(wid))
+            } else {
+                leopardwm_platform_win32::get_window_icon(wid)
+            };
+            self.overview_icon_cache.insert(wid, icon);
         }
     }
 
