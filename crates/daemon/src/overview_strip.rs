@@ -330,6 +330,7 @@ impl AppState {
         if self.open_strip.is_none() || self.strip_closes_itself() {
             return;
         }
+        self.move_focus_off_minimized();
         self.load_strip_tab_icons();
         let built = self.build_strip_model();
         let Some(strip) = self.open_strip.as_mut() else {
@@ -349,6 +350,28 @@ impl AppState {
         if left_monitor {
             self.close_strip(true);
         }
+    }
+
+    /// Closing or minimizing a window can leave the focus on a minimized one in
+    /// the same column. On the desktop the next window's focus event corrects
+    /// that, but none comes while the overlay keeps the foreground.
+    fn move_focus_off_minimized(&mut self) {
+        if !self.focus_is_minimized() {
+            return;
+        }
+        if let Some(ws) = self.focused_workspace_mut() {
+            if let Some(visible) = ws.focused_visible_window() {
+                let _ = ws.focus_window(visible);
+            }
+        }
+    }
+
+    /// Whether commands would act on a minimized window, which the strip does
+    /// not show.
+    pub(crate) fn focus_is_minimized(&self) -> bool {
+        let target = self.focused_command_target();
+        let ws = self.focused_workspace();
+        target.is_some_and(|wid| ws.is_some_and(|ws| ws.is_minimized(wid)))
     }
 
     /// The overlay has lost the foreground and its `Dismissed` is on the way.
@@ -1878,6 +1901,32 @@ mod tests {
         assert_eq!(state.focused_monitor, 2);
         assert!(!state.overview_open);
         assert_eq!(state.foreground_sync_targets, [Some(501)]);
+    }
+
+    #[test]
+    fn hotkeys_leave_minimized_windows_alone() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        let ws = workspace(&mut state, 0);
+        ws.insert_window_in_column(102, 0).unwrap();
+        ws.insert_window_in_column(103, 0).unwrap();
+        ws.focus_window(101).unwrap();
+        ws.mark_minimized(102);
+        open(&mut state);
+        let allowed = |state: &AppState| {
+            crate::input_command_allowed(state, &IpcCommand::CloseWindow, Some(OVERLAY))
+        };
+
+        workspace(&mut state, 0).remove_window(101).unwrap();
+        state.settle_strip_after_event();
+        assert_eq!(sent(&state), (0, Some(103)));
+        assert_eq!(state.focused_command_target(), Some(103));
+        assert!(allowed(&state));
+
+        workspace(&mut state, 0).mark_minimized(103);
+        state.settle_strip_after_event();
+        assert_eq!(sent(&state), (0, None));
+        assert!(!allowed(&state));
     }
 
     #[test]

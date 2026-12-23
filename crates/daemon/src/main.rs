@@ -2416,7 +2416,7 @@ fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u6
     let current = leopardwm_platform_win32::get_foreground_window();
     // The strip overview holds the foreground for the focused window it marks.
     if state.open_strip.is_some() && captured.is_some() && captured == state.strip_window_id() {
-        return captured == current;
+        return captured == current && !state.focus_is_minimized();
     }
     if matches!(
         cmd,
