@@ -311,7 +311,7 @@
 "settings.behavior.focus_crosses_monitors.label" = "跨显示器切换焦点"
 "settings.behavior.focus_crosses_monitors.description" = "在平铺区域的水平边缘，将焦点切换到相邻显示器；不受垂直工作区边缘设置影响"
 "settings.behavior.focus_wrap.label" = "水平焦点循环"
-"settings.behavior.focus_wrap.description" = "在当前行或浮动层的两端之间循环左右切换焦点；启用跨显示器切换焦点时会先切换到相邻显示器"
+"settings.behavior.focus_wrap.description" = "在当前行或浮动层的两端之间循环左右切换焦点；启用跨显示器切换焦点时，平铺列会先切换到相邻显示器，浮动窗口始终在浮动层内循环"
 "settings.behavior.move_crosses_monitors.label" = "跨显示器移动列"
 "settings.behavior.move_crosses_monitors.description" = "在平铺区域的水平边缘，将焦点列移动到相邻显示器；不受垂直工作区边缘设置影响"
 "settings.behavior.move_window_across_rows.label" = "跨行移动窗口"

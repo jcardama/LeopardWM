@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Features
 
-- **Wrap horizontal focus left/right with `[behavior] focus_wrap = true` (off by default).** At the ends of the focused row, focus wraps between the first and last visible columns (including in monocle fullscreen when `fullscreen_follows_focus = true`); among floating windows, it wraps between the leftmost and rightmost visible floats without crossing layers. When `focus_crosses_monitors` is also enabled, focus moves to the neighboring monitor first and wraps only when none exists in that direction. (#263)
+- **Wrap horizontal focus left/right with `[behavior] focus_wrap = true` (off by default).** At the ends of the focused row, focus wraps between the first and last visible columns (including in monocle fullscreen when `fullscreen_follows_focus = true`); among floating windows, it wraps between the opposite visible floats by horizontal center without crossing layers. When `focus_crosses_monitors` is also enabled, tiled columns move to the neighboring monitor first (wrapping only when none exists in that direction), while floating windows always wrap within the floating layer. (#263)
 
 ### Fixes
 

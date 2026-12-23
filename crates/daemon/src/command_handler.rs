@@ -1099,7 +1099,7 @@ impl AppState {
     // Focus stays among the floating windows and the strip is left alone.
     // With no floating window that way, focus stays put, except that up/down
     // switch workspace according to workspace_edge_wrap, as they do in the strip,
-    // and left/right wrap to the opposite floating edge when focus_wrap is true.
+    // and left/right wrap to the opposite floating window by center when focus_wrap is true.
     fn focus_among_floating(&mut self, hwnd: u64, to: FloatingFocus) -> IpcResponse {
         let Some(ws) = self.focused_workspace() else {
             return IpcResponse::Ok;
@@ -1108,24 +1108,13 @@ impl AppState {
             debug!("Ignoring floating focus {:?} while fullscreen", to);
             return IpcResponse::Ok;
         }
-        if let Some(target) = ws.floating_focus_target(hwnd, to) {
+        if let Some(target) =
+            ws.floating_focus_target_with_wrap(hwnd, to, self.config.behavior.focus_wrap)
+        {
             info!("Floating focus {:?} -> {}", to, target);
             self.previous_focused_hwnd = Some(target);
             self.sync_foreground_window();
             return IpcResponse::Ok;
-        }
-        if self.config.behavior.focus_wrap {
-            let wrap_to = match to {
-                FloatingFocus::Left => Some(FloatingFocus::Rightmost),
-                FloatingFocus::Right => Some(FloatingFocus::Leftmost),
-                _ => None,
-            };
-            if let Some(target) = wrap_to.and_then(|edge| ws.floating_focus_target(hwnd, edge)) {
-                info!("Floating focus {:?} (wrap) -> {}", to, target);
-                self.previous_focused_hwnd = Some(target);
-                self.sync_foreground_window();
-                return IpcResponse::Ok;
-            }
         }
         let wrap = match to {
             FloatingFocus::Up => Some(IpcCommand::WorkspacePrev),

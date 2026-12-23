@@ -1290,4 +1290,44 @@ impl Workspace {
         };
         target.filter(|&id| id != from)
     }
+
+    /// Like [`Self::floating_focus_target`], except that when `wrap` is true and no floating
+    /// window lies strictly to the left or right by center, focus wraps to the opposite extreme
+    /// by horizontal center (`2 * x + width`), matching normal left/right stepping.
+    ///
+    /// Ties go to the window earlier in the floating list, and a lone visible float returns `None`.
+    pub fn floating_focus_target_with_wrap(
+        &self,
+        from: WindowId,
+        to: FloatingFocus,
+        wrap: bool,
+    ) -> Option<WindowId> {
+        if let Some(target) = self.floating_focus_target(from, to) {
+            return Some(target);
+        }
+        if !wrap {
+            return None;
+        }
+        let wrap_right = match to {
+            FloatingFocus::Right => true,
+            FloatingFocus::Left => false,
+            _ => return None,
+        };
+        let candidates: Vec<&FloatingWindow> = self
+            .floating_windows
+            .iter()
+            .filter(|f| !self.minimized_windows.contains(&f.id))
+            .collect();
+        if !candidates.iter().any(|f| f.id == from) {
+            return None;
+        }
+        // Doubled centers keep odd sizes exact and match floating_focus_target.
+        let center_x = |r: &Rect| 2 * i64::from(r.x) + i64::from(r.width);
+        let target = if wrap_right {
+            candidates.iter().min_by_key(|f| center_x(&f.rect))
+        } else {
+            candidates.iter().min_by_key(|f| Reverse(center_x(&f.rect)))
+        };
+        target.map(|f| f.id).filter(|&id| id != from)
+    }
 }

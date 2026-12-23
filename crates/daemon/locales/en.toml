@@ -311,7 +311,7 @@
 "settings.behavior.focus_crosses_monitors.label" = "Focus across monitors"
 "settings.behavior.focus_crosses_monitors.description" = "At a horizontal tiled edge, focus the neighboring monitor; independent of vertical workspace edge wrap"
 "settings.behavior.focus_wrap.label" = "Wrap horizontal focus"
-"settings.behavior.focus_wrap.description" = "Wrap focus left/right between the ends of the current row or floating layer; crosses to a neighboring monitor first when Focus across monitors is enabled"
+"settings.behavior.focus_wrap.description" = "Wrap focus left/right between the ends of the current row or floating layer; with Focus across monitors enabled, tiled columns cross to a neighboring monitor first while floating windows always wrap within their layer"
 "settings.behavior.move_crosses_monitors.label" = "Move across monitors"
 "settings.behavior.move_crosses_monitors.description" = "At a horizontal tiled edge, move the focused column to the neighboring monitor; independent of vertical workspace edge wrap"
 "settings.behavior.move_window_across_rows.label" = "Move window across rows"

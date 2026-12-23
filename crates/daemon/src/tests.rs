@@ -38084,6 +38084,62 @@ fn test_focus_wrap_floating_wraps_without_crossing_layers_and_skips_minimized() 
 }
 
 #[test]
+fn test_focus_wrap_floating_unequal_width_overlap_wraps_by_center() {
+    let mut cfg = test_config();
+    cfg.behavior.focus_wrap = true;
+    let mut state = AppState::new_with_config(cfg, test_monitors());
+    {
+        let ws = state.focused_workspace_mut().unwrap();
+        // A has the leftmost edge (x=0) but a larger horizontal center (950) than B (250).
+        ws.add_floating(201, Rect::new(0, 100, 1900, 200)).unwrap();
+        ws.add_floating(202, Rect::new(100, 100, 300, 200)).unwrap();
+    }
+
+    state.previous_focused_hwnd = Some(201);
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_floating_window(), Some(202));
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(state.focused_floating_window(), Some(201));
+
+    // Add C (x=1000, w=300, center=1150): center order is B(202) -> A(201) -> C(203).
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .add_floating(203, Rect::new(1000, 100, 300, 200))
+        .unwrap();
+
+    state.previous_focused_hwnd = Some(202);
+    let mut right_cycle = vec![202];
+    for _ in 0..3 {
+        assert_eq!(
+            state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        right_cycle.push(state.focused_floating_window().unwrap());
+    }
+    assert_eq!(right_cycle, vec![202, 201, 203, 202]);
+
+    let mut left_cycle = vec![202];
+    for _ in 0..3 {
+        assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+        left_cycle.push(state.focused_floating_window().unwrap());
+    }
+    assert_eq!(left_cycle, vec![202, 203, 201, 202]);
+
+    // FocusStart / FocusEnd keep left-edge semantics (A at x=0, C at x=1000).
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusStart),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_floating_window(), Some(201));
+    assert_eq!(state.handle_command(IpcCommand::FocusEnd), IpcResponse::Ok);
+    assert_eq!(state.focused_floating_window(), Some(203));
+}
+
+#[test]
 fn test_focus_wrap_crosses_monitor_before_wrapping() {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     state.config.behavior.focus_crosses_monitors = true;

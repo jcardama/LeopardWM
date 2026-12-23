@@ -3211,6 +3211,106 @@ mod tests {
     }
 
     #[test]
+    fn test_floating_focus_wrap_uses_horizontal_center_not_left_edge() {
+        // 2-window overlap: A has the leftmost edge (x=0) but a larger center (950 > 250).
+        let two = floating_workspace(&[
+            (1, Rect::new(0, 0, 1900, 100)),
+            (2, Rect::new(100, 0, 300, 100)),
+        ]);
+        assert_eq!(
+            two.floating_focus_target_with_wrap(1, FloatingFocus::Right, false),
+            None
+        );
+        assert_eq!(
+            two.floating_focus_target_with_wrap(2, FloatingFocus::Left, false),
+            None
+        );
+        assert_eq!(
+            two.floating_focus_target_with_wrap(1, FloatingFocus::Right, true),
+            Some(2)
+        );
+        assert_eq!(
+            two.floating_focus_target_with_wrap(2, FloatingFocus::Left, true),
+            Some(1)
+        );
+        // Leftmost/Rightmost keep left-edge semantics.
+        assert_eq!(
+            two.floating_focus_target(2, FloatingFocus::Leftmost),
+            Some(1)
+        );
+        assert_eq!(
+            two.floating_focus_target(1, FloatingFocus::Rightmost),
+            Some(2)
+        );
+
+        // 3-window overlap: centers are B=250, A=950, C=1150; left edges are A=0, B=100, C=1000.
+        let three = floating_workspace(&[
+            (1, Rect::new(0, 0, 1900, 100)),
+            (2, Rect::new(100, 0, 300, 100)),
+            (3, Rect::new(1000, 0, 300, 100)),
+        ]);
+        let mut right_cycle = vec![2];
+        for _ in 0..3 {
+            let from = *right_cycle.last().unwrap();
+            right_cycle.push(
+                three
+                    .floating_focus_target_with_wrap(from, FloatingFocus::Right, true)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(right_cycle, vec![2, 1, 3, 2]);
+
+        let mut left_cycle = vec![2];
+        for _ in 0..3 {
+            let from = *left_cycle.last().unwrap();
+            left_cycle.push(
+                three
+                    .floating_focus_target_with_wrap(from, FloatingFocus::Left, true)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(left_cycle, vec![2, 3, 1, 2]);
+
+        assert_eq!(
+            three.floating_focus_target(3, FloatingFocus::Leftmost),
+            Some(1)
+        );
+        assert_eq!(
+            three.floating_focus_target(1, FloatingFocus::Rightmost),
+            Some(3)
+        );
+        // Up/Down do not wrap horizontally, and a lone visible or unknown source returns None.
+        assert_eq!(
+            three.floating_focus_target_with_wrap(1, FloatingFocus::Up, true),
+            None
+        );
+        assert_eq!(
+            three.floating_focus_target_with_wrap(99, FloatingFocus::Right, true),
+            None
+        );
+        let single = floating_workspace(&[(1, Rect::new(0, 0, 400, 100))]);
+        assert_eq!(
+            single.floating_focus_target_with_wrap(1, FloatingFocus::Right, true),
+            None
+        );
+        assert_eq!(
+            single.floating_focus_target_with_wrap(1, FloatingFocus::Left, true),
+            None
+        );
+        // Minimized source must not wrap to another window.
+        let mut with_min = three;
+        assert!(with_min.mark_minimized(2));
+        assert_eq!(
+            with_min.floating_focus_target_with_wrap(2, FloatingFocus::Right, true),
+            None
+        );
+        assert_eq!(
+            with_min.floating_focus_target_with_wrap(3, FloatingFocus::Right, true),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn test_floating_focus_next_prev_cycle_by_corner() {
         // Order by (x, y, list): 4, 2, 3, 5, 1.
         let ws = floating_workspace(&[
