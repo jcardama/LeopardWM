@@ -101,6 +101,15 @@ impl AppState {
             let exit_windows = self.layout_transition_exit_windows_to_park();
             let (current, _) = self.partition_managed_window_admissions(&exit_windows);
             leopardwm_platform_win32::park_windows_for_placement(&current);
+            for &(wid, _) in &current {
+                if leopardwm_platform_win32::is_marked_placement_owner(wid)
+                    && leopardwm_platform_win32::pending_async_position(wid)
+                {
+                    self.pending_inactive_workspace_parks.insert(wid);
+                } else {
+                    self.pending_inactive_workspace_parks.remove(&wid);
+                }
+            }
             self.complete_layout_transition();
             // The slide is done; cloak any settled off-workspace windows
             // that were skipped while animating so their taskbar buttons go.

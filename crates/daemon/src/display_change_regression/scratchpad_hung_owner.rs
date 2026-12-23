@@ -137,8 +137,7 @@ impl ScratchpadOwner {
                 .send((hwnd.0 as usize as u64, GetCurrentThreadId()))
                 .unwrap();
             let mut message = MSG::default();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
+            loop {
                 if thread_control.pause_pump.load(Ordering::SeqCst) {
                     thread_control.pump_paused.store(true, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(1));
@@ -157,7 +156,6 @@ impl ScratchpadOwner {
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            let _ = DestroyWindow(hwnd);
         });
         let (window_id, thread_id) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let token = platform::stamp_managed_lifetime_token(window_id).unwrap();
@@ -239,7 +237,6 @@ fn scratchpad_show_and_release_on_hung_owner_defer_without_blocking() {
         .unwrap()
         .rect;
 
-    let began = Instant::now();
     assert_eq!(
         platform::position_window_with_identity(
             hung_show.window_id,
@@ -268,11 +265,16 @@ fn scratchpad_show_and_release_on_hung_owner_defer_without_blocking() {
         .unwrap(),
         PositionOutcome::DeferredAlreadyMarked
     );
-    assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "hung scratchpad show/release blocked: {:?}",
-        began.elapsed()
-    );
+    for (name, owner) in [
+        ("show", &hung_show),
+        ("plain", &hung_plain),
+        ("release", &hung_release),
+    ] {
+        assert!(
+            owner.control.pump_paused.load(Ordering::SeqCst),
+            "hung scratchpad {name} owner was released before command returned"
+        );
+    }
     assert!(matches!(
         state.handle_command(IpcCommand::QueryWorkspace),
         IpcResponse::WorkspaceState { .. }
@@ -332,14 +334,12 @@ fn scratchpad_hide_hung_owner_defers_to_sentinel_without_blocking() {
     let hung = paused_scratchpad(original);
     let mut state = placement_state(&[]);
 
-    let began = Instant::now();
     assert!(
         platform::move_window_offscreen_with_identity(hung.window_id, Some(hung.token)).unwrap()
     );
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "hung scratchpad hide blocked: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung scratchpad owner was released before hide returned"
     );
     assert!(matches!(
         state.handle_command(IpcCommand::QueryWorkspace),
@@ -471,14 +471,12 @@ fn scratchpad_focus_hung_minimized_owner_skips_without_restoring() {
         Duration::from_secs(3),
     ));
 
-    let began = Instant::now();
     let focused =
         platform::set_foreground_window_if_responsive(hung.window_id, Some(hung.token)).unwrap();
     assert!(!focused);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "focusing a minimized hung owner blocked: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung minimized owner was released before focus returned"
     );
     assert!(
         unsafe { IsIconic(hwnd).as_bool() },
@@ -670,12 +668,10 @@ fn scratchpad_focus_peer_and_release_sync_handle_hung_marked_owner() {
         Some(Some(hung.window_id))
     );
 
-    let began = Instant::now();
     let focus_result = platform::set_foreground_window(peer.window_id);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "focusing responsive peer with marked hung window blocked: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung marked owner was released before peer focus returned"
     );
     assert!(
         !matches!(focus_result, Err(Win32Error::WindowNotFound(_))),

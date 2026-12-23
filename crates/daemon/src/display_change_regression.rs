@@ -423,13 +423,16 @@ impl PlacementOwner {
                 .unwrap();
             if sent_messages_only {
                 let deadline = Instant::now() + Duration::from_secs(20);
-                while resume.try_recv().is_err() && Instant::now() < deadline {
+                while resume.try_recv().is_err() {
                     if owner_control.pause_pump.load(Ordering::SeqCst) {
                         owner_control.pump_paused.store(true, Ordering::SeqCst);
                         thread::sleep(Duration::from_millis(1));
                         continue;
                     }
                     owner_control.pump_paused.store(false, Ordering::SeqCst);
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     let mut message = MSG::default();
                     let _ = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
                         &mut message,
@@ -591,6 +594,15 @@ fn wait_for_fixture(mut ready: impl FnMut() -> bool, timeout: Duration) -> bool 
         thread::sleep(Duration::from_millis(1));
     }
     true
+}
+
+fn drive_periodic_checks(state: &mut AppState) -> (bool, bool, bool, bool) {
+    (
+        state.check_tracked_focus_liveness(),
+        state.recheck_deferred_window_moves(),
+        state.recheck_hidden_scratchpad_park(),
+        state.recheck_inactive_workspace_parks(),
+    )
 }
 
 fn classify_non_draining_owner(owner: &PlacementOwner) -> (AppState, Vec<WindowPlacement>) {

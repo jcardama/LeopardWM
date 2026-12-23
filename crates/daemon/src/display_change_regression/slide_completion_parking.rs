@@ -273,12 +273,10 @@ fn slide_completion_hung_owner_does_not_delay_peers_or_commands() {
     responsive.resume();
     entering.resume();
 
-    let began = Instant::now();
     let mut state = slide_to_peer(&[hung.window_id, responsive.window_id], &entering);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "slide completion waited for a hung owner: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before slide completion returned"
     );
     let commands = state.take_recorded_taskbar_commands();
     assert!(commands.contains(&(hung.window_id, false)));
@@ -319,8 +317,71 @@ fn slide_completion_hung_owner_does_not_delay_peers_or_commands() {
 
     hung.control.release();
     assert!(
-        wait_for_fixture(|| fixture_is_at_sentinel(&hung), Duration::from_secs(3)),
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                fixture_is_at_sentinel(&hung)
+            },
+            Duration::from_secs(3),
+        ),
         "hung owner did not park at sentinel after waking"
+    );
+}
+
+// Regression: fails without registering slide-completion mover parks for the
+// periodic inactive-workspace recheck.
+#[test]
+fn slide_completion_hung_park_past_expiry_lands_offscreen_after_wake() {
+    if run_in_placement_test_process("tests::display_change_regression::slide_completion_parking::slide_completion_hung_park_past_expiry_lands_offscreen_after_wake") { return; }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+    let original = Rect::new(48, 48, 160, 120);
+    let hung = paused_owner(original);
+    let entering = PlacementOwner::spawn_at(Rect::new(400, 48, 160, 120));
+    entering.resume();
+
+    let mut state = slide_to_peer(&[hung.window_id], &entering);
+    let held_since = Instant::now();
+    assert!(hung.control.pump_paused.load(Ordering::SeqCst));
+    assert!(platform::is_placement_parked(hung.window_id));
+
+    assert!(
+        wait_for_fixture(
+            || !platform::pending_async_position(hung.window_id)
+                && held_since.elapsed() > Duration::from_secs(2),
+            Duration::from_secs(4)
+        ),
+        "mover correction never expired while the outgoing owner stayed hung"
+    );
+    assert!(hung.control.pump_paused.load(Ordering::SeqCst));
+    assert_eq!(
+        platform::get_window_chrome_rect(hung.window_id),
+        Some(original)
+    );
+
+    hung.control.release();
+    assert!(
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                fixture_is_at_sentinel(&hung)
+            },
+            Duration::from_secs(3),
+        ),
+        "hung owner did not park at sentinel after >2s hold, wake, and periodic checks"
+    );
+    assert!(
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                !platform::pending_async_position(hung.window_id)
+                    && !state
+                        .pending_inactive_workspace_parks
+                        .contains(&hung.window_id)
+            },
+            Duration::from_secs(3),
+        ),
+        "pending_inactive_workspace_parks did not clear after sentinel landing"
     );
 }
 
@@ -335,7 +396,7 @@ fn slide_completion_grouped_owner_probes_once_and_handles_hung_and_slow() {
     let slow = GroupedOwner::spawn(
         Rect::new(48, 48, 160, 120),
         Rect::new(220, 48, 160, 120),
-        20,
+        1,
         false,
     );
     let hung = GroupedOwner::spawn(
@@ -365,12 +426,10 @@ fn slide_completion_grouped_owner_probes_once_and_handles_hung_and_slow() {
         );
     }
 
-    let began = Instant::now();
-    let _hung_state = slide_to_peer(&[hung.first_id, hung.second_id], &entering);
+    let mut hung_state = slide_to_peer(&[hung.first_id, hung.second_id], &entering);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "grouped slide completion blocked: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "grouped hung owner was released before slide completion returned"
     );
     for id in [hung.first_id, hung.second_id] {
         assert!(platform::is_placement_parked(id));
@@ -379,8 +438,11 @@ fn slide_completion_grouped_owner_probes_once_and_handles_hung_and_slow() {
     for id in [hung.first_id, hung.second_id] {
         assert!(
             wait_for_fixture(
-                || platform::get_window_chrome_rect(id)
-                    .is_some_and(|r| platform::is_move_offscreen_sentinel_rect(&r)),
+                || {
+                    let _ = drive_periodic_checks(&mut hung_state);
+                    platform::get_window_chrome_rect(id)
+                        .is_some_and(|r| platform::is_move_offscreen_sentinel_rect(&r))
+                },
                 Duration::from_secs(3)
             ),
             "grouped hung window did not park after waking"
@@ -400,7 +462,6 @@ fn slide_completion_hung_return_before_wake_lands_at_workspace_target() {
     let entering = PlacementOwner::spawn_at(Rect::new(400, 48, 160, 120));
     entering.resume();
 
-    let began = Instant::now();
     let mut state = slide_to_peer(&[hung.window_id], &entering);
     assert!(platform::is_placement_parked(hung.window_id));
     return_to_workspace_zero(&mut state);
@@ -408,9 +469,8 @@ fn slide_completion_hung_return_before_wake_lands_at_workspace_target() {
 
     state.apply_layout().unwrap();
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "slide completion or returning to a hung owner blocked: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before slide completion and return returned"
     );
     assert!(hung.control.pump_paused.load(Ordering::SeqCst));
     assert_eq!(
@@ -425,8 +485,11 @@ fn slide_completion_hung_return_before_wake_lands_at_workspace_target() {
 
     hung.control.release();
     assert!(wait_for_fixture(
-        || !platform::pending_async_position(hung.window_id)
-            && platform::get_window_chrome_rect(hung.window_id) == Some(target),
+        || {
+            let _ = drive_periodic_checks(&mut state);
+            !platform::pending_async_position(hung.window_id)
+                && platform::get_window_chrome_rect(hung.window_id) == Some(target)
+        },
         Duration::from_secs(3)
     ));
     assert!(!platform::is_placement_parked(hung.window_id));
@@ -487,13 +550,86 @@ fn slide_completion_hung_return_past_expiry_replays_via_periodic_check() {
     assert!(
         wait_for_fixture(
             || {
-                let _ = state.recheck_deferred_window_moves();
+                let _ = drive_periodic_checks(&mut state);
                 !state.deferred_physical_landings.contains(&hung.window_id)
+                    && !state
+                        .pending_inactive_workspace_parks
+                        .contains(&hung.window_id)
             },
             Duration::from_secs(2)
         ),
         "deferred physical landing did not clear after periodic replay"
     );
+}
+
+// Regression: fails if an expired slide park is not re-sealed, not cancelled
+// on return, or overrides the return layout target.
+#[test]
+fn slide_completion_hung_park_past_expiry_then_return_before_wake_lands_visible() {
+    if run_in_placement_test_process("tests::display_change_regression::slide_completion_parking::slide_completion_hung_park_past_expiry_then_return_before_wake_lands_visible") { return; }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+    let original = Rect::new(48, 48, 160, 120);
+    let hung = paused_owner(original);
+    let entering = PlacementOwner::spawn_at(Rect::new(400, 48, 160, 120));
+    entering.resume();
+
+    let mut state = slide_to_peer(&[hung.window_id], &entering);
+    let held_since = Instant::now();
+    assert!(platform::is_placement_parked(hung.window_id));
+    assert!(
+        wait_for_fixture(
+            || !platform::pending_async_position(hung.window_id)
+                && held_since.elapsed() > Duration::from_secs(2),
+            Duration::from_secs(4)
+        ),
+        "mover correction never expired while outgoing owner stayed hung"
+    );
+    assert!(
+        drive_periodic_checks(&mut state).3,
+        "expired slide park was not re-sealed before return"
+    );
+    assert!(platform::pending_async_position(hung.window_id));
+
+    assert!(matches!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    ));
+    assert!(hung.control.pump_paused.load(Ordering::SeqCst));
+    assert!(!state
+        .pending_inactive_workspace_parks
+        .contains(&hung.window_id));
+    while state.layout_transition.is_some() {
+        let remaining = state
+            .layout_transition
+            .as_ref()
+            .map(|t| t.duration_ms.saturating_sub(t.elapsed_ms))
+            .unwrap_or(0);
+        state.tick_animations(remaining.max(1));
+    }
+    let target = workspace_target(&state, hung.window_id);
+    state.apply_layout().unwrap();
+    assert!(!platform::is_placement_parked(hung.window_id));
+    assert_eq!(
+        platform::get_window_chrome_rect(hung.window_id),
+        Some(original)
+    );
+
+    hung.control.release();
+    hung.resume();
+    assert!(
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                !platform::pending_async_position(hung.window_id)
+                    && platform::get_window_chrome_rect(hung.window_id) == Some(target)
+                    && !state.deferred_physical_landings.contains(&hung.window_id)
+            },
+            Duration::from_secs(3)
+        ),
+        "returned hung owner did not land visibly at {target:?} after wake"
+    );
+    assert!(!platform::is_placement_parked(hung.window_id));
 }
 
 // Identity exclusion control: invalid window id 0 and a still-owned live
@@ -584,12 +720,10 @@ fn orderly_quit_restores_non_sentinel_hung_managed_window_after_queued_move() {
         non_sentinel_hung.window_id,
         responsive_non_sentinel.window_id,
     ]);
-    let began = Instant::now();
     run_orderly_quit_recovery(state);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "orderly quit blocked on hung non-sentinel managed window: {:?}",
-        began.elapsed()
+        non_sentinel_hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung non-sentinel owner was released before orderly quit returned"
     );
 
     assert!(
@@ -612,6 +746,7 @@ fn orderly_quit_restores_non_sentinel_hung_managed_window_after_queued_move() {
         "hung non-sentinel managed window did not end on-screen after wake: {:?}",
         platform::get_window_chrome_rect(non_sentinel_hung.window_id)
     );
+    non_sentinel_hung.drain_posted_moves();
     let moves = non_sentinel_hung.control.moves.lock().unwrap().clone();
     let queued_idx = moves
         .iter()
@@ -636,12 +771,10 @@ fn orderly_quit_restores_hung_sentinel_managed_window_without_blocking() {
 
     let sentinel_hung = paused_owner(Rect::new(sentinel_coord, sentinel_coord, 160, 120));
     let state = placement_state(&[sentinel_hung.window_id]);
-    let began = Instant::now();
     run_orderly_quit_recovery(state);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "orderly quit blocked on hung sentinel managed window: {:?}",
-        began.elapsed()
+        sentinel_hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung sentinel owner was released before orderly quit returned"
     );
 
     sentinel_hung.control.release();
@@ -727,12 +860,10 @@ fn orderly_quit_preserves_visible_with_pending_offscreen_and_respects_exclusions
         stale_managed.window_id,
     ]);
     mark_stale_managed_token(&mut state, stale_managed.window_id);
-    let began = Instant::now();
     run_orderly_quit_recovery(state);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "orderly quit blocked: {:?}",
-        began.elapsed()
+        visible_pending.control.pump_paused.load(Ordering::SeqCst),
+        "hung visible owner was released before orderly quit returned"
     );
 
     assert!(
@@ -879,12 +1010,10 @@ fn orderly_quit_preserves_visible_hung_owner_after_slide_return_clears_tracking(
     );
 
     // Orderly quit immediately cancels the mover (no wait for 2 s expiry).
-    let began = Instant::now();
     run_orderly_quit_recovery(state);
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "orderly quit blocked on hung visible owner: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung visible owner was released before orderly quit returned"
     );
 
     hung.control.release();

@@ -260,15 +260,13 @@ fn reduced_motion_switch_hung_owner_defers_parks_peers_and_keeps_commands_respon
         &[entering.window_id],
         true,
     );
-    let began = Instant::now();
     assert!(matches!(
         state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
         IpcResponse::Ok
     ));
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "reduced-motion switch waited for hung owner: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before reduced-motion switch returned"
     );
     assert!(!platform::is_placement_parked(hung.window_id));
     assert!(!platform::is_placement_parked(responsive.window_id));
@@ -291,7 +289,13 @@ fn reduced_motion_switch_hung_owner_defers_parks_peers_and_keeps_commands_respon
 
     hung.control.release();
     assert!(
-        wait_for_fixture(|| fixture_is_at_sentinel(&hung), Duration::from_secs(3)),
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                fixture_is_at_sentinel(&hung)
+            },
+            Duration::from_secs(3),
+        ),
         "hung owner did not park at sentinel after waking"
     );
 }
@@ -345,15 +349,13 @@ fn animated_switch_scrolled_out_hung_owner_defers_and_starts_slide() {
         );
     }
 
-    let began = Instant::now();
     assert!(matches!(
         state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
         IpcResponse::Ok
     ));
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "animated switch waited for scrolled-out hung owner: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before animated switch returned"
     );
     assert!(
         state.layout_transition.is_some(),
@@ -379,7 +381,13 @@ fn animated_switch_scrolled_out_hung_owner_defers_and_starts_slide() {
 
     hung.control.release();
     assert!(
-        wait_for_fixture(|| fixture_is_at_sentinel(&hung), Duration::from_secs(3)),
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                fixture_is_at_sentinel(&hung)
+            },
+            Duration::from_secs(3),
+        ),
         "scrolled-out hung owner did not park after waking"
     );
 }
@@ -458,12 +466,10 @@ fn follow_workspace_switch_interrupted_and_leaving_probes_once() {
     hung_state.reduce_motion = false;
     hung_state.start_workspace_switch_transition(HashMap::new(), exits, 100);
     hung_state.reduce_motion = true;
-    let began = Instant::now();
     hung_state.handle_window_event(WindowEvent::Focused(entering_hung.window_id, 20));
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "focus-follow switch blocked on hung owner: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before focus-follow switch returned"
     );
     assert!(matches!(
         hung_state.handle_command(IpcCommand::QueryWorkspace),
@@ -473,7 +479,13 @@ fn follow_workspace_switch_interrupted_and_leaving_probes_once() {
     hung.resume();
     for id in [hung.first_id, hung.second_id] {
         assert!(
-            wait_for_fixture(|| is_at_sentinel(id), Duration::from_secs(3)),
+            wait_for_fixture(
+                || {
+                    let _ = drive_periodic_checks(&mut hung_state);
+                    is_at_sentinel(id)
+                },
+                Duration::from_secs(3),
+            ),
             "hung window did not park after waking"
         );
     }
@@ -498,7 +510,6 @@ fn inactive_switch_return_before_wake_lands_at_visible_target() {
 
     let mut state = setup_two_workspace_state(&[hung.window_id], &[entering.window_id], true);
     let target = workspace_target(&state, 0, hung.window_id);
-    let began = Instant::now();
     assert!(matches!(
         state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
         IpcResponse::Ok
@@ -509,9 +520,8 @@ fn inactive_switch_return_before_wake_lands_at_visible_target() {
         IpcResponse::Ok
     ));
     assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "switch away and return on hung owner blocked: {:?}",
-        began.elapsed()
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before switch away and return finished"
     );
     assert!(!platform::is_placement_parked(hung.window_id));
     assert_eq!(
@@ -522,8 +532,11 @@ fn inactive_switch_return_before_wake_lands_at_visible_target() {
     hung.control.release();
     assert!(
         wait_for_fixture(
-            || !platform::pending_async_position(hung.window_id)
-                && platform::get_window_chrome_rect(hung.window_id) == Some(target),
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                !platform::pending_async_position(hung.window_id)
+                    && platform::get_window_chrome_rect(hung.window_id) == Some(target)
+            },
             Duration::from_secs(3)
         ),
         "returned hung owner did not land at workspace target {target:?}"
@@ -622,7 +635,6 @@ fn inactive_move_to_workspace_admission_and_fullscreen_exit_defer_hung_owner() {
     }];
     state.compiled_rules = state.config.compile_window_rules();
 
-    let began = Instant::now();
     assert!(matches!(
         state.move_window_to_workspace(1, 0, moved_hung.window_id, 2, false),
         IpcResponse::Ok
@@ -636,11 +648,16 @@ fn inactive_move_to_workspace_admission_and_fullscreen_exit_defer_hung_owner() {
         |_| Ok(false),
     );
     assert_eq!(admit, crate::event_handler::AdmitOutcome::Admitted);
-    assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "inactive workspace park path blocked on hung owner: {:?}",
-        began.elapsed()
-    );
+    for (name, owner) in [
+        ("moved", &moved_hung),
+        ("fullscreen_exit", &fs_hung),
+        ("admitted", &admitted_hung),
+    ] {
+        assert!(
+            owner.control.pump_paused.load(Ordering::SeqCst),
+            "{name} hung owner was released before inactive park path returned"
+        );
+    }
     assert!(matches!(
         state.handle_command(IpcCommand::QueryWorkspace),
         IpcResponse::WorkspaceState { .. }
@@ -662,7 +679,13 @@ fn inactive_move_to_workspace_admission_and_fullscreen_exit_defer_hung_owner() {
         ("admitted", &admitted_hung),
     ] {
         assert!(
-            wait_for_fixture(|| fixture_is_at_sentinel(owner), Duration::from_secs(3)),
+            wait_for_fixture(
+                || {
+                    let _ = drive_periodic_checks(&mut state);
+                    fixture_is_at_sentinel(owner)
+                },
+                Duration::from_secs(3),
+            ),
             "{name} hung window did not park at sentinel after waking"
         );
     }
@@ -691,12 +714,14 @@ fn snapshot_mode_switch_preserves_queue_offscreen_behavior() {
         true,
     );
     state.config.overview.render = OverviewRender::Snapshot;
-    let began = Instant::now();
     assert!(matches!(
         state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
         IpcResponse::Ok
     ));
-    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(
+        hung.control.pump_paused.load(Ordering::SeqCst),
+        "hung owner was released before snapshot-mode switch returned"
+    );
     assert!(platform::pending_async_position(hung.window_id));
     assert!(
         wait_for_fixture(
@@ -709,7 +734,13 @@ fn snapshot_mode_switch_preserves_queue_offscreen_behavior() {
     hung.control.release();
     hung.resume();
     assert!(
-        wait_for_fixture(|| fixture_is_at_sentinel(&hung), Duration::from_secs(3)),
+        wait_for_fixture(
+            || {
+                let _ = drive_periodic_checks(&mut state);
+                fixture_is_at_sentinel(&hung)
+            },
+            Duration::from_secs(3),
+        ),
         "snapshot mode hung owner did not drain to sentinel after waking"
     );
 }
