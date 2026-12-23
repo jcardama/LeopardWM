@@ -56,6 +56,7 @@ pub struct StripTabs {
     pub scale_factor: f64,
 }
 
+/// One window of a tabbed column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StripTab {
     pub window_id: u64,
@@ -66,7 +67,7 @@ pub struct StripTab {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripWorkspace {
     pub workspace_index: usize,
-    /// Back to front: tiled windows, then floating ones.
+    /// Back to front.
     pub windows: Vec<StripWindow>,
 }
 
