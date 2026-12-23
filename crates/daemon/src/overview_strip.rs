@@ -1,0 +1,1524 @@
+//! Build the strip overview's model from the daemon state, and host whichever
+//! overview overlay the config selects.
+
+use std::sync::mpsc;
+
+use leopardwm_core_layout::{Rect, Visibility, Workspace};
+use leopardwm_ipc::{IpcCommand, IpcResponse};
+use leopardwm_platform_win32::overview::{
+    OverviewDirection, OverviewEvent, OverviewModel, OverviewOverlay,
+};
+use leopardwm_platform_win32::overview_strip::{
+    StripModel, StripOverlay, StripWindow, StripWorkspace,
+};
+use leopardwm_platform_win32::{MonitorId, Win32Error};
+use tracing::warn;
+
+use crate::config::OverviewLayout;
+use crate::state::AppState;
+
+const WORKSPACE_COUNT: usize = 9;
+
+/// COLORREF of the default `overview.backdrop_color`.
+const DEFAULT_BACKDROP_BGR: u32 = 0x262626;
+
+/// The overview window. Operations only the grid has are reached by matching
+/// on [`Overlay::Grid`].
+pub(crate) enum Overlay {
+    Grid(OverviewOverlay),
+    Strip(StripOverlay),
+}
+
+pub(crate) enum OverlayModel {
+    Grid(OverviewModel),
+    Strip(StripModel),
+}
+
+/// What the open strip overview shows.
+pub(crate) struct OpenStrip {
+    monitor: MonitorId,
+    work_area: Rect,
+    model: StripModel,
+    /// Stands in for the overlay, which tests do not have.
+    #[cfg(test)]
+    closes_itself: bool,
+}
+
+impl Overlay {
+    pub(crate) fn new(
+        layout: OverviewLayout,
+        event_tx: mpsc::Sender<OverviewEvent>,
+    ) -> Result<Self, Win32Error> {
+        match layout {
+            OverviewLayout::Grid => OverviewOverlay::new(event_tx).map(Self::Grid),
+            OverviewLayout::Strip => StripOverlay::new(event_tx).map(Self::Strip),
+        }
+    }
+
+    pub(crate) fn layout(&self) -> OverviewLayout {
+        match self {
+            Self::Grid(_) => OverviewLayout::Grid,
+            Self::Strip(_) => OverviewLayout::Strip,
+        }
+    }
+
+    /// `model` must be built for this overlay's layout; another one is ignored.
+    pub(crate) fn show(&self, work_area: Rect, model: OverlayModel) {
+        match (self, model) {
+            (Self::Grid(overlay), OverlayModel::Grid(model)) => overlay.show(work_area, model),
+            (Self::Strip(overlay), OverlayModel::Strip(model)) => overlay.show(work_area, model),
+            _ => {}
+        }
+    }
+
+    /// `model` must be built for this overlay's layout; another one is ignored.
+    pub(crate) fn update_model(&self, model: OverlayModel) {
+        match (self, model) {
+            (Self::Grid(overlay), OverlayModel::Grid(model)) => overlay.update_model(model),
+            (Self::Strip(overlay), OverlayModel::Strip(model)) => overlay.update_model(model),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn hide(&self) {
+        match self {
+            Self::Grid(overlay) => overlay.hide(),
+            Self::Strip(overlay) => overlay.hide(),
+        }
+    }
+
+    /// The strip always closes toward the workspace its last model made
+    /// active, so `target_workspace` only steers the grid.
+    pub(crate) fn hide_animated(&self, target_workspace: Option<usize>) {
+        match self {
+            Self::Grid(overlay) => overlay.hide_animated(target_workspace),
+            Self::Strip(overlay) => overlay.hide_animated(),
+        }
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        match self {
+            Self::Grid(overlay) => overlay.is_closing(),
+            Self::Strip(overlay) => overlay.is_closing(),
+        }
+    }
+
+    pub(crate) fn is_visible_or_closing(&self) -> bool {
+        match self {
+            Self::Grid(overlay) => overlay.is_visible_or_closing(),
+            Self::Strip(overlay) => overlay.is_visible_or_closing(),
+        }
+    }
+
+    pub(crate) fn is_current_cycle(&self, cycle: u64) -> bool {
+        match self {
+            Self::Grid(overlay) => overlay.is_current_cycle(cycle),
+            Self::Strip(overlay) => overlay.is_current_cycle(cycle),
+        }
+    }
+}
+
+impl AppState {
+    /// Layout to show or refresh. An overlay still on screen, even one that is
+    /// closing, keeps its layout after a config change.
+    pub(crate) fn overview_layout(&self) -> OverviewLayout {
+        self.overview_overlay
+            .as_ref()
+            .filter(|overlay| overlay.is_visible_or_closing())
+            .map_or(self.config.overview.layout, Overlay::layout)
+    }
+
+    pub(crate) fn build_overlay_model(
+        &mut self,
+        layout: OverviewLayout,
+    ) -> Option<(Rect, OverlayModel)> {
+        match layout {
+            OverviewLayout::Grid => self
+                .build_overview_model()
+                .map(|(area, model)| (area, OverlayModel::Grid(model))),
+            OverviewLayout::Strip => self
+                .build_strip_model()
+                .map(|(area, model)| (area, OverlayModel::Strip(model))),
+        }
+    }
+
+    /// The work area of the monitor the strip overview is or would be open on,
+    /// and its workspaces as they look once every running animation has
+    /// settled. These are the ones prev/next stop at and the active one.
+    /// `None` when the monitor is gone.
+    pub(crate) fn build_strip_model(&self) -> Option<(Rect, StripModel)> {
+        let monitor = self
+            .open_strip
+            .as_ref()
+            .map_or(self.focused_monitor, |strip| strip.monitor);
+        let work_area = self.monitors.get(&monitor)?.work_area;
+        let ws_vec = self.workspaces.get(&monitor)?;
+        let active_workspace = self.active_workspace_idx(monitor);
+        let focused = self
+            .overview_focused_window()
+            .filter(|_| monitor == self.focused_monitor);
+
+        // `ws_vec` grows on demand, so empty workspaces may not exist in it yet.
+        let workspaces = (0..WORKSPACE_COUNT)
+            .filter(|&idx| idx == active_workspace || self.prev_next_stops_at(monitor, idx))
+            .map(|idx| StripWorkspace {
+                workspace_index: idx,
+                windows: ws_vec
+                    .get(idx)
+                    .map(|ws| {
+                        let own_fullscreen =
+                            |wid| self.application_fullscreen.get(&wid).map(|s| s.rect);
+                        strip_windows(ws, work_area, focused, own_fullscreen)
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+
+        let animation = &self.config.animation;
+        let motion_ms = |duration: u64| {
+            if self.reduce_motion {
+                0
+            } else {
+                u32::try_from(duration).unwrap_or(0)
+            }
+        };
+        let model = StripModel {
+            zoom: self.config.overview.zoom,
+            backdrop_bgr: crate::ui_sync::hex_rgb_to_bgr(&self.config.overview.backdrop_color)
+                .unwrap_or(DEFAULT_BACKDROP_BGR),
+            zoom_ms: self.overview_anim_ms(),
+            scroll_ms: motion_ms(animation.scroll_duration_ms),
+            switch_ms: motion_ms(animation.workspace_switch_duration_ms),
+            easing: animation.easing,
+            active_workspace,
+            workspaces,
+        };
+        Some((work_area, model))
+    }
+
+    /// Record the strip overview as open, before its overlay takes the
+    /// foreground. Does nothing for the grid.
+    pub(crate) fn begin_strip(&mut self, work_area: Rect, model: &OverlayModel) {
+        let OverlayModel::Strip(model) = model else {
+            return;
+        };
+        // A window may be in the middle of a drag.
+        self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
+        self.open_strip = Some(OpenStrip {
+            monitor: self.focused_monitor,
+            work_area,
+            model: model.clone(),
+            #[cfg(test)]
+            closes_itself: false,
+        });
+        self.covered_monitor = Some(self.focused_monitor);
+        // Closing hands the foreground out again.
+        self.overview_focus_pending = false;
+    }
+
+    /// Bring windows still in motion to rest, once the overlay hides the jump.
+    pub(crate) fn settle_desktop_under_strip(&mut self) {
+        if self.open_strip.is_none() {
+            return;
+        }
+        self.sync_workspace_motion();
+        if self.settle_interrupted_animations_for_recovery() {
+            if let Err(e) = self.apply_layout() {
+                warn!("Failed to settle windows under the strip overview: {}", e);
+            }
+        }
+        self.update_tab_strip();
+    }
+
+    /// Show the current state, or close when the monitor has changed or the
+    /// focus has gone to another one.
+    pub(crate) fn refresh_strip(&mut self) {
+        if self.open_strip.is_none() || self.strip_closes_itself() {
+            return;
+        }
+        let built = self.build_strip_model();
+        let Some(strip) = self.open_strip.as_mut() else {
+            return;
+        };
+        let Some((_, model)) = built.filter(|(work_area, _)| *work_area == strip.work_area) else {
+            self.close_strip(false);
+            return;
+        };
+        let left_monitor = strip.monitor != self.focused_monitor;
+        if strip.model != model {
+            strip.model = model.clone();
+            if let Some(overlay) = &self.overview_overlay {
+                overlay.update_model(OverlayModel::Strip(model));
+            }
+        }
+        if left_monitor {
+            self.close_strip(true);
+        }
+    }
+
+    /// The overlay has lost the foreground and its `Dismissed` is on the way.
+    fn strip_closes_itself(&self) -> bool {
+        #[cfg(test)]
+        if let Some(strip) = &self.open_strip {
+            return strip.closes_itself;
+        }
+        self.overview_overlay
+            .as_ref()
+            .is_some_and(Overlay::is_closing)
+    }
+
+    /// Whether the strip overview is to keep the OS foreground. Not once it has
+    /// lost that: the focus must be able to move on while it zooms back in.
+    pub(crate) fn strip_keeps_foreground(&self) -> bool {
+        self.open_strip.is_some() && !self.strip_closes_itself()
+    }
+
+    /// Runs after every daemon event except animation frames, so that no
+    /// command has to know about the strip overview.
+    pub(crate) fn settle_strip_after_event(&mut self) {
+        self.refresh_strip();
+        self.uncover_desktop();
+        self.finish_strip_focus();
+    }
+
+    /// Let the desktop animate again once the overlay is gone.
+    fn uncover_desktop(&mut self) {
+        let on_screen = self.open_strip.is_some()
+            || matches!(&self.overview_overlay, Some(overlay @ Overlay::Strip(_))
+                if overlay.is_visible_or_closing());
+        if self.covered_monitor.is_some() && !on_screen {
+            self.covered_monitor = None;
+            self.sync_workspace_motion();
+            self.update_tab_strip();
+        }
+    }
+
+    /// Close the strip overview and hand its foreground to the focused window.
+    /// Returns whether it was open.
+    pub(crate) fn close_strip(&mut self, animated: bool) -> bool {
+        let Some(strip) = self.open_strip.take() else {
+            return false;
+        };
+        self.overview_open = false;
+        if animated && strip.model.zoom_ms > 0 {
+            // The overlay must know it is closing before it loses the foreground.
+            if let Some(overlay) = &self.overview_overlay {
+                overlay.hide_animated(None);
+            }
+            self.hand_over_strip_foreground();
+        } else {
+            // Hiding the foreground window makes Windows pick the next one.
+            self.hand_over_strip_foreground();
+            if let Some(overlay) = &self.overview_overlay {
+                overlay.hide();
+            }
+        }
+        self.uncover_desktop();
+        true
+    }
+
+    /// The overlay closed itself because another window took the foreground.
+    /// That window keeps it. Returns whether the strip overview was open.
+    pub(crate) fn dismiss_strip(&mut self) -> bool {
+        if self.open_strip.is_none() {
+            return false;
+        }
+        if self.os_foreground().is_none() {
+            return self.close_strip(false);
+        }
+        self.open_strip = None;
+        self.overview_open = false;
+        if let Some(overlay) = &self.overview_overlay {
+            overlay.hide();
+        }
+        self.reconcile_border_without_stealing_focus();
+        self.uncover_desktop();
+        true
+    }
+
+    fn strip_window_id(&self) -> Option<u64> {
+        // Tests have no overlay.
+        #[cfg(test)]
+        return Some(tests::OVERLAY);
+        #[cfg(not(test))]
+        match &self.overview_overlay {
+            Some(Overlay::Strip(overlay)) => Some(overlay.window_id()),
+            _ => None,
+        }
+    }
+
+    fn os_foreground(&self) -> Option<u64> {
+        #[cfg(test)]
+        return self.injected_foreground_hwnd.flatten();
+        #[cfg(not(test))]
+        leopardwm_platform_win32::get_foreground_window()
+    }
+
+    /// Without a window that can take the foreground now, the focus placeholder
+    /// takes it: Windows would otherwise activate some other window once the
+    /// overlay hides, and following that one would undo the navigation.
+    fn hand_over_strip_foreground(&mut self) {
+        self.sync_foreground_window();
+        let waiting = self
+            .previous_focused_hwnd
+            .is_some_and(leopardwm_platform_win32::is_placement_cloaked);
+        if self.previous_focused_hwnd.is_some() && !waiting {
+            return;
+        }
+        let overlay = self.strip_window_id();
+        if let Some(overlay) = overlay.filter(|_| self.os_foreground() == overlay) {
+            self.hand_foreground_to_placeholder(overlay, "strip overview closing");
+            self.overview_focus_pending = waiting;
+        }
+    }
+
+    /// Activate a window that was still cloaked when the strip overview closed.
+    /// With nothing animating, no landing does it.
+    fn finish_strip_focus(&mut self) {
+        if !self.overview_focus_pending
+            || self.overview_layout() != OverviewLayout::Strip
+            || self.is_animating()
+            || self
+                .previous_focused_hwnd
+                .is_some_and(leopardwm_platform_win32::is_placement_cloaked)
+        {
+            return;
+        }
+        self.overview_focus_pending = false;
+        if self.foreground_placeholder().is_some() {
+            self.sync_foreground_window();
+        }
+    }
+
+    /// Whether a focus event is about a window underneath that never had the
+    /// foreground or has lost it again. One that really holds it has taken it
+    /// from the overlay and wins.
+    pub(crate) fn strip_ignores_focus_of(&self, hwnd: u64) -> bool {
+        self.open_strip.is_some() && self.os_foreground() != Some(hwnd)
+    }
+
+    /// Handle an event from the strip overview. Returns false for events that
+    /// are handled the same way for both layouts, or belong to the grid.
+    /// `bindings` is the current hotkey generation.
+    pub(crate) fn handle_strip_event(
+        &mut self,
+        event: OverviewEvent,
+        bindings: u64,
+        session_is_current: impl Fn(u32) -> bool,
+    ) -> bool {
+        if matches!(
+            event,
+            OverviewEvent::CloseWindow(_)
+                | OverviewEvent::Dismissed { .. }
+                | OverviewEvent::Close { .. }
+                | OverviewEvent::CloseFinished
+        ) {
+            return false;
+        }
+        let Some(monitor) = self.open_strip.as_ref().map(|strip| strip.monitor) else {
+            // A click that arrives late must not act like one in the grid.
+            return matches!(self.overview_overlay, Some(Overlay::Strip(_)));
+        };
+        if self.strip_closes_itself() {
+            return true;
+        }
+        let is_current = |generation, binding: Option<u64>| {
+            session_is_current(generation) && binding.is_none_or(|bound| bound == bindings)
+        };
+        let response = match event {
+            OverviewEvent::Navigate {
+                direction,
+                generation,
+                binding_generation,
+            } if is_current(generation, binding_generation) => self.navigate_strip(direction),
+            OverviewEvent::MoveWindow {
+                window_id,
+                forward,
+                generation,
+                binding_generation,
+            } if is_current(generation, binding_generation) => {
+                let response = self.transfer_overview_window(window_id, forward, true);
+                // The focus goes along, so that the next press moves the same
+                // window on.
+                if self.find_window_workspace(window_id).is_some() {
+                    self.activate_overview_window(window_id);
+                }
+                response
+            }
+            OverviewEvent::FocusWorkspace(idx) => self.focus_strip_workspace(monitor, idx),
+            // The overlay zooms into whatever its last model made active, so a
+            // click changes the desktop first and closes afterwards.
+            OverviewEvent::ActivateWindow(wid) => {
+                self.activate_overview_window(wid);
+                self.refresh_strip();
+                self.close_strip(true);
+                IpcResponse::Ok
+            }
+            OverviewEvent::SwitchWorkspace(idx) => {
+                let response = self.focus_strip_workspace(monitor, idx);
+                self.refresh_strip();
+                self.close_strip(true);
+                response
+            }
+            _ => IpcResponse::Ok,
+        };
+        if let IpcResponse::Error { message } = response {
+            warn!(
+                "Strip overview action failed: {}",
+                leopardwm_ipc::log_text::text(message)
+            );
+        }
+        self.refresh_strip();
+        true
+    }
+
+    fn focus_strip_workspace(&mut self, monitor: MonitorId, idx: usize) -> IpcResponse {
+        match u8::try_from(idx + 1) {
+            Ok(index) if idx < WORKSPACE_COUNT => {
+                self.switch_workspace_on_monitor(monitor, index, None, false, None)
+            }
+            _ => IpcResponse::Ok,
+        }
+    }
+
+    fn navigate_strip(&mut self, direction: OverviewDirection) -> IpcResponse {
+        let cmd = match direction {
+            OverviewDirection::Left => IpcCommand::FocusLeft,
+            OverviewDirection::Right => IpcCommand::FocusRight,
+            OverviewDirection::Up => IpcCommand::FocusUp,
+            OverviewDirection::Down => IpcCommand::FocusDown,
+        };
+        // Only tiled focus crosses to the next monitor.
+        if self.focused_floating_window().is_none()
+            && self.cross_monitor_command(cmd.clone()).1.is_some()
+        {
+            return IpcResponse::Ok;
+        }
+        self.handle_command(cmd)
+    }
+}
+
+/// Windows of one workspace, back to front, relative to the work area. They come
+/// from the placements the desktop itself uses, so that the zoomed-in overview
+/// lines up with it.
+fn strip_windows(
+    ws: &Workspace,
+    work_area: Rect,
+    focused: Option<u64>,
+    own_fullscreen: impl Fn(u64) -> Option<Rect>,
+) -> Vec<StripWindow> {
+    let fullscreen = ws
+        .fullscreen_window_id()
+        .filter(|&wid| ws.contains_window(wid) && !ws.is_minimized(wid));
+    let mut placements = ws.compute_settled_placements(work_area);
+    placements.retain(|p| {
+        // Hidden tabs have an empty rect.
+        p.rect.width > 0
+            && p.window_id != crate::state::DRAG_PLACEHOLDER_HWND
+            && (fullscreen.is_none() || p.visibility == Visibility::Visible)
+    });
+    // Pinned floats stay above a fullscreen window, even a floating one.
+    placements.sort_by_key(|p| fullscreen.is_some() && Some(p.window_id) != fullscreen);
+    // A window that made itself fullscreen has left its place in the layout and
+    // covers everything but the focused window.
+    if placements
+        .iter()
+        .any(|p| own_fullscreen(p.window_id).is_some())
+    {
+        placements.sort_by_key(|p| {
+            let focused = Some(p.window_id) == focused;
+            (focused, own_fullscreen(p.window_id).is_some())
+        });
+    }
+    let relative = |rect: Rect| {
+        let (x, y) = (rect.x - work_area.x, rect.y - work_area.y);
+        Rect::new(x, y, rect.width, rect.height)
+    };
+    placements
+        .into_iter()
+        .map(|p| StripWindow {
+            window_id: p.window_id,
+            rect: relative(own_fullscreen(p.window_id).unwrap_or(p.rect)),
+            focused: Some(p.window_id) == focused,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, WorkspaceEdgeWrap};
+    use leopardwm_core_layout::Easing;
+    use leopardwm_platform_win32::MonitorInfo;
+
+    /// Off the origin, so a rect left in screen coordinates shows up.
+    const WORK_AREA: Rect = Rect {
+        x: 1920,
+        y: 40,
+        width: 1920,
+        height: 1040,
+    };
+
+    fn test_state() -> AppState {
+        let mut config = Config::default();
+        config.overview.layout = OverviewLayout::Strip;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(1920, 0, 1920, 1080),
+                work_area: WORK_AREA,
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            }],
+        );
+        state.reduce_motion = false;
+        state.injected_high_contrast = Some(false);
+        state
+    }
+
+    fn workspace(state: &mut AppState, ws_idx: usize) -> &mut Workspace {
+        state.ensure_workspace_exists(1, ws_idx).unwrap()
+    }
+
+    fn add_windows(state: &mut AppState, ws_idx: usize, wids: &[u64]) {
+        let ws = workspace(state, ws_idx);
+        for &wid in wids {
+            ws.insert_window(wid, Some(1000)).unwrap();
+        }
+    }
+
+    fn model(state: &AppState) -> StripModel {
+        let (work_area, model) = state.build_strip_model().expect("model");
+        assert_eq!(work_area, WORK_AREA);
+        model
+    }
+
+    fn windows(state: &AppState, ws_idx: usize) -> Vec<StripWindow> {
+        model(state)
+            .workspaces
+            .into_iter()
+            .find(|ws| ws.workspace_index == ws_idx)
+            .expect("workspace shown")
+            .windows
+    }
+
+    fn window_ids(state: &AppState, ws_idx: usize) -> Vec<u64> {
+        windows(state, ws_idx).iter().map(|w| w.window_id).collect()
+    }
+
+    fn focused_ids(state: &AppState) -> Vec<u64> {
+        model(state)
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.windows)
+            .filter(|w| w.focused)
+            .map(|w| w.window_id)
+            .collect()
+    }
+
+    /// Check that `ws_idx` shows exactly the tiled `count` windows and that
+    /// each one on screen sits where the layout engine puts it. The workspace
+    /// must be at rest.
+    fn assert_matches_layout(state: &AppState, ws_idx: usize, count: usize) {
+        let shown = windows(state, ws_idx);
+        assert_eq!(shown.len(), count);
+        let viewport = Rect::new(0, 0, WORK_AREA.width, WORK_AREA.height);
+        let on_screen: Vec<_> = state.workspaces[&1][ws_idx]
+            .compute_placements(viewport)
+            .into_iter()
+            .filter(|p| p.visibility == Visibility::Visible)
+            .collect();
+        assert!(!on_screen.is_empty());
+        for placement in on_screen {
+            let window = shown
+                .iter()
+                .find(|w| w.window_id == placement.window_id)
+                .expect("visible window shown");
+            assert_eq!(window.rect, placement.rect, "{}", placement.window_id);
+        }
+    }
+
+    #[test]
+    fn shows_every_workspace_unless_empty_ones_are_skipped() {
+        const ALL: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+        for (skip_empty, occupied, active, expected) in [
+            (false, &[0, 4][..], 0, ALL),
+            (false, &[], 3, ALL),
+            (true, &[0, 4], 0, &[0, 4]),
+            (true, &[0, 4], 2, &[0, 2, 4]),
+            (true, &[], 3, &[3]),
+        ] {
+            let mut state = test_state();
+            state.config.behavior.skip_empty_workspaces = skip_empty;
+            for &idx in occupied {
+                add_windows(&mut state, idx, &[100 + idx as u64]);
+            }
+            state.active_workspace.insert(1, active);
+            let model = model(&state);
+            let shown: Vec<usize> = model
+                .workspaces
+                .iter()
+                .map(|ws| ws.workspace_index)
+                .collect();
+            assert_eq!(
+                shown, expected,
+                "skip_empty={skip_empty}, occupied={occupied:?}, active={active}"
+            );
+            assert_eq!(model.active_workspace, active);
+            for ws in &model.workspaces {
+                assert_eq!(
+                    ws.windows.is_empty(),
+                    !occupied.contains(&ws.workspace_index)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn minimized_windows_keep_their_workspace_but_are_not_shown() {
+        let mut state = test_state();
+        state.config.behavior.skip_empty_workspaces = true;
+        add_windows(&mut state, 0, &[101]);
+        add_windows(&mut state, 2, &[301]);
+        assert!(workspace(&mut state, 2).mark_minimized(301));
+        assert!(windows(&state, 2).is_empty());
+    }
+
+    #[test]
+    fn windows_sit_at_their_own_workspace_scroll() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102, 103]);
+        add_windows(&mut state, 1, &[201, 202, 203]);
+        workspace(&mut state, 0).set_scroll_offset(1100.0);
+        workspace(&mut state, 1).set_scroll_offset(300.0);
+        assert_matches_layout(&state, 0, 3);
+        assert_matches_layout(&state, 1, 3);
+        // Scrolled out to the left.
+        assert!(windows(&state, 0)[0].rect.x < 0);
+    }
+
+    #[test]
+    fn running_scroll_animation_shows_its_target() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102, 103]);
+        let ws = workspace(&mut state, 0);
+        ws.set_scroll_offset(0.0);
+        let before = windows(&state, 0);
+        let ws = workspace(&mut state, 0);
+        ws.animate_scroll_to(700.0, Some(200), Some(Easing::Linear));
+        assert!(ws.tick_animation(50));
+        let during = windows(&state, 0);
+        for (before, during) in before.iter().zip(&during) {
+            assert_eq!(during.rect.x, before.rect.x - 700);
+        }
+        workspace(&mut state, 0).tick_animation(1000);
+        assert_eq!(windows(&state, 0), during);
+        assert_matches_layout(&state, 0, 3);
+    }
+
+    #[test]
+    fn rows_scroll_independently() {
+        let mut state = test_state();
+        let ws = workspace(&mut state, 0);
+        ws.set_row_layout(&[0.5, 0.5]);
+        for wid in [101, 102, 103] {
+            ws.insert_window(wid, Some(1000)).unwrap();
+        }
+        ws.focus_row(1);
+        for wid in [201, 202, 203] {
+            ws.insert_window(wid, Some(1000)).unwrap();
+        }
+        ws.set_scroll_offset_for_row(0, 150.0);
+        ws.set_scroll_offset_for_row(1, 0.0);
+        ws.animate_scroll_to_for_row(1, 900.0, Some(200), Some(Easing::Linear));
+        let shown = windows(&state, 0);
+        let x = |wid: u64| shown.iter().find(|w| w.window_id == wid).unwrap().rect.x;
+        assert_eq!(x(101) - x(201), 750);
+        workspace(&mut state, 0).tick_animation(1000);
+        assert_eq!(windows(&state, 0), shown);
+        assert_matches_layout(&state, 0, 6);
+    }
+
+    #[test]
+    fn tabbed_column_shows_only_its_visible_tab() {
+        let mut state = test_state();
+        let ws = workspace(&mut state, 0);
+        ws.insert_window(101, None).unwrap();
+        ws.insert_window_in_column(102, 0).unwrap();
+        ws.insert_window_in_column(103, 0).unwrap();
+        ws.focus_window(102).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+        assert_eq!(window_ids(&state, 0), [102]);
+    }
+
+    #[test]
+    fn window_that_made_itself_fullscreen_covers_the_monitor() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102, 103]);
+        let slot = windows(&state, 0)[0].rect;
+        let monitor = Rect::new(WORK_AREA.x, 0, 1920, 1080);
+        let session = crate::state::ApplicationFullscreenState {
+            monitor_id: 1,
+            rect: monitor,
+        };
+        state.application_fullscreen.insert(101, session);
+
+        // Focusing another window raises that one above it.
+        workspace(&mut state, 0).focus_window(102).unwrap();
+        assert_eq!(window_ids(&state, 0), [103, 101, 102]);
+        workspace(&mut state, 0).focus_window(101).unwrap();
+        assert_eq!(window_ids(&state, 0), [102, 103, 101]);
+        // Up into the area of the bar, where the desktop has it as well.
+        let covering = Rect::new(0, -WORK_AREA.y, 1920, 1080);
+        assert_eq!(windows(&state, 0)[2].rect, covering);
+
+        state.application_fullscreen.clear();
+        assert_eq!(window_ids(&state, 0), [101, 102, 103]);
+        assert_eq!(windows(&state, 0)[0].rect, slot);
+    }
+
+    #[test]
+    fn drag_placeholder_is_left_out() {
+        let mut state = test_state();
+        add_windows(
+            &mut state,
+            0,
+            &[101, crate::state::DRAG_PLACEHOLDER_HWND, 102],
+        );
+        assert_eq!(window_ids(&state, 0), [101, 102]);
+    }
+
+    #[test]
+    fn minimized_windows_are_left_out() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102]);
+        let ws = workspace(&mut state, 0);
+        ws.add_floating(301, Rect::new(2000, 100, 400, 300))
+            .unwrap();
+        ws.add_floating(302, Rect::new(2100, 100, 400, 300))
+            .unwrap();
+        assert!(ws.mark_minimized(101));
+        assert!(ws.mark_minimized(301));
+        assert_eq!(window_ids(&state, 0), [102, 302]);
+    }
+
+    #[test]
+    fn floating_windows_keep_their_position_above_tiled_ones() {
+        let mut state = test_state();
+        let ws = workspace(&mut state, 0);
+        ws.add_floating(301, Rect::new(2500, 140, 400, 300))
+            .unwrap();
+        ws.add_floating(302, Rect::new(1900, 20, 500, 200)).unwrap();
+        add_windows(&mut state, 0, &[101]);
+        // Tiled scrolling does not move floats.
+        workspace(&mut state, 0).set_scroll_offset(200.0);
+        let shown = windows(&state, 0);
+        assert_eq!(window_ids(&state, 0), [101, 301, 302]);
+        assert_eq!(shown[1].rect, Rect::new(580, 100, 400, 300));
+        assert_eq!(shown[2].rect, Rect::new(-20, -20, 500, 200));
+    }
+
+    #[test]
+    fn columns_shrunk_to_fit_look_as_they_do_on_the_desktop() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102, 103]);
+        let ws = workspace(&mut state, 0);
+        ws.focus_window(101).unwrap();
+        ws.set_scroll_offset(0.0);
+        ws.set_fit_unfocused(true);
+        let shown = windows(&state, 0);
+        assert!(shown[1].rect.width < shown[0].rect.width);
+        assert_matches_layout(&state, 0, 3);
+    }
+
+    #[test]
+    fn fullscreen_window_hides_everything_but_pinned_floats() {
+        let covering = Rect::new(0, 0, WORK_AREA.width, WORK_AREA.height);
+        for (fullscreen, expected) in [(101, [101, 301]), (302, [302, 301])] {
+            let mut state = test_state();
+            add_windows(&mut state, 0, &[101, 102]);
+            let ws = workspace(&mut state, 0);
+            ws.set_scroll_offset(400.0);
+            for wid in [301, 302, 303] {
+                ws.add_floating(wid, Rect::new(2000, 100, 400, 300))
+                    .unwrap();
+            }
+            assert!(ws.set_floating_pinned(301, true));
+            assert!(ws.toggle_fullscreen_window(fullscreen));
+            let shown = windows(&state, 0);
+            assert_eq!(window_ids(&state, 0), expected);
+            assert_eq!(shown[0].rect, covering);
+            assert_eq!(shown[1].rect, Rect::new(80, 60, 400, 300));
+
+            assert!(workspace(&mut state, 0).mark_minimized(fullscreen));
+            let restored = window_ids(&state, 0);
+            assert!(restored.contains(&102) && restored.contains(&303));
+        }
+    }
+
+    #[test]
+    fn only_the_active_workspaces_focused_window_is_focused() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102]);
+        add_windows(&mut state, 1, &[201, 202]);
+        workspace(&mut state, 0).focus_window(101).unwrap();
+        workspace(&mut state, 1).focus_window(202).unwrap();
+        workspace(&mut state, 0)
+            .add_floating(301, Rect::new(2000, 100, 400, 300))
+            .unwrap();
+        assert_eq!(focused_ids(&state), [101]);
+
+        state.previous_focused_hwnd = Some(301);
+        assert_eq!(focused_ids(&state), [301]);
+
+        state.active_workspace.insert(1, 1);
+        assert_eq!(focused_ids(&state), [202]);
+
+        state.active_workspace.insert(1, 2);
+        assert!(focused_ids(&state).is_empty());
+    }
+
+    #[test]
+    fn model_carries_the_configured_look_and_timing() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        state.config.overview.zoom = 0.3;
+        state.config.overview.backdrop_color = "102030".to_string();
+        state.config.animation.overview_duration_ms = 11;
+        state.config.animation.scroll_duration_ms = 22;
+        state.config.animation.workspace_switch_duration_ms = 33;
+        state.config.animation.easing = Easing::EaseInOut;
+        let shown = model(&state);
+        assert_eq!(shown.zoom, 0.3);
+        assert_eq!(shown.backdrop_bgr, 0x302010);
+        assert_eq!(shown.easing, Easing::EaseInOut);
+        assert_eq!(
+            (shown.zoom_ms, shown.scroll_ms, shown.switch_ms),
+            (11, 22, 33)
+        );
+
+        state.reduce_motion = true;
+        let shown = model(&state);
+        assert_eq!((shown.zoom_ms, shown.scroll_ms, shown.switch_ms), (0, 0, 0));
+    }
+
+    #[test]
+    fn overview_builds_the_configured_layout() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        let layout = state.overview_layout();
+        assert!(matches!(
+            state.build_overlay_model(layout),
+            Some((WORK_AREA, OverlayModel::Strip(_)))
+        ));
+
+        state.config.overview = crate::config::OverviewConfig::default();
+        let layout = state.overview_layout();
+        assert!(matches!(
+            state.build_overlay_model(layout),
+            Some((WORK_AREA, OverlayModel::Grid(_)))
+        ));
+    }
+
+    #[test]
+    fn strip_overview_opens_closes_and_outlives_its_last_window() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        state.toggle_overview();
+        assert!(state.overview_open);
+        state.foreground_sync_targets.clear();
+        state.toggle_overview();
+        assert!(!state.overview_open);
+        assert_eq!(state.foreground_sync_targets, [Some(101)]);
+
+        state.toggle_overview();
+        state.refresh_overview_model();
+        assert!(state.overview_open);
+        workspace(&mut state, 0).remove_window(101).unwrap();
+        state.refresh_overview_model();
+        assert!(state.overview_open);
+
+        state.toggle_overview();
+        assert!(!state.overview_open);
+        state.toggle_overview();
+        assert!(state.overview_open, "opens without any window");
+    }
+
+    /// Stands in for the overlay as the OS foreground window.
+    pub(super) const OVERLAY: u64 = 900;
+    const SESSION: u32 = 1;
+    const BINDINGS: u64 = 7;
+
+    fn open(state: &mut AppState) {
+        state.toggle_overview();
+        assert!(state.open_strip.is_some());
+        state.injected_foreground_hwnd = Some(Some(OVERLAY));
+        state.foreground_sync_targets.clear();
+        state.foreground_release_requests.clear();
+    }
+
+    fn send(state: &mut AppState, event: OverviewEvent) {
+        assert!(state.handle_strip_event(event, BINDINGS, |generation| generation == SESSION));
+    }
+
+    fn navigate(state: &mut AppState, direction: OverviewDirection) {
+        send(
+            state,
+            OverviewEvent::Navigate {
+                direction,
+                generation: SESSION,
+                binding_generation: Some(BINDINGS),
+            },
+        );
+    }
+
+    /// Run a command as the hotkeys and the CLI do, up to the end of its event.
+    fn command(state: &mut AppState, cmd: IpcCommand) {
+        assert_eq!(state.handle_command(cmd), IpcResponse::Ok);
+        state.settle_strip_after_event();
+    }
+
+    /// Active workspace and focused window as last sent to the overlay.
+    fn sent(state: &AppState) -> (usize, Option<u64>) {
+        let model = &state.open_strip.as_ref().expect("still open").model;
+        let focused = model
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.windows)
+            .find(|w| w.focused)
+            .map(|w| w.window_id);
+        (model.active_workspace, focused)
+    }
+
+    /// Three columns, the first one stacked, and a second occupied workspace.
+    fn navigation_state() -> AppState {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 103, 104]);
+        let ws = workspace(&mut state, 0);
+        ws.insert_window_in_column(102, 0).unwrap();
+        ws.focus_window(101).unwrap();
+        add_windows(&mut state, 1, &[201, 202]);
+        workspace(&mut state, 1).focus_window(201).unwrap();
+        state.sync_foreground_window();
+        state
+    }
+
+    #[test]
+    fn arrows_leave_a_column_past_its_outermost_visible_window() {
+        use OverviewDirection::*;
+        for tabbed in [true, false] {
+            let mut state = test_state();
+            add_windows(&mut state, 0, &[100]);
+            let ws = workspace(&mut state, 1);
+            ws.insert_window(201, None).unwrap();
+            for wid in [202, 203, 204] {
+                ws.insert_window_in_column(wid, 0).unwrap();
+            }
+            ws.focus_window(201).unwrap();
+            if tabbed {
+                ws.toggle_focused_column_tabbed_mode();
+            }
+            assert!(ws.mark_minimized(204));
+            state.sync_foreground_window();
+            open(&mut state);
+            for (step, (direction, expected)) in [
+                (Down, (1, Some(201))),
+                (Down, (1, Some(202))),
+                (Down, (1, Some(203))),
+                (Down, (2, None)),
+                (Up, (1, Some(203))),
+                (Up, (1, Some(202))),
+                (Up, (1, Some(201))),
+                (Up, (0, Some(100))),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                navigate(&mut state, direction);
+                assert_eq!(sent(&state), expected, "tabbed={tabbed}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_still_cycle_on_the_desktop() {
+        let mut state = test_state();
+        state.config.behavior.workspace_edge_wrap = WorkspaceEdgeWrap::Clamp;
+        add_windows(&mut state, 0, &[101]);
+        let ws = workspace(&mut state, 0);
+        ws.insert_window_in_column(102, 0).unwrap();
+        ws.focus_window(101).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+        let focused = |state: &AppState| state.focused_workspace().unwrap().focused_window();
+        for expected in [102, 101] {
+            assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+            assert_eq!(focused(&state), Some(expected));
+        }
+        assert_eq!(state.active_workspace_idx(1), 0);
+    }
+
+    #[test]
+    fn arrows_move_the_focus_and_cross_to_the_next_workspace() {
+        use OverviewDirection::*;
+        let mut state = navigation_state();
+        open(&mut state);
+        for (step, (direction, expected)) in [
+            (Left, (0, Some(101))),
+            (Up, (0, Some(101))),
+            (Down, (0, Some(102))),
+            (Right, (0, Some(103))),
+            (Right, (0, Some(104))),
+            (Right, (0, Some(104))),
+            (Down, (1, Some(201))),
+            (Right, (1, Some(202))),
+            (Down, (2, None)),
+            (Left, (2, None)),
+            (Up, (1, Some(202))),
+            (Up, (0, Some(104))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            navigate(&mut state, direction);
+            assert_eq!(sent(&state), expected, "step {step}");
+            assert_eq!(state.active_workspace_idx(1), expected.0);
+            assert_eq!(state.previous_focused_hwnd, expected.1);
+        }
+        assert!(state.foreground_sync_targets.is_empty());
+        assert!(state.foreground_release_requests.is_empty());
+
+        state.toggle_overview();
+        assert_eq!(state.foreground_sync_targets, [Some(104)]);
+    }
+
+    #[test]
+    fn arrows_stop_at_the_last_workspace_unless_configured_to_wrap() {
+        use OverviewDirection::*;
+        for (wrap, expected) in [
+            (WorkspaceEdgeWrap::Off, [8, 0]),
+            (WorkspaceEdgeWrap::Clamp, [8, 0]),
+            (WorkspaceEdgeWrap::Wrap, [0, 8]),
+        ] {
+            let mut state = test_state();
+            state.config.behavior.workspace_edge_wrap = wrap;
+            add_windows(&mut state, 0, &[101]);
+            add_windows(&mut state, 8, &[901]);
+            open(&mut state);
+            for (from, direction, expected) in [(8, Down, expected[0]), (0, Up, expected[1])] {
+                send(&mut state, OverviewEvent::FocusWorkspace(from));
+                navigate(&mut state, direction);
+                assert_eq!(sent(&state).0, expected, "{wrap:?} {direction:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn arrows_visit_the_workspaces_that_are_shown() {
+        for (skip_empty, steps) in [
+            (
+                false,
+                [
+                    (true, (1, None)),
+                    (true, (2, Some(301))),
+                    (true, (3, None)),
+                    (false, (2, Some(301))),
+                ],
+            ),
+            (
+                true,
+                [
+                    (true, (2, Some(301))),
+                    // Nothing further down, though there are more workspaces.
+                    (true, (2, Some(301))),
+                    (false, (0, Some(101))),
+                    (false, (0, Some(101))),
+                ],
+            ),
+        ] {
+            let mut state = test_state();
+            state.config.behavior.skip_empty_workspaces = skip_empty;
+            add_windows(&mut state, 0, &[101]);
+            add_windows(&mut state, 2, &[301]);
+            open(&mut state);
+            for (forward, expected) in steps {
+                let direction = if forward {
+                    OverviewDirection::Down
+                } else {
+                    OverviewDirection::Up
+                };
+                navigate(&mut state, direction);
+                assert_eq!(sent(&state), expected, "skip={skip_empty} {forward}");
+            }
+        }
+    }
+
+    #[test]
+    fn floating_focus_crosses_workspaces_too() {
+        let mut state = navigation_state();
+        workspace(&mut state, 0)
+            .add_floating(301, Rect::new(2000, 100, 400, 300))
+            .unwrap();
+        state.previous_focused_hwnd = Some(301);
+        open(&mut state);
+        navigate(&mut state, OverviewDirection::Down);
+        assert_eq!(sent(&state), (1, Some(201)));
+    }
+
+    #[test]
+    fn digits_change_the_workspace() {
+        let mut state = navigation_state();
+        open(&mut state);
+        for (event, expected) in [
+            (OverviewEvent::FocusWorkspace(1), (1, Some(201))),
+            (OverviewEvent::FocusWorkspace(4), (4, None)),
+            (OverviewEvent::FocusWorkspace(9), (4, None)),
+            (OverviewEvent::FocusWorkspace(0), (0, Some(101))),
+        ] {
+            send(&mut state, event);
+            assert_eq!(sent(&state), expected, "{event:?}");
+        }
+        assert!(state.foreground_sync_targets.is_empty());
+        assert!(state.foreground_release_requests.is_empty());
+    }
+
+    #[test]
+    fn stale_input_does_nothing() {
+        let mut state = navigation_state();
+        open(&mut state);
+        for (generation, binding_generation) in
+            [(SESSION + 1, Some(BINDINGS)), (SESSION, Some(BINDINGS + 1))]
+        {
+            send(
+                &mut state,
+                OverviewEvent::Navigate {
+                    direction: OverviewDirection::Right,
+                    generation,
+                    binding_generation,
+                },
+            );
+            send(
+                &mut state,
+                OverviewEvent::MoveWindow {
+                    window_id: 101,
+                    forward: true,
+                    generation,
+                    binding_generation,
+                },
+            );
+            assert_eq!(sent(&state), (0, Some(101)));
+            assert_eq!(state.find_window_workspace(101), Some((1, 0)));
+        }
+        send(
+            &mut state,
+            OverviewEvent::Navigate {
+                direction: OverviewDirection::Right,
+                generation: SESSION,
+                binding_generation: None,
+            },
+        );
+        assert_eq!(sent(&state), (0, Some(103)));
+    }
+
+    #[test]
+    fn events_are_left_alone_while_no_strip_is_open() {
+        let mut state = navigation_state();
+        for event in [
+            OverviewEvent::Navigate {
+                direction: OverviewDirection::Right,
+                generation: SESSION,
+                binding_generation: None,
+            },
+            OverviewEvent::FocusWorkspace(1),
+        ] {
+            assert!(!state.handle_strip_event(event, BINDINGS, |_| true));
+        }
+        assert_eq!(state.active_workspace_idx(1), 0);
+        assert_eq!(state.previous_focused_hwnd, Some(101));
+    }
+
+    #[test]
+    fn clicks_go_there_first_and_then_close() {
+        for (event, workspace, focused) in [
+            (OverviewEvent::ActivateWindow(104), 0, 104),
+            (OverviewEvent::ActivateWindow(202), 1, 202),
+            (OverviewEvent::ActivateWindow(301), 1, 301),
+            (OverviewEvent::SwitchWorkspace(1), 1, 201),
+        ] {
+            let mut state = navigation_state();
+            self::workspace(&mut state, 1)
+                .add_floating(301, Rect::new(2000, 100, 400, 300))
+                .unwrap();
+            open(&mut state);
+            send(&mut state, event);
+            assert!(!state.overview_open, "{event:?}");
+            assert!(state.open_strip.is_none());
+            assert_eq!(state.active_workspace_idx(1), workspace);
+            assert_eq!(state.foreground_sync_targets, [Some(focused)], "{event:?}");
+        }
+    }
+
+    #[test]
+    fn the_focus_goes_along_with_a_moved_window() {
+        let mut state = navigation_state();
+        open(&mut state);
+        for (window_id, forward, expected) in [
+            (101, true, (1, Some(101))),
+            (101, true, (2, Some(101))),
+            (101, false, (1, Some(101))),
+            (101, false, (0, Some(101))),
+            // Already at the top.
+            (101, false, (0, Some(101))),
+            // Closed in the meantime.
+            (999, true, (0, Some(101))),
+        ] {
+            send(
+                &mut state,
+                OverviewEvent::MoveWindow {
+                    window_id,
+                    forward,
+                    generation: SESSION,
+                    binding_generation: Some(BINDINGS),
+                },
+            );
+            assert_eq!(sent(&state), expected, "{window_id} {forward}");
+            assert_eq!(state.find_window_workspace(101), Some((1, expected.0)));
+            assert_eq!(state.previous_focused_hwnd, Some(101));
+        }
+        assert!(state.foreground_sync_targets.is_empty());
+    }
+
+    #[test]
+    fn commands_keep_the_strip_open_and_close_the_grid() {
+        for layout in [OverviewLayout::Strip, OverviewLayout::Grid] {
+            let mut state = navigation_state();
+            state.config.overview.layout = layout;
+            state.toggle_overview();
+            command(&mut state, IpcCommand::SwitchWorkspace { index: 2 });
+            assert_eq!(state.active_workspace_idx(1), 1);
+            assert_eq!(state.overview_open, layout == OverviewLayout::Strip);
+        }
+
+        let mut state = navigation_state();
+        open(&mut state);
+        command(&mut state, IpcCommand::FocusRight);
+        assert_eq!(sent(&state), (0, Some(103)));
+        let before = state.open_strip.as_ref().unwrap().model.clone();
+        command(&mut state, IpcCommand::Scroll { delta: 200.0 });
+        assert_ne!(state.open_strip.as_ref().unwrap().model, before);
+        state.config.overview.zoom = 0.3;
+        state.settle_strip_after_event();
+        assert_eq!(state.open_strip.as_ref().unwrap().model.zoom, 0.3);
+        assert!(state.foreground_sync_targets.is_empty());
+    }
+
+    #[test]
+    fn floating_focus_is_remembered_across_switches() {
+        let mut state = navigation_state();
+        workspace(&mut state, 0)
+            .add_floating(301, Rect::new(2000, 100, 400, 300))
+            .unwrap();
+        state.previous_focused_hwnd = Some(301);
+        open(&mut state);
+        send(&mut state, OverviewEvent::FocusWorkspace(1));
+        assert_eq!(sent(&state), (1, Some(201)));
+        send(&mut state, OverviewEvent::FocusWorkspace(0));
+        assert_eq!(sent(&state), (0, Some(301)));
+        state.toggle_overview();
+        assert_eq!(state.foreground_sync_targets, [Some(301)]);
+    }
+
+    #[test]
+    fn closing_on_an_empty_workspace_parks_the_foreground() {
+        let mut state = navigation_state();
+        open(&mut state);
+        // Not even when another window has just taken the foreground.
+        state.injected_foreground_hwnd = Some(Some(201));
+        send(&mut state, OverviewEvent::FocusWorkspace(4));
+        assert!(state.foreground_release_requests.is_empty());
+        state.injected_foreground_hwnd = Some(Some(OVERLAY));
+        state.toggle_overview();
+        assert_eq!(state.foreground_sync_targets, [None]);
+        assert_eq!(state.foreground_release_requests, [(OVERLAY, WORK_AREA)]);
+        assert!(!state.overview_focus_pending);
+    }
+
+    #[test]
+    fn focus_events_from_underneath_do_not_move_the_focus() {
+        let mut state = navigation_state();
+        open(&mut state);
+        state.handle_window_event(leopardwm_platform_win32::WindowEvent::Focused(201, 0));
+        state.settle_strip_after_event();
+        assert_eq!(sent(&state), (0, Some(101)));
+    }
+
+    #[test]
+    fn a_window_that_takes_the_foreground_keeps_it() {
+        let mut state = navigation_state();
+        open(&mut state);
+        state.injected_foreground_hwnd = Some(Some(201));
+        state.handle_window_event(leopardwm_platform_win32::WindowEvent::Focused(201, 0));
+        assert_eq!(state.previous_focused_hwnd, Some(201));
+        assert!(state.dismiss_strip());
+        assert!(!state.overview_open);
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert!(state.foreground_sync_targets.is_empty());
+
+        // Not one of ours, like the Start menu.
+        open(&mut state);
+        state.injected_foreground_hwnd = Some(Some(700));
+        assert!(state.dismiss_strip());
+        assert!(state.foreground_sync_targets.is_empty());
+        assert!(state.foreground_release_requests.is_empty());
+        assert!(!state.dismiss_strip());
+    }
+
+    #[test]
+    fn resize_commands_flash_no_hint_over_the_strip() {
+        let mut state = navigation_state();
+        assert!(state.resize_hint_rect().is_some());
+        open(&mut state);
+        assert_eq!(state.resize_hint_rect(), None);
+    }
+
+    #[test]
+    fn commands_move_the_foreground_once_the_strip_has_lost_it() {
+        let mut state = navigation_state();
+        open(&mut state);
+        command(&mut state, IpcCommand::FocusRight);
+        assert!(state.foreground_sync_targets.is_empty());
+
+        state.injected_foreground_hwnd = Some(Some(700));
+        state.open_strip.as_mut().unwrap().closes_itself = true;
+        command(&mut state, IpcCommand::SwitchWorkspace { index: 2 });
+        assert_eq!(state.foreground_sync_targets, [Some(201)]);
+        assert!(state.dismiss_strip());
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert_eq!(state.previous_focused_hwnd, Some(201));
+    }
+
+    #[test]
+    fn a_window_still_cloaked_at_the_close_is_activated_later() {
+        const CLOAKED: u64 = u64::MAX - 7001;
+        struct Uncloak;
+        impl Drop for Uncloak {
+            fn drop(&mut self) {
+                leopardwm_platform_win32::unmark_ghost_cloaked(CLOAKED);
+            }
+        }
+
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[CLOAKED]);
+        let placeholder =
+            leopardwm_platform_win32::focus_placeholder::FocusPlaceholder::new().unwrap();
+        let placeholder_id = placeholder.window_id();
+        state.focus_placeholder = Some(placeholder);
+        open(&mut state);
+        let _uncloak = Uncloak;
+        leopardwm_platform_win32::mark_ghost_cloaked(CLOAKED);
+
+        state.toggle_overview();
+        assert_eq!(state.foreground_release_requests, [(OVERLAY, WORK_AREA)]);
+        assert!(state.overview_focus_pending);
+
+        state.injected_foreground_hwnd = Some(Some(placeholder_id));
+        state.foreground_sync_targets.clear();
+        state.settle_strip_after_event();
+        assert!(state.foreground_sync_targets.is_empty());
+
+        leopardwm_platform_win32::unmark_ghost_cloaked(CLOAKED);
+        state.settle_strip_after_event();
+        assert_eq!(state.foreground_sync_targets, [Some(CLOAKED)]);
+        assert!(!state.overview_focus_pending);
+    }
+
+    #[test]
+    fn desktop_does_not_animate_under_the_strip() {
+        let mut state = navigation_state();
+        state.sync_workspace_motion();
+        let ws = workspace(&mut state, 0);
+        ws.set_scroll_offset(0.0);
+        ws.animate_scroll_to(400.0, Some(200), Some(Easing::Linear));
+        assert!(state.is_animating());
+
+        open(&mut state);
+        assert!(!state.is_animating());
+        assert_eq!(state.workspaces[&1][0].scroll_offset(), 400.0);
+        for cmd in [
+            IpcCommand::FocusRight,
+            IpcCommand::FocusRight,
+            IpcCommand::MoveColumnLeft,
+            IpcCommand::SwitchWorkspace { index: 2 },
+            IpcCommand::SwitchWorkspace { index: 1 },
+        ] {
+            command(&mut state, cmd.clone());
+            assert!(!state.is_animating(), "{cmd:?}");
+            assert!(state.ghost_handles.is_empty());
+        }
+        // A workspace created while the strip is open.
+        add_windows(&mut state, 5, &[601, 602, 603]);
+        let ws = workspace(&mut state, 5);
+        ws.focus_window(601).unwrap();
+        ws.set_scroll_offset(0.0);
+        ws.focus_window(603).unwrap();
+        ws.ensure_focused_visible_animated(WORK_AREA.width);
+        assert!(!ws.is_animating());
+        let shown = &state.open_strip.as_ref().unwrap().model;
+        assert_ne!(shown.scroll_ms, 0);
+        assert!(!state.reduce_motion);
+
+        state.toggle_overview();
+        assert!(state.desktop_may_animate());
+        command(&mut state, IpcCommand::SwitchWorkspace { index: 2 });
+        assert!(state.layout_transition.is_some());
+    }
+
+    #[test]
+    fn moving_the_focus_to_another_monitor_closes_the_strip() {
+        let state = test_state();
+        let mut monitors: Vec<MonitorInfo> = state.monitors.values().cloned().collect();
+        monitors.push(MonitorInfo {
+            monitor_path: None,
+            id: 2,
+            rect: Rect::new(3840, 0, 1920, 1080),
+            work_area: Rect::new(3840, 0, 1920, 1040),
+            is_primary: false,
+            device_name: "DISPLAY2".to_string(),
+            scale_factor: 1.0,
+        });
+        let mut state = AppState::new_with_config(state.config.clone(), monitors);
+        state.focused_monitor = 1;
+        state.config.behavior.focus_crosses_monitors = true;
+        add_windows(&mut state, 0, &[101]);
+        state
+            .ensure_workspace_exists(2, 0)
+            .unwrap()
+            .insert_window(501, None)
+            .unwrap();
+        state.sync_foreground_window();
+        open(&mut state);
+
+        navigate(&mut state, OverviewDirection::Right);
+        assert_eq!(sent(&state), (0, Some(101)));
+        assert_eq!(state.focused_monitor, 1);
+
+        command(&mut state, IpcCommand::FocusRight);
+        assert_eq!(state.focused_monitor, 2);
+        assert!(!state.overview_open);
+        assert_eq!(state.foreground_sync_targets, [Some(501)]);
+    }
+
+    #[test]
+    fn hotkeys_act_on_the_focused_window_under_the_strip() {
+        let mut state = navigation_state();
+        open(&mut state);
+        let cmd = IpcCommand::MoveToWorkspace { index: 3 };
+        assert!(crate::input_command_allowed(&state, &cmd, Some(OVERLAY)));
+        assert!(!crate::input_command_allowed(&state, &cmd, Some(700)));
+        state.toggle_overview();
+        assert!(!crate::input_command_allowed(&state, &cmd, Some(OVERLAY)));
+    }
+}

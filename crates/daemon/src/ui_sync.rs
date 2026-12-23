@@ -2,27 +2,6 @@ use crate::state::*;
 use leopardwm_platform_win32::get_process_executable;
 use tracing::{debug, info};
 
-pub(crate) fn restore_minimized_for_focus(wid: u64) {
-    #[cfg(test)]
-    {
-        // Model-only tests use placeholder IDs that can resolve to real HWNDs.
-        // Fixture windows are owned by this test process; user windows are not.
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-
-        let mut pid = 0;
-        let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
-        if thread == 0 || pid != std::process::id() {
-            return;
-        }
-    }
-    if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
-        && !leopardwm_platform_win32::is_placement_cloaked(wid)
-    {
-        let _ = leopardwm_platform_win32::set_foreground_window(wid);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum BorderDecision {
     Hidden,
@@ -199,6 +178,10 @@ impl AppState {
     /// During a tiled drag, anchor the border to the layout slot rather than
     /// following the OS-dragged window.
     pub(crate) fn show_border(&self, hwnd: u64) {
+        // The strip overview covers what the border would mark.
+        if self.open_strip.is_some() {
+            return;
+        }
         // Explicit workspace switches defer the border until the completion tick
         // clears the transition, so it does not paint while sliding onto the monitor.
         if self
@@ -547,6 +530,10 @@ impl AppState {
 
         let monitor_ids: Vec<isize> = self.workspaces.keys().copied().collect();
         for monitor in monitor_ids {
+            // Tab strips are topmost and would cover the strip overview.
+            if self.covered_monitor == Some(monitor) {
+                continue;
+            }
             let ws_idx = self.active_workspace_idx(monitor);
             let Some(ws_vec) = self.workspaces.get(&monitor) else {
                 continue;
@@ -686,6 +673,39 @@ impl AppState {
         })
     }
 
+    /// Give `wid` the OS foreground. The open strip overview keeps it, or it
+    /// would close; closing the strip activates the focused window instead.
+    pub(crate) fn activate_window(
+        &self,
+        wid: u64,
+    ) -> Result<bool, leopardwm_platform_win32::Win32Error> {
+        if self.strip_keeps_foreground() {
+            return Ok(false);
+        }
+        leopardwm_platform_win32::set_foreground_window(wid)
+    }
+
+    pub(crate) fn restore_minimized_for_focus(&self, wid: u64) {
+        #[cfg(test)]
+        {
+            // Model-only tests use placeholder IDs that can resolve to real HWNDs.
+            // Fixture windows are owned by this test process; user windows are not.
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+            let mut pid = 0;
+            let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
+            if thread == 0 || pid != std::process::id() {
+                return;
+            }
+        }
+        if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+            && !leopardwm_platform_win32::is_placement_cloaked(wid)
+        {
+            let _ = self.activate_window(wid);
+        }
+    }
+
     /// Preserve floating focus on the active workspace instead of replacing it
     /// with the workspace's tiled focus.
     pub(crate) fn sync_foreground_window(&mut self) {
@@ -694,7 +714,9 @@ impl AppState {
                 .and_then(|ws| ws.focused_visible_window())
         });
         #[cfg(test)]
-        self.foreground_sync_targets.push(focused_hwnd);
+        if !self.strip_keeps_foreground() {
+            self.foreground_sync_targets.push(focused_hwnd);
+        }
 
         if let Some(hwnd) = focused_hwnd {
             self.show_border(hwnd);
@@ -715,7 +737,7 @@ impl AppState {
             // via AttachThreadInput.
             #[cfg(not(test))]
             if !target_cloaked {
-                let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+                let _ = self.activate_window(hwnd);
             }
             #[cfg(test)]
             let _ = target_cloaked; // silence unused warning under cfg(test)

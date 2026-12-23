@@ -156,6 +156,7 @@ focus_follows_mouse = false
 # Skip empty workspaces for prev/next and edge-wrap focus on this monitor.
 # Tiled, floating and minimized windows count; sticky windows do not.
 # No other occupied workspace means no change. Window moves are unaffected.
+# The strip overview leaves them out as well.
 # skip_empty_workspaces = false
 
 # Switch to the destination workspace when moving the focused window.
@@ -215,16 +216,25 @@ easing = "ease_out"
 reduce_motion_on_battery = true
 
 [overview]
-# Workspace overview card bodies: "live" (default) shows DWM window
-# previews (last frame for windows on hidden workspaces); "snapshot"
+# Overview layout: "grid" (default) shows each workspace as a row of cards;
+# "strip" zooms the desktop out, with workspaces stacked vertically and each
+# at its own scroll position. Takes effect on next open.
+# layout = "grid"
+# Workspace overview card bodies (grid layout): "live" (default) shows DWM
+# window previews (last frame for windows on hidden workspaces); "snapshot"
 # shows a frame captured right before each window left the screen
 # (icon until one exists); "placeholder" keeps the static app-icon
 # bodies.
 # render = "live"
-# Background tint opacity: 0 (least tint) to 255 (most tint).
+# Background tint opacity (grid layout): 0 (least tint) to 255 (most tint).
 # Omit to retain each backdrop mode's default. Takes effect on next open.
 # Windows transparency effects must be enabled for acrylic translucency.
 # background_opacity = 120
+# Workspace size relative to the work area (strip layout), 0.1 to 0.75.
+# zoom = 0.5
+# Color around and between the workspaces (strip layout), as 6 hex digits
+# without a leading hash.
+# backdrop_color = "262626"
 
 [workspaces]
 # Optional display names for workspaces 1-9, by position. Shown in

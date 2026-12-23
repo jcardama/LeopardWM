@@ -543,6 +543,11 @@ pub(crate) struct AppState {
     pub(crate) tab_strip_action_tx:
         Option<std::sync::mpsc::Sender<leopardwm_platform_win32::tab_strip::TabActionEvent>>,
     pub(crate) overview_open: bool,
+    /// The open strip overview; `None` as soon as it starts to close. The grid
+    /// only uses `overview_open`.
+    pub(crate) open_strip: Option<crate::overview_strip::OpenStrip>,
+    /// Monitor the strip overlay covers, until it has finished closing.
+    pub(crate) covered_monitor: Option<MonitorId>,
     /// The set last handed to the platform's topmost writer, so an unchanged
     /// set costs no call. `None` until the first request and after a full demotion.
     pub(crate) topmost_memo: Option<Vec<leopardwm_platform_win32::floating_topmost::FloatTarget>>,
@@ -563,7 +568,7 @@ pub(crate) struct AppState {
     /// Overview overlay. NOT constructed in `new` — lazily created on the
     /// first `show_overview` so tests (and headless runs) never spawn the
     /// interactive top-level window.
-    pub(crate) overview_overlay: Option<leopardwm_platform_win32::overview::OverviewOverlay>,
+    pub(crate) overview_overlay: Option<crate::overview_strip::Overlay>,
     /// Sender cloned into the overlay at lazy-init. Installed once during
     /// daemon startup (parallel to `tab_strip_action_tx`).
     pub(crate) overview_event_tx:
@@ -1113,9 +1118,7 @@ impl AppState {
         }
 
         if focused_monitor == 0 {
-            if let Some(&first_id) = monitor_map.keys().next() {
-                focused_monitor = first_id;
-            }
+            focused_monitor = monitor_map.keys().next().copied().unwrap_or(0);
         }
 
         let compiled_rules = config.compile_window_rules();
@@ -1171,6 +1174,8 @@ impl AppState {
             tab_strip_overlays: std::collections::HashMap::new(),
             tab_strip_action_tx: None,
             overview_open: false,
+            open_strip: None,
+            covered_monitor: None,
             topmost_memo: None,
             topmost_recheck: false,
             topmost_foreground: None,
@@ -1738,6 +1743,7 @@ impl AppState {
             self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
         );
 
+        let reduce_motion = !self.desktop_may_animate();
         let config = &self.config;
         let ws_vec = self.workspaces.get_mut(&monitor_id)?;
         while ws_vec.len() <= idx {
@@ -1754,7 +1760,7 @@ impl AppState {
             ws.set_center_past_edges(config.layout.center_past_edges);
             ws.set_fit_unfocused(config.layout.fit_unfocused);
             ws.set_center_columns(config.layout.center_columns.center_columns.into());
-            ws.set_reduce_motion(self.reduce_motion);
+            ws.set_reduce_motion(reduce_motion);
             ws.set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
             ws_vec.push(ws);
         }

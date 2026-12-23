@@ -21172,6 +21172,60 @@ async fn window_event_step(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent) {
 }
 
 #[tokio::test]
+async fn strip_overview_follows_events_through_the_loop() {
+    use leopardwm_platform_win32::overview::OverviewEvent;
+    let mut config = test_config();
+    config.overview.layout = config::OverviewLayout::Strip;
+    let mut app = AppState::new_with_config(config, test_monitors());
+    for (ws_idx, hwnd) in [(0, 100), (1, 200)] {
+        app.ensure_workspace_exists(1, ws_idx)
+            .unwrap()
+            .insert_window(hwnd, None)
+            .unwrap();
+    }
+    app.toggle_overview();
+    assert!(app.open_strip.is_some());
+    let cancelled = app.apply_worker_cancelled.clone();
+    let epoch = app.apply_epoch.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let state = Arc::new(Mutex::new(app));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+    let settings_tx = Arc::new(settings_tx);
+    let worker =
+        animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+            .unwrap();
+    let quit = quit_fallback::QuitFallback::new(
+        cancelled,
+        epoch,
+        || {},
+        |_| {},
+        |_| {},
+        quit_fallback::QuitTiming::default(),
+    );
+    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+    let event = DaemonEvent::Overview(OverviewEvent::FocusWorkspace(1));
+    let after = floating_topmost::AfterEvent::before(&event, false);
+    handle_overview_event(&mut ctx, OverviewEvent::FocusWorkspace(1)).await;
+    finish_daemon_event(&mut ctx, after).await;
+    {
+        let mut state = state.lock().await;
+        assert!(state.overview_open);
+        assert_eq!(state.active_workspace_idx(1), 1);
+        // Nothing but the end of the event refreshes the strip after this,
+        // which closes it as it no longer fits the monitor.
+        state.monitors.get_mut(&1).unwrap().work_area.width -= 100;
+    }
+    finish_daemon_event(
+        &mut ctx,
+        floating_topmost::AfterEvent::before(&event, false),
+    )
+    .await;
+    assert!(!state.lock().await.overview_open);
+}
+
+#[tokio::test]
 async fn rule_change_admission_reaches_the_writer_through_the_end_of_event_step() {
     // Protects round-3 item 7: a float admitted by a later size change is
     // handed to the topmost writer by the loop's own end-of-event step.

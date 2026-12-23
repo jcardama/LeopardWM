@@ -1,11 +1,13 @@
 //! Build overview geometry without constructing the overlay window. Overlay
 //! creation is lazy and requires an event sender; headless tests omit it.
 
+use crate::config::OverviewLayout;
+use crate::overview_strip::Overlay;
 use crate::state::AppState;
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_platform_win32::overview::{
-    OverviewCard, OverviewDirection, OverviewModel, OverviewOverlay, OverviewRow,
-    DEFAULT_ACCENT_BGR, PANEL_INNER_PAD, SELECT_PAD, VIEWPORT_RING_PAD,
+    OverviewCard, OverviewDirection, OverviewModel, OverviewRow, DEFAULT_ACCENT_BGR,
+    PANEL_INNER_PAD, SELECT_PAD, VIEWPORT_RING_PAD,
 };
 use tracing::{info, warn};
 
@@ -161,7 +163,7 @@ impl AppState {
         {
             match self.build_overview_model_with_selection(Some(wid)) {
                 Some((_, model)) => {
-                    if let Some(overlay) = &self.overview_overlay {
+                    if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
                         overlay.complete_window_move(model, wid, generation);
                     }
                 }
@@ -177,7 +179,7 @@ impl AppState {
         response
     }
 
-    fn transfer_overview_window(
+    pub(crate) fn transfer_overview_window(
         &mut self,
         wid: u64,
         forward: bool,
@@ -211,11 +213,18 @@ impl AppState {
 
     // Rows exclude empty and fully minimized workspaces.
     pub(crate) fn build_overview_model(&mut self) -> Option<(Rect, OverviewModel)> {
-        let selection = self
-            .overview_overlay
-            .as_ref()
-            .and_then(OverviewOverlay::selected_window_id);
+        let selection = match &self.overview_overlay {
+            Some(Overlay::Grid(overlay)) => overlay.selected_window_id(),
+            _ => None,
+        };
         self.build_overview_model_with_selection(selection)
+    }
+
+    /// Focused window of the focused monitor's active workspace, floating
+    /// focus first.
+    pub(crate) fn overview_focused_window(&self) -> Option<u64> {
+        self.focused_floating_window()
+            .or_else(|| self.focused_workspace()?.focused_window())
     }
 
     fn build_overview_model_with_selection(
@@ -227,9 +236,7 @@ impl AppState {
         let ws_vec = self.workspaces.get(&monitor)?;
         let active_idx = self.active_workspace_idx(monitor);
 
-        let focused_wid = self
-            .focused_floating_window()
-            .or_else(|| ws_vec.get(active_idx).and_then(|ws| ws.focused_window()));
+        let focused_wid = self.overview_focused_window();
 
         // Only windows that yield cards count: a workspace whose every
         // window is minimized would render an empty ghost row. The same
@@ -410,7 +417,7 @@ impl AppState {
         }
     }
 
-    fn overview_anim_ms(&self) -> u32 {
+    pub(crate) fn overview_anim_ms(&self) -> u32 {
         if self.reduce_motion {
             return 0;
         }
@@ -672,15 +679,21 @@ impl AppState {
         // Aborting BEFORE the model build also clears `ghost_handles`, so
         // those windows get live preview cards instead of placeholders.
         self.abort_active_ghost_transition();
-        // Request a best-effort refresh while active windows are still on screen.
-        self.capture_overview_snapshots();
-        let Some((overlay_rect, model)) = self.build_overview_model() else {
+        let layout = self.overview_layout();
+        if layout == OverviewLayout::Grid {
+            // Request a best-effort refresh while active windows are still on screen.
+            self.capture_overview_snapshots();
+        }
+        let Some((overlay_rect, model)) = self.build_overlay_model(layout) else {
             info!("Overview not shown: no non-empty workspaces on the focused monitor");
             return;
         };
+        // Tear down an overlay of the other layout before creating its replacement.
+        self.overview_overlay
+            .take_if(|overlay| overlay.layout() != layout);
         if self.overview_overlay.is_none() {
             if let Some(tx) = self.overview_event_tx.clone() {
-                match OverviewOverlay::new(tx) {
+                match Overlay::new(layout, tx) {
                     Ok(overlay) => self.overview_overlay = Some(overlay),
                     Err(e) => {
                         // Don't mark the overview open: refresh loops must
@@ -693,10 +706,12 @@ impl AppState {
         }
         // Floats come down before the overlay is shown, so none covers its first frame.
         self.overview_open = true;
+        self.begin_strip(overlay_rect, &model);
         self.reconcile_floating_topmost(false);
         if let Some(overlay) = &self.overview_overlay {
             overlay.show(overlay_rect, model);
         }
+        self.settle_desktop_under_strip();
     }
 
     /// Hide the overview overlay instantly. When it actually closes an
@@ -709,6 +724,9 @@ impl AppState {
     /// no-op and only the daemon bookkeeping (open flag, foreground
     /// sync) runs here.
     pub(crate) fn hide_overview(&mut self) {
+        if self.close_strip(false) {
+            return;
+        }
         let was_open = self.overview_open;
         if let Some(overlay) = &self.overview_overlay {
             overlay.hide();
@@ -723,6 +741,9 @@ impl AppState {
     // composes underneath it while the daemon proceeds with activation.
     // None closes toward the active workspace.
     pub(crate) fn hide_overview_animated(&mut self, target_workspace: Option<usize>) {
+        if self.close_strip(true) {
+            return;
+        }
         let was_open = self.overview_open;
         if let Some(overlay) = &self.overview_overlay {
             overlay.hide_animated(target_workspace);
@@ -744,7 +765,9 @@ impl AppState {
             return;
         };
         let switching = ws_idx != self.active_workspace_idx(monitor);
-        if switching {
+        // The strip closes only once the selection is in place.
+        let strip_open = self.open_strip.is_some();
+        if switching && !strip_open {
             // The switch samples the outgoing foreground to remember floating focus.
             self.hide_overview_animated(Some(ws_idx));
         }
@@ -791,7 +814,9 @@ impl AppState {
                 layout,
                 Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
             );
-            self.close_overview_for_selection(ws_idx, wid, completed);
+            if !strip_open {
+                self.close_overview_for_selection(ws_idx, wid, completed);
+            }
             if let Err(error) = layout {
                 warn!("Overview layout application failed: {}", error);
                 return;
@@ -802,7 +827,7 @@ impl AppState {
             // Cross-workspace switches already aligned and synced `wid` inside
             // `switch_workspace_on_monitor`.
             self.previous_focused_hwnd = floating.then_some(wid);
-            crate::ui_sync::restore_minimized_for_focus(wid);
+            self.restore_minimized_for_focus(wid);
             self.sync_foreground_window();
         }
     }
@@ -827,7 +852,7 @@ impl AppState {
             #[cfg(test)]
             self.foreground_sync_targets
                 .push(Some(placeholder.window_id()));
-            if let Some(overlay) = &self.overview_overlay {
+            if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
                 overlay.hide_for_reveal(ws_idx, placeholder);
             }
         } else if let Some(overlay) = &self.overview_overlay {
@@ -835,8 +860,22 @@ impl AppState {
         }
     }
 
+    /// Whether a close event sent during `cycle` is about the overview that is
+    /// open now, not an earlier one.
+    pub(crate) fn is_open_overview_cycle(&self, cycle: u64) -> bool {
+        self.overview_open
+            && self
+                .overview_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.is_current_cycle(cycle))
+    }
+
     pub(crate) fn refresh_overview_model(&mut self) {
         if !self.overview_open {
+            return;
+        }
+        if self.open_strip.is_some() {
+            self.refresh_strip();
             return;
         }
         // Overlay-owned close in flight (Esc/backdrop/focus loss):
@@ -846,11 +885,11 @@ impl AppState {
         if self
             .overview_overlay
             .as_ref()
-            .is_some_and(OverviewOverlay::is_closing)
+            .is_some_and(Overlay::is_closing)
         {
             return;
         }
-        match self.build_overview_model() {
+        match self.build_overlay_model(self.overview_layout()) {
             Some((_, model)) => {
                 if let Some(overlay) = &self.overview_overlay {
                     overlay.update_model(model);

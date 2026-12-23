@@ -881,6 +881,15 @@ impl AppState {
         Some((row, col, sibling))
     }
 
+    /// Where to flash the snap hint after a resize command. Not over the strip
+    /// overview, which shows the column somewhere else.
+    pub(crate) fn resize_hint_rect(&self) -> Option<Rect> {
+        if !self.config.snap_hints.enabled || self.open_strip.is_some() {
+            return None;
+        }
+        self.get_focused_column_rect()
+    }
+
     pub(crate) fn get_focused_column_rect(&self) -> Option<Rect> {
         let workspace = self.focused_workspace()?;
         self.monitors.get(&self.focused_monitor)?;

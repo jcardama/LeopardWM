@@ -956,12 +956,11 @@ impl AppState {
             FloatingFocus::Down => Some(IpcCommand::WorkspaceNext),
             _ => None,
         };
+        let edge_wrap = self.focus_edge_wrap();
         match wrap {
-            Some(cmd) if self.config.behavior.workspace_edge_wrap != WorkspaceEdgeWrap::Off => self
-                .handle_workspace_prev_next(
-                    cmd,
-                    self.config.behavior.workspace_edge_wrap == WorkspaceEdgeWrap::Wrap,
-                ),
+            Some(cmd) if edge_wrap != WorkspaceEdgeWrap::Off => {
+                self.handle_workspace_prev_next(cmd, edge_wrap == WorkspaceEdgeWrap::Wrap)
+            }
             _ => IpcResponse::Ok,
         }
     }
@@ -1291,6 +1290,10 @@ impl AppState {
 
     // `before` is None when mouse_follows_focus does not apply to the command.
     fn warp_cursor_if_focus_moved(&self, before: Option<Option<u64>>) {
+        // The strip overview shows the window somewhere else than it is.
+        if self.open_strip.is_some() {
+            return;
+        }
         if let (Some(before), Some(hwnd)) = (before, self.previous_focused_hwnd) {
             if Some(hwnd) != before {
                 leopardwm_platform_win32::warp_cursor_to_window(hwnd);
@@ -1396,7 +1399,10 @@ impl AppState {
         }
     }
 
-    fn cross_monitor_command(&self, cmd: IpcCommand) -> (IpcCommand, Option<MonitorSelector>) {
+    pub(crate) fn cross_monitor_command(
+        &self,
+        cmd: IpcCommand,
+    ) -> (IpcCommand, Option<MonitorSelector>) {
         match cmd {
             IpcCommand::FocusLeft
                 if self.config.behavior.focus_crosses_monitors
@@ -1695,7 +1701,17 @@ impl AppState {
         (target + 1) as u8
     }
 
+    /// `workspace_edge_wrap` for focus. The strip overview stacks the workspaces
+    /// in plain sight, so there focus always crosses the edge.
+    fn focus_edge_wrap(&self) -> WorkspaceEdgeWrap {
+        match self.config.behavior.workspace_edge_wrap {
+            WorkspaceEdgeWrap::Off if self.open_strip.is_some() => WorkspaceEdgeWrap::Clamp,
+            mode => mode,
+        }
+    }
+
     fn focus_vertical(&mut self, up: bool) -> IpcResponse {
+        let edge_wrap = self.focus_edge_wrap();
         let empty_workspace = self.focused_workspace().is_some_and(|ws| ws.is_empty());
         let empty_outer_row = self.focused_workspace().is_some_and(|ws| {
             ws.row_count() > 1
@@ -1706,8 +1722,11 @@ impl AppState {
                     ws.focused_row() + 1 == ws.row_count()
                 }
         });
-        if self.config.behavior.workspace_edge_wrap != WorkspaceEdgeWrap::Off
-            && (empty_workspace || empty_outer_row || self.focus_at_vertical_edge(up))
+        if edge_wrap != WorkspaceEdgeWrap::Off
+            && (empty_workspace
+                || empty_outer_row
+                || self.focus_at_vertical_edge(up)
+                || (self.open_strip.is_some() && self.no_window_beyond_focus(up)))
         {
             return self.handle_workspace_prev_next(
                 if up {
@@ -1715,7 +1734,7 @@ impl AppState {
                 } else {
                     IpcCommand::WorkspaceNext
                 },
-                self.config.behavior.workspace_edge_wrap == WorkspaceEdgeWrap::Wrap,
+                edge_wrap == WorkspaceEdgeWrap::Wrap,
             );
         }
         self.execute_workspace_command(false, true, |ws, vw| {
@@ -1803,6 +1822,28 @@ impl AppState {
             } else {
                 ws.at_workspace_bottom()
             }
+        })
+    }
+
+    /// Whether nothing above (`up = true`) or below the focused window can take
+    /// the focus. Unlike [`Self::focus_at_vertical_edge`] this counts the
+    /// outermost tab, from where the desktop cycles, and skips minimized windows,
+    /// so that the focus cannot get stuck in a column of the strip overview.
+    fn no_window_beyond_focus(&self, up: bool) -> bool {
+        self.focused_workspace().is_some_and(|ws| {
+            let outer_row = if up { 0 } else { ws.row_count() - 1 };
+            let Some(col) = ws.columns().get(ws.focused_column_index()) else {
+                return false;
+            };
+            let focused = ws.focused_window_index_in_column();
+            let mut beyond = col.windows().iter().enumerate().filter(|&(idx, _)| {
+                if up {
+                    idx < focused
+                } else {
+                    idx > focused
+                }
+            });
+            ws.focused_row() == outer_row && beyond.all(|(_, &wid)| ws.is_minimized(wid))
         })
     }
 
@@ -2155,10 +2196,11 @@ impl AppState {
         let idx = (index - 1) as usize;
         let target_was_focused = monitor == self.focused_monitor;
         // A switch initiated outside the overlay (hotkey, CLI) dismisses
-        // an open overview; overlay-initiated switches hid it already. An
-        // explicit switch to another monitor closes toward the overview's
+        // the open grid overview; overlay-initiated switches hid it already.
+        // An explicit switch to another monitor closes toward the overview's
         // current workspace, not a workspace slot on the destination monitor.
-        if self.overview_open {
+        // The strip overview follows the switch instead.
+        if self.overview_open && self.open_strip.is_none() {
             let overview_target = (monitor == self.focused_monitor).then_some(idx);
             self.hide_overview_animated(overview_target);
         }
@@ -2184,11 +2226,13 @@ impl AppState {
         // was tiled, forget any prior floating focus for it (the
         // column state already restores tiled focus). Prefer the live
         // OS foreground over the cached focus so a missed focus event
-        // can't record the wrong window. Under cfg(test) there is no
-        // meaningful OS foreground; tests drive previous_focused_hwnd.
+        // can't record the wrong window, unless the strip overview holds
+        // it. Under cfg(test) there is no meaningful OS foreground; tests
+        // drive previous_focused_hwnd.
         #[cfg(not(test))]
-        let leaving_focus =
-            leopardwm_platform_win32::get_foreground_window().or(self.previous_focused_hwnd);
+        let leaving_focus = leopardwm_platform_win32::get_foreground_window()
+            .filter(|_| self.open_strip.is_none())
+            .or(self.previous_focused_hwnd);
         #[cfg(test)]
         let leaving_focus = self.previous_focused_hwnd;
         // A focused sticky (pinned) window keeps focus across the switch:
@@ -2343,7 +2387,7 @@ impl AppState {
         // battery) skips the transition, and the transition is the only path that
         // would otherwise move them off-screen, so without this they linger as
         // ghosts on top of the new workspace.
-        let animating = !start_rects.is_empty() && !self.reduce_motion;
+        let animating = !start_rects.is_empty() && self.desktop_may_animate();
         for placement in &old_placements {
             if !animating || placement.visibility != Visibility::Visible {
                 #[cfg(not(test))]

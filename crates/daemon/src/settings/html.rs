@@ -3806,6 +3806,10 @@ global.configSnapshot = payload.migrated;
 global.num = id => id === 'layout-gap' ? 37 : 0;
 const saved = readConfig();
 assert.strictEqual(saved.layout.gap, 37);
+for (const key of ['layout', 'zoom', 'backdrop_color']) {
+  assert.notStrictEqual(saved.overview[key], undefined);
+  assert.strictEqual(saved.overview[key], payload.migrated.overview[key]);
+}
 for (const id of ['cycle_width_up', 'cycle_width_down']) {
   assert.strictEqual(saved.hotkeys.disabled.filter(value => value === id).length, 1);
   assert(!Object.values(saved.hotkeys).includes(id));
