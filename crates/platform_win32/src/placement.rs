@@ -254,7 +254,7 @@ pub(crate) fn emergency_uncloak_tracked(window_ids: &[WindowId]) {
     }
 }
 
-pub(crate) fn cancel_window_placement_moves(window_ids: &[WindowId]) {
+pub fn cancel_window_placement_moves(window_ids: &[WindowId]) {
     mover::cancel(Some(window_ids));
 }
 
@@ -400,6 +400,42 @@ pub(crate) fn capture_batch_identities(
     captured
 }
 
+pub(crate) fn prepare_batch_placement_owner(
+    window_id: WindowId,
+    hwnd: HWND,
+    identity: WindowIdentity,
+    owner_answers: &mut HashMap<u32, bool>,
+) -> Option<bool> {
+    if !window_identity_matches(hwnd, identity) {
+        return None;
+    }
+    let marked = if mover::is_marked(window_id) {
+        true
+    } else {
+        let answered = match owner_answers.get(&identity.thread_id).copied() {
+            Some(answered) => answered,
+            None => {
+                let answered = placement_owner_answers(hwnd, 50);
+                if !window_identity_matches(hwnd, identity) {
+                    return None;
+                }
+                owner_answers.insert(identity.thread_id, answered);
+                answered
+            }
+        };
+        if !window_identity_matches(hwnd, identity) {
+            return None;
+        }
+        if !answered {
+            mover::mark(window_id);
+            true
+        } else {
+            false
+        }
+    };
+    window_identity_matches(hwnd, identity).then_some(marked)
+}
+
 /// Park a batch of windows at the placement sentinel after probing each
 /// unmarked owner GUI thread at most once. Owners that miss the probe are
 /// marked for the placement mover and sealed instead of blocking the caller.
@@ -410,29 +446,7 @@ pub fn park_windows_for_placement(windows: &[(WindowId, Option<u64>)]) {
         let Ok(hwnd) = window_id_to_hwnd(window_id) else {
             continue;
         };
-        if !window_identity_matches(hwnd, identity) {
-            continue;
-        }
-        if !mover::is_marked(window_id) {
-            let answered = match owner_answers.get(&identity.thread_id).copied() {
-                Some(answered) => answered,
-                None => {
-                    let answered = placement_owner_answers(hwnd, 50);
-                    if !window_identity_matches(hwnd, identity) {
-                        continue;
-                    }
-                    owner_answers.insert(identity.thread_id, answered);
-                    answered
-                }
-            };
-            if !window_identity_matches(hwnd, identity) {
-                continue;
-            }
-            if !answered {
-                mover::mark(window_id);
-            }
-        }
-        if !window_identity_matches(hwnd, identity) {
+        if prepare_batch_placement_owner(window_id, hwnd, identity, &mut owner_answers).is_none() {
             continue;
         }
         let _ = park_window_for_placement(window_id);
@@ -552,7 +566,7 @@ pub fn mark_placement_owner_if_unresponsive(
     ))
 }
 
-pub(crate) fn is_marked_placement_owner(window_id: WindowId) -> bool {
+pub fn is_marked_placement_owner(window_id: WindowId) -> bool {
     mover::is_marked(window_id)
 }
 

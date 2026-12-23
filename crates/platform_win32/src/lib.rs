@@ -85,9 +85,10 @@ pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;
 pub use placement::{
     apply_animation_placements, apply_display_change_placements, apply_placements,
-    clear_inset_cache, drain_ghost_cloaked, dwm_cloak_window, dwm_uncloak_all, dwm_uncloak_window,
-    forget_offscreen_placement, get_window_frame_insets, get_window_invisible_insets,
-    get_window_style_bits, is_placement_cloaked, is_placement_parked, mark_ghost_cloaked,
+    cancel_window_placement_moves, clear_inset_cache, drain_ghost_cloaked, dwm_cloak_window,
+    dwm_uncloak_all, dwm_uncloak_window, forget_offscreen_placement, get_window_frame_insets,
+    get_window_invisible_insets, get_window_style_bits, is_marked_placement_owner,
+    is_placement_cloaked, is_placement_parked, mark_ghost_cloaked,
     mark_placement_owner_if_unresponsive, offscreen_placement_matches, park_window_for_placement,
     park_windows_for_placement, pending_async_position, set_dwm_transitions_disabled,
     stop_placement_mover, unmark_ghost_cloaked, visible_rect_to_frame_rect,
@@ -104,11 +105,12 @@ pub use virtual_desktop::{is_window_on_current_virtual_desktop, warm_virtual_des
 pub use visibility::{
     cascade_windows, emergency_restore_windows, is_move_offscreen_sentinel_position,
     is_move_offscreen_sentinel_rect, move_window_offscreen, move_window_offscreen_with_identity,
-    position_window, position_window_with_identity, queue_window_offscreen,
-    restore_all_windows_moved_offscreen_best_effort, restore_managed_windows_for_orderly_quit,
-    restore_parked_windows_before_exit, restore_window_moved_offscreen,
-    restore_windows_moved_offscreen, restore_windows_moved_offscreen_and_uncloak,
-    uncloak_all_managed_windows, uncloak_all_visible_windows, ParkedRestore, PositionOutcome,
+    move_windows_offscreen_with_identity, position_window, position_window_with_identity,
+    queue_window_offscreen, restore_all_windows_moved_offscreen_best_effort,
+    restore_managed_windows_for_orderly_quit, restore_parked_windows_before_exit,
+    restore_window_moved_offscreen, restore_windows_moved_offscreen,
+    restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
+    uncloak_all_visible_windows, ParkedRestore, PositionOutcome,
 };
 pub use window_identity::{
     clear_window_lifetime_token, read_managed_lifetime_token, read_window_lifetime_token,

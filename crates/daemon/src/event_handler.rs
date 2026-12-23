@@ -1660,9 +1660,11 @@ impl AppState {
                         info!("Window {} rejoined its pre-sleep column or tab on monitor {} workspace {}", hwnd, monitor_id, target_idx + 1);
                     }
                     if opens_in_background {
-                        #[cfg(not(test))]
                         if !self.paused {
-                            let _ = leopardwm_platform_win32::move_window_offscreen(hwnd);
+                            self.park_inactive_workspace_windows_with_cache(
+                                &[hwnd],
+                                &mut std::collections::HashMap::new(),
+                            );
                         }
                         self.sync_inactive_workspace_taskbar_button(hwnd);
                     }
@@ -2354,15 +2356,19 @@ impl AppState {
         self.pending_sticky_refocus = None;
         self.cancel_drag_for_workspace_switch();
         self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
-        if let Some(ref transition) = self.layout_transition {
-            for wid in transition.exit_rects.keys() {
-                if !self.is_application_fullscreen(*wid) {
-                    #[cfg(not(test))]
-                    if !self.paused {
-                        let _ = leopardwm_platform_win32::move_window_offscreen(*wid);
-                    }
-                }
-            }
+        let mut park_owner_answers = std::collections::HashMap::new();
+        if !self.paused {
+            let interrupted_exits: Vec<u64> = self
+                .layout_transition
+                .as_ref()
+                .into_iter()
+                .flat_map(|transition| transition.exit_rects.keys().copied())
+                .filter(|wid| !self.is_application_fullscreen(*wid))
+                .collect();
+            self.park_inactive_workspace_windows_with_cache(
+                &interrupted_exits,
+                &mut park_owner_answers,
+            );
         }
         // See the explicit-switch path: a replacement slide must carry the
         // deferred border instead of painting it on the way out.
@@ -2383,6 +2389,7 @@ impl AppState {
         old_placements.retain(|p| !self.is_application_fullscreen(p.window_id));
 
         self.set_active_workspace_with_history(monitor_id, ws_idx);
+        self.clear_pending_inactive_parks_for_workspace(monitor_id, ws_idx);
         self.rehome_sticky_windows();
         let viewport_width = self.viewport_width_for(monitor_id);
         if let Some(workspace) = self
@@ -2447,13 +2454,18 @@ impl AppState {
         // don't linger as ghosts (reduce_motion skips the transition that
         // would otherwise move them off-screen).
         let animating = !start_rects.is_empty() && !self.reduce_motion;
-        for placement in &old_placements {
-            if !animating || placement.visibility != leopardwm_core_layout::Visibility::Visible {
-                #[cfg(not(test))]
-                if !self.paused {
-                    let _ = leopardwm_platform_win32::move_window_offscreen(placement.window_id);
-                }
-            }
+        if !self.paused {
+            let leaving_to_park: Vec<u64> = old_placements
+                .iter()
+                .filter(|placement| {
+                    !animating || placement.visibility != leopardwm_core_layout::Visibility::Visible
+                })
+                .map(|placement| placement.window_id)
+                .collect();
+            self.park_inactive_workspace_windows_with_cache(
+                &leaving_to_park,
+                &mut park_owner_answers,
+            );
         }
         if animating {
             let duration = self.config.animation.workspace_switch_duration_ms;
@@ -4010,9 +4022,11 @@ impl AppState {
                 }
             }
             ApplicationFullscreenExitRoute::InactivePark => {
-                #[cfg(not(test))]
                 if !self.paused {
-                    let _ = leopardwm_platform_win32::move_window_offscreen(hwnd);
+                    self.park_inactive_workspace_windows_with_cache(
+                        &[hwnd],
+                        &mut std::collections::HashMap::new(),
+                    );
                 }
                 self.sync_inactive_workspace_taskbar_button(hwnd);
             }

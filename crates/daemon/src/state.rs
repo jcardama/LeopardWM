@@ -473,6 +473,9 @@ pub(crate) struct AppState {
     /// Hidden scratchpad window whose off-screen park was deferred and has not
     /// yet been confirmed at the sentinel position.
     pub(crate) pending_hidden_scratchpad_park: Option<u64>,
+    /// Inactive-workspace windows whose off-screen park was deferred to the
+    /// placement mover and has not yet been confirmed at the sentinel position.
+    pub(crate) pending_inactive_workspace_parks: HashSet<u64>,
     /// Windows pinned visible on every workspace. A sticky window is kept
     /// floating and re-homed to the active workspace on each switch.
     /// Session-scoped (HWND-keyed, not persisted across restart).
@@ -1154,6 +1157,7 @@ impl AppState {
             compiled_rules,
             scratchpad: None,
             pending_hidden_scratchpad_park: None,
+            pending_inactive_workspace_parks: HashSet::new(),
             sticky_windows: HashSet::new(),
             pending_sticky_refocus: None,
             pending_suppress_landing_focus_resync: false,

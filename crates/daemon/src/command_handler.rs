@@ -397,13 +397,174 @@ impl AppState {
         }
     }
 
-    #[cfg(not(test))]
-    fn park_workspace_window(&self, wid: u64) {
-        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
-            let _ = leopardwm_platform_win32::queue_window_offscreen(wid);
-        } else {
-            let _ = leopardwm_platform_win32::move_window_offscreen(wid);
+    #[cfg(test)]
+    fn allow_test_park_window(wid: u64) -> bool {
+        let mut pid = 0u32;
+        let hwnd = windows::Win32::Foundation::HWND(wid as usize as *mut _);
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
+        pid == std::process::id()
+    }
+
+    pub(crate) fn park_inactive_workspace_windows_with_cache(
+        &mut self,
+        window_ids: &[u64],
+        owner_answers: &mut std::collections::HashMap<u32, bool>,
+    ) {
+        if window_ids.is_empty() {
+            return;
+        }
+        let (current, _) = self.partition_managed_window_admissions(window_ids);
+        #[cfg(test)]
+        let current: Vec<_> = current
+            .into_iter()
+            .filter(|&(wid, _)| Self::allow_test_park_window(wid))
+            .collect();
+        if current.is_empty() {
+            return;
+        }
+        let deferred =
+            leopardwm_platform_win32::move_windows_offscreen_with_identity(&current, owner_answers);
+        for (wid, _) in current {
+            if deferred.contains(&wid) {
+                self.pending_inactive_workspace_parks.insert(wid);
+            } else {
+                self.pending_inactive_workspace_parks.remove(&wid);
+            }
+        }
+    }
+
+    fn park_workspace_windows_with_cache(
+        &mut self,
+        window_ids: &[u64],
+        owner_answers: &mut std::collections::HashMap<u32, bool>,
+    ) {
+        if window_ids.is_empty() {
+            return;
+        }
+        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+            let (current, _) = self.partition_managed_window_admissions(window_ids);
+            #[cfg(test)]
+            let current: Vec<_> = current
+                .into_iter()
+                .filter(|&(wid, _)| Self::allow_test_park_window(wid))
+                .collect();
+            for (wid, _) in current {
+                let _ = leopardwm_platform_win32::queue_window_offscreen(wid);
+                if leopardwm_platform_win32::is_marked_placement_owner(wid)
+                    && leopardwm_platform_win32::pending_async_position(wid)
+                {
+                    self.pending_inactive_workspace_parks.insert(wid);
+                } else {
+                    self.pending_inactive_workspace_parks.remove(&wid);
+                }
+            }
+        } else {
+            self.park_inactive_workspace_windows_with_cache(window_ids, owner_answers);
+        }
+    }
+
+    pub(crate) fn clear_pending_inactive_parks_for_windows(&mut self, window_ids: &[u64]) {
+        if self.pending_inactive_workspace_parks.is_empty() {
+            return;
+        }
+        let cancel_ids: Vec<u64> = window_ids
+            .iter()
+            .copied()
+            .filter(|wid| self.pending_inactive_workspace_parks.remove(wid))
+            .collect();
+        if !cancel_ids.is_empty() {
+            // Cancels only the pending sentinel correction; keeps the mover
+            // mark so layout continues routing hung owners through the mover.
+            leopardwm_platform_win32::cancel_window_placement_moves(&cancel_ids);
+        }
+    }
+
+    pub(crate) fn clear_pending_inactive_parks_for_workspace(
+        &mut self,
+        monitor: MonitorId,
+        ws_idx: usize,
+    ) {
+        if self.pending_inactive_workspace_parks.is_empty() {
+            return;
+        }
+        let returned: Vec<u64> = self
+            .pending_inactive_workspace_parks
+            .iter()
+            .copied()
+            .filter(|&wid| self.find_window_workspace(wid) == Some((monitor, ws_idx)))
+            .collect();
+        self.clear_pending_inactive_parks_for_windows(&returned);
+    }
+
+    /// Re-seal off-screen parks for inactive-workspace windows whose earlier
+    /// deferred mover correction expired while their app stayed hung.
+    pub(crate) fn recheck_inactive_workspace_parks(&mut self) -> bool {
+        if self.paused
+            || self.pending_inactive_workspace_parks.is_empty()
+            || self
+                .apply_worker_cancelled
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let pending: Vec<u64> = self
+            .pending_inactive_workspace_parks
+            .iter()
+            .copied()
+            .collect();
+        let sticky_followers = self.sticky_followers();
+        let mut to_repark = Vec::new();
+        for wid in pending {
+            let Some((monitor_id, ws_idx)) = self.find_window_workspace(wid) else {
+                self.pending_inactive_workspace_parks.remove(&wid);
+                continue;
+            };
+            if ws_idx == self.active_workspace_idx(monitor_id)
+                || self.scratchpad.is_some_and(|pad| pad.window_id == wid)
+                || self.is_application_fullscreen(wid)
+                || sticky_followers.contains(&wid)
+                || !leopardwm_platform_win32::is_window_valid(wid)
+                || self.managed_lifetime_replaced(wid)
+            {
+                self.pending_inactive_workspace_parks.remove(&wid);
+                continue;
+            }
+            let minimized_in_model = self
+                .workspaces
+                .get(&monitor_id)
+                .and_then(|v| v.get(ws_idx))
+                .is_some_and(|ws| ws.is_minimized(wid));
+            if minimized_in_model
+                || leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+                || leopardwm_platform_win32::pending_async_position(wid)
+            {
+                continue;
+            }
+            let Some(rect) = leopardwm_platform_win32::get_window_chrome_rect(wid) else {
+                continue;
+            };
+            if leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&rect) {
+                self.pending_inactive_workspace_parks.remove(&wid);
+                continue;
+            }
+            to_repark.push((wid, self.managed_lifetime_tokens.get(&wid).copied()));
+        }
+        if to_repark.is_empty() {
+            return false;
+        }
+        let mut owner_answers = std::collections::HashMap::new();
+        let deferred = leopardwm_platform_win32::move_windows_offscreen_with_identity(
+            &to_repark,
+            &mut owner_answers,
+        );
+        for (wid, _) in to_repark {
+            if !deferred.contains(&wid) {
+                self.pending_inactive_workspace_parks.remove(&wid);
+            }
+        }
+        true
     }
 
     pub(crate) fn workspace_placements(
@@ -2260,15 +2421,16 @@ impl AppState {
         self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
         // Move exit windows offscreen before clearing the transition,
         // so they don't get stranded at intermediate positions.
-        if let Some(ref transition) = self.layout_transition {
-            for wid in transition.exit_rects.keys() {
-                if !self.is_application_fullscreen(*wid) {
-                    #[cfg(not(test))]
-                    if !self.paused {
-                        self.park_workspace_window(*wid);
-                    }
-                }
-            }
+        let mut park_owner_answers = std::collections::HashMap::new();
+        if !self.paused {
+            let interrupted_exits: Vec<u64> = self
+                .layout_transition
+                .as_ref()
+                .into_iter()
+                .flat_map(|transition| transition.exit_rects.keys().copied())
+                .filter(|wid| !self.is_application_fullscreen(*wid))
+                .collect();
+            self.park_workspace_windows_with_cache(&interrupted_exits, &mut park_owner_answers);
         }
         // The slide installed below carries a deferred focus border.
         // Aborting here would paint it before that slide exists.
@@ -2308,6 +2470,7 @@ impl AppState {
         self.pending_last_window_departure = None;
 
         self.set_active_workspace_with_history(monitor, idx);
+        self.clear_pending_inactive_parks_for_workspace(monitor, idx);
 
         self.rehome_sticky_windows();
 
@@ -2391,13 +2554,13 @@ impl AppState {
         // would otherwise move them off-screen, so without this they linger as
         // ghosts on top of the new workspace.
         let animating = !start_rects.is_empty() && !self.reduce_motion;
-        for placement in &old_placements {
-            if !animating || placement.visibility != Visibility::Visible {
-                #[cfg(not(test))]
-                if !self.paused {
-                    self.park_workspace_window(placement.window_id);
-                }
-            }
+        if !self.paused {
+            let leaving_to_park: Vec<u64> = old_placements
+                .iter()
+                .filter(|placement| !animating || placement.visibility != Visibility::Visible)
+                .map(|placement| placement.window_id)
+                .collect();
+            self.park_workspace_windows_with_cache(&leaving_to_park, &mut park_owner_answers);
         }
         if animating {
             let duration = self.config.animation.workspace_switch_duration_ms;
@@ -2859,10 +3022,11 @@ impl AppState {
             self.move_origins.remove(&focused_hwnd);
         }
 
-        if idx == self.active_workspace_idx(monitor)
-            && self.config.overview.render == crate::config::OverviewRender::Snapshot
-        {
-            leopardwm_platform_win32::snapshot::snapshot_cancel_pending(focused_hwnd);
+        if idx == self.active_workspace_idx(monitor) {
+            if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+                leopardwm_platform_win32::snapshot::snapshot_cancel_pending(focused_hwnd);
+            }
+            self.clear_pending_inactive_parks_for_windows(&[focused_hwnd]);
         }
 
         if matches!(focus_action, MoveFocusAction::DeferToFollow) {
@@ -2887,8 +3051,8 @@ impl AppState {
                 self.request_overview_snapshot(focused_hwnd);
             }
             if !self.is_application_fullscreen(focused_hwnd) {
-                #[cfg(not(test))]
-                self.park_workspace_window(focused_hwnd);
+                let mut park_owner_answers = std::collections::HashMap::new();
+                self.park_workspace_windows_with_cache(&[focused_hwnd], &mut park_owner_answers);
             }
         }
 

@@ -93,28 +93,18 @@ pub enum PositionOutcome {
     SkippedIdentity,
 }
 
-/// Move a window to the off-screen sentinel position only when its handle still
-/// matches `expected_token`. Unresponsive owners are marked and sealed on the
-/// placement mover instead of blocking the caller. Returns `Ok(false)` when
-/// skipped due to an identity mismatch.
-pub fn move_window_offscreen_with_identity(
+fn submit_offscreen_move_with_identity(
     window_id: WindowId,
-    expected_token: Option<u64>,
-) -> Result<bool, Win32Error> {
-    let check = crate::placement::check_and_mark_placement_owner(window_id, expected_token)?;
-    let (identity, marked) = match check {
-        crate::placement::PlacementOwnerCheck::IdentityMismatch => return Ok(false),
-        crate::placement::PlacementOwnerCheck::AlreadyMarked(identity)
-        | crate::placement::PlacementOwnerCheck::JustMarked(identity) => (identity, true),
-        crate::placement::PlacementOwnerCheck::Responsive(identity) => (identity, false),
-    };
-    let hwnd = window_id_to_hwnd(window_id)?;
+    hwnd: HWND,
+    identity: WindowIdentity,
+    marked: bool,
+) -> Result<(bool, bool), Win32Error> {
     if !window_identity_matches(hwnd, identity) {
-        return Ok(false);
+        return Ok((false, false));
     }
     let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
     if marked {
-        crate::placement::seal_marked_position_with_identity(
+        let sealed = crate::placement::seal_marked_position_with_identity(
             hwnd,
             window_id,
             MOVE_OFFSCREEN_SENTINEL_COORD,
@@ -122,11 +112,11 @@ pub fn move_window_offscreen_with_identity(
             flags,
             Some(identity),
         );
-        return Ok(true);
+        return Ok((true, sealed));
     }
     crate::window_ops::record_set_window_pos("visibility::move_window_offscreen", hwnd, flags);
     if !window_identity_matches(hwnd, identity) {
-        return Ok(false);
+        return Ok((false, false));
     }
     unsafe {
         SetWindowPos(
@@ -145,7 +135,59 @@ pub fn move_window_offscreen_with_identity(
             ))
         })?;
     }
-    Ok(true)
+    Ok((true, false))
+}
+
+/// Move a window to the off-screen sentinel position only when its handle still
+/// matches `expected_token`. Unresponsive owners are marked and sealed on the
+/// placement mover instead of blocking the caller. Returns `Ok(false)` when
+/// skipped due to an identity mismatch.
+pub fn move_window_offscreen_with_identity(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<bool, Win32Error> {
+    let check = crate::placement::check_and_mark_placement_owner(window_id, expected_token)?;
+    let (identity, marked) = match check {
+        crate::placement::PlacementOwnerCheck::IdentityMismatch => return Ok(false),
+        crate::placement::PlacementOwnerCheck::AlreadyMarked(identity)
+        | crate::placement::PlacementOwnerCheck::JustMarked(identity) => (identity, true),
+        crate::placement::PlacementOwnerCheck::Responsive(identity) => (identity, false),
+    };
+    let hwnd = window_id_to_hwnd(window_id)?;
+    submit_offscreen_move_with_identity(window_id, hwnd, identity, marked)
+        .map(|(matched, _)| matched)
+}
+
+/// Move a batch of windows to the off-screen sentinel position without
+/// changing placement-parked or cloak membership, probing each unmarked owner
+/// GUI thread at most once via `owner_answers`. Unresponsive owners are marked
+/// for the placement mover and sealed with their captured identity instead of
+/// blocking the caller. Returns the window IDs deferred to the placement mover.
+pub fn move_windows_offscreen_with_identity(
+    windows: &[(WindowId, Option<u64>)],
+    owner_answers: &mut HashMap<u32, bool>,
+) -> Vec<WindowId> {
+    let captured = crate::placement::capture_batch_identities(windows);
+    let mut deferred = Vec::new();
+    for (window_id, identity) in captured {
+        let Ok(hwnd) = window_id_to_hwnd(window_id) else {
+            continue;
+        };
+        let Some(marked) = crate::placement::prepare_batch_placement_owner(
+            window_id,
+            hwnd,
+            identity,
+            owner_answers,
+        ) else {
+            continue;
+        };
+        match submit_offscreen_move_with_identity(window_id, hwnd, identity, marked) {
+            Ok((true, true)) => deferred.push(window_id),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("{}", e),
+        }
+    }
+    deferred
 }
 
 /// Move and resize a window to `rect` AND raise it to the top of the normal

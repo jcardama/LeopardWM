@@ -1,3 +1,7 @@
+#[path = "display_change_regression/inactive_workspace_park_recheck.rs"]
+mod inactive_workspace_park_recheck;
+#[path = "display_change_regression/inactive_workspace_parking.rs"]
+mod inactive_workspace_parking;
 #[path = "display_change_regression/parked_frame_refresh.rs"]
 mod parked_frame_refresh;
 #[path = "display_change_regression/scratchpad_hung_owner.rs"]
