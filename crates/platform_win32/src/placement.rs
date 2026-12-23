@@ -2653,19 +2653,31 @@ pub fn pending_async_position(window_id: WindowId) -> bool {
     }
 }
 
-pub(crate) fn owner_wait_target(window_id: WindowId, current: &Rect) -> Option<Rect> {
-    if mover::is_marked(window_id) {
+fn async_position_target(
+    window_id: WindowId,
+    current: &Rect,
+    require_wait_for_owner: bool,
+) -> Option<Rect> {
+    if require_wait_for_owner && mover::is_marked(window_id) {
         return None;
     }
     let submission = lock_async_positions()
         .as_ref()
         .and_then(|submissions| submissions.get(&window_id))
         .copied()?;
-    if !submission.wait_for_owner {
+    if require_wait_for_owner && !submission.wait_for_owner {
         return None;
     }
     let (width, height) = submission.size.unwrap_or((current.width, current.height));
     Some(Rect::new(submission.x, submission.y, width, height))
+}
+
+pub(crate) fn owner_wait_target(window_id: WindowId, current: &Rect) -> Option<Rect> {
+    async_position_target(window_id, current, true)
+}
+
+pub(crate) fn pending_async_target_rect(window_id: WindowId, current: &Rect) -> Option<Rect> {
+    async_position_target(window_id, current, false)
 }
 
 fn clear_async_position(window_id: WindowId) {

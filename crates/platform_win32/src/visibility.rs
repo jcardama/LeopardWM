@@ -1136,9 +1136,12 @@ fn restore_managed_window_for_orderly_quit(
         let current_offscreen = queued_target_is_offscreen(&current_rect, monitor_rects);
         let owner_wait = crate::placement::owner_wait_target(window_id, &current_rect)
             .is_some_and(|target| queued_target_is_offscreen(&target, monitor_rects));
+        let pending_offscreen = owner_wait
+            || crate::placement::pending_async_target_rect(window_id, &current_rect)
+                .is_some_and(|target| queued_target_is_offscreen(&target, monitor_rects));
         let is_marked = crate::placement::is_marked_placement_owner(window_id);
         let is_parked = crate::placement::is_placement_parked(window_id);
-        let needs_async_guard = owner_wait || is_marked || is_parked;
+        let needs_async_guard = pending_offscreen || is_marked || is_parked;
 
         let (restore_rect, preserve_size, use_async) = if current_offscreen {
             (

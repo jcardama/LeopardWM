@@ -911,3 +911,89 @@ fn orderly_quit_preserves_visible_hung_owner_after_slide_return_clears_tracking(
         "visible hung owner ended off-screen after waking: {moves:?}"
     );
 }
+
+// Defect regression: fails on c2ede512 because ordinary async off-screen
+// submissions (wait_for_owner == false) are ignored by orderly quit's
+// needs_async_guard check when an unmarked responsive owner has not drained
+// posted frames yet.
+#[test]
+fn orderly_quit_guards_unmarked_sent_only_owner_with_ordinary_async_offscreen_move() {
+    if run_in_placement_test_process("tests::display_change_regression::slide_completion_parking::orderly_quit_guards_unmarked_sent_only_owner_with_ordinary_async_offscreen_move") { return; }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+    let monitors = platform::enumerate_monitors().unwrap();
+    let primary = monitors.iter().find(|m| m.is_primary).unwrap();
+    let work_area = primary.work_area;
+    let offscreen_x = offscreen_non_sentinel_x(&monitors, 160, 1000);
+    let stale_x = offscreen_non_sentinel_x(&monitors, 160, 1200);
+
+    let visible_rect = Rect::new(work_area.x + 120, work_area.y + 90, 160, 120);
+    let offscreen_rect = Rect::new(offscreen_x, work_area.y + 90, 160, 120);
+    let restored_rect = Rect::new(work_area.x, work_area.y, 160, 120);
+
+    let visible = PlacementOwner::spawn_with_message_mode(visible_rect, 0, false, true);
+    let offscreen = PlacementOwner::spawn_with_message_mode(offscreen_rect, 0, false, true);
+
+    let config = platform::PlatformConfig {
+        monitor_rects: monitors.iter().map(|m| m.rect).collect(),
+    };
+    let mut cache = platform::PlacementCache::new();
+    // Ordinary visible slide-out frames leave GLOBAL_CLOAKED unset and record
+    // ASYNC_POSITIONS with wait_for_owner == false.
+    let frames = [
+        WindowPlacement {
+            window_id: visible.window_id,
+            rect: Rect::new(stale_x, visible_rect.y, 160, 120),
+            visibility: Visibility::Visible,
+            column_index: 0,
+            row_index: 0,
+        },
+        WindowPlacement {
+            window_id: offscreen.window_id,
+            rect: Rect::new(stale_x, offscreen_rect.y, 160, 120),
+            visibility: Visibility::Visible,
+            column_index: 1,
+            row_index: 0,
+        },
+    ];
+    platform::apply_animation_placements(&frames, &config, &mut cache, &HashSet::new()).unwrap();
+    assert!(!platform::is_placement_parked(visible.window_id));
+    assert!(!platform::is_placement_parked(offscreen.window_id));
+
+    let state = placement_state(&[visible.window_id, offscreen.window_id]);
+    run_orderly_quit_recovery(state);
+
+    // Off-screen responsive owner must be restored directly before posted drain.
+    assert_eq!(
+        platform::get_window_chrome_rect(offscreen.window_id),
+        Some(restored_rect),
+        "responsive off-screen owner was not restored directly before posted drain"
+    );
+
+    // Resume both owners so queued posted frames drain and verify the stale
+    // off-screen frame is followed by the final on-screen position.
+    visible.resume();
+    offscreen.resume();
+    for (name, owner, expected) in [
+        ("visible", &visible, visible_rect),
+        ("offscreen", &offscreen, restored_rect),
+    ] {
+        assert!(
+            wait_for_fixture(
+                || {
+                    let moves = owner.control.moves.lock().unwrap();
+                    let stale_idx = moves.iter().position(|&pos| pos.0 == stale_x);
+                    let final_idx = moves
+                        .iter()
+                        .rposition(|&pos| pos == (expected.x, expected.y));
+                    stale_idx.is_some_and(|s| final_idx.is_some_and(|f| s < f))
+                        && platform::get_window_chrome_rect(owner.window_id) == Some(expected)
+                },
+                Duration::from_secs(3)
+            ),
+            "{name} owner did not end at {expected:?} after stale frame and guard move: {:?}, current={:?}",
+            owner.control.moves.lock().unwrap(),
+            platform::get_window_chrome_rect(owner.window_id)
+        );
+    }
+}
