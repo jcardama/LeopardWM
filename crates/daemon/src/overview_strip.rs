@@ -402,7 +402,7 @@ impl AppState {
         true
     }
 
-    fn strip_window_id(&self) -> Option<u64> {
+    pub(crate) fn strip_window_id(&self) -> Option<u64> {
         // Tests have no overlay.
         #[cfg(test)]
         return Some(tests::OVERLAY);
@@ -1721,6 +1721,14 @@ mod tests {
         let cmd = IpcCommand::MoveToWorkspace { index: 3 };
         assert!(crate::input_command_allowed(&state, &cmd, Some(OVERLAY)));
         assert!(!crate::input_command_allowed(&state, &cmd, Some(700)));
+
+        // An ignored window took the foreground and the strip is zooming back in.
+        state.injected_foreground_hwnd = Some(Some(700));
+        state.open_strip.as_mut().unwrap().closes_itself = true;
+        assert!(!crate::input_command_allowed(&state, &cmd, Some(700)));
+        assert!(!crate::input_command_allowed(&state, &cmd, Some(OVERLAY)));
+
+        state.injected_foreground_hwnd = Some(Some(OVERLAY));
         state.toggle_overview();
         assert!(!crate::input_command_allowed(&state, &cmd, Some(OVERLAY)));
     }
