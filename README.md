@@ -404,6 +404,15 @@ To edit or add a catalog, see [Translating LeopardWM](CONTRIBUTING.md#translatin
 
 **Overview background tint** — set `[overview] background_opacity = 120` to adjust the backdrop tint from 0 (least tint) to 255 (most tint). Without blur, 0 still keeps a minimal dim so the backdrop stays clickable. Omit the setting to keep the original defaults. Reload the config and reopen the overview to apply a change. Acrylic transparency requires Windows transparency effects to be enabled; the appearance also depends on Windows' backdrop rendering.
 
+**Overview layout** — set `layout = "strip"` under `[overview]` to zoom the whole desktop out instead of opening the map (`"grid"`, the default). The strip stacks all nine workspaces vertically, each at its own scroll position, or leaves out the empty ones, except the one you are on, when `skip_empty_workspaces` is on. In the strip, the arrow keys, your configured focus bindings, digits and the wheel move the real focus right away, so Enter and Esc both close it where you are. Shift+wheel or horizontal scrolling moves between columns, and your configured `move_window_up` / `move_window_down` bindings take you along to the other workspace. `zoom` and `backdrop_color` only affect the strip; `render` and `background_opacity` only affect the grid. Config-only; reload the config and reopen the overview to apply a change.
+
+```toml
+[overview]
+layout = "strip"
+zoom = 0.5                 # size of a workspace, 0.1 to 0.75
+backdrop_color = "262626"  # color around the workspaces, without the #
+```
+
 **Settings → Layout → Center columns**, or `[layout] center_columns`, chooses `"off"` (default), `"single"` (center the only active column when it fits), or `"fit"` (center each row's active columns together while they fit). This applies with every `centering_mode` and `center_past_edges` setting; minimized-only columns and floating windows do not count. With `center_past_edges` enabled, edge alignment can also scroll past the strip ends. In fit mode, aligning left or right temporarily releases centering until the row layout changes. The legacy `center_single_column` key is still read, but `center_columns` takes precedence when both are present.
 
 **Fit unfocused columns** — set `fit_unfocused = true` under `[layout]` to shrink a partially visible, unfocused column to the visible part of the viewport instead of letting it overflow onto a neighboring monitor. The column gets its normal width back when focused, so a 100% column is full-screen again. Columns narrower than 100 px after clipping, and columns fully off-screen, are left alone. Fitting is also skipped when an app's minimum width for the column is wider than the visible part. Default `false`. Config-only; works best with `centering_mode = "just_in_view"`. Set `focus_follows_mouse_skip_shrunk = true` under `[behavior]` to ignore hover focus on a column while it is shrunk (click it to focus and restore its width); a skipped window is not re-checked if it later scrolls to full width until the pointer leaves and returns.
@@ -454,7 +463,7 @@ Set `skip_empty_workspaces = true` under `[behavior]` or enable **Settings → B
 
 `workspace_last` (Ctrl+Alt+backtick or `lwm workspace-last`) toggles back to the previously active workspace on the focused monitor, including empty workspaces. Each monitor has its own history, which starts empty when the daemon starts. The default binding uses the `VK_OEM_3` virtual key, so its physical key can differ on non-US keyboard layouts.
 
-Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
+Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), the grid overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
 
 Set `follow_window_to_workspace = true` under `[behavior]` or enable **Settings → Behavior → Follow moved windows** (off by default) to switch to the destination and keep focus on a window moved to another workspace. This also applies to moves at a workspace edge, but not overview drag.
 
