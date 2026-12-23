@@ -16,9 +16,8 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPos, ShowWindow, HWND_TOP,
-    SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_RESTORE,
+    GetWindowRect, IsIconic, IsWindow, SetWindowPos, ShowWindow, HWND_TOP, SET_WINDOW_POS_FLAGS,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
 };
 
 /// Check whether coordinates indicate MoveOffScreen sentinel placement.
@@ -1096,20 +1095,31 @@ fn restore_offscreen_windows(window_ids: &[WindowId], uncloak: bool) -> Result<u
 
 fn restore_managed_window_for_orderly_quit(
     window_id: WindowId,
+    identity: WindowIdentity,
     work_area: &Rect,
     monitor_rects: Option<&[Rect]>,
+    owner_answers: &mut HashMap<u32, bool>,
 ) -> Result<bool, Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return Err(Win32Error::WindowNotFound(window_id));
-        }
-        if IsIconic(hwnd).as_bool() {
+        if !window_identity_matches(hwnd, identity) || IsIconic(hwnd).as_bool() {
             return Ok(false);
         }
-        let Some(identity) = capture_window_identity(hwnd) else {
-            return Ok(false);
+        let answered = match owner_answers.get(&identity.thread_id).copied() {
+            Some(answered) => answered,
+            None => {
+                let answered = crate::placement::placement_owner_answers(hwnd, 50);
+                if !window_identity_matches(hwnd, identity) {
+                    return Ok(false);
+                }
+                owner_answers.insert(identity.thread_id, answered);
+                answered
+            }
         };
+        if !window_identity_matches(hwnd, identity) || IsIconic(hwnd).as_bool() {
+            return Ok(false);
+        }
+        // Measure after the probe so geometry changes during the wait do not produce a stale rect.
         let mut raw_rect = RECT::default();
         GetWindowRect(hwnd, &mut raw_rect).map_err(|e| {
             Win32Error::SetPositionFailed(format!(
@@ -1124,36 +1134,37 @@ fn restore_managed_window_for_orderly_quit(
             raw_rect.bottom - raw_rect.top,
         );
         let current_offscreen = queued_target_is_offscreen(&current_rect, monitor_rects);
-        let pending_target = crate::placement::pending_async_target(window_id, &current_rect);
-        let pending_offscreen = pending_target
-            .as_ref()
-            .is_some_and(|target| queued_target_is_offscreen(&target.rect, monitor_rects))
-            || crate::placement::is_placement_parked(window_id)
-            || crate::placement::has_in_flight_mover(window_id);
-        if !current_offscreen && !pending_offscreen {
-            return Ok(false);
-        }
+        let owner_wait = crate::placement::owner_wait_target(window_id, &current_rect)
+            .is_some_and(|target| queued_target_is_offscreen(&target, monitor_rects));
+        let is_marked = crate::placement::is_marked_placement_owner(window_id);
+        let is_parked = crate::placement::is_placement_parked(window_id);
+        let needs_async_guard = owner_wait || is_marked || is_parked;
 
-        let (restore_rect, preserve_size) = if current_offscreen {
+        let (restore_rect, preserve_size, use_async) = if current_offscreen {
             (
                 compute_restore_rect_from_offscreen(&current_rect, work_area),
                 false,
+                !answered,
             )
+        } else if !answered || needs_async_guard {
+            // Preserve current location with SWP_NOSIZE behind any pending off-screen
+            // frame even when async submission or park tracking has already cleared.
+            (current_rect, true, true)
         } else {
-            // Preserve visible or partially visible geometry against a pending off-screen move.
-            let nosize = IsZoomed(hwnd).as_bool()
-                || !pending_target
-                    .as_ref()
-                    .is_some_and(|target| target.has_size);
-            (current_rect, nosize)
-        };
-        if !window_identity_matches(hwnd, identity) || IsIconic(hwnd).as_bool() {
             return Ok(false);
+        };
+
+        if !use_async {
+            crate::placement::note_synchronous_move(window_id);
         }
         let frame_refresh = crate::window_style::frame_refresh(window_id, hwnd);
         let flags = SWP_NOZORDER
             | SWP_NOACTIVATE
-            | SWP_ASYNCWINDOWPOS
+            | if use_async {
+                SWP_ASYNCWINDOWPOS
+            } else {
+                SET_WINDOW_POS_FLAGS(0)
+            }
             | if preserve_size {
                 SWP_NOSIZE
             } else {
@@ -1178,11 +1189,46 @@ fn restore_managed_window_for_orderly_quit(
                 return Err(Win32Error::WindowNotFound(window_id));
             }
             return Err(Win32Error::SetPositionFailed(format!(
-                "Failed to queue orderly-quit restore for window {}: {}",
+                "Failed to restore managed window {} during orderly quit: {}",
                 window_id, e
             )));
         }
-        if pending_target.is_some() {
+        if let Some(mark) = frame_refresh {
+            crate::placement::clear_frame_refresh_at_target(
+                window_id,
+                hwnd,
+                mark,
+                restore_rect,
+                flags,
+            );
+        }
+        // WM_NULL does not prove older posted frames drained; queue the same final
+        // position after a direct restore when the owner may still apply one.
+        if !use_async && needs_async_guard && window_identity_matches(hwnd, identity) {
+            let guard_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+            crate::window_ops::record_set_window_pos(
+                "visibility::orderly_quit_restore_guard",
+                hwnd,
+                guard_flags,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                restore_rect.x,
+                restore_rect.y,
+                0,
+                0,
+                guard_flags,
+            );
+            if owner_wait {
+                crate::placement::record_queued_owner_position(
+                    window_id,
+                    restore_rect.x,
+                    restore_rect.y,
+                    Some((restore_rect.x, restore_rect.y)),
+                );
+            }
+        } else if use_async && owner_wait {
             if preserve_size {
                 crate::placement::record_queued_owner_position(
                     window_id,
@@ -1205,30 +1251,56 @@ fn restore_managed_window_for_orderly_quit(
     Ok(true)
 }
 
-/// Queue asynchronous restoration for managed windows during orderly quit.
+/// Restore managed windows during orderly quit.
 ///
-/// Restores non-minimized windows that are fully outside every monitor (or at
-/// sentinel coordinates when monitors are unavailable). Preserves current
-/// geometry when a visible or partially visible window still has a pending
-/// off-screen move queued. Always uses `SWP_ASYNCWINDOWPOS` so earlier posted
-/// moves cannot ordinarily undo it and hung owners never block quit.
+/// Captures admission-checked identities before stopping the mover or probing
+/// owners (at most once per GUI thread per batch). Responsive off-screen
+/// windows without an unmarked `owner_wait` are restored directly; hung or
+/// `owner_wait` off-screen windows receive an async restore. Visible hung,
+/// marked, parked, or `owner_wait` windows preserve their current location with
+/// `SWP_NOSIZE | SWP_ASYNCWINDOWPOS` behind any pending off-screen frame.
 pub fn restore_managed_windows_for_orderly_quit(
-    window_ids: &[WindowId],
+    windows: &[(WindowId, Option<u64>)],
 ) -> Result<usize, Win32Error> {
+    let captured = crate::placement::capture_batch_identities(windows);
     crate::placement::stop_placement_mover();
-    if window_ids.is_empty() {
+    if captured.is_empty() {
         return Ok(0);
     }
 
     let _dpi = RecoveryDpiContext::enter()?;
     let primary = get_primary_monitor()?;
     let monitor_rects = recovery_monitor_bounds("orderly-quit restore", |monitor| monitor.rect);
-    let (restored_count, failures) = restore_windows_moved_offscreen_with_work_area(
-        window_ids,
-        &primary.work_area,
-        monitor_rects.as_deref(),
-        restore_managed_window_for_orderly_quit,
-    );
+    let mut owner_answers: HashMap<u32, bool> = HashMap::new();
+    let mut restored_count = 0usize;
+    let mut failures = Vec::new();
+    for (window_id, identity) in captured {
+        match restore_managed_window_for_orderly_quit(
+            window_id,
+            identity,
+            &primary.work_area,
+            monitor_rects.as_deref(),
+            &mut owner_answers,
+        ) {
+            Ok(true) => restored_count += 1,
+            Ok(false) => {}
+            Err(e) if is_benign_side_effect_error(&e) => {
+                tracing::debug!(
+                    "Ignoring benign race during orderly-quit restore for {}: {}",
+                    window_id,
+                    e
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to restore managed window {} during orderly quit: {}",
+                    window_id,
+                    e
+                );
+                failures.push(format!("window {}: {}", window_id, e));
+            }
+        }
+    }
 
     if !failures.is_empty() {
         return Err(combine_operation_failures(

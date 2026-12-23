@@ -1783,12 +1783,30 @@ impl AppState {
         ws_vec.get_mut(idx)
     }
 
-    /// Partition managed windows into still-current and already-replaced
-    /// lifetimes using recorded admission tokens.
-    pub(crate) fn managed_window_ids_for_orderly_quit(&self) -> (Vec<u64>, Vec<u64>) {
-        self.all_managed_window_ids()
-            .into_iter()
-            .partition(|&wid| !self.managed_lifetime_replaced(wid))
+    /// Partition window IDs into still-current `(hwnd, expected_token)` entries
+    /// and already-replaced IDs using recorded admission tokens.
+    pub(crate) fn partition_managed_window_admissions(
+        &self,
+        window_ids: &[u64],
+    ) -> (Vec<(u64, Option<u64>)>, Vec<u64>) {
+        let mut current = Vec::new();
+        let mut stale = Vec::new();
+        for &wid in window_ids {
+            if self.managed_lifetime_replaced(wid) {
+                stale.push(wid);
+            } else {
+                current.push((wid, self.managed_lifetime_tokens.get(&wid).copied()));
+            }
+        }
+        (current, stale)
+    }
+
+    /// Partition managed windows into still-current `(hwnd, expected_token)`
+    /// entries and already-replaced IDs using recorded admission tokens.
+    pub(crate) fn managed_window_ids_for_orderly_quit(
+        &self,
+    ) -> (Vec<(u64, Option<u64>)>, Vec<u64>) {
+        self.partition_managed_window_admissions(&self.all_managed_window_ids())
     }
 
     pub(crate) fn invalidate_display_change_constraints(&mut self, needs_full: bool) {
@@ -1891,21 +1909,32 @@ pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_l
 
 /// Visibility recovery for orderly quit.
 ///
-/// Managed windows are restored asynchronously (never blocking on an unmarked
-/// hung sentinel or leaving a non-sentinel off-screen window stranded). Known
-/// replaced managed handles are excluded from both managed restore and
-/// unmanaged discovery.
+/// Captures admission tokens for managed windows before stopping the mover or
+/// enumerating the desktop. Known replaced managed handles are excluded from
+/// both managed restore and unmanaged discovery. Uncloaking runs even if the
+/// unmanaged pass fails early.
 pub(crate) fn run_orderly_quit_visibility_recovery(
-    managed_window_ids: &[u64],
+    managed_windows: &[(u64, Option<u64>)],
     stale_managed_ids: &[u64],
     context_label: &str,
 ) {
     use std::collections::HashSet;
 
-    let excluded: HashSet<u64> = managed_window_ids
+    match leopardwm_platform_win32::restore_managed_windows_for_orderly_quit(managed_windows) {
+        Ok(restored) if restored > 0 => {
+            info!(
+                "Restored or queued orderly-quit restoration for {} managed window(s)",
+                restored
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Orderly-quit managed window recovery failed: {}", e),
+    }
+
+    let excluded: HashSet<u64> = managed_windows
         .iter()
-        .chain(stale_managed_ids.iter())
-        .copied()
+        .map(|&(id, _)| id)
+        .chain(stale_managed_ids.iter().copied())
         .collect();
     let mut unmanaged_window_ids: Vec<u64> = enumerate_recovery_window_ids(context_label)
         .into_iter()
@@ -1914,19 +1943,6 @@ pub(crate) fn run_orderly_quit_visibility_recovery(
     unmanaged_window_ids.sort_unstable();
     unmanaged_window_ids.dedup();
 
-    match leopardwm_platform_win32::restore_managed_windows_for_orderly_quit(managed_window_ids) {
-        Ok(restored) if restored > 0 => {
-            info!(
-                "Queued orderly-quit restoration for {} managed window(s)",
-                restored
-            );
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("Orderly-quit managed window recovery failed: {}", e),
-    }
-
     restore_offscreen_and_uncloak_logged(&unmanaged_window_ids);
-    if unmanaged_window_ids.is_empty() {
-        leopardwm_platform_win32::dwm_uncloak_all();
-    }
+    leopardwm_platform_win32::dwm_uncloak_all();
 }

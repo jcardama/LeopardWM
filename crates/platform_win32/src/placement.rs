@@ -378,12 +378,11 @@ pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> 
     Ok(())
 }
 
-/// Park a batch of windows at the placement sentinel after probing each
-/// unmarked owner GUI thread at most once. Owners that miss the probe are
-/// marked for the placement mover and sealed instead of blocking the caller.
-pub fn park_windows_for_placement(window_ids: &[WindowId]) {
-    let mut owner_answers: HashMap<u32, bool> = HashMap::new();
-    for &window_id in window_ids {
+pub(crate) fn capture_batch_identities(
+    windows: &[(WindowId, Option<u64>)],
+) -> Vec<(WindowId, WindowIdentity)> {
+    let mut captured = Vec::with_capacity(windows.len());
+    for &(window_id, expected_token) in windows {
         let Ok(hwnd) = window_id_to_hwnd(window_id) else {
             continue;
         };
@@ -393,6 +392,27 @@ pub fn park_windows_for_placement(window_ids: &[WindowId]) {
         let Some(identity) = capture_window_identity(hwnd) else {
             continue;
         };
+        if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
+            continue;
+        }
+        captured.push((window_id, identity));
+    }
+    captured
+}
+
+/// Park a batch of windows at the placement sentinel after probing each
+/// unmarked owner GUI thread at most once. Owners that miss the probe are
+/// marked for the placement mover and sealed instead of blocking the caller.
+pub fn park_windows_for_placement(windows: &[(WindowId, Option<u64>)]) {
+    let captured = capture_batch_identities(windows);
+    let mut owner_answers: HashMap<u32, bool> = HashMap::new();
+    for (window_id, identity) in captured {
+        let Ok(hwnd) = window_id_to_hwnd(window_id) else {
+            continue;
+        };
+        if !window_identity_matches(hwnd, identity) {
+            continue;
+        }
         if !mover::is_marked(window_id) {
             let answered = match owner_answers.get(&identity.thread_id).copied() {
                 Some(answered) => answered,
@@ -2631,31 +2651,6 @@ pub fn pending_async_position(window_id: WindowId) -> bool {
             false
         }
     }
-}
-
-pub(crate) struct PendingAsyncTarget {
-    pub(crate) rect: Rect,
-    pub(crate) has_size: bool,
-}
-
-pub(crate) fn pending_async_target(
-    window_id: WindowId,
-    current: &Rect,
-) -> Option<PendingAsyncTarget> {
-    let submission = lock_async_positions()
-        .as_ref()
-        .and_then(|submissions| submissions.get(&window_id))
-        .copied()?;
-    let has_size = submission.size.is_some();
-    let (width, height) = submission.size.unwrap_or((current.width, current.height));
-    Some(PendingAsyncTarget {
-        rect: Rect::new(submission.x, submission.y, width, height),
-        has_size,
-    })
-}
-
-pub(crate) fn has_in_flight_mover(window_id: WindowId) -> bool {
-    mover::pending(window_id)
 }
 
 pub(crate) fn owner_wait_target(window_id: WindowId, current: &Rect) -> Option<Rect> {

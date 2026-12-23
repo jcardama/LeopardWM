@@ -787,3 +787,127 @@ fn orderly_quit_preserves_visible_with_pending_offscreen_and_respects_exclusions
         "already-replaced managed handle must not be restored as managed or via unmanaged discovery"
     );
 }
+
+// Defect regression: fails on 9f221ce7 because orderly quit always queues
+// SWP_ASYNCWINDOWPOS even for a responsive owner that ignores posted moves.
+#[test]
+fn orderly_quit_restores_marked_non_draining_owner_directly_before_posted_drain() {
+    if run_in_placement_test_process("tests::display_change_regression::slide_completion_parking::orderly_quit_restores_marked_non_draining_owner_directly_before_posted_drain") { return; }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+    let owner =
+        PlacementOwner::spawn_with_message_mode(Rect::new(48, 48, 160, 120), 0, false, true);
+    let (state, _placements) = classify_non_draining_owner(&owner);
+    let before_park = platform::get_window_chrome_rect(owner.window_id).unwrap();
+    let work_area = platform::get_primary_monitor().unwrap().work_area;
+    let target = Rect::new(
+        work_area.x,
+        work_area.y,
+        before_park.width,
+        before_park.height,
+    );
+    platform::move_window_offscreen(owner.window_id).unwrap();
+    assert!(wait_for_fixture(
+        || !platform::pending_async_position(owner.window_id),
+        Duration::from_secs(3)
+    ));
+    assert!(platform::is_move_offscreen_sentinel_rect(
+        &platform::get_window_chrome_rect(owner.window_id).unwrap()
+    ));
+
+    let began = Instant::now();
+    run_orderly_quit_recovery(state);
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "orderly quit blocked on responsive non-draining owner: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        platform::get_window_chrome_rect(owner.window_id),
+        Some(target),
+        "responsive non-draining owner was not restored directly before posted drain"
+    );
+}
+
+// Defect regression: fails on 9f221ce7 because return apply_layout clears
+// ASYNC_POSITIONS and GLOBAL_CLOAKED and quit cancels the mover, so no preserve
+// move is queued behind the stale off-screen exit frame.
+#[test]
+fn orderly_quit_preserves_visible_hung_owner_after_slide_return_clears_tracking() {
+    if run_in_placement_test_process("tests::display_change_regression::slide_completion_parking::orderly_quit_preserves_visible_hung_owner_after_slide_return_clears_tracking") { return; }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+    let monitors = platform::enumerate_monitors().unwrap();
+    let primary = monitors.iter().find(|m| m.is_primary).unwrap();
+    let original = Rect::new(
+        primary.work_area.x + 120,
+        primary.work_area.y + 90,
+        160,
+        120,
+    );
+    let offscreen_x = offscreen_non_sentinel_x(&monitors, 160, 1000);
+    let hung = paused_owner(original);
+    let entering = PlacementOwner::spawn_at(Rect::new(400, 48, 160, 120));
+    entering.resume();
+
+    // Queue a non-sentinel off-screen exit frame while the owner is paused.
+    let config = platform::PlatformConfig {
+        monitor_rects: monitors.iter().map(|m| m.rect).collect(),
+    };
+    let mut cache = platform::PlacementCache::new();
+    let exit_frame = WindowPlacement {
+        window_id: hung.window_id,
+        rect: Rect::new(offscreen_x, original.y, original.width, original.height),
+        visibility: Visibility::OffScreenLeft,
+        column_index: 0,
+        row_index: 0,
+    };
+    platform::apply_animation_placements(&[exit_frame], &config, &mut cache, &HashSet::new())
+        .unwrap();
+
+    // Normal slide completion marks the hung owner and parks it.
+    let mut state = slide_to_peer(&[hung.window_id], &entering);
+    assert!(platform::is_placement_parked(hung.window_id));
+
+    // Return before wake clears ASYNC_POSITIONS and uncloaks the window.
+    return_to_workspace_zero(&mut state);
+    state.apply_layout().unwrap();
+    assert!(!platform::is_placement_parked(hung.window_id));
+    assert_eq!(
+        platform::get_window_chrome_rect(hung.window_id),
+        Some(original)
+    );
+
+    // Orderly quit immediately cancels the mover (no wait for 2 s expiry).
+    let began = Instant::now();
+    run_orderly_quit_recovery(state);
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "orderly quit blocked on hung visible owner: {:?}",
+        began.elapsed()
+    );
+
+    hung.control.release();
+    hung.resume();
+    assert!(
+        wait_for_fixture(
+            || hung.control.moves.lock().unwrap().len() >= 2,
+            Duration::from_secs(3)
+        ),
+        "owner never processed stale exit frame and orderly-quit preserve move"
+    );
+    let moves = hung.control.moves.lock().unwrap().clone();
+    let stale_idx = moves.iter().position(|&pos| pos.0 == offscreen_x);
+    let preserve_idx = moves
+        .iter()
+        .rposition(|&pos| pos == (original.x, original.y));
+    assert!(
+        stale_idx.is_some() && preserve_idx.is_some() && stale_idx < preserve_idx,
+        "preserve move did not follow stale off-screen frame: {moves:?}"
+    );
+    assert_eq!(
+        platform::get_window_chrome_rect(hung.window_id),
+        Some(original),
+        "visible hung owner ended off-screen after waking: {moves:?}"
+    );
+}

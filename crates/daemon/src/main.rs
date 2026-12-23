@@ -851,23 +851,18 @@ async fn stop_animation_worker_and_run_recovery(
     // dequeue buffered frames — those are no-ops only because
     // begin_shutdown_or_revert latched apply_worker_cancelled. Async
     // SWP_ASYNCWINDOWPOS work and timed-out apply workers may still complete.
-    let (orderly_quit, managed_window_ids, stale_managed_ids) = {
-        let state = state.lock().await;
-        let orderly_quit = !state.skip_orderly_quit_recovery;
-        if orderly_quit {
-            let (current, stale) = state.managed_window_ids_for_orderly_quit();
-            (true, current, stale)
-        } else {
-            (false, state.all_managed_window_ids(), Vec::new())
-        }
-    };
-    if orderly_quit {
+    let state = state.lock().await;
+    if !state.skip_orderly_quit_recovery {
+        let (managed_windows, stale_managed_ids) = state.managed_window_ids_for_orderly_quit();
+        drop(state);
         run_orderly_quit_visibility_recovery(
-            &managed_window_ids,
+            &managed_windows,
             &stale_managed_ids,
             "post-animation-worker",
         );
     } else {
+        let managed_window_ids = state.all_managed_window_ids();
+        drop(state);
         run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
     }
 }
