@@ -66,6 +66,54 @@ mod tests {
     }
 
     #[test]
+    fn single_column_preview_preserves_manual_state_until_real_column_opens() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+        for manual in [false, true] {
+            for merge in [false, true] {
+                for insert_real in [false, true] {
+                    let mut ws = Workspace::with_gaps(0, 0);
+                    ws.insert_window(1, Some(400)).unwrap();
+                    ws.set_single_column_full_width(true);
+                    if manual {
+                        ws.set_column_width(0, 400).unwrap();
+                    }
+                    if merge {
+                        ws.insert_window_in_column(PREVIEW_WINDOW_ID, 0).unwrap();
+                    } else {
+                        ws.insert_column_at_row(Column::new(PREVIEW_WINDOW_ID, 300), 0, 1);
+                    }
+                    let width = |ws: &Workspace, id| {
+                        ws.compute_placements(viewport)
+                            .into_iter()
+                            .find(|placement| placement.window_id == id)
+                            .unwrap()
+                            .rect
+                            .width
+                    };
+                    assert_eq!(width(&ws, 1), if merge && !manual { 1000 } else { 400 });
+                    assert_eq!(
+                        width(&ws, PREVIEW_WINDOW_ID),
+                        if merge { width(&ws, 1) } else { 300 }
+                    );
+                    if insert_real {
+                        ws.insert_column_at_row(Column::new(2, 300), 0, 1);
+                        assert_eq!(width(&ws, 1), 400);
+                    }
+                    ws.remove_window(PREVIEW_WINDOW_ID).unwrap();
+                    assert_eq!(
+                        width(&ws, 1),
+                        if manual || insert_real { 400 } else { 1000 }
+                    );
+                    if insert_real {
+                        ws.remove_window(2).unwrap();
+                        assert_eq!(width(&ws, 1), 1000);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn single_column_height_only_mouse_resize_preserves_derived_width() {
         let viewport = Rect::new(0, 0, 1000, 800);
         for snap in [false, true] {

@@ -102,6 +102,13 @@ impl Workspace {
             .unwrap_or(0)
     }
 
+    fn is_manual_marker_column(&self, column: &Column) -> bool {
+        column
+            .windows()
+            .iter()
+            .any(|window| *window != PREVIEW_WINDOW_ID && !self.minimized_windows.contains(window))
+    }
+
     pub(crate) fn single_column_manual_for_row(&self, row_idx: usize) -> bool {
         let Some(row) = self.rows.get(row_idx) else {
             return false;
@@ -113,7 +120,7 @@ impl Workspace {
         let mut active = row
             .columns
             .iter()
-            .filter(|column| self.is_column_active(column));
+            .filter(|column| self.is_manual_marker_column(column));
         let Some(column) = active.next() else {
             *marker = None;
             return false;
@@ -126,7 +133,14 @@ impl Workspace {
             *marker = None;
             return false;
         }
-        *marker = Some(column.windows().to_vec());
+        *marker = Some(
+            column
+                .windows()
+                .iter()
+                .copied()
+                .filter(|window| *window != PREVIEW_WINDOW_ID)
+                .collect(),
+        );
         true
     }
 
@@ -141,12 +155,19 @@ impl Workspace {
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| self.is_column_active(column));
+            .filter(|(_, column)| self.is_manual_marker_column(column));
         let Some((index, column)) = active.next() else {
             return;
         };
         if index == col_idx && active.next().is_none() {
-            *row.single_column_manual.borrow_mut() = Some(column.windows().to_vec());
+            *row.single_column_manual.borrow_mut() = Some(
+                column
+                    .windows()
+                    .iter()
+                    .copied()
+                    .filter(|window| *window != PREVIEW_WINDOW_ID)
+                    .collect(),
+            );
         }
     }
 

@@ -9727,17 +9727,114 @@ fn single_column_cancelled_drag_restores_manual_width() {
     let ws = state.focused_workspace_mut().unwrap();
     ws.insert_window(hwnd, Some(400)).unwrap();
     ws.set_column_width(0, 400).unwrap();
-    seed_drag_session(&mut state, hwnd);
+    state.handle_window_event(WindowEvent::MoveSizeStart(hwnd, None));
+    assert!(
+        state
+            .drag_state
+            .as_ref()
+            .unwrap()
+            .source_single_column_manual
+    );
     let ws = state.focused_workspace_mut().unwrap();
     ws.remove_window(hwnd).unwrap();
     let drag = state.drag_state.as_mut().unwrap();
     drag.removed_from_source = true;
-    drag.source_column_width = Some(400);
-    drag.source_single_column_manual = true;
     assert!(state.cancel_drag_for_workspace_switch());
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.columns()[0].width(), 400);
     assert_eq!(ws.effective_column_width(0, &ws.columns()[0], 1920), 400);
+}
+
+#[test]
+fn single_column_apply_keeps_scroll_animation_to_valid_target() {
+    for (target, animating) in [(0.0, true), (100.0, false)] {
+        let mut config = test_config();
+        config.layout.single_column_full_width = true;
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.paused = false;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(400)).unwrap();
+        ws.set_scroll_offset(500.0);
+        ws.animate_scroll_to(
+            target,
+            Some(200),
+            Some(leopardwm_core_layout::Easing::Linear),
+        );
+        state.apply_layout().unwrap();
+        let ws = state.focused_workspace_mut().unwrap();
+        assert_eq!(ws.is_animating(), animating);
+        assert_eq!(ws.scroll_offset(), if animating { 500.0 } else { 0.0 });
+        if animating {
+            ws.tick_animation(200);
+            assert_eq!(ws.scroll_offset(), 0.0);
+        }
+    }
+}
+
+#[test]
+fn single_column_drag_preview_cancel_and_drop_preserve_marker_until_drop() {
+    for drop in [false, true] {
+        let mut config = test_config();
+        config.layout.single_column_full_width = true;
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.paused = false;
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        for id in [100, 200] {
+            state
+                .injected_window_info
+                .insert(id, make_test_window_info(id));
+        }
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window(200, Some(400)).unwrap();
+        ws.set_column_width(0, 400).unwrap();
+        ws.focus_row(1);
+        ws.insert_window(100, Some(300)).unwrap();
+        state.handle_window_event(WindowEvent::MoveSizeStart(100, None));
+        let target = state.snapshot_layout()[&200];
+        let x = target.x + target.width + 100;
+        let y = target.y + target.height / 2;
+        state.update_drag_hint_at(100, x, y, 1, false);
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(
+            ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap().0,
+            0
+        );
+        assert!(ws.single_column_is_manual(0, 0));
+        assert_eq!(
+            ws.effective_column_width(0, &ws.rows()[0].columns()[0], 1920),
+            400
+        );
+        if drop {
+            let drag = state.drag_state.take().unwrap();
+            state.finalize_drag_merge(100, &drag, 1, &Rect::new(x, y, 300, 300), None);
+            let ws = state.focused_workspace_mut().unwrap();
+            assert_eq!(ws.find_window_location_rc(100).unwrap().0, 0);
+            ws.remove_window(100).unwrap();
+            assert_eq!(
+                ws.effective_column_width(0, &ws.rows()[0].columns()[0], 1920),
+                1920
+            );
+        } else {
+            state.cancel_drag_for_workspace_switch();
+            let ws = state.focused_workspace().unwrap();
+            assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+            assert_eq!(
+                ws.effective_column_width(0, &ws.rows()[0].columns()[0], 1920),
+                400
+            );
+        }
+    }
 }
 
 #[test]

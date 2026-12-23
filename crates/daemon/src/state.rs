@@ -132,7 +132,7 @@ pub(crate) const MIN_SET_WIDTH_FRACTION: f64 = 0.1;
 pub(crate) const MAX_SET_WIDTH_FRACTION: f64 = 1.0;
 /// Sentinel window ID used as a placeholder during drag to reserve space in the
 /// target column without moving the real window.
-pub(crate) const DRAG_PLACEHOLDER_HWND: u64 = u64::MAX;
+pub(crate) const DRAG_PLACEHOLDER_HWND: u64 = leopardwm_core_layout::PREVIEW_WINDOW_ID;
 
 /// Allow transient all-core CPU pressure without pausing tiling; 5s also matches
 /// Windows' approximate hung-app timeout.

@@ -31,6 +31,9 @@ pub(crate) fn default_column_width_value() -> i32 {
 /// Window identifier; on Windows, typically an HWND cast to `u64`.
 pub type WindowId = u64;
 
+/// Reserved window ID for a transient drag preview.
+pub const PREVIEW_WINDOW_ID: WindowId = u64::MAX;
+
 #[derive(Debug, Error)]
 pub enum LayoutError {
     #[error("Column index {0} is out of bounds (max: {1})")]

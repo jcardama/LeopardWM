@@ -1088,7 +1088,9 @@ impl Workspace {
             if bounds.contains(&target)
                 && (bounds.contains(&current)
                     || authorized
-                    || ((self.center_columns != CenterColumns::Off || self.rows.len() > 1)
+                    || ((self.center_columns != CenterColumns::Off
+                        || self.rows.len() > 1
+                        || self.single_column_full_width)
                         && self.fullscreen_window.is_none()
                         && self.rows[row_idx].active_animation.is_some()))
             {
