@@ -38774,3 +38774,124 @@ fn test_focus_wrap_fullscreen_monocle_wraps() {
     assert_eq!(ws.focused_window(), Some(200));
     assert_eq!(ws.fullscreen_window_id(), Some(200));
 }
+
+#[test]
+fn tab_strip_hidden_when_row_too_short_for_reserve() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let monitor = MonitorInfo {
+        monitor_path: None,
+        id: 1,
+        rect: Rect::new(0, 0, 1280, 720),
+        work_area: Rect::new(0, 0, 1280, 720),
+        is_primary: true,
+        device_name: "DISPLAY1".to_string(),
+        scale_factor: 1.0,
+    };
+    let mut state = AppState::new_with_config(test_config(), vec![monitor]);
+    state.paused = false;
+    let (tx, _rx) = std::sync::mpsc::channel();
+    state.tab_strip_action_tx = Some(tx);
+
+    {
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.set_gap(0);
+        ws.set_outer_gaps(0, 0, 0, 0);
+        ws.set_row_gap(10);
+        ws.set_row_layout(&[0.95, 0.05]);
+        ws.set_tab_strip_reserve_px(38);
+
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+
+        ws.focus_row(1);
+        ws.insert_window(3, Some(400)).unwrap();
+        ws.insert_window_in_column(4, 0).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+    }
+
+    state.update_tab_strip_for_animation();
+    assert!(state.tab_strip_overlays.contains_key(&(1, 0, 0, 0)));
+    assert!(!state.tab_strip_overlays.contains_key(&(1, 0, 1, 0)));
+
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_row_layout(&[0.05, 0.95]);
+    state.update_tab_strip_for_animation();
+    assert!(!state.tab_strip_overlays.contains_key(&(1, 0, 0, 0)));
+    assert!(state.tab_strip_overlays.contains_key(&(1, 0, 1, 0)));
+}
+
+#[test]
+fn tab_strip_fractional_scale_stays_inside_row() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    for (scale, strip_height, gap) in [
+        (1.25, 27, 10),
+        (1.25, 30, 10),
+        (1.5, 27, 9),
+        (1.75, 30, 10),
+        (1.0, 28, 10),
+    ] {
+        let mut cfg = test_config();
+        cfg.appearance.tab_strip_height = strip_height;
+        cfg.layout.gap = gap;
+        cfg.layout.outer_gap_left = 0;
+        cfg.layout.outer_gap_right = 0;
+        cfg.layout.outer_gap_top = 0;
+        cfg.layout.outer_gap_bottom = 0;
+        cfg.layout.rows.gap = 10;
+        cfg.layout.rows.split = vec!["50%".to_string(), "50%".to_string()];
+
+        let monitor = MonitorInfo {
+            monitor_path: None,
+            id: 1,
+            rect: Rect::new(0, 0, 1280, 720),
+            work_area: Rect::new(0, 0, 1280, 720),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: scale,
+        };
+        let mut state = AppState::new_with_config(cfg, vec![monitor]);
+        state.paused = false;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        state.tab_strip_action_tx = Some(tx);
+
+        {
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.focus_row(1);
+            ws.insert_window(1, Some(400)).unwrap();
+            ws.insert_window_in_column(2, 0).unwrap();
+            ws.toggle_focused_column_tabbed_mode();
+            ws.set_active_tab(0, 0).unwrap();
+        }
+
+        state.update_tab_strip_for_animation();
+
+        let viewport = state.layout_viewport(1);
+        let ws = state.focused_workspace().unwrap();
+        let row_rect = ws.row_rects(viewport)[1];
+        let placements = ws.compute_placements(viewport);
+        let active = placements.iter().find(|p| p.window_id == 1).unwrap();
+        let (_x, strip_y, _w, strip_h) = state.tab_strip_overlays[&(1, 0, 1, 0)]
+            .tab_screen_rect(0)
+            .unwrap();
+
+        assert_eq!(
+            strip_y, row_rect.y,
+            "scale={scale} strip={strip_height} gap={gap}: strip top escaped row"
+        );
+        assert_eq!(
+            strip_h,
+            leopardwm_platform_win32::scale_px(strip_height as i32, scale),
+            "scale={scale} strip={strip_height} gap={gap}"
+        );
+        assert!(
+            strip_y + strip_h <= active.rect.y,
+            "scale={scale} strip={strip_height} gap={gap}: strip overlaps active tab"
+        );
+        if scale == 1.0 {
+            assert_eq!(active.rect.y - (strip_y + strip_h), gap);
+        }
+    }
+}

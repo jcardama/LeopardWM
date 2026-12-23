@@ -19,6 +19,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **With `mouse_follows_focus` enabled, focusing a window across a workspace switch or horizontal scroll animation now moves the pointer to its settled position instead of the top-left corner of the screen.** (#265)
 - **The watchdog now starts and supervises the daemon even when its log folder or a log file is redirected or cannot be opened.** Redirected paths are still refused, working log files keep recording, and daemon stderr is discarded only when its error log cannot be opened.
 - **Windows in a stacked column no longer keep taking more height from neighboring windows on every layout pass.** (#212)
+- **The active window in a tabbed column now stays visible in very short rows.** When a row is too short for the strip and a matching active tab, the strip hides and returns once the row is tall enough. At fractional display scaling, the strip also stays inside its row.
 
 ## 0.4.6
 

@@ -548,6 +548,7 @@ impl AppState {
         let monitor_ids: Vec<isize> = self.workspaces.keys().copied().collect();
         for monitor in monitor_ids {
             let ws_idx = self.active_workspace_idx(monitor);
+            let viewport = self.layout_viewport(monitor);
             let Some(ws_vec) = self.workspaces.get(&monitor) else {
                 continue;
             };
@@ -565,6 +566,9 @@ impl AppState {
             for (row_idx, row) in ws.rows().iter().enumerate() {
                 for (col_idx, col) in row.columns().iter().enumerate() {
                     if !col.is_tabbed() {
+                        continue;
+                    }
+                    if !ws.column_has_tab_strip_room(row_idx, col_idx, viewport) {
                         continue;
                     }
                     let Some(visible_tab) = col.effective_visible_tab(|w| ws.is_minimized(w))
@@ -586,13 +590,15 @@ impl AppState {
                     let content_rect = self
                         .expected_physical_rect(visible_hwnd)
                         .unwrap_or(content_rect);
-                    let strip_height =
-                        (self.config.appearance.tab_strip_height as f64 * scale).round() as i32;
-                    let bottom_gap = (self.config.layout.gap.max(0) as f64 * scale).round() as i32;
+                    let strip = crate::helpers::scale_tab_strip(
+                        self.config.appearance.tab_strip_height,
+                        self.config.layout.gap,
+                        scale,
+                    );
                     let strip_rect = crate::physical_placement::tab_strip_rect(
                         content_rect,
-                        strip_height,
-                        bottom_gap,
+                        strip.height,
+                        strip.gap,
                     );
                     let Some(rect) = self.project_decoration_rect(visible_hwnd, strip_rect) else {
                         continue;

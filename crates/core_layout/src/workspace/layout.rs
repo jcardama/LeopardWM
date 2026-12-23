@@ -73,18 +73,42 @@ impl Workspace {
         }
     }
 
-    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
-        let reserve = if column.is_tabbed() {
-            self.tab_strip_reserve_px.max(0)
+    fn effective_tab_strip_reserve(&self, column: &Column, row_height: i32) -> i32 {
+        if !column.is_tabbed() {
+            return 0;
+        }
+        let reserve = self.tab_strip_reserve_px.max(0);
+        if reserve > 0 && row_height.saturating_sub(reserve) >= reserve {
+            reserve
         } else {
             0
-        };
+        }
+    }
+
+    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
+        let reserve = self.effective_tab_strip_reserve(column, row_height);
         let usable_height = row_height.saturating_sub(reserve).max(0);
         let gaps = self
             .gap
             .max(0)
             .saturating_mul(count.saturating_sub(1) as i32);
         (reserve, (usable_height - gaps).max(0))
+    }
+
+    /// Whether the tabbed column at `(row_idx, col_idx)` currently keeps its tab strip reserve.
+    pub fn column_has_tab_strip_room(
+        &self,
+        row_idx: usize,
+        col_idx: usize,
+        viewport: Rect,
+    ) -> bool {
+        let Some(row_height) = self.row_rects(viewport).get(row_idx).map(|r| r.height) else {
+            return false;
+        };
+        let Some(column) = self.column_for_row(row_idx, col_idx) else {
+            return false;
+        };
+        self.effective_tab_strip_reserve(column, row_height) > 0
     }
 
     /// Height available to the tiled windows in this window's column.

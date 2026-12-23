@@ -6849,7 +6849,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "small tabbed rows reserve the entire row height for the tab strip"]
     fn test_small_tabbed_row_keeps_active_window_visible() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.set_row_gap(10);
@@ -6874,7 +6873,34 @@ mod tests {
 
         let active = placements.iter().find(|p| p.window_id == 3).unwrap();
         assert_eq!(active.visibility, Visibility::Visible);
-        assert!(active.rect.height > 0, "active tab has no usable height");
+        assert_eq!(active.rect, Rect::new(0, 685, 400, 35));
+
+        let inactive = placements.iter().find(|p| p.window_id == 4).unwrap();
+        assert_ne!(inactive.visibility, Visibility::Visible);
+        assert_eq!(inactive.rect.width, 0);
+        assert_eq!(inactive.rect.height, 0);
+    }
+
+    #[test]
+    fn tab_strip_reserve_boundary_requires_equal_height_for_active_tab() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_tab_strip_reserve_px(38);
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+        ws.set_active_tab(0, 0).unwrap();
+
+        for (row_height, expected_rect) in [
+            (76, Rect::new(0, 38, 400, 38)),
+            (75, Rect::new(0, 0, 400, 75)),
+            (120, Rect::new(0, 38, 400, 82)),
+        ] {
+            let viewport = Rect::new(0, 0, 1280, row_height);
+            let placements = ws.compute_placements(viewport);
+            let active = placements.iter().find(|p| p.window_id == 1).unwrap();
+            assert_eq!(active.visibility, Visibility::Visible);
+            assert_eq!(active.rect, expected_rect);
+        }
     }
 
     #[test]

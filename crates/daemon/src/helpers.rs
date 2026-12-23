@@ -53,6 +53,32 @@ pub(crate) fn taskbar_button_action(
     }
 }
 
+/// Scaled tab strip geometry where `height + gap == reserve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScaledTabStrip {
+    pub height: i32,
+    pub gap: i32,
+    pub reserve: i32,
+}
+
+/// Derive the scaled strip gap from the rounded reserve so separate rounding
+/// cannot push the strip top above the row top at fractional DPI scales.
+pub(crate) fn scale_tab_strip(
+    tab_strip_height: u32,
+    gap: i32,
+    scale_factor: f64,
+) -> ScaledTabStrip {
+    let raw_height = tab_strip_height.min(i32::MAX as u32) as i32;
+    let raw_reserve = raw_height.saturating_add(gap.max(0));
+    let reserve = scale_px(raw_reserve, scale_factor).max(0);
+    let height = scale_px(raw_height, scale_factor).clamp(0, reserve);
+    ScaledTabStrip {
+        height,
+        gap: reserve - height,
+        reserve,
+    }
+}
+
 /// Config distances are logical pixels (96 DPI); workspace distances are
 /// scaled for the monitor.
 pub(crate) struct ScaledLayoutParams {
@@ -89,9 +115,8 @@ impl ScaledLayoutParams {
         // active tab — same spacing as between adjacent columns and
         // within a Vertical column. Reusing `layout.gap` keeps the
         // visual rhythm consistent across the workspace.
-        let strip_height = appearance.tab_strip_height.min(i32::MAX as u32) as i32;
-        let strip_with_gap = strip_height.saturating_add(layout.gap.max(0));
-        let tab_strip_reserve_px = scale_px(strip_with_gap, scale_factor);
+        let tab_strip_reserve_px =
+            scale_tab_strip(appearance.tab_strip_height, layout.gap, scale_factor).reserve;
 
         let base = viewport_width
             .saturating_sub(outer_gap_left.max(0))
