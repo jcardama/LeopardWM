@@ -1468,6 +1468,32 @@ mod tests {
     }
 
     #[test]
+    fn arrows_pass_a_fullscreen_window_and_leave_it_fullscreen() {
+        for follows in [true, false] {
+            for floating in [None, Some(false), Some(true)] {
+                let mut state = navigation_state();
+                state.config.behavior.fullscreen_follows_focus = follows;
+                let ws = workspace(&mut state, 0);
+                if let Some(pinned) = floating {
+                    ws.add_floating(301, Rect::new(2000, 100, 400, 300))
+                        .unwrap();
+                    assert!(!pinned || ws.set_floating_pinned(301, true));
+                }
+                ws.toggle_fullscreen();
+                let fullscreen = ws.fullscreen_window_id();
+                state.previous_focused_hwnd = Some(if floating.is_some() { 301 } else { 101 });
+                open(&mut state);
+                navigate(&mut state, OverviewDirection::Down);
+                assert_eq!(sent(&state).0, 1);
+                navigate(&mut state, OverviewDirection::Up);
+                assert_eq!(sent(&state).0, 0);
+                assert!(fullscreen.is_some());
+                assert_eq!(workspace(&mut state, 0).fullscreen_window_id(), fullscreen);
+            }
+        }
+    }
+
+    #[test]
     fn arrows_stop_at_the_last_workspace_unless_configured_to_wrap() {
         use OverviewDirection::*;
         for (wrap, expected) in [

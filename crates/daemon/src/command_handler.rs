@@ -987,7 +987,8 @@ impl AppState {
         // follows focus (#43) must not warp when navigation leaves focus unchanged.
         let focus_before = (self.config.behavior.mouse_follows_focus && is_focus_navigation(&cmd))
             .then_some(self.previous_focused_hwnd);
-        if let Some(resp) = self.apply_floating_policy(&cmd) {
+        let passed = self.pass_fullscreen_on_strip(&cmd);
+        if let Some(resp) = passed.or_else(|| self.apply_floating_policy(&cmd)) {
             self.warp_cursor_if_focus_moved(focus_before);
             return resp;
         }
@@ -1714,6 +1715,30 @@ impl AppState {
         }
     }
 
+    fn focus_across_edge(&mut self, up: bool) -> IpcResponse {
+        let cmd = if up {
+            IpcCommand::WorkspacePrev
+        } else {
+            IpcCommand::WorkspaceNext
+        };
+        let wrap = self.focus_edge_wrap() == WorkspaceEdgeWrap::Wrap;
+        self.handle_workspace_prev_next(cmd, wrap)
+    }
+
+    /// On the strip overview Up and Down go straight past a fullscreen window,
+    /// the only one its workspace shows, and leave it fullscreen.
+    fn pass_fullscreen_on_strip(&mut self, cmd: &IpcCommand) -> Option<IpcResponse> {
+        let up = match cmd {
+            IpcCommand::FocusUp => true,
+            IpcCommand::FocusDown => false,
+            _ => return None,
+        };
+        let fullscreen = self
+            .focused_workspace()
+            .is_some_and(|ws| ws.is_fullscreen());
+        (self.open_strip.is_some() && fullscreen).then(|| self.focus_across_edge(up))
+    }
+
     fn focus_vertical(&mut self, up: bool) -> IpcResponse {
         let edge_wrap = self.focus_edge_wrap();
         let empty_workspace = self.focused_workspace().is_some_and(|ws| ws.is_empty());
@@ -1732,14 +1757,7 @@ impl AppState {
                 || self.focus_at_vertical_edge(up)
                 || (self.open_strip.is_some() && self.no_window_beyond_focus(up)))
         {
-            return self.handle_workspace_prev_next(
-                if up {
-                    IpcCommand::WorkspacePrev
-                } else {
-                    IpcCommand::WorkspaceNext
-                },
-                edge_wrap == WorkspaceEdgeWrap::Wrap,
-            );
+            return self.focus_across_edge(up);
         }
         self.execute_workspace_command(false, true, |ws, vw| {
             let source_row = ws.focused_row();
