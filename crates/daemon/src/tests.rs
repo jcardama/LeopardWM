@@ -5894,6 +5894,263 @@ fn test_body_preview_to_same_column_and_gap_reorder_starts_from_preview_without_
     }
 }
 
+fn live_reorder_three_column_drag_fixture(reduce_motion: bool) -> (AppState, (i32, i32), Rect) {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = reduce_motion;
+    state.config.animation.layout_duration_ms = if reduce_motion { 0 } else { 1_000_000 };
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    {
+        let workspace = state.focused_workspace_mut().unwrap();
+        workspace.insert_window(100, Some(500)).unwrap();
+        workspace.insert_window(200, Some(600)).unwrap();
+        workspace.insert_window(300, Some(500)).unwrap();
+        workspace.focus_window(200).unwrap();
+    }
+    for hwnd in [100, 200, 300] {
+        state
+            .injected_window_info
+            .insert(hwnd, make_test_window_info(hwnd));
+    }
+    let dragged_rect = *state.snapshot_layout().get(&200).unwrap();
+    let cursor = (
+        dragged_rect.x + dragged_rect.width / 2,
+        dragged_rect.y + 100,
+    );
+    state.drag_state = Some(DragState {
+        hwnd: 200,
+        is_tiled: true,
+        drop_toggled: false,
+        start_visible_rect: Some(dragged_rect),
+        source_monitor: 1,
+        source_workspace_idx: 0,
+        source_row: 0,
+        source_window_slot: 0,
+        current_row_index: 0,
+        current_column_index: 1,
+        last_drop_target: None,
+        last_hint_update: None,
+        preview_reorders: None,
+        removed_from_source: false,
+        preview_mode: crate::state::DragPreviewMode::None,
+        target_column_peers: Vec::new(),
+        source_column_peers: Vec::new(),
+        source_column_snapshot: None,
+        source_fallback_tab: None,
+        source_maximized_column: None,
+        source_left_neighbor: None,
+        source_column_width: None,
+        reorder_highlight_active: false,
+    });
+    state.update_drag_hint_at(200, cursor.0, cursor.1, 1, true);
+    assert!(state.drag_state.as_ref().unwrap().reorder_highlight_active);
+    let initial_hint = match state.pending_drag_hint {
+        Some(DragHintAction::ShowGhost { rect }) => rect,
+        ref other => panic!("expected initial reorder ShowGhost, got {other:?}"),
+    };
+    assert_eq!(initial_hint, dragged_rect);
+    (state, cursor, initial_hint)
+}
+
+fn live_reorder_actual_column_rect(state: &AppState, hwnd: u64) -> (usize, Rect) {
+    let viewport = state.layout_viewport(1);
+    let ws = state.focused_workspace().unwrap();
+    let (row, col, _) = ws
+        .find_window_location_rc(hwnd)
+        .expect("dragged window present");
+    let rect = ws
+        .compute_placements_animated(viewport)
+        .into_iter()
+        .filter(|p| {
+            p.row_index == row
+                && p.column_index == col
+                && p.visibility == leopardwm_core_layout::Visibility::Visible
+        })
+        .map(|p| p.rect)
+        .reduce(|a, b| {
+            let min_x = a.x.min(b.x);
+            let min_y = a.y.min(b.y);
+            let max_right = (a.x + a.width).max(b.x + b.width);
+            let max_bottom = (a.y + a.height).max(b.y + b.height);
+            Rect::new(min_x, min_y, max_right - min_x, max_bottom - min_y)
+        })
+        .expect("dragged column visible rect");
+    (col, rect)
+}
+
+fn assert_live_reorder_drop_clean(
+    state: &mut AppState,
+    cursor: (i32, i32),
+    expected_col: usize,
+    expected_rect: Rect,
+    label: &str,
+) {
+    state.finish_tiled_drop_at(200, 1, 1, &expected_rect, cursor, true, None);
+    assert!(state.drag_state.is_none(), "{label}: drag state cleared");
+    assert!(
+        matches!(state.pending_drag_hint, Some(DragHintAction::Hide)),
+        "{label}: drag hint hidden on drop, got {:?}",
+        state.pending_drag_hint
+    );
+    let ws = state.focused_workspace().unwrap();
+    let occurrences: Vec<_> = ws
+        .rows()
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.columns().iter().enumerate().flat_map(move |(c, col)| {
+                col.windows()
+                    .iter()
+                    .filter(|&&w| w == 200)
+                    .map(move |_| (r, c))
+            })
+        })
+        .collect();
+    assert_eq!(
+        occurrences,
+        vec![(0, expected_col)],
+        "{label}: dragged window must appear once in the highlighted column"
+    );
+    for (col_idx, col) in ws.rows()[0].columns().iter().enumerate() {
+        assert!(
+            !col.is_empty(),
+            "{label}: column {col_idx} must not be empty"
+        );
+    }
+}
+
+#[test]
+fn test_live_reorder_drag_highlight_follows_column_on_neighbor_close_or_minimize() {
+    for (side, neighbor) in [("left", 100), ("right", 300)] {
+        for event_kind in ["destroyed", "minimized"] {
+            let label = format!("{side}_{event_kind}");
+            let (mut state, cursor, before_highlight) =
+                live_reorder_three_column_drag_fixture(false);
+            state.pending_drag_hint = None;
+
+            let event = match event_kind {
+                "destroyed" => leopardwm_platform_win32::WindowEvent::Destroyed(neighbor),
+                "minimized" => leopardwm_platform_win32::WindowEvent::Minimized(neighbor, 100),
+                _ => unreachable!(),
+            };
+            state.handle_window_event(event);
+
+            let duration = state.config.animation.layout_duration_ms;
+            state.tick_animations(duration);
+            state.refresh_live_reorder_drag_hint();
+
+            let (actual_col, actual_rect) = live_reorder_actual_column_rect(&state, 200);
+            let highlight = match state.pending_drag_hint {
+                Some(DragHintAction::ShowGhost { rect }) => rect,
+                ref other => panic!("{label}: expected ShowGhost, got {other:?}"),
+            };
+            assert_eq!(
+                highlight, actual_rect,
+                "{label}: highlight must stay on the dragged column"
+            );
+            assert_eq!(
+                state.drag_state.as_ref().unwrap().current_column_index,
+                actual_col,
+                "{label}: cached column index must match workspace location"
+            );
+            if side == "left" {
+                assert_ne!(
+                    highlight, before_highlight,
+                    "{label}: dragged column must shift left after left neighbor {event_kind}"
+                );
+            }
+            if label == "left_destroyed" {
+                assert_eq!(
+                    actual_col, 0,
+                    "{label}: dragged column must shift to index 0"
+                );
+            }
+
+            assert_live_reorder_drop_clean(&mut state, cursor, actual_col, actual_rect, &label);
+        }
+    }
+}
+
+#[test]
+fn test_live_reorder_drag_mouse_move_after_left_close_syncs_column_index() {
+    let (mut state, cursor, _) = live_reorder_three_column_drag_fixture(false);
+    state.handle_window_event(leopardwm_platform_win32::WindowEvent::Destroyed(100));
+    assert!(
+        state.layout_transition.is_some(),
+        "expected active transition before first animation frame"
+    );
+    // Before any animation tick refreshes drag state, the cursor at the old
+    // column 1 x-range now sits over window 300 (column 1 after column 0 closed).
+    state.update_drag_hint_at(200, cursor.0, cursor.1, 1, true);
+
+    let duration = state.config.animation.layout_duration_ms;
+    state.tick_animations(duration);
+    state.refresh_live_reorder_drag_hint();
+
+    let (actual_col, actual_rect) = live_reorder_actual_column_rect(&state, 200);
+    assert_eq!(
+        actual_col, 1,
+        "dragged window should reorder past right neighbor into column 1"
+    );
+    assert_eq!(
+        state.drag_state.as_ref().unwrap().current_column_index,
+        actual_col
+    );
+    let highlight = match state.pending_drag_hint {
+        Some(DragHintAction::ShowGhost { rect }) => rect,
+        ref other => panic!("move_after_left_close: expected ShowGhost, got {other:?}"),
+    };
+    assert_eq!(highlight, actual_rect);
+    assert_live_reorder_drop_clean(
+        &mut state,
+        cursor,
+        actual_col,
+        actual_rect,
+        "move_after_left_close",
+    );
+}
+
+#[test]
+fn test_live_reorder_drag_highlight_refreshes_on_sync_layout_without_animation() {
+    for event_kind in ["destroyed", "minimized"] {
+        let label = format!("sync_left_{event_kind}");
+        let (mut state, cursor, before_highlight) = live_reorder_three_column_drag_fixture(true);
+        state.pending_drag_hint = None;
+
+        let event = match event_kind {
+            "destroyed" => leopardwm_platform_win32::WindowEvent::Destroyed(100),
+            "minimized" => leopardwm_platform_win32::WindowEvent::Minimized(100, 100),
+            _ => unreachable!(),
+        };
+        state.handle_window_event(event);
+
+        assert!(
+            state.layout_transition.is_none(),
+            "{label}: expected synchronous layout apply without animation transition"
+        );
+        let (actual_col, actual_rect) = live_reorder_actual_column_rect(&state, 200);
+        let highlight = match state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => rect,
+            ref other => panic!("{label}: expected ShowGhost from sync apply, got {other:?}"),
+        };
+        assert_eq!(
+            highlight, actual_rect,
+            "{label}: sync layout apply must refresh highlight onto dragged column"
+        );
+        assert_ne!(
+            highlight, before_highlight,
+            "{label}: dragged column must shift left after left neighbor {event_kind}"
+        );
+        assert_eq!(
+            state.drag_state.as_ref().unwrap().current_column_index,
+            actual_col
+        );
+
+        assert_live_reorder_drop_clean(&mut state, cursor, actual_col, actual_rect, &label);
+    }
+}
+
 #[test]
 fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_drop() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());

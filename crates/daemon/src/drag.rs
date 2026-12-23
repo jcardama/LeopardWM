@@ -586,7 +586,6 @@ impl AppState {
         cursor_x: i32,
         cursor_y: i32,
         target_monitor_id: MonitorId,
-        current_col: usize,
         source_monitor: MonitorId,
         source_ws_idx: usize,
     ) {
@@ -703,11 +702,18 @@ impl AppState {
                     snapshot.insert(hwnd, start_rect);
                 }
             }
-            let current_col = self
-                .drag_state
-                .as_ref()
-                .map(|d| d.current_column_index)
-                .unwrap_or(current_col);
+            let Some(current_col) = self.live_reorder_drag_column() else {
+                if let Some(snapshot) = restoration_snapshot {
+                    self.start_reorder_transition(snapshot, reorder_highlight_start);
+                    if let Err(e) = self.apply_layout() {
+                        warn!("Failed to restore layout before reorder drag: {}", e);
+                    }
+                }
+                return;
+            };
+            if let Some(ref mut drag) = self.drag_state {
+                drag.current_column_index = current_col;
+            }
             self.shift_drag_reorder_hint(
                 cursor_x,
                 source_monitor,
@@ -751,14 +757,10 @@ impl AppState {
         shift_held: bool,
     ) {
         // Read drag state fields.
-        let (current_col, source_monitor, source_ws_idx) = match self.drag_state {
+        let (source_monitor, source_ws_idx) = match self.drag_state {
             Some(ref mut d) => {
                 d.reorder_highlight_active = false;
-                (
-                    d.current_column_index,
-                    d.source_monitor,
-                    d.source_workspace_idx,
-                )
+                (d.source_monitor, d.source_workspace_idx)
             }
             None => return,
         };
@@ -771,7 +773,6 @@ impl AppState {
                 cursor_x,
                 cursor_y,
                 target_monitor_id,
-                current_col,
                 source_monitor,
                 source_ws_idx,
             );
@@ -1250,21 +1251,42 @@ impl AppState {
         column_rect_from_placements(&placements, row_index, column_index)
     }
 
+    fn live_reorder_drag_column(&self) -> Option<usize> {
+        let drag = self.drag_state.as_ref()?;
+        let ws = self
+            .workspaces
+            .get(&drag.source_monitor)?
+            .get(drag.source_workspace_idx)?;
+        let (row, col, _) = ws.find_window_location_rc(drag.hwnd)?;
+        (row == drag.source_row).then_some(col)
+    }
+
     pub(crate) fn refresh_live_reorder_drag_hint(&mut self) {
         if self.paused {
             return;
         }
-        let Some(ref drag) = self.drag_state else {
+        let Some((source_monitor, source_workspace_idx, source_row)) =
+            self.drag_state.as_ref().and_then(|drag| {
+                (drag.is_tiled && !drag.drop_toggled && drag.reorder_highlight_active).then_some((
+                    drag.source_monitor,
+                    drag.source_workspace_idx,
+                    drag.source_row,
+                ))
+            })
+        else {
             return;
         };
-        if !drag.is_tiled || drag.drop_toggled || !drag.reorder_highlight_active {
+        let Some(column_index) = self.live_reorder_drag_column() else {
             return;
+        };
+        if let Some(ref mut drag) = self.drag_state {
+            drag.current_column_index = column_index;
         }
         if let Some(rect) = self.compute_live_reorder_column_rect(
-            drag.source_monitor,
-            drag.source_workspace_idx,
-            drag.source_row,
-            drag.current_column_index,
+            source_monitor,
+            source_workspace_idx,
+            source_row,
+            column_index,
         ) {
             self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
         }

@@ -1596,6 +1596,7 @@ impl AppState {
                 self.show_border(hwnd);
             }
         }
+        self.refresh_live_reorder_drag_hint();
         self.update_tab_strip();
 
         // Deduplicate on layout structure, not interpolated frame positions.
