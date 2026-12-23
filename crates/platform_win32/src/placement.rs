@@ -500,6 +500,7 @@ pub(crate) fn seal_marked_rect(
         h: rect.height,
         layout_w: rect.width,
         layout_h: rect.height,
+        layout_y: rect.y,
         insets: (0, 0, 0, 0),
         inset_source: InsetSource::Fresh,
         inset_generation: 0,
@@ -837,6 +838,7 @@ struct DeferEntry {
     /// directly and is immune to stale cached border insets.
     layout_w: i32,
     layout_h: i32,
+    layout_y: i32,
     insets: (i32, i32, i32, i32),
     inset_source: InsetSource,
     /// Global-inset-cache generation `insets` was resolved under; publication
@@ -879,6 +881,7 @@ impl DeferEntry {
             h: 0,
             layout_w: 0,
             layout_h: 0,
+            layout_y: y,
             insets: (0, 0, 0, 0),
             inset_source: InsetSource::Fresh,
             inset_generation: 0,
@@ -1984,6 +1987,7 @@ fn build_defer_entries(
                 h: frame_rect.height,
                 layout_w: placement.rect.width,
                 layout_h: placement.rect.height,
+                layout_y: placement.rect.y,
                 insets,
                 inset_source,
                 inset_generation,
@@ -2026,6 +2030,7 @@ fn build_defer_entries(
                 h: 0,
                 layout_w: placement.rect.width,
                 layout_h: placement.rect.height,
+                layout_y: placement.rect.y,
                 insets,
                 inset_source,
                 inset_generation,
@@ -3116,10 +3121,13 @@ struct WindowSizeMeasurement {
     window_id: WindowId,
     layout_w: i32,
     layout_h: i32,
+    layout_y: i32,
     frame_w: i32,
     frame_h: i32,
     visible_w: i32,
     visible_h: i32,
+    visible_top: i32,
+    visible_bottom: i32,
     used_insets: (i32, i32, i32, i32),
     landed_insets: Option<(i32, i32, i32, i32)>,
 }
@@ -3207,23 +3215,39 @@ fn classify_measurements_and_update_suspects(
                 allow_landing_measurement_retry,
                 was_w,
             );
-            let height = classify_size_axis(
+            let raw_height = classify_size_axis(
                 measurement.layout_h,
                 measurement.frame_h,
                 measurement.visible_h,
                 allow_landing_measurement_retry,
                 was_h,
             );
+            // A genuine minimum that moves the top up while keeping the bottom is
+            // indistinguishable; WM_GETMINMAXINFO normally keeps the requested origin.
+            let top_overhang = i64::from(measurement.layout_y) - i64::from(measurement.visible_top)
+                > i64::from(VISIBLE_SIZE_TOLERANCE)
+                && (i64::from(measurement.visible_bottom)
+                    - i64::from(measurement.layout_y)
+                    - i64::from(measurement.layout_h))
+                .abs()
+                    <= i64::from(VISIBLE_SIZE_TOLERANCE);
+            let height =
+                if top_overhang && matches!(raw_height, AxisSizeClassification::Violation { .. }) {
+                    AxisSizeClassification::Fits
+                } else {
+                    raw_height
+                };
             let suspect_w = matches!(
                 width,
                 AxisSizeClassification::InsetArtifact
                     | AxisSizeClassification::Violation { suspect: true, .. }
             );
-            let suspect_h = matches!(
-                height,
-                AxisSizeClassification::InsetArtifact
-                    | AxisSizeClassification::Violation { suspect: true, .. }
-            );
+            let suspect_h = !top_overhang
+                && matches!(
+                    height,
+                    AxisSizeClassification::InsetArtifact
+                        | AxisSizeClassification::Violation { suspect: true, .. }
+                );
             if suspect_w || suspect_h {
                 suspects.insert(
                     measurement.window_id,
@@ -3262,7 +3286,7 @@ fn detect_size_violations(
         }
         // Query DWM for the current visible bounds. This ignores any
         // invisible-border metrics and reports what the user actually sees.
-        let (visible_w, visible_h) = unsafe {
+        let (visible_w, visible_h, visible_top, visible_bottom) = unsafe {
             let mut ext = RECT::default();
             if DwmGetWindowAttribute(
                 entry.hwnd,
@@ -3274,17 +3298,25 @@ fn detect_size_violations(
             {
                 continue;
             }
-            (ext.right - ext.left, ext.bottom - ext.top)
+            (
+                ext.right - ext.left,
+                ext.bottom - ext.top,
+                ext.top,
+                ext.bottom,
+            )
         };
         measurements.push(WindowSizeMeasurement {
             hwnd: entry.hwnd,
             window_id: entry.window_id,
             layout_w: entry.layout_w,
             layout_h: entry.layout_h,
+            layout_y: entry.layout_y,
             frame_w: entry.w,
             frame_h: entry.h,
             visible_w,
             visible_h,
+            visible_top,
+            visible_bottom,
             used_insets: entry.insets,
             landed_insets: (allow_landing_measurement_retry && !high_contrast)
                 .then(|| query_window_frame_insets(entry.hwnd))
@@ -4636,6 +4668,7 @@ pub(crate) mod tests {
                     h: 200,
                     layout_w: 200,
                     layout_h: 200,
+                    layout_y: 100,
                     insets: (0, 0, 0, 0),
                     inset_source: InsetSource::Fresh,
                     inset_generation: 0,
@@ -4768,6 +4801,7 @@ pub(crate) mod tests {
                     h: 200,
                     layout_w: 200,
                     layout_h: 200,
+                    layout_y: 100,
                     insets: (0, 0, 0, 0),
                     inset_source: InsetSource::Fresh,
                     inset_generation: 0,
@@ -5013,10 +5047,13 @@ pub(crate) mod tests {
             window_id,
             layout_w,
             layout_h: 400,
+            layout_y: 0,
             frame_w,
             frame_h: 400,
             visible_w,
             visible_h: 400,
+            visible_top: 0,
+            visible_bottom: 400,
             used_insets: (0, 0, 0, 0),
             landed_insets: None,
         }
@@ -5055,6 +5092,153 @@ pub(crate) mod tests {
         let detection =
             detect_size_violations_from_measurements(&[unreadable], true, &mut HashMap::new());
         assert!(detection.inset_artifact_windows.is_empty());
+    }
+
+    #[test]
+    fn top_overhang_does_not_create_height_suspects_or_minimums() {
+        let overhang = WindowSizeMeasurement {
+            layout_y: -100,
+            frame_h: 414,
+            visible_top: -109,
+            visible_bottom: 300,
+            visible_h: 409,
+            ..width_measurement(7, 400, 400, 520)
+        };
+        let bottom_control = WindowSizeMeasurement {
+            layout_y: -100,
+            visible_top: -100,
+            visible_bottom: 309,
+            visible_h: 409,
+            ..width_measurement(8, 400, 400, 400)
+        };
+        let batch = [overhang, bottom_control];
+        let mut suspects = HashMap::from([(7, (None, Some(409)))]);
+        let first = detect_size_violations_from_measurements(&batch, true, &mut suspects);
+        assert!(first.width_violations.is_empty());
+        assert!(first.height_violations.is_empty());
+        assert_eq!(first.inset_artifact_windows, HashSet::from([7]));
+        assert_eq!(first.suspect_confirmation_windows, HashSet::from([7, 8]));
+        assert_eq!(
+            suspects,
+            HashMap::from([(7, (Some(520), None)), (8, (None, Some(409)))])
+        );
+        let second = detect_size_violations_from_measurements(&batch, false, &mut suspects);
+        let widths: Vec<_> = second
+            .width_violations
+            .iter()
+            .map(|v| (v.window_id, v.min_width))
+            .collect();
+        let heights: Vec<_> = second
+            .height_violations
+            .iter()
+            .map(|v| (v.window_id, v.min_height))
+            .collect();
+        assert_eq!(widths, vec![(7, 520)]);
+        assert_eq!(heights, vec![(8, 409)]);
+        assert!(suspects.is_empty());
+    }
+
+    #[test]
+    fn top_overhang_boundary_distinguishes_top_and_bottom_offsets() {
+        let (layout_y, layout_h) = (-100, 400);
+        let cases = [
+            ("top_2_bottom_plus_2", 2, 2, false),
+            ("top_3_bottom_0", 3, 0, true),
+            ("top_3_bottom_plus_2", 3, 2, true),
+            ("top_3_bottom_plus_3", 3, 3, false),
+            ("top_5_bottom_minus_2", 5, -2, true),
+            ("top_6_bottom_minus_3", 6, -3, false),
+            ("bottom_only", 0, 9, false),
+            ("both_edges", 9, 9, false),
+        ];
+        for (label, top_above, bottom_delta, expect_ignored) in cases {
+            let visible_top = layout_y - top_above;
+            let visible_bottom = layout_y + layout_h + bottom_delta;
+            let visible_h = visible_bottom - visible_top;
+            assert!(visible_h > layout_h + VISIBLE_SIZE_TOLERANCE, "{label}");
+            let measurement = WindowSizeMeasurement {
+                layout_y,
+                visible_top,
+                visible_bottom,
+                visible_h,
+                ..width_measurement(7, 400, 400, 400)
+            };
+            let mut suspects = HashMap::new();
+            let first =
+                detect_size_violations_from_measurements(&[measurement], true, &mut suspects);
+            assert!(first.height_violations.is_empty(), "{label}");
+            assert_eq!(
+                should_retry_landing_measurement(true, &first),
+                !expect_ignored,
+                "{label}"
+            );
+            let confirmed =
+                detect_size_violations_from_measurements(&[measurement], false, &mut suspects);
+            let heights: Vec<_> = confirmed
+                .height_violations
+                .iter()
+                .map(|v| (v.window_id, v.min_height))
+                .collect();
+            assert_eq!(
+                heights,
+                if expect_ignored {
+                    vec![]
+                } else {
+                    vec![(7, visible_h)]
+                },
+                "{label}"
+            );
+            assert!(suspects.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn stacked_top_overhang_does_not_ratchet_recorded_minimum_or_neighbor() {
+        use leopardwm_core_layout::Workspace;
+
+        let viewport = Rect::new(0, 0, 1200, 810);
+        let mut ws = Workspace::with_gaps(10, 0);
+        ws.insert_window(1, Some(600)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        let initial = ws.compute_placements(viewport);
+        let rect_of =
+            |ps: &[WindowPlacement], id| ps.iter().find(|p| p.window_id == id).unwrap().rect;
+        let (init_n, init_d) = (rect_of(&initial, 1), rect_of(&initial, 2));
+        let expected = (None, init_d.y, init_d.height, init_n.y, init_n.height);
+        let mut suspects = HashMap::new();
+        let mut passes = Vec::new();
+        for _ in 0..4 {
+            let d = rect_of(&ws.compute_placements(viewport), 2);
+            let (visible_top, visible_bottom) = (d.y - 9, d.y + d.height);
+            let m = WindowSizeMeasurement {
+                layout_h: d.height,
+                layout_y: d.y,
+                frame_h: d.height,
+                visible_h: visible_bottom - visible_top,
+                visible_top,
+                visible_bottom,
+                ..width_measurement(2, d.width, d.width, d.width)
+            };
+            let first = detect_size_violations_from_measurements(&[m], true, &mut suspects);
+            let detection = if should_retry_landing_measurement(true, &first) {
+                detect_size_violations_from_measurements(&[m], false, &mut suspects)
+            } else {
+                first
+            };
+            for v in &detection.height_violations {
+                if ws
+                    .window_column_available_height(v.window_id, viewport)
+                    .is_some_and(|a| v.min_height < a)
+                {
+                    ws.set_window_min_height(v.window_id, v.min_height);
+                }
+            }
+            let updated = ws.compute_placements(viewport);
+            let (n, d) = (rect_of(&updated, 1), rect_of(&updated, 2));
+            passes.push((ws.window_min_height(2), d.y, d.height, n.y, n.height));
+        }
+        assert_eq!(passes, vec![expected; 4]);
+        assert!(suspects.is_empty());
     }
 
     #[test]
@@ -5394,6 +5578,7 @@ pub(crate) mod tests {
             h: 400,
             layout_w: 400,
             layout_h: 400,
+            layout_y: 0,
             insets: (7, 0, 7, 0),
             inset_source: InsetSource::Fresh,
             inset_generation: generation,
@@ -7098,10 +7283,13 @@ pub(crate) mod tests {
             window_id: 7,
             layout_w: 400,
             layout_h: 400,
+            layout_y: 0,
             frame_w: 400,
             frame_h: 400,
             visible_w: 700,
             visible_h: 400,
+            visible_top: 0,
+            visible_bottom: 400,
             used_insets: (0, 0, 0, 0),
             landed_insets: None,
         };

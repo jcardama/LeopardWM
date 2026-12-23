@@ -509,6 +509,7 @@ mod tests {
             h: 240,
             layout_w: 320,
             layout_h: 240,
+            layout_y: 100,
             insets: (0, 0, 0, 0),
             inset_source: InsetSource::Fresh,
             inset_generation: 0,
