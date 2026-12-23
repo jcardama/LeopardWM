@@ -669,6 +669,7 @@ mod tests {
         StripModel {
             zoom: 0.5,
             backdrop_bgr: 0,
+            border: None,
             zoom_ms: 0,
             scroll_ms: 0,
             switch_ms: 0,

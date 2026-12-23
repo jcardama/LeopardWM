@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use leopardwm_core_layout::{Easing, Rect};
 
-use super::{StripModel, StripWorkspace};
+use super::{StripBorder, StripModel, StripWorkspace};
+use crate::border::BorderPosition;
 
 /// Distance between the tops of neighboring workspaces, in work area
 /// heights. The excess over 1 is the gap, which keeps the neighbors of the
@@ -23,6 +24,18 @@ struct Area {
     top: f64,
     right: f64,
     bottom: f64,
+}
+
+impl Area {
+    /// Every edge moved outward by `by`, or inward when it is negative.
+    fn grown(self, by: f64) -> Self {
+        Self {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
 }
 
 /// Movement of one area through the world, timed by the scene's motion clock.
@@ -105,6 +118,7 @@ struct Lane {
 struct Tile {
     window_id: u64,
     area: Glide,
+    focused: bool,
 }
 
 /// Destination rects for one frame, in client pixels and model order.
@@ -114,6 +128,19 @@ pub(super) struct Frame {
     pub(super) workspaces: Vec<WorkspaceFrame>,
     /// Later entries are drawn over earlier ones.
     pub(super) windows: Vec<WindowFrame>,
+    /// `None` when there is no border to draw.
+    pub(super) border: Option<BorderFrame>,
+}
+
+/// The focus border in one frame, corners included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct BorderFrame {
+    /// The focused window.
+    pub(super) window_id: u64,
+    pub(super) rect: Rect,
+    /// Width and height at desktop zoom, once the window has come to rest.
+    pub(super) size: (i32, i32),
+    pub(super) style: StripBorder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +171,8 @@ pub(super) struct Scene {
     zoom: f64,
     zoom_ms: u32,
     active_workspace: usize,
+    /// [`StripModel::border`] of the latest model.
+    border: Option<StripBorder>,
     openness_from: f64,
     openness_to: f64,
     openness_clock: Clock,
@@ -169,6 +198,7 @@ impl Scene {
             zoom: model.zoom,
             zoom_ms: model.zoom_ms,
             active_workspace: model.active_workspace,
+            border: model.border,
             openness_from: 0.0,
             openness_to: 1.0,
             openness_clock: Clock::new(now, zoom_duration, model.easing),
@@ -229,6 +259,7 @@ impl Scene {
         self.zoom = model.zoom;
         self.zoom_ms = model.zoom_ms;
         self.active_workspace = model.active_workspace;
+        self.border = model.border;
     }
 
     /// Zoom out to `model` again from however far a close has got.
@@ -288,7 +319,35 @@ impl Scene {
                     })
                 })
                 .collect(),
+            border: self.border_frame(progress, project),
         }
+    }
+
+    /// Worked out in the world from where the focused window is displayed, so
+    /// that the border glides and scales with it.
+    fn border_frame(&self, progress: f64, project: impl Fn(Area) -> Rect) -> Option<BorderFrame> {
+        let style = self.border.filter(|border| border.width > 0)?;
+        let tile = self
+            .lanes
+            .iter()
+            .flat_map(|lane| &lane.tiles)
+            .find(|tile| tile.focused)?;
+        let outward = match style.position {
+            // The desktop border treats the outermost pixel of the window's
+            // frame as transparent and starts inside it.
+            BorderPosition::Outside => f64::from(style.width) - 1.0,
+            BorderPosition::Inside => 0.0,
+        };
+        let settled = tile.area.to.grown(outward);
+        Some(BorderFrame {
+            window_id: tile.window_id,
+            rect: project(tile.area.at(progress).grown(outward)),
+            size: (
+                (settled.right - settled.left).round() as i32,
+                (settled.bottom - settled.top).round() as i32,
+            ),
+            style,
+        })
     }
 
     pub(super) fn is_settled(&self, now: Instant) -> bool {
@@ -360,6 +419,7 @@ fn arrange(width: f64, height: f64, model: &StripModel) -> (Vec<Lane>, f64) {
                     right: left + f64::from(window.rect.width),
                     bottom: window_top + f64::from(window.rect.height),
                 }),
+                focused: window.focused,
             }
         });
         Lane {
@@ -409,6 +469,7 @@ mod tests {
         StripModel {
             zoom: 0.5,
             backdrop_bgr: 0,
+            border: None,
             zoom_ms: 200,
             scroll_ms: 100,
             switch_ms: 300,
@@ -643,6 +704,84 @@ mod tests {
         scene.close(now);
         assert!(scene.is_settled(now));
         assert_eq!(scene.openness(now), 0.0);
+    }
+
+    /// `three(1)` with a border around window 3.
+    fn bordered(width: u32, position: BorderPosition) -> StripModel {
+        let mut model = three(1);
+        model.border = Some(StripBorder {
+            color_bgr: 0x332211,
+            width,
+            position,
+            corner_radius: 8.0,
+        });
+        model.workspaces[1].windows[0].focused = true;
+        model
+    }
+
+    #[test]
+    fn border_at_desktop_zoom_matches_the_desktop_one() {
+        let now = Instant::now();
+        for (position, expected) in [
+            (BorderPosition::Outside, Rect::new(7, 7, 491, 586)),
+            (BorderPosition::Inside, Rect::new(10, 10, 485, 580)),
+        ] {
+            let model = bordered(4, position);
+            let border = opened(&model, now).frame(now).border.unwrap();
+            assert_eq!((border.window_id, Some(border.style)), (3, model.border));
+            assert_eq!(border.rect, expected, "{position:?}");
+            assert_eq!(border.size, (expected.width, expected.height));
+        }
+    }
+
+    #[test]
+    fn border_scales_with_the_camera() {
+        let now = Instant::now();
+        let scene = opened(&bordered(5, BorderPosition::Outside), now);
+        let border = scene.frame(ms(now, 200)).border.unwrap();
+        assert_eq!(border.rect, Rect::new(253, 153, 247, 294));
+        assert_eq!(border.size, (493, 588));
+    }
+
+    #[test]
+    fn border_follows_the_focus_without_restarting_the_motion() {
+        let now = Instant::now();
+        let mut scene = opened(&three(0), now);
+        scene.update(&bordered(4, BorderPosition::Inside), ms(now, 200));
+        let mut refocused = bordered(4, BorderPosition::Inside);
+        refocused.workspaces[1].windows[0].focused = false;
+        refocused.workspaces[1].windows[1].focused = true;
+        scene.update(&refocused, ms(now, 350));
+        assert!(!scene.is_settled(ms(now, 499)));
+        let frame = scene.frame(ms(now, 350));
+        let border = frame.border.unwrap();
+        assert_eq!((border.window_id, border.rect), (4, rect_of(&frame, 4)));
+        assert!(scene.is_settled(ms(now, 500)));
+    }
+
+    #[test]
+    fn border_is_painted_for_where_a_resized_window_ends_up() {
+        let now = Instant::now();
+        let model = bordered(4, BorderPosition::Inside);
+        let mut scene = opened(&model, now);
+        let mut resized = model.clone();
+        resized.workspaces[1].windows[0].rect.width = 285;
+        scene.update(&resized, ms(now, 200));
+        let border = scene.frame(ms(now, 200)).border.unwrap();
+        assert_eq!((border.rect.width, border.size.0), (243, 285));
+    }
+
+    #[test]
+    fn no_border_without_a_focus_or_a_width() {
+        let now = Instant::now();
+        let mut unfocused = bordered(4, BorderPosition::Outside);
+        unfocused.workspaces[1].windows[0].focused = false;
+        assert_eq!(opened(&unfocused, now).frame(now).border, None);
+        let none = bordered(0, BorderPosition::Outside);
+        assert_eq!(opened(&none, now).frame(now).border, None);
+        let mut off = bordered(4, BorderPosition::Outside);
+        off.border = None;
+        assert_eq!(opened(&off, now).frame(now).border, None);
     }
 
     #[test]

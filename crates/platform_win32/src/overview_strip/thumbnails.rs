@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use leopardwm_core_layout::{Rect, WindowId};
 use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
-use super::camera::Frame;
+use super::camera::{BorderFrame, Frame};
+use super::picture::Picture;
 use crate::placement::frame_rect_to_visible_rect;
 use crate::thumbnail::{self, ThumbnailHandle};
 
@@ -16,6 +17,8 @@ enum Source {
     /// The desktop behind the workspace with this index.
     Wallpaper(usize),
     Window(WindowId),
+    /// The focus border.
+    Border,
 }
 
 struct Slot {
@@ -38,6 +41,9 @@ pub(super) struct Thumbnails {
     /// Sources that failed since the overlay opened. They are not tried again,
     /// which also keeps the log to one warning each.
     failed: HashSet<Source>,
+    /// Outer `None` until the open overlay draws a border, inner `None` when
+    /// the window could not be created.
+    border: Option<Option<Picture>>,
 }
 
 impl Thumbnails {
@@ -49,6 +55,7 @@ impl Thumbnails {
             wallpaper_crop: Rect::new(0, 0, 0, 0),
             slots: Vec::new(),
             failed: HashSet::new(),
+            border: None,
         }
     }
 
@@ -66,6 +73,7 @@ impl Thumbnails {
     /// composites it once more with only its backdrop.
     pub(super) fn clear(&mut self) {
         self.slots.clear();
+        self.border = None;
     }
 
     /// Read the crops again, as windows may have been resized or restyled.
@@ -78,13 +86,19 @@ impl Thumbnails {
                     .handle
                     .as_ref()
                     .and_then(|handle| measure_window(handle, window_id, high_contrast)),
+                Source::Border => None,
             };
         }
     }
 
     /// Put everything where `frame` has it, registering what is missing.
     pub(super) fn draw(&mut self, frame: &Frame) {
-        let wanted = contents(frame);
+        let mut wanted = contents(frame);
+        if let Some(border) = frame.border {
+            if !self.paint_border(&border) {
+                wanted.retain(|&(source, _)| source != Source::Border);
+            }
+        }
         let kept = kept_slots(self.slots.iter().map(|slot| slot.source), &wanted);
         // Unregistered only once the replacements are in place, so that DWM
         // cannot composite a frame with holes.
@@ -120,6 +134,29 @@ impl Thumbnails {
         drop(replaced);
     }
 
+    /// Have the picture of `border` ready. Returns false when there is none.
+    fn paint_border(&mut self, border: &BorderFrame) -> bool {
+        let picture = self.border.get_or_insert_with(|| {
+            Picture::new()
+                .inspect_err(|error| {
+                    tracing::warn!("overview focus border unavailable: {error}");
+                })
+                .ok()
+        });
+        let Some(picture) = picture else {
+            return false;
+        };
+        let (width, height) = border.size;
+        let area = Rect::new(
+            self.work_area.x,
+            self.work_area.y,
+            width.max(1),
+            height.max(1),
+        );
+        picture.paint(area, border.style);
+        true
+    }
+
     fn register(&mut self, source: Source) -> Option<ThumbnailHandle> {
         if self.failed.contains(&source) {
             return None;
@@ -127,6 +164,7 @@ impl Thumbnails {
         let window_id = match source {
             Source::Wallpaper(_) => self.desktop,
             Source::Window(window_id) => window_id,
+            Source::Border => self.border.as_ref()?.as_ref()?.window_id(),
         };
         thumbnail::register_for_window(self.overlay, window_id)
             .inspect_err(|error| {
@@ -137,16 +175,20 @@ impl Thumbnails {
     }
 }
 
-/// What `frame` shows, back to front.
+/// What `frame` shows, back to front. The border lies directly above its
+/// window, as on the desktop, so windows drawn later cover it.
 fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
     let wallpapers = frame
         .workspaces
         .iter()
         .map(|workspace| (Source::Wallpaper(workspace.workspace_index), workspace.rect));
-    let windows = frame
-        .windows
-        .iter()
-        .map(|window| (Source::Window(window.window_id), window.rect));
+    let windows = frame.windows.iter().flat_map(|window| {
+        let border = frame
+            .border
+            .filter(|border| border.window_id == window.window_id)
+            .map(|border| (Source::Border, border.rect));
+        std::iter::once((Source::Window(window.window_id), window.rect)).chain(border)
+    });
     wallpapers.chain(windows).collect()
 }
 
@@ -199,7 +241,9 @@ fn window_crop(
 #[cfg(test)]
 mod tests {
     use super::super::camera::{WindowFrame, WorkspaceFrame};
+    use super::super::StripBorder;
     use super::*;
+    use crate::border::BorderPosition;
 
     const RECT: Rect = Rect {
         x: 0,
@@ -228,7 +272,24 @@ mod tests {
                     rect: RECT,
                 })
                 .collect(),
+            border: None,
         }
+    }
+
+    fn focused(window_id: u64) -> Vec<(Source, Rect)> {
+        let mut frame = frame(&[0], &[1, 2, 3]);
+        frame.border = Some(BorderFrame {
+            window_id,
+            rect: RECT,
+            size: (20, 20),
+            style: StripBorder {
+                color_bgr: 0,
+                width: 2,
+                position: BorderPosition::Inside,
+                corner_radius: 8.0,
+            },
+        });
+        contents(&frame)
     }
 
     fn kept(old: &[(Source, Rect)], new: &[(Source, Rect)]) -> usize {
@@ -259,6 +320,24 @@ mod tests {
         assert_eq!(kept(&old, &sources(&[0, 1], &[2, 3])), 2);
         assert_eq!(kept(&old, &sources(&[0, 1, 2], &[1, 2, 3])), 2);
         assert_eq!(kept(&old, &sources(&[], &[])), 0);
+    }
+
+    #[test]
+    fn border_lies_directly_above_the_focused_window() {
+        let order: Vec<_> = focused(2).into_iter().map(|s| s.0).collect();
+        let mut expected = vec![Source::Wallpaper(0), Source::Window(1), Source::Window(2)];
+        expected.extend([Source::Border, Source::Window(3)]);
+        assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn moving_the_focus_registers_again_only_from_the_first_difference() {
+        let plain = sources(&[0], &[1, 2, 3]);
+        assert_eq!(kept(&focused(2), &focused(2)), 5);
+        assert_eq!(kept(&focused(1), &focused(3)), 2);
+        assert_eq!(kept(&focused(3), &focused(2)), 3);
+        assert_eq!(kept(&plain, &focused(3)), 4);
+        assert_eq!(kept(&focused(1), &plain), 2);
     }
 
     #[test]

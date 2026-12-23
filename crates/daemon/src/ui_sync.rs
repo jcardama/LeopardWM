@@ -175,30 +175,9 @@ impl AppState {
             as u32
     }
 
-    /// During a tiled drag, anchor the border to the layout slot rather than
-    /// following the OS-dragged window.
-    pub(crate) fn show_border(&self, hwnd: u64) {
-        // The strip overview covers what the border would mark.
-        if self.open_strip.is_some() {
-            return;
-        }
-        // Explicit workspace switches defer the border until the completion tick
-        // clears the transition, so it does not paint while sliding onto the monitor.
-        if self
-            .layout_transition
-            .as_ref()
-            .is_some_and(|transition| transition.defer_focus_border)
-        {
-            return;
-        }
-        #[cfg(test)]
-        {
-            self.border_show_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.last_border_show_hwnd
-                .store(hwnd, std::sync::atomic::Ordering::Relaxed);
-        }
-        let decision = if self.paused
+    /// How the focus border looks around `hwnd` while that has the focus.
+    pub(crate) fn border_decision(&self, hwnd: u64) -> BorderDecision {
+        if self.paused
             || self.is_application_fullscreen(hwnd)
             || self
                 .focused_workspace()
@@ -222,7 +201,33 @@ impl AppState {
                     corner_radius: self.corner_radius_for_window(hwnd, rule.corner_style),
                 },
             }
-        };
+        }
+    }
+
+    /// During a tiled drag, anchor the border to the layout slot rather than
+    /// following the OS-dragged window.
+    pub(crate) fn show_border(&self, hwnd: u64) {
+        // The strip overview draws its own border over the desktop.
+        if self.open_strip.is_some() {
+            return;
+        }
+        // Explicit workspace switches defer the border until the completion tick
+        // clears the transition, so it does not paint while sliding onto the monitor.
+        if self
+            .layout_transition
+            .as_ref()
+            .is_some_and(|transition| transition.defer_focus_border)
+        {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.border_show_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_border_show_hwnd
+                .store(hwnd, std::sync::atomic::Ordering::Relaxed);
+        }
+        let decision = self.border_decision(hwnd);
         #[cfg(test)]
         {
             *self.last_border_decision.lock().unwrap() = Some(decision);

@@ -9,13 +9,14 @@ use leopardwm_platform_win32::overview::{
     OverviewDirection, OverviewEvent, OverviewModel, OverviewOverlay,
 };
 use leopardwm_platform_win32::overview_strip::{
-    StripModel, StripOverlay, StripWindow, StripWorkspace,
+    StripBorder, StripModel, StripOverlay, StripWindow, StripWorkspace,
 };
 use leopardwm_platform_win32::{MonitorId, Win32Error};
 use tracing::warn;
 
 use crate::config::OverviewLayout;
 use crate::state::AppState;
+use crate::ui_sync::BorderDecision;
 
 const WORKSPACE_COUNT: usize = 9;
 
@@ -174,6 +175,18 @@ impl AppState {
             })
             .collect();
 
+        let border = focused.and_then(|wid| match self.border_decision(wid) {
+            BorderDecision::Hidden => None,
+            BorderDecision::Show {
+                color_bgr,
+                corner_radius,
+            } => Some(StripBorder {
+                color_bgr,
+                corner_radius,
+                width: self.scaled_border_width(wid),
+                position: self.border_position(),
+            }),
+        });
         let animation = &self.config.animation;
         let motion_ms = |duration: u64| {
             if self.reduce_motion {
@@ -186,6 +199,7 @@ impl AppState {
             zoom: self.config.overview.zoom,
             backdrop_bgr: crate::ui_sync::hex_rgb_to_bgr(&self.config.overview.backdrop_color)
                 .unwrap_or(DEFAULT_BACKDROP_BGR),
+            border,
             zoom_ms: self.overview_anim_ms(),
             scroll_ms: motion_ms(animation.scroll_duration_ms),
             switch_ms: motion_ms(animation.workspace_switch_duration_ms),
@@ -879,6 +893,48 @@ mod tests {
 
         state.active_workspace.insert(1, 2);
         assert!(focused_ids(&state).is_empty());
+    }
+
+    #[test]
+    fn border_follows_the_appearance_config() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        // A paused desktop has no border.
+        state.paused = false;
+        state.config.appearance.active_border = true;
+        state.config.appearance.active_border_color = "112233".to_string();
+        state.config.appearance.active_border_width = 5;
+        assert_eq!(
+            model(&state).border,
+            Some(StripBorder {
+                color_bgr: 0x332211,
+                width: 5,
+                position: state.border_position(),
+                corner_radius: state.corner_radius_for_window(101, None),
+            })
+        );
+        state.config.appearance.active_border = false;
+        assert_eq!(model(&state).border, None);
+    }
+
+    #[test]
+    fn border_looks_as_it_does_on_the_desktop() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101, 102]);
+        state.paused = false;
+        state.config.appearance.active_border = true;
+        state.config.appearance.active_border_width = 4;
+        state.monitors.get_mut(&1).unwrap().scale_factor = 1.5;
+        assert_eq!(model(&state).border.map(|border| border.width), Some(6));
+
+        workspace(&mut state, 0).toggle_fullscreen();
+        assert_eq!(model(&state).border, None);
+        workspace(&mut state, 0).toggle_fullscreen();
+        assert!(model(&state).border.is_some());
+
+        // An empty workspace has no focus to mark.
+        state.active_workspace.insert(1, 1);
+        assert_eq!(model(&state).border, None);
     }
 
     #[test]

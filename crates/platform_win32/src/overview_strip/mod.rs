@@ -8,6 +8,7 @@
 mod camera;
 mod input;
 mod lifecycle;
+mod picture;
 mod thumbnails;
 mod window;
 
@@ -20,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, PostThreadMessageW};
 
 use self::lifecycle::{Closer, Lifecycle};
 use self::window::{Command, WM_STRIP_COMMAND, WM_STRIP_QUIT};
+use crate::border::BorderPosition;
 use crate::overview::{release_input_session, OverviewEvent, INPUT_SESSION};
 use crate::Win32Error;
 
@@ -41,6 +43,20 @@ pub struct StripWorkspace {
     pub windows: Vec<StripWindow>,
 }
 
+/// Frame around the focused window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripBorder {
+    /// COLORREF byte order (0x00BBGGRR).
+    pub color_bgr: u32,
+    /// Physical pixels at desktop zoom; it scales with the camera. 0 draws
+    /// no border.
+    pub width: u32,
+    /// Which side of the window's edge the frame lies on, as on the desktop.
+    pub position: BorderPosition,
+    /// Radius of the window's corners, in physical pixels at desktop zoom.
+    pub corner_radius: f32,
+}
+
 /// Everything the overlay shows, as the daemon wants it to end up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripModel {
@@ -48,6 +64,8 @@ pub struct StripModel {
     pub zoom: f64,
     /// COLORREF byte order (0x00BBGGRR).
     pub backdrop_bgr: u32,
+    /// `None` when the focus border is turned off.
+    pub border: Option<StripBorder>,
     /// Duration of the open and close zoom; 0 snaps.
     pub zoom_ms: u32,
     /// Duration of moves within the active workspace; 0 snaps.
