@@ -309,7 +309,7 @@ impl AppState {
                     let _ = ws.focus_window(wid);
                 }
                 let _ = self.apply_layout();
-                self.sync_foreground_window();
+                self.sync_foreground_window_for_scratchpad(wid);
                 info!("Scratchpad: released window {} back to tiling", wid);
                 return;
             }
@@ -328,7 +328,7 @@ impl AppState {
         // tiling first so it is not orphaned hidden. `take()` clears the
         // designation up front, so a failure mid-release can never leave the
         // daemon pointing at a window that is already back in the layout.
-        if let Some(prev) = self.scratchpad.take() {
+        let released_prev = self.scratchpad.take().map(|prev| {
             self.release_to_tiling(
                 prev.window_id,
                 prev.origin_row,
@@ -336,7 +336,8 @@ impl AppState {
                 prev.origin_sibling,
                 prev.frame_insets,
             );
-        }
+            prev.window_id
+        });
 
         // Remember where it sat so releasing later restores it to the same
         // spot: the row and column indices (fallback) and a window that shared the
@@ -381,7 +382,11 @@ impl AppState {
             self.forget_stashed_windows(&[wid]);
         }
         let _ = self.apply_layout();
-        self.sync_foreground_window();
+        if let Some(prev_wid) = released_prev {
+            self.sync_foreground_window_for_scratchpad(prev_wid);
+        } else {
+            self.sync_foreground_window();
+        }
         info!("Scratchpad: stashed window {}", wid);
     }
 
@@ -505,6 +510,17 @@ impl AppState {
         // tiling is paused, when apply_layout is a no-op.
         let outcome = self.position_scratchpad_window(wid, rect, frame_insets);
         let _ = self.apply_layout();
+        // apply_layout overwrites a marked owner's sealed target with
+        // SWP_NOZORDER; re-seal the raising target last (zero probes while marked).
+        if !self.paused
+            && matches!(
+                outcome,
+                leopardwm_platform_win32::PositionOutcome::DeferredUnresponsive
+                    | leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked
+            )
+        {
+            let _ = self.position_scratchpad_window(wid, rect, frame_insets);
+        }
         // Deliberately do NOT pre-set previous_focused_hwnd here. Setting
         // the OS foreground fires EVENT_SYSTEM_FOREGROUND; the Focused
         // handler then shows the border once the window has composited at

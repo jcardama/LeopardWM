@@ -689,6 +689,14 @@ impl AppState {
     /// Preserve floating focus on the active workspace instead of replacing it
     /// with the workspace's tiled focus.
     pub(crate) fn sync_foreground_window(&mut self) {
+        self.sync_foreground_window_inner(None);
+    }
+
+    pub(crate) fn sync_foreground_window_for_scratchpad(&mut self, wid: u64) {
+        self.sync_foreground_window_inner(Some(wid));
+    }
+
+    fn sync_foreground_window_inner(&mut self, responsive_only_target: Option<u64>) {
         let focused_hwnd = self.focused_floating_window().or_else(|| {
             self.focused_workspace()
                 .and_then(|ws| ws.focused_visible_window())
@@ -715,10 +723,18 @@ impl AppState {
             // via AttachThreadInput.
             #[cfg(not(test))]
             if !target_cloaked {
-                let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+                if responsive_only_target == Some(hwnd) {
+                    let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
+                    let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(
+                        hwnd,
+                        expected_token,
+                    );
+                } else {
+                    let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+                }
             }
             #[cfg(test)]
-            let _ = target_cloaked; // silence unused warning under cfg(test)
+            let _ = (target_cloaked, responsive_only_target); // silence unused warning under cfg(test)
             self.previous_focused_hwnd = Some(hwnd);
             self.update_tab_strip();
             let monitor = self.focused_monitor as i64;

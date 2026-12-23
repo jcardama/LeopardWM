@@ -114,12 +114,13 @@ pub fn move_window_offscreen_with_identity(
     }
     let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
     if marked {
-        crate::placement::seal_marked_position(
+        crate::placement::seal_marked_position_with_identity(
             hwnd,
             window_id,
             MOVE_OFFSCREEN_SENTINEL_COORD,
             MOVE_OFFSCREEN_SENTINEL_COORD,
             flags,
+            Some(identity),
         );
         return Ok(true);
     }
@@ -187,7 +188,14 @@ pub fn position_window_with_identity(
             SET_WINDOW_POS_FLAGS(0)
         };
     if outcome != PositionOutcome::Positioned {
-        crate::placement::seal_marked_rect(hwnd, window_id, rect, flags, frame_refresh);
+        crate::placement::seal_marked_rect(
+            hwnd,
+            window_id,
+            rect,
+            flags,
+            frame_refresh,
+            Some(identity),
+        );
         return Ok(outcome);
     }
     crate::placement::note_synchronous_move(window_id);

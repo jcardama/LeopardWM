@@ -19,6 +19,7 @@ struct Target {
     flags: SET_WINDOW_POS_FLAGS,
     frame_refresh: Option<u64>,
     generation: u64,
+    identity: Option<crate::window_identity::WindowIdentity>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +136,7 @@ pub(super) fn seal(entry: &DeferEntry) -> bool {
         flags: entry.flags & !SWP_ASYNCWINDOWPOS,
         frame_refresh: entry.frame_refresh,
         generation: slot.generation,
+        identity: entry.identity,
     };
     if state.in_flight != Some((window_id, lifetime))
         && slot.pending.is_none()
@@ -222,6 +224,7 @@ pub(super) fn submit(entry: &DeferEntry, generation: Option<u64>) {
         flags: entry.flags & !SWP_ASYNCWINDOWPOS,
         frame_refresh: entry.frame_refresh,
         generation,
+        identity: entry.identity,
     });
     if !state.ready.contains(&entry.window_id) {
         state.ready.push_back(entry.window_id);
@@ -306,40 +309,60 @@ fn run() {
                 moved = true;
                 // A probe-to-hang race can stall this one mover, never the animation worker.
                 if let Some(target) = correction.and_then(|work| work.target).or(target) {
-                    crate::window_ops::record_set_window_pos(
-                        "placement::mover_apply",
-                        hwnd,
-                        target.flags,
-                    );
-                    if let Err(error) = unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            target.x,
-                            target.y,
-                            target.w,
-                            target.h,
-                            target.flags,
-                        )
-                    } {
-                        tracing::warn!(window_id, %error, "Placement mover could not apply target");
+                    let identity_ok = |target: Target| {
+                        target.identity.is_none_or(|id| {
+                            crate::window_identity::window_identity_matches(hwnd, id)
+                        })
+                    };
+                    if !identity_ok(target) {
+                        tracing::warn!(
+                            window_id,
+                            "Skipping deferred placement mover move: window identity changed"
+                        );
                     } else {
-                        if let Some(mark) = target.frame_refresh {
-                            super::clear_frame_refresh_at_target(
-                                window_id,
+                        crate::window_ops::record_set_window_pos(
+                            "placement::mover_apply",
+                            hwnd,
+                            target.flags,
+                        );
+                        let moved_result = identity_ok(target).then(|| unsafe {
+                            SetWindowPos(
                                 hwnd,
-                                mark,
-                                leopardwm_core_layout::Rect::new(
-                                    target.x, target.y, target.w, target.h,
-                                ),
+                                None,
+                                target.x,
+                                target.y,
+                                target.w,
+                                target.h,
                                 target.flags,
-                            );
-                        }
-                        if correction.is_some() {
-                            let mut rect = RECT::default();
-                            completed = unsafe { GetWindowRect(hwnd, &mut rect) }
-                                .ok()
-                                .map(|()| (target, rect));
+                            )
+                        });
+                        match moved_result {
+                            None => tracing::warn!(
+                                window_id,
+                                "Skipping deferred placement mover move: window identity changed"
+                            ),
+                            Some(Err(error)) => {
+                                tracing::warn!(window_id, %error, "Placement mover could not apply target");
+                            }
+                            Some(Ok(())) => {
+                                if let Some(mark) = target.frame_refresh {
+                                    super::clear_frame_refresh_at_target(
+                                        window_id,
+                                        hwnd,
+                                        mark,
+                                        leopardwm_core_layout::Rect::new(
+                                            target.x, target.y, target.w, target.h,
+                                        ),
+                                        target.flags,
+                                    );
+                                }
+                                if correction.is_some() {
+                                    let mut rect = RECT::default();
+                                    completed = unsafe { GetWindowRect(hwnd, &mut rect) }
+                                        .ok()
+                                        .map(|()| (target, rect));
+                                }
+                            }
                         }
                     }
                 } else {
@@ -494,6 +517,7 @@ mod tests {
             column_index: 0,
             offscreen_rect: None,
             frame_refresh: None,
+            identity: None,
         };
         let previously_started = lock().started;
         lock().started = true;

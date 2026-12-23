@@ -1,8 +1,9 @@
 use super::*;
 use leopardwm_platform_win32::{self as platform, PositionOutcome, Win32Error};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PeekMessageW, PostThreadMessageW, ShowWindow, PM_REMOVE, SW_MINIMIZE, WM_NULL,
+    IsIconic, PeekMessageW, PostThreadMessageW, ShowWindow, PM_REMOVE, SWP_NOZORDER, SW_MINIMIZE,
+    WM_NULL,
 };
 
 #[link(name = "user32")]
@@ -42,6 +43,8 @@ fn assert_private_desktop() {
 struct ScratchpadControl {
     null_probes: AtomicUsize,
     null_delay_ms: AtomicU64,
+    last_pos_flags: AtomicU32,
+    pos_changes: AtomicUsize,
     pause_pump: AtomicBool,
     pump_paused: AtomicBool,
 }
@@ -52,6 +55,15 @@ unsafe extern "system" fn scratchpad_owner_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_WINDOWPOSCHANGING {
+        let ptr = GetPropW(hwnd, w!("LeopardWMScratchpadControl")).0;
+        if !ptr.is_null() {
+            let control = &*(ptr as *const ScratchpadControl);
+            let pos = &*(lparam.0 as *const WINDOWPOS);
+            control.last_pos_flags.store(pos.flags.0, Ordering::SeqCst);
+            control.pos_changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     if message == WM_NULL {
         let ptr = GetPropW(hwnd, w!("LeopardWMScratchpadControl")).0;
         if !ptr.is_null() {
@@ -80,6 +92,8 @@ impl ScratchpadOwner {
         let control = Arc::new(ScratchpadControl {
             null_probes: AtomicUsize::new(0),
             null_delay_ms: AtomicU64::new(null_delay_ms),
+            last_pos_flags: AtomicU32::new(0),
+            pos_changes: AtomicUsize::new(0),
             pause_pump: AtomicBool::new(paused),
             pump_paused: AtomicBool::new(false),
         });
@@ -242,6 +256,18 @@ fn scratchpad_show_and_release_on_hung_owner_defer_without_blocking() {
     )
     .unwrap());
     state.apply_layout().unwrap();
+    // Mirror scratchpad_show: re-seal after apply_layout while tiling is active
+    // so the raising target (without SWP_NOZORDER) wins over apply_layout's
+    // SWP_NOZORDER target.
+    assert_eq!(
+        platform::position_window_with_identity(
+            hung_show.window_id,
+            show_target,
+            Some(hung_show.token),
+        )
+        .unwrap(),
+        PositionOutcome::DeferredAlreadyMarked
+    );
     assert!(
         began.elapsed() < Duration::from_secs(2),
         "hung scratchpad show/release blocked: {:?}",
@@ -260,10 +286,18 @@ fn scratchpad_show_and_release_on_hung_owner_defer_without_blocking() {
     hung_release.resume();
     assert!(
         wait_for_fixture(
-            || platform::get_window_chrome_rect(hung_show.window_id) == Some(show_target),
+            || hung_show.control.pos_changes.load(Ordering::SeqCst) > 0
+                && !platform::pending_async_position(hung_show.window_id)
+                && platform::get_window_chrome_rect(hung_show.window_id) == Some(show_target),
             Duration::from_secs(3),
         ),
         "hung scratchpad show did not land at target position and size after wake"
+    );
+    let show_flags = hung_show.control.last_pos_flags.load(Ordering::SeqCst);
+    assert_eq!(
+        show_flags & SWP_NOZORDER.0,
+        0,
+        "woken hung scratchpad move lost z-order raise (flags={show_flags:#x})"
     );
     assert!(
         wait_for_fixture(
@@ -587,5 +621,135 @@ fn scratchpad_invalid_and_mismatched_handles_are_never_moved_marked_or_focused()
     assert!(
         unsafe { IsIconic(hwnd).as_bool() },
         "mismatched minimized handle must not be restored or focused"
+    );
+}
+
+// Behavior: sync_foreground_window_for_scratchpad preserves logical focus on a
+// released scratchpad target (and set_foreground_window skips attaching to a
+// marked unresponsive foreground window when focusing a responsive peer).
+// Regression: fails on base because release focus always routed through raw
+// set_foreground_window and set_foreground_window unconditionally attached to
+// the current foreground thread even when marked and unresponsive.
+#[test]
+fn scratchpad_focus_peer_and_release_sync_handle_hung_marked_owner() {
+    if run_in_placement_test_process("tests::display_change_regression::scratchpad_hung_owner::scratchpad_focus_peer_and_release_sync_handle_hung_marked_owner") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let hung = ScratchpadOwner::spawn(Rect::new(100, 100, 260, 180), true, 0, false);
+    let peer = ScratchpadOwner::spawn(Rect::new(200, 120, 260, 180), true, 0, false);
+    let _ = platform::set_foreground_window(hung.window_id);
+    let peer_hwnd = HWND(peer.window_id as usize as *mut _);
+    unsafe {
+        let _ = ShowWindow(peer_hwnd, SW_MINIMIZE);
+    }
+    assert!(wait_for_fixture(
+        || unsafe { IsIconic(peer_hwnd).as_bool() },
+        Duration::from_secs(3),
+    ));
+
+    hung.control.pause_pump.store(true, Ordering::SeqCst);
+    assert!(wait_for_fixture(
+        || hung.control.pump_paused.load(Ordering::SeqCst),
+        Duration::from_secs(3),
+    ));
+    assert!(
+        platform::mark_placement_owner_if_unresponsive(hung.window_id, Some(hung.token)).unwrap()
+    );
+
+    let mut state = placement_state(&[hung.window_id]);
+    state
+        .managed_lifetime_tokens
+        .insert(hung.window_id, hung.token);
+    state.sync_foreground_window_for_scratchpad(hung.window_id);
+    assert_eq!(state.previous_focused_hwnd, Some(hung.window_id));
+    assert_eq!(
+        state.foreground_sync_targets.last().copied(),
+        Some(Some(hung.window_id))
+    );
+
+    let began = Instant::now();
+    let focus_result = platform::set_foreground_window(peer.window_id);
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "focusing responsive peer with marked hung window blocked: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        !matches!(focus_result, Err(Win32Error::WindowNotFound(_))),
+        "unexpected WindowNotFound: {focus_result:?}"
+    );
+    assert!(
+        !unsafe { IsIconic(peer_hwnd).as_bool() },
+        "responsive peer should still be restored while marked owner is hung"
+    );
+}
+
+// Behavior: deferred mover targets sealed by position_window_with_identity and
+// move_window_offscreen_with_identity re-verify the captured WindowIdentity
+// right before SetWindowPos and skip moving if the managed lifetime token
+// changed before the owner woke.
+// Regression: fails if seal_marked_rect / seal_marked_position_with_identity
+// drop identity or mover::run applies SetWindowPos without re-checking it.
+#[test]
+fn scratchpad_deferred_mover_skips_target_when_identity_changes_before_wake() {
+    if run_in_placement_test_process("tests::display_change_regression::scratchpad_hung_owner::scratchpad_deferred_mover_skips_target_when_identity_changes_before_wake") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let sentinel = platform::MOVE_OFFSCREEN_SENTINEL_COORD;
+    let show_origin = Rect::new(sentinel, sentinel, 160, 120);
+    let show_target = Rect::new(140, 100, 340, 240);
+    let hide_origin = Rect::new(90, 70, 220, 160);
+
+    let hung_show = paused_scratchpad(show_origin);
+    let hung_hide = paused_scratchpad(hide_origin);
+
+    assert_eq!(
+        platform::position_window_with_identity(
+            hung_show.window_id,
+            show_target,
+            Some(hung_show.token),
+        )
+        .unwrap(),
+        PositionOutcome::DeferredUnresponsive
+    );
+    assert!(platform::move_window_offscreen_with_identity(
+        hung_hide.window_id,
+        Some(hung_hide.token)
+    )
+    .unwrap());
+
+    // Simulate handle replacement before the owner wakes by re-stamping new
+    // managed lifetime tokens on both windows.
+    let new_show_token = platform::stamp_managed_lifetime_token(hung_show.window_id).unwrap();
+    let new_hide_token = platform::stamp_managed_lifetime_token(hung_hide.window_id).unwrap();
+    assert_ne!(new_show_token, hung_show.token);
+    assert_ne!(new_hide_token, hung_hide.token);
+
+    hung_show.resume();
+    hung_hide.resume();
+    assert!(
+        wait_for_fixture(
+            || !platform::pending_async_position(hung_show.window_id)
+                && !platform::pending_async_position(hung_hide.window_id),
+            Duration::from_secs(3),
+        ),
+        "mover did not finish processing identity-mismatched corrections"
+    );
+
+    assert!(
+        is_at_sentinel(hung_show.window_id),
+        "mover moved a replaced handle on deferred show: {:?}",
+        platform::get_window_chrome_rect(hung_show.window_id)
+    );
+    assert_eq!(
+        platform::get_window_chrome_rect(hung_hide.window_id),
+        Some(hide_origin),
+        "mover moved a replaced handle on deferred hide"
     );
 }

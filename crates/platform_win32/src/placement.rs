@@ -446,10 +446,22 @@ pub(crate) fn seal_marked_position(
     y: i32,
     flags: SET_WINDOW_POS_FLAGS,
 ) -> bool {
+    seal_marked_position_with_identity(hwnd, window_id, x, y, flags, None)
+}
+
+pub(crate) fn seal_marked_position_with_identity(
+    hwnd: HWND,
+    window_id: WindowId,
+    x: i32,
+    y: i32,
+    flags: SET_WINDOW_POS_FLAGS,
+    identity: Option<WindowIdentity>,
+) -> bool {
     if !mover::is_marked(window_id) {
         return false;
     }
-    let entry = DeferEntry::position_only(hwnd, window_id, x, y, flags);
+    let mut entry = DeferEntry::position_only(hwnd, window_id, x, y, flags);
+    entry.identity = identity;
     mover::seal(&entry);
     true
 }
@@ -460,6 +472,7 @@ pub(crate) fn seal_marked_rect(
     rect: Rect,
     flags: SET_WINDOW_POS_FLAGS,
     frame_refresh: Option<u64>,
+    identity: Option<WindowIdentity>,
 ) -> bool {
     if !mover::is_marked(window_id) {
         return false;
@@ -481,6 +494,7 @@ pub(crate) fn seal_marked_rect(
         column_index: usize::MAX,
         offscreen_rect: None,
         frame_refresh,
+        identity,
     };
     mover::seal(&entry);
     true
@@ -819,6 +833,7 @@ struct DeferEntry {
     column_index: usize,
     offscreen_rect: Option<Rect>,
     frame_refresh: Option<u64>,
+    identity: Option<WindowIdentity>,
 }
 
 impl DeferEntry {
@@ -858,6 +873,7 @@ impl DeferEntry {
             column_index: usize::MAX,
             offscreen_rect: None,
             frame_refresh: None,
+            identity: None,
         }
     }
 }
@@ -1962,6 +1978,7 @@ fn build_defer_entries(
                 column_index: placement.column_index,
                 offscreen_rect: None,
                 frame_refresh,
+                identity: None,
             });
         } else {
             // SWP_NOSIZE avoids resize side-effects; SetWindowPos ignores w/h.
@@ -2003,6 +2020,7 @@ fn build_defer_entries(
                 column_index: placement.column_index,
                 offscreen_rect: actual_rect.map(|rect| Rect::new(x, y, rect.width, rect.height)),
                 frame_refresh: None,
+                identity: None,
             });
         }
     }
@@ -4612,6 +4630,7 @@ pub(crate) mod tests {
                     column_index: 0,
                     offscreen_rect: None,
                     frame_refresh: None,
+                    identity: None,
                 };
                 position_entries(&[entry], landing)
             };
@@ -4743,6 +4762,7 @@ pub(crate) mod tests {
                     column_index: 0,
                     offscreen_rect: None,
                     frame_refresh: None,
+                    identity: None,
                 };
                 position_entries(&[entry], landing)
             })
@@ -5368,6 +5388,7 @@ pub(crate) mod tests {
             column_index: 0,
             offscreen_rect: None,
             frame_refresh: None,
+            identity: None,
         }
     }
 

@@ -282,7 +282,10 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
             if !was_minimized && fg == hwnd && is_first_in_z_order_band(hwnd) {
                 return Ok(true);
             }
-            if fg.0.is_null() {
+            if fg.0.is_null()
+                || (crate::placement::is_marked_placement_owner(fg.0 as usize as u64)
+                    && !crate::placement::placement_owner_answers(fg, 50))
+            {
                 0
             } else {
                 GetWindowThreadProcessId(fg, None)
