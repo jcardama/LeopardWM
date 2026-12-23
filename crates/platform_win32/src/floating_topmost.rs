@@ -182,7 +182,7 @@ fn emergency_demote(id: WindowId) {
 }
 
 /// Every top-level window, front to back.
-pub(crate) fn z_order() -> Vec<WindowId> {
+pub fn z_order() -> Vec<WindowId> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     let mut next = unsafe { GetTopWindow(None).ok() };

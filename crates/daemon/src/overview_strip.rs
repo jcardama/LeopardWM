@@ -1,6 +1,7 @@
 //! Build the strip overview's model from the daemon state, and host whichever
 //! overview overlay the config selects.
 
+use std::cmp::Reverse;
 use std::sync::{mpsc, Arc};
 
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
@@ -159,6 +160,14 @@ impl AppState {
             .overview_focused_window()
             .filter(|_| monitor == self.focused_monitor);
 
+        let stacking = if ws_vec.iter().any(|ws| ws.floating_count() > 0) {
+            self.desktop_stacking()
+        } else {
+            Vec::new()
+        };
+
+        let floats_on_top = self.floating_topmost_enabled();
+
         // `ws_vec` grows on demand, so empty workspaces may not exist in it yet.
         let workspaces = (0..WORKSPACE_COUNT)
             .filter(|&idx| idx == active_workspace || self.prev_next_stops_at(monitor, idx))
@@ -169,9 +178,16 @@ impl AppState {
                     .map(|ws| {
                         let own_fullscreen =
                             |wid| self.application_fullscreen.get(&wid).map(|s| s.rect);
-                        strip_windows(ws, work_area, focused, own_fullscreen, |wid| {
-                            self.strip_tabs(ws, wid, scale)
-                        })
+                        let tabs = |wid| self.strip_tabs(ws, wid, scale);
+                        strip_windows(
+                            ws,
+                            work_area,
+                            focused,
+                            &stacking,
+                            floats_on_top,
+                            own_fullscreen,
+                            tabs,
+                        )
                     })
                     .unwrap_or_default(),
             })
@@ -210,6 +226,14 @@ impl AppState {
             workspaces,
         };
         Some((work_area, model))
+    }
+
+    /// The desktop's windows, front to back.
+    fn desktop_stacking(&self) -> Vec<u64> {
+        #[cfg(test)]
+        return tests::STACKING.with_borrow(Clone::clone);
+        #[cfg(not(test))]
+        leopardwm_platform_win32::floating_topmost::z_order()
     }
 
     /// The monitor the strip overview is open on or would open on.
@@ -607,11 +631,14 @@ impl AppState {
 
 /// Windows of one workspace, back to front, relative to the work area. They come
 /// from the placements the desktop itself uses, so that the zoomed-in overview
-/// lines up with it.
+/// lines up with it. `stacking` is the desktop's order, front to back;
+/// `floats_on_top` keeps floats above tiled windows.
 fn strip_windows(
     ws: &Workspace,
     work_area: Rect,
     focused: Option<u64>,
+    stacking: &[u64],
+    floats_on_top: bool,
     own_fullscreen: impl Fn(u64) -> Option<Rect>,
     tab_strip_of: impl Fn(u64) -> Option<Arc<StripTabs>>,
 ) -> Vec<StripWindow> {
@@ -625,6 +652,18 @@ fn strip_windows(
             && p.window_id != crate::state::DRAG_PLACEHOLDER_HWND
             && (fullscreen.is_none() || p.visibility == Visibility::Visible)
     });
+    // Windows overlap as on the desktop, where the focused one is raised only once
+    // the strip closes. Tiled ones do not overlap each other.
+    if ws.floating_count() > 0 {
+        placements.sort_by_key(|p| {
+            if floats_on_top && !ws.is_floating(p.window_id) {
+                return (false, false, Reverse(0));
+            }
+            let depth = stacking.iter().position(|&wid| wid == p.window_id);
+            let focused = Some(p.window_id) == focused;
+            (true, focused, Reverse(depth.unwrap_or(usize::MAX)))
+        });
+    }
     // Pinned floats stay above a fullscreen window, even a floating one.
     placements.sort_by_key(|p| fullscreen.is_some() && Some(p.window_id) != fullscreen);
     // A window that made itself fullscreen has left its place in the layout and
@@ -659,7 +698,7 @@ mod tests {
     use crate::config::Config;
     use leopardwm_core_layout::Easing;
     use leopardwm_platform_win32::MonitorInfo;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     /// Off the origin, so a rect left in screen coordinates shows up.
     const WORK_AREA: Rect = Rect {
@@ -670,10 +709,13 @@ mod tests {
     };
 
     thread_local! {
+        /// Front to back.
+        pub(super) static STACKING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
         pub(super) static BORDER_IS_TOPMOST: Cell<bool> = const { Cell::new(false) };
     }
 
     fn test_state() -> AppState {
+        STACKING.take();
         BORDER_IS_TOPMOST.set(false);
         let mut config = Config::default();
         config.overview.layout = OverviewLayout::Strip;
@@ -1019,12 +1061,13 @@ mod tests {
             .unwrap();
         assert!(ws.mark_minimized(101));
         assert!(ws.mark_minimized(301));
-        assert_eq!(window_ids(&state, 0), [102, 302]);
+        assert_eq!(window_ids(&state, 0), [302, 102]);
     }
 
     #[test]
     fn floating_windows_keep_their_position_above_tiled_ones() {
         let mut state = test_state();
+        state.config.behavior.floating_above_tiled = true;
         let ws = workspace(&mut state, 0);
         ws.add_floating(301, Rect::new(2500, 140, 400, 300))
             .unwrap();
@@ -1036,6 +1079,36 @@ mod tests {
         assert_eq!(window_ids(&state, 0), [101, 301, 302]);
         assert_eq!(shown[1].rect, Rect::new(580, 100, 400, 300));
         assert_eq!(shown[2].rect, Rect::new(-20, -20, 500, 200));
+    }
+
+    #[test]
+    fn floating_windows_overlap_as_on_the_desktop() {
+        let mut state = test_state();
+        state.config.behavior.floating_above_tiled = true;
+        add_windows(&mut state, 0, &[101, 102]);
+        for ws_idx in [0, 1] {
+            let first = 301 + 100 * ws_idx as u64;
+            for wid in first..first + 3 {
+                let ws = workspace(&mut state, ws_idx);
+                ws.add_floating(wid, Rect::new(2000, 100, 400, 300))
+                    .unwrap();
+            }
+        }
+        // 401 is missing, so it goes to the back.
+        STACKING.set(vec![402, 301, 102, 403, 303, 302, 101]);
+        assert_eq!(window_ids(&state, 0), [101, 102, 302, 303, 301]);
+        assert_eq!(window_ids(&state, 1), [401, 403, 402]);
+
+        // Moving the focus in the overview raises nothing on the desktop.
+        state.previous_focused_hwnd = Some(302);
+        assert_eq!(window_ids(&state, 0), [101, 102, 303, 301, 302]);
+
+        // Without the option a tiled window can cover them.
+        state.config.behavior.floating_above_tiled = false;
+        assert_eq!(window_ids(&state, 0), [101, 303, 102, 301, 302]);
+        state.previous_focused_hwnd = None;
+        workspace(&mut state, 0).focus_window(101).unwrap();
+        assert_eq!(window_ids(&state, 0), [302, 303, 102, 301, 101]);
     }
 
     #[test]
