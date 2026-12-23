@@ -1653,7 +1653,11 @@ impl AppState {
             })
     }
 
-    fn handle_workspace_prev_next(&mut self, cmd: IpcCommand, wrap: bool) -> IpcResponse {
+    pub(crate) fn handle_workspace_prev_next(
+        &mut self,
+        cmd: IpcCommand,
+        wrap: bool,
+    ) -> IpcResponse {
         const COUNT: usize = 9;
         let monitor = self.focused_monitor;
         let current = self.active_workspace_idx(monitor);

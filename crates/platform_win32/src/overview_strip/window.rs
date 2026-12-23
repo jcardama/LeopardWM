@@ -23,9 +23,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::camera::Scene;
-use super::input::{click_event, key_outcome, Context, KeyOutcome};
+use super::input::{click_event, key_outcome, wheel_events, wheel_motion, Context, KeyOutcome};
 use super::lifecycle::Closer;
 use super::thumbnails::Thumbnails;
+use super::wheel::Wheel;
 use super::{Shared, StripModel};
 use crate::floating_topmost::{is_topmost, z_order};
 use crate::overview::{decode_input, InputKey, OverviewEvent, INPUT_SESSION, WM_OVERVIEW_NAVIGATE};
@@ -41,6 +42,9 @@ pub(super) const WM_STRIP_COMMAND: u32 = WM_USER + 21;
 const WM_STRIP_DISMISS: u32 = WM_USER + 22;
 /// Something asked the window to close during the cycle in WPARAM.
 const WM_STRIP_CLOSE: u32 = WM_USER + 23;
+
+/// `MK_SHIFT`, set in a wheel message while Shift is held.
+const WHEEL_SHIFT: usize = 0x4;
 
 /// Orders from the daemon, each for the cycle it was given in.
 pub(super) enum Command {
@@ -160,6 +164,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
 struct View {
     cycle: u64,
     scene: Scene,
+    wheel: Wheel,
     focused_window: Option<u64>,
     closing: bool,
     /// Whether the scene still has to be drawn at rest.
@@ -256,6 +261,11 @@ impl Overlay {
                 let (x, y) = (low_word(msg.lParam.0), high_word(msg.lParam.0));
                 self.click(x, y, msg.message == WM_MBUTTONDOWN);
             }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let horizontal = msg.message == WM_MOUSEHWHEEL;
+                let shift = msg.wParam.0 & WHEEL_SHIFT != 0;
+                self.turn_wheel(horizontal, shift, high_word(msg.wParam.0 as isize));
+            }
             _ => dispatch(msg),
         }
     }
@@ -317,6 +327,7 @@ impl Overlay {
         self.view = Some(View {
             cycle,
             scene: scene_at(now),
+            wheel: Wheel::default(),
             focused_window: focused_window(model),
             closing: false,
             moving: true,
@@ -502,6 +513,17 @@ impl Overlay {
         };
         let hit = view.scene.hit_test(x, y, Instant::now());
         if let Some(event) = click_event(hit, middle, context.cycle) {
+            self.send(event);
+        }
+    }
+
+    fn turn_wheel(&mut self, horizontal: bool, shift: bool, delta: i32) {
+        let (Some(context), Some(view)) = (self.input_context(), &mut self.view) else {
+            return;
+        };
+        let (axis, delta) = wheel_motion(horizontal, shift, delta);
+        let steps = view.wheel.feed(axis, delta, Instant::now());
+        for event in wheel_events(axis, steps, context.generation) {
             self.send(event);
         }
     }

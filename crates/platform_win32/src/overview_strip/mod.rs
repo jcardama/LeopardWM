@@ -10,9 +10,11 @@ mod input;
 mod lifecycle;
 mod picture;
 mod thumbnails;
+mod wheel;
 mod window;
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 use leopardwm_core_layout::{Easing, Rect, WindowId};
@@ -104,6 +106,14 @@ pub struct StripModel {
     pub workspaces: Vec<StripWorkspace>,
 }
 
+/// Set while the strip overview takes input.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the strip overview is open and turns the wheel into steps itself.
+pub(crate) fn takes_wheel() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
+
 /// The lifecycle, shared by the daemon and the overlay thread. Its lock is only
 /// ever held for a few field accesses, never across a Win32 call. The input
 /// session changes under the same lock, so a close that one side begins cannot
@@ -118,6 +128,7 @@ impl Shared {
     fn open(&self, hwnd: isize) -> u64 {
         let mut lifecycle = self.lifecycle();
         INPUT_SESSION.acquire(hwnd);
+        OPEN.store(true, Ordering::Relaxed);
         lifecycle.open()
     }
 
@@ -132,6 +143,7 @@ impl Shared {
         let begins = lifecycle.begin_close(cycle, closer);
         if begins {
             release_input_session();
+            OPEN.store(false, Ordering::Relaxed);
         }
         begins
     }

@@ -66,6 +66,9 @@ pub enum OverviewEvent {
     },
     /// Make the workspace (0-based) active; the overview stays open (strip layout).
     FocusWorkspace(usize),
+    /// Go to the previous or next workspace on the strip; the overview stays
+    /// open (strip layout).
+    StepWorkspace { forward: bool },
     /// Close where the focus is now (strip layout: Enter, Esc, backdrop click).
     Close { cycle: u64 },
 }

@@ -214,7 +214,7 @@ struct WheelGestureResult {
     trace: EngineTrace,
 }
 
-struct WheelGestureEngine {
+pub(crate) struct WheelGestureEngine {
     navigation_mode: WheelMode,
     navigation_burst_count: u32,
     navigation_last_event_ms: Option<u128>,
@@ -230,7 +230,7 @@ struct WheelGestureEngine {
 }
 
 impl WheelGestureEngine {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             navigation_mode: WheelMode::Discrete,
             navigation_burst_count: 0,
@@ -261,6 +261,24 @@ impl WheelGestureEngine {
                 classifier: Some(ClassifierKind::Reject),
                 ..EngineTrace::default()
             },
+        }
+    }
+
+    /// The step one wheel message makes under the rules of modifier+wheel
+    /// navigation, signed like `delta`, or 0.
+    pub(crate) fn step(&mut self, delta: i32, now_ms: u128) -> i32 {
+        let result = self.process_navigation(WheelGestureInput {
+            now_ms,
+            axis: WheelAxis::Vertical,
+            delta,
+            flags: 0,
+            mods_held: true,
+            swipe_candidate: false,
+        });
+        match result.event {
+            Some(GestureEvent::ScrollUp) => 1,
+            Some(GestureEvent::ScrollDown) => -1,
+            _ => 0,
         }
     }
 
@@ -818,8 +836,13 @@ fn emit_wheel_diagnostics_active(
     }
 }
 
-fn wheel_swipe_candidate(flags: u32, native_active: bool, wheel_swipes: bool) -> bool {
-    wheel_swipes && flags & LLMHF_INJECTED != 0 && !native_active
+fn wheel_swipe_candidate(
+    flags: u32,
+    native_active: bool,
+    wheel_swipes: bool,
+    overview_takes_wheel: bool,
+) -> bool {
+    wheel_swipes && flags & LLMHF_INJECTED != 0 && !native_active && !overview_takes_wheel
 }
 
 unsafe extern "system" fn gesture_mouse_hook_proc(
@@ -843,6 +866,7 @@ unsafe extern "system" fn gesture_mouse_hook_proc(
                 mouse_struct.flags,
                 RAW_GESTURES_ACTIVE.load(Ordering::Acquire),
                 WHEEL_SWIPES_ENABLED.load(Ordering::Relaxed),
+                crate::overview_strip::takes_wheel(),
             );
 
             let mut state_guard = GESTURE_STATE.lock().unwrap_or_else(recover_poisoned_mutex);
@@ -946,9 +970,14 @@ mod tests {
 
     #[test]
     fn native_backend_prevents_duplicate_wheel_swipes() {
-        assert!(wheel_swipe_candidate(LLMHF_INJECTED, false, true));
-        assert!(!wheel_swipe_candidate(LLMHF_INJECTED, true, true));
-        assert!(!wheel_swipe_candidate(0, false, true));
+        assert!(wheel_swipe_candidate(LLMHF_INJECTED, false, true, false));
+        assert!(!wheel_swipe_candidate(LLMHF_INJECTED, true, true, false));
+        assert!(!wheel_swipe_candidate(0, false, true, false));
+    }
+
+    #[test]
+    fn strip_overview_prevents_duplicate_wheel_swipes() {
+        assert!(!wheel_swipe_candidate(LLMHF_INJECTED, false, true, true));
     }
 
     static DIAGNOSTIC_GATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -982,7 +1011,7 @@ mod tests {
             for delta in [-120, 120] {
                 for enabled in [false, true] {
                     let mut engine = WheelGestureEngine::new();
-                    let candidate = wheel_swipe_candidate(LLMHF_INJECTED, false, enabled);
+                    let candidate = wheel_swipe_candidate(LLMHF_INJECTED, false, enabled, false);
                     assert_eq!(candidate, enabled);
                     for index in 0..3 {
                         let result = engine.process(WheelGestureInput {
@@ -1014,7 +1043,7 @@ mod tests {
             (100, -120, GestureEvent::ScrollDown),
         ] {
             let result = engine.process(WheelGestureInput {
-                swipe_candidate: wheel_swipe_candidate(LLMHF_INJECTED, false, false),
+                swipe_candidate: wheel_swipe_candidate(LLMHF_INJECTED, false, false, false),
                 ..input(now_ms, WheelAxis::Vertical, delta, true, LLMHF_INJECTED)
             });
             assert_eq!(result.event, Some(expected));

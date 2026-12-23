@@ -14,7 +14,7 @@ use leopardwm_platform_win32::overview_strip::{
 use leopardwm_platform_win32::{MonitorId, Win32Error};
 use tracing::warn;
 
-use crate::config::OverviewLayout;
+use crate::config::{OverviewLayout, WorkspaceEdgeWrap};
 use crate::state::AppState;
 use crate::ui_sync::BorderDecision;
 
@@ -512,6 +512,15 @@ impl AppState {
                 response
             }
             OverviewEvent::FocusWorkspace(idx) => self.focus_strip_workspace(monitor, idx),
+            OverviewEvent::StepWorkspace { forward } => {
+                let cmd = if forward {
+                    IpcCommand::WorkspaceNext
+                } else {
+                    IpcCommand::WorkspacePrev
+                };
+                let wrap = self.config.behavior.workspace_edge_wrap == WorkspaceEdgeWrap::Wrap;
+                self.handle_workspace_prev_next(cmd, wrap)
+            }
             // The overlay zooms into whatever its last model made active, so a
             // click changes the desktop first and closes afterwards.
             OverviewEvent::ActivateWindow(wid) => {
@@ -615,7 +624,7 @@ fn strip_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, WorkspaceEdgeWrap};
+    use crate::config::Config;
     use leopardwm_core_layout::Easing;
     use leopardwm_platform_win32::MonitorInfo;
 
@@ -1282,50 +1291,63 @@ mod tests {
             add_windows(&mut state, 0, &[101]);
             add_windows(&mut state, 8, &[901]);
             open(&mut state);
-            for (from, direction, expected) in [(8, Down, expected[0]), (0, Up, expected[1])] {
+            for (from, direction, forward, expected) in
+                [(8, Down, true, expected[0]), (0, Up, false, expected[1])]
+            {
                 send(&mut state, OverviewEvent::FocusWorkspace(from));
                 navigate(&mut state, direction);
                 assert_eq!(sent(&state).0, expected, "{wrap:?} {direction:?}");
+                send(&mut state, OverviewEvent::FocusWorkspace(from));
+                send(&mut state, OverviewEvent::StepWorkspace { forward });
+                assert_eq!(sent(&state).0, expected, "{wrap:?} step {forward}");
             }
         }
     }
 
     #[test]
-    fn arrows_visit_the_workspaces_that_are_shown() {
-        for (skip_empty, steps) in [
-            (
-                false,
-                [
-                    (true, (1, None)),
-                    (true, (2, Some(301))),
-                    (true, (3, None)),
-                    (false, (2, Some(301))),
-                ],
-            ),
-            (
-                true,
-                [
-                    (true, (2, Some(301))),
-                    // Nothing further down, though there are more workspaces.
-                    (true, (2, Some(301))),
-                    (false, (0, Some(101))),
-                    (false, (0, Some(101))),
-                ],
-            ),
-        ] {
-            let mut state = test_state();
-            state.config.behavior.skip_empty_workspaces = skip_empty;
-            add_windows(&mut state, 0, &[101]);
-            add_windows(&mut state, 2, &[301]);
-            open(&mut state);
-            for (forward, expected) in steps {
-                let direction = if forward {
+    fn steps_visit_the_workspaces_that_are_shown() {
+        for step in [
+            |forward| OverviewEvent::StepWorkspace { forward },
+            |forward| OverviewEvent::Navigate {
+                direction: if forward {
                     OverviewDirection::Down
                 } else {
                     OverviewDirection::Up
-                };
-                navigate(&mut state, direction);
-                assert_eq!(sent(&state), expected, "skip={skip_empty} {forward}");
+                },
+                generation: SESSION,
+                binding_generation: None,
+            },
+        ] {
+            for (skip_empty, steps) in [
+                (
+                    false,
+                    [
+                        (true, (1, None)),
+                        (true, (2, Some(301))),
+                        (true, (3, None)),
+                        (false, (2, Some(301))),
+                    ],
+                ),
+                (
+                    true,
+                    [
+                        (true, (2, Some(301))),
+                        // Nothing further down, though there are more workspaces.
+                        (true, (2, Some(301))),
+                        (false, (0, Some(101))),
+                        (false, (0, Some(101))),
+                    ],
+                ),
+            ] {
+                let mut state = test_state();
+                state.config.behavior.skip_empty_workspaces = skip_empty;
+                add_windows(&mut state, 0, &[101]);
+                add_windows(&mut state, 2, &[301]);
+                open(&mut state);
+                for (forward, expected) in steps {
+                    send(&mut state, step(forward));
+                    assert_eq!(sent(&state), expected, "skip={skip_empty} {forward}");
+                }
             }
         }
     }
@@ -1343,14 +1365,19 @@ mod tests {
     }
 
     #[test]
-    fn digits_change_the_workspace() {
+    fn digits_and_steps_change_the_workspace() {
         let mut state = navigation_state();
         open(&mut state);
         for (event, expected) in [
             (OverviewEvent::FocusWorkspace(1), (1, Some(201))),
             (OverviewEvent::FocusWorkspace(4), (4, None)),
             (OverviewEvent::FocusWorkspace(9), (4, None)),
+            (OverviewEvent::StepWorkspace { forward: false }, (3, None)),
             (OverviewEvent::FocusWorkspace(0), (0, Some(101))),
+            (
+                OverviewEvent::StepWorkspace { forward: true },
+                (1, Some(201)),
+            ),
         ] {
             send(&mut state, event);
             assert_eq!(sent(&state), expected, "{event:?}");
@@ -1407,6 +1434,7 @@ mod tests {
                 binding_generation: None,
             },
             OverviewEvent::FocusWorkspace(1),
+            OverviewEvent::StepWorkspace { forward: true },
         ] {
             assert!(!state.handle_strip_event(event, BINDINGS, |_| true));
         }

@@ -1,10 +1,11 @@
-//! What keys and clicks ask the daemon for.
+//! What keys, the wheel and clicks ask the daemon for.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 
 use super::camera::Hit;
+use super::wheel::Axis;
 use crate::overview::{
     InputKey, OverviewDirection, OverviewEvent, OVERVIEW_MOVE_DOWN, OVERVIEW_MOVE_UP, OVERVIEW_NOOP,
 };
@@ -76,6 +77,37 @@ pub(super) fn key_outcome(
         _ => return KeyOutcome::Pass,
     };
     event.map_or(KeyOutcome::Swallow, KeyOutcome::Event)
+}
+
+/// The axis a wheel message moves along, and its delta signed so that positive
+/// points up or right. Shift turns a vertical wheel sideways, up being left.
+pub(super) fn wheel_motion(horizontal: bool, shift: bool, delta: i32) -> (Axis, i32) {
+    match (horizontal, shift) {
+        (true, _) => (Axis::Horizontal, delta),
+        (false, true) => (Axis::Horizontal, -delta),
+        (false, false) => (Axis::Vertical, delta),
+    }
+}
+
+/// One event per step, for steps signed as in [`wheel_motion`].
+pub(super) fn wheel_events(
+    axis: Axis,
+    steps: i32,
+    generation: u32,
+) -> impl Iterator<Item = OverviewEvent> {
+    let event = match axis {
+        Axis::Horizontal => OverviewEvent::Navigate {
+            direction: if steps > 0 {
+                OverviewDirection::Right
+            } else {
+                OverviewDirection::Left
+            },
+            generation,
+            binding_generation: None,
+        },
+        Axis::Vertical => OverviewEvent::StepWorkspace { forward: steps < 0 },
+    };
+    (0..steps.unsigned_abs()).map(move |_| event)
 }
 
 pub(super) fn click_event(hit: Option<Hit>, middle: bool, cycle: u64) -> Option<OverviewEvent> {
@@ -206,6 +238,35 @@ mod tests {
         for key in [VK_LEFT.0, VK_ESCAPE.0, 0x31, 0x41] {
             assert_eq!(key_outcome(native(key), None, BINDING), KeyOutcome::Swallow);
         }
+    }
+
+    #[test]
+    fn wheel_steps_become_one_event_each() {
+        let events = |horizontal, shift, delta: i32| -> Vec<_> {
+            let (axis, delta) = wheel_motion(horizontal, shift, delta);
+            wheel_events(axis, delta / 120, 7).collect()
+        };
+        let navigate = |direction| OverviewEvent::Navigate {
+            direction,
+            generation: 7,
+            binding_generation: None,
+        };
+        let step = |forward| OverviewEvent::StepWorkspace { forward };
+        assert_eq!(events(false, false, 240), [step(false), step(false)]);
+        assert_eq!(events(false, false, -120), [step(true)]);
+        assert_eq!(
+            events(true, false, 120),
+            [navigate(OverviewDirection::Right)]
+        );
+        assert_eq!(
+            events(true, true, -120),
+            [navigate(OverviewDirection::Left)]
+        );
+        assert_eq!(
+            events(false, true, 120),
+            [navigate(OverviewDirection::Left)]
+        );
+        assert_eq!(events(false, false, 0), []);
     }
 
     #[test]
