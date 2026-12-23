@@ -38,6 +38,7 @@ impl AppState {
         for window_id in pending_sources {
             self.stop_ghosting_window_visuals(window_id);
         }
+        self.pending_hidden_scratchpad_park = None;
         let window_ids = self.all_managed_window_ids();
         self.cascade_released_windows(&window_ids)
     }

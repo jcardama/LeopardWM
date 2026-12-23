@@ -757,10 +757,12 @@ fn scratchpad_deferred_mover_skips_target_when_identity_changes_before_wake() {
 // Behavior: a hidden scratchpad whose off-screen park expired in mover after
 // 2 s while its owner stayed hung is re-sealed by
 // recheck_hidden_scratchpad_park (under both active and paused tiling) and
-// parks at the sentinel once the owner wakes; parked, shown, cancelled,
-// minimized, absent, and token-mismatched states are no-ops.
-// Regression: fails if recheck_hidden_scratchpad_park is missing or gated out,
-// leaving a long-hung hidden scratchpad stranded on-screen after waking.
+// parks at the sentinel once the owner wakes. Once confirmed at sentinel,
+// pending_hidden_scratchpad_park is cleared so an external move back on-screen
+// (such as emergency-uncloak) is never undone; absent, shown, cancelled,
+// minimized, and token-mismatched states are no-ops.
+// Regression: fails if recheck_hidden_scratchpad_park is missing, gated out, or
+// re-parks hidden scratchpads that no longer have a pending park.
 #[test]
 fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
     if run_in_placement_test_process("tests::display_change_regression::scratchpad_hung_owner::scratchpad_hidden_park_past_expiry_replays_via_periodic_check") {
@@ -792,6 +794,8 @@ fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
             platform::move_window_offscreen_with_identity(hung.window_id, Some(hung.token))
                 .unwrap()
         );
+        // Mirror hide_window_to_holding recording a deferred off-screen park.
+        state.pending_hidden_scratchpad_park = Some(hung.window_id);
         assert!(
             wait_for_fixture(
                 || !platform::pending_async_position(hung.window_id),
@@ -815,12 +819,43 @@ fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
             "expired hidden scratchpad park was not replayed (paused={paused})"
         );
         assert!(
-            wait_for_fixture(|| is_at_sentinel(hung.window_id), Duration::from_secs(3)),
+            wait_for_fixture(
+                || !platform::pending_async_position(hung.window_id)
+                    && is_at_sentinel(hung.window_id),
+                Duration::from_secs(3),
+            ),
             "replayed hidden scratchpad did not park at sentinel (paused={paused})"
         );
         assert!(
             !state.recheck_hidden_scratchpad_park(),
             "already-parked hidden scratchpad should not be re-sealed"
+        );
+        assert_eq!(
+            state.pending_hidden_scratchpad_park, None,
+            "confirmed sentinel park must clear pending_hidden_scratchpad_park (paused={paused})"
+        );
+
+        // Simulate an external emergency-uncloak restoring the window on-screen.
+        assert_eq!(
+            platform::position_window_with_identity(hung.window_id, original, Some(hung.token))
+                .unwrap(),
+            PositionOutcome::DeferredAlreadyMarked
+        );
+        assert!(
+            wait_for_fixture(
+                || platform::get_window_chrome_rect(hung.window_id) == Some(original),
+                Duration::from_secs(3),
+            ),
+            "external restore did not move scratchpad back on-screen (paused={paused})"
+        );
+        assert!(
+            !state.recheck_hidden_scratchpad_park(),
+            "recheck must not re-park after confirmed park was cleared (paused={paused})"
+        );
+        assert_eq!(
+            platform::get_window_chrome_rect(hung.window_id),
+            Some(original),
+            "recheck undid external restore back on-screen (paused={paused})"
         );
     }
 
@@ -829,6 +864,10 @@ fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
     let owner = ScratchpadOwner::spawn(guard_rect, true, 0, false);
     let mut state = placement_state(&[]);
     assert!(!state.recheck_hidden_scratchpad_park());
+
+    state.pending_hidden_scratchpad_park = Some(owner.window_id);
+    assert!(!state.recheck_hidden_scratchpad_park());
+    assert_eq!(state.pending_hidden_scratchpad_park, None);
 
     state.scratchpad = Some(crate::state::ScratchpadState {
         window_id: owner.window_id,
@@ -842,17 +881,22 @@ fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
     state
         .managed_lifetime_tokens
         .insert(owner.window_id, owner.token);
+    state.pending_hidden_scratchpad_park = Some(owner.window_id);
     assert!(!state.recheck_hidden_scratchpad_park());
+    assert_eq!(state.pending_hidden_scratchpad_park, None);
 
     state.scratchpad.as_mut().unwrap().shown = false;
+    state.pending_hidden_scratchpad_park = Some(owner.window_id);
     state.apply_worker_cancelled.store(true, Ordering::SeqCst);
     assert!(!state.recheck_hidden_scratchpad_park());
+    assert_eq!(state.pending_hidden_scratchpad_park, Some(owner.window_id));
     state.apply_worker_cancelled.store(false, Ordering::SeqCst);
 
     state
         .managed_lifetime_tokens
         .insert(owner.window_id, owner.token.wrapping_add(1));
     assert!(!state.recheck_hidden_scratchpad_park());
+    assert_eq!(state.pending_hidden_scratchpad_park, None);
     state
         .managed_lifetime_tokens
         .insert(owner.window_id, owner.token);
@@ -865,8 +909,57 @@ fn scratchpad_hidden_park_past_expiry_replays_via_periodic_check() {
         || unsafe { IsIconic(hwnd).as_bool() },
         Duration::from_secs(3),
     ));
+    state.pending_hidden_scratchpad_park = Some(owner.window_id);
     assert!(!state.recheck_hidden_scratchpad_park());
     assert!(unsafe { IsIconic(hwnd).as_bool() });
+    assert_eq!(state.pending_hidden_scratchpad_park, Some(owner.window_id));
+}
+
+// Behavior: release_all_windows clears pending_hidden_scratchpad_park so a
+// hidden scratchpad restored on-screen by release-all is never re-parked by
+// the periodic check.
+// Regression: fails if release_all_windows leaves pending_hidden_scratchpad_park
+// set, allowing recheck_hidden_scratchpad_park to undo release-all.
+#[test]
+fn scratchpad_release_all_clears_pending_park_and_leaves_window_on_screen() {
+    if run_in_placement_test_process("tests::display_change_regression::scratchpad_hung_owner::scratchpad_release_all_clears_pending_park_and_leaves_window_on_screen") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let on_screen = Rect::new(140, 100, 260, 180);
+    let owner = ScratchpadOwner::spawn(on_screen, true, 0, false);
+    let mut state = placement_state(&[]);
+    state.injected_release_cascade_result = Some(Ok(()));
+    state.scratchpad = Some(crate::state::ScratchpadState {
+        window_id: owner.window_id,
+        shown: false,
+        saved_rect: None,
+        frame_insets: None,
+        origin_row: 0,
+        origin_column: 0,
+        origin_sibling: None,
+    });
+    state
+        .managed_lifetime_tokens
+        .insert(owner.window_id, owner.token);
+    state.pending_hidden_scratchpad_park = Some(owner.window_id);
+
+    state.release_all_windows().unwrap();
+    assert_eq!(
+        state.pending_hidden_scratchpad_park, None,
+        "release_all_windows must clear pending_hidden_scratchpad_park"
+    );
+    assert!(
+        !state.recheck_hidden_scratchpad_park(),
+        "recheck must not re-park a hidden scratchpad after release_all_windows"
+    );
+    assert_eq!(
+        platform::get_window_chrome_rect(owner.window_id),
+        Some(on_screen),
+        "recheck moved released hidden scratchpad off-screen"
+    );
 }
 
 // Behavior: a shown floating scratchpad whose mover correction expired after
