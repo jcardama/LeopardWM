@@ -78,11 +78,12 @@ Move left/right and move-window directions nudge a focused floating window by `m
 | `lwm move-to-workspace-next` | Move the focused window to the next workspace, wrapping from 9 to 1. |
 | `lwm move-to-workspace-prev` | Move the focused window to the previous workspace, wrapping from 1 to 9. |
 | `lwm toggle-overview` | Toggle the overview of non-empty workspaces on the focused monitor. |
-| `lwm focus-monitor` | Choose a monitor direction to focus. |
+| `lwm focus-monitor` | Choose a monitor direction or `next` to focus. |
 | `lwm focus-monitor left` | Focus the monitor to the left. |
 | `lwm focus-monitor right` | Focus the monitor to the right. |
 | `lwm focus-monitor up` | Focus the monitor above. |
 | `lwm focus-monitor down` | Focus the monitor below. |
+| `lwm focus-monitor next` | Focus the next monitor left to right, then top to bottom, wrapping around. |
 | `lwm move-to-monitor` | Choose a monitor direction for the focused window. |
 | `lwm move-to-monitor left` | Move the focused window to the monitor on the left. |
 | `lwm move-to-monitor right` | Move the focused window to the monitor on the right. |

@@ -392,6 +392,13 @@ pub fn hotkey_catalog() -> Vec<HotkeyAction> {
             HotkeyCategory::Monitor,
         ),
         action(
+            "focus_monitor_next",
+            None,
+            "Focus monitor next",
+            "Monitor focus",
+            HotkeyCategory::Monitor,
+        ),
+        action(
             "move_to_monitor_left",
             Some("Ctrl+Alt+Win+Shift+,"),
             "Move to monitor left",
@@ -702,6 +709,7 @@ pub fn command_for_action(id: &str) -> Option<crate::IpcCommand> {
         "focus_monitor_right" => IpcCommand::FocusMonitorRight,
         "focus_monitor_up" => IpcCommand::FocusMonitorUp,
         "focus_monitor_down" => IpcCommand::FocusMonitorDown,
+        "focus_monitor_next" => IpcCommand::FocusMonitorNext,
         "move_to_monitor_left" => IpcCommand::MoveWindowToMonitorLeft,
         "move_to_monitor_right" => IpcCommand::MoveWindowToMonitorRight,
         "move_to_monitor_up" => IpcCommand::MoveWindowToMonitorUp,
@@ -1103,6 +1111,33 @@ mod tests {
                 a.id
             );
         }
+    }
+
+    #[test]
+    fn test_focus_monitor_next_is_catalogued_unbound_and_parses() {
+        use crate::IpcCommand;
+        let catalog = hotkey_catalog();
+        let down = catalog
+            .iter()
+            .position(|a| a.id == "focus_monitor_down")
+            .unwrap();
+        let action = &catalog[down + 1];
+        assert_eq!(action.id, "focus_monitor_next");
+        assert_eq!(action.label, "Focus monitor next");
+        assert_eq!(action.group, "Monitor focus");
+        assert_eq!(action.category, HotkeyCategory::Monitor);
+        assert!(action.default_key.is_none());
+        assert_eq!(
+            command_for_action("focus_monitor_next"),
+            Some(IpcCommand::FocusMonitorNext)
+        );
+        assert!(!default_bindings_map()
+            .values()
+            .any(|v| v == "focus_monitor_next"));
+        let wire = r#"{"type":"focus_monitor_next"}"#;
+        let parsed: IpcCommand = serde_json::from_str(wire).unwrap();
+        assert_eq!(parsed, IpcCommand::FocusMonitorNext);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
     }
 
     #[test]

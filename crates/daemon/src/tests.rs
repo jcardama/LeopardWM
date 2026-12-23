@@ -15300,12 +15300,35 @@ fn test_cmd_query_hotkeys_returns_catalog_order_and_defaults() {
     assert_eq!(hotkeys[0].group, catalog[0].group);
     assert_eq!(hotkeys[0].bindings, vec!["Ctrl+Alt+H"]);
     assert!(hotkeys[0].enabled);
-    for id in ["focus_row_up", "focus_row_down"] {
+    for id in ["focus_row_up", "focus_row_down", "focus_monitor_next"] {
         let row_action = hotkeys.iter().find(|entry| entry.action_id == id).unwrap();
         assert!(row_action.bindings.is_empty(), "{id}");
         assert!(!row_action.enabled, "{id}");
     }
     assert_eq!(scroll_modifier, "Ctrl+Alt");
+    assert!(issues.is_empty());
+}
+
+#[test]
+fn test_cmd_query_hotkeys_reports_bound_focus_monitor_next_enabled() {
+    let mut config = test_config();
+    config.hotkeys.bindings.insert(
+        "Ctrl+Alt+Win+N".to_string(),
+        "focus_monitor_next".to_string(),
+    );
+    let mut state = AppState::new_with_config(config, test_monitors());
+    let IpcResponse::HotkeyList {
+        hotkeys, issues, ..
+    } = state.handle_command(IpcCommand::QueryHotkeys)
+    else {
+        panic!("Expected HotkeyList");
+    };
+    let entry = hotkeys
+        .iter()
+        .find(|entry| entry.action_id == "focus_monitor_next")
+        .unwrap();
+    assert_eq!(entry.bindings, vec!["Ctrl+Alt+Win+N"]);
+    assert!(entry.enabled);
     assert!(issues.is_empty());
 }
 
@@ -17082,6 +17105,62 @@ fn test_cmd_focus_monitor_right_single() {
     let resp = state.handle_command(IpcCommand::FocusMonitorRight);
     assert_eq!(resp, IpcResponse::Ok);
     assert_eq!(state.focused_monitor, 1);
+}
+
+#[test]
+fn test_cmd_focus_monitor_next_single() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let resp = state.handle_command(IpcCommand::FocusMonitorNext);
+    assert_eq!(resp, IpcResponse::Ok);
+    assert_eq!(state.focused_monitor, 1);
+}
+
+#[test]
+fn test_cmd_focus_monitor_next_cycles_in_position_order_and_wraps() {
+    // Non-sorted input order with differing monitor heights and a shared x coordinate.
+    let monitors = vec![
+        MonitorInfo {
+            monitor_path: None,
+            id: 30,
+            rect: Rect::new(1920, 0, 1440, 2560),
+            work_area: Rect::new(1920, 0, 1440, 2560),
+            is_primary: false,
+            device_name: "DISPLAY3".to_string(),
+            scale_factor: 1.0,
+        },
+        MonitorInfo {
+            monitor_path: None,
+            id: 20,
+            rect: Rect::new(0, 1080, 1920, 1200),
+            work_area: Rect::new(0, 1080, 1920, 1200),
+            is_primary: false,
+            device_name: "DISPLAY2".to_string(),
+            scale_factor: 1.0,
+        },
+        MonitorInfo {
+            monitor_path: None,
+            id: 10,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: 1.0,
+        },
+    ];
+    let mut state = AppState::new_with_config(test_config(), monitors);
+    state.paused = true;
+    state.config.appearance.active_border = false;
+    state.config.behavior.mouse_follows_focus = false;
+    state.injected_foreground_hwnd = Some(None);
+    state.focused_monitor = 10;
+
+    for expected in [20, 30, 10] {
+        assert_eq!(
+            state.handle_command(IpcCommand::FocusMonitorNext),
+            IpcResponse::Ok
+        );
+        assert_eq!(state.focused_monitor, expected);
+    }
 }
 
 #[test]

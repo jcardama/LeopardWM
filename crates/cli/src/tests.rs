@@ -115,6 +115,7 @@ fn test_cli_focus_commands_allow_daemon_foreground() {
         (&["lwm", "focus-monitor", "right"], true),
         (&["lwm", "focus-monitor", "up"], true),
         (&["lwm", "focus-monitor", "down"], true),
+        (&["lwm", "focus-monitor", "next"], true),
         (&["lwm", "focus-row", "up"], true),
         (&["lwm", "focus-row", "down"], true),
         (&["lwm", "focus-row", "1"], true),
@@ -317,7 +318,7 @@ fn test_to_ipc_command_resize_negative() {
 #[test]
 fn test_to_ipc_command_focus_monitor_left() {
     let cmd = Commands::FocusMonitor {
-        direction: MonitorDirection::Left,
+        direction: FocusMonitorTarget::Left,
     };
     assert!(matches!(to_ipc_command(&cmd), IpcCommand::FocusMonitorLeft));
 }
@@ -325,7 +326,7 @@ fn test_to_ipc_command_focus_monitor_left() {
 #[test]
 fn test_to_ipc_command_focus_monitor_right() {
     let cmd = Commands::FocusMonitor {
-        direction: MonitorDirection::Right,
+        direction: FocusMonitorTarget::Right,
     };
     assert!(matches!(
         to_ipc_command(&cmd),
@@ -359,16 +360,23 @@ fn test_to_ipc_command_move_to_monitor_right() {
 fn test_to_ipc_command_focus_monitor_up_down() {
     assert!(matches!(
         to_ipc_command(&Commands::FocusMonitor {
-            direction: MonitorDirection::Up,
+            direction: FocusMonitorTarget::Up,
         }),
         IpcCommand::FocusMonitorUp
     ));
     assert!(matches!(
         to_ipc_command(&Commands::FocusMonitor {
-            direction: MonitorDirection::Down,
+            direction: FocusMonitorTarget::Down,
         }),
         IpcCommand::FocusMonitorDown
     ));
+}
+
+#[test]
+fn test_cli_focus_monitor_next_parses_and_move_to_monitor_rejects_next() {
+    let cli = Cli::try_parse_from(["lwm", "focus-monitor", "next"]).unwrap();
+    assert_eq!(to_ipc_command(&cli.command), IpcCommand::FocusMonitorNext);
+    assert!(Cli::try_parse_from(["lwm", "move-to-monitor", "next"]).is_err());
 }
 
 #[test]

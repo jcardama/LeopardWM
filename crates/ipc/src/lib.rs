@@ -509,6 +509,8 @@ pub enum IpcCommand {
     FocusMonitorUp,
     /// Focus the monitor below.
     FocusMonitorDown,
+    /// Focus the next monitor in position order, wrapping around. An additive v4 extension.
+    FocusMonitorNext,
     /// Move the focused window to the monitor on the left.
     MoveWindowToMonitorLeft,
     /// Move the focused window to the monitor on the right.
@@ -1203,6 +1205,7 @@ mod tests {
             IpcCommand::MoveWindowToRowDown,
             IpcCommand::FocusMonitorLeft,
             IpcCommand::FocusMonitorRight,
+            IpcCommand::FocusMonitorNext,
             IpcCommand::MoveWindowToMonitorLeft,
             IpcCommand::MoveWindowToMonitorRight,
             IpcCommand::Resize { delta: 100 },

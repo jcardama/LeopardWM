@@ -75,10 +75,11 @@ pub(crate) fn to_ipc_command(cmd: &Commands) -> IpcCommand {
         },
         Commands::Resize { delta } => IpcCommand::Resize { delta: *delta },
         Commands::FocusMonitor { direction } => match direction {
-            MonitorDirection::Left => IpcCommand::FocusMonitorLeft,
-            MonitorDirection::Right => IpcCommand::FocusMonitorRight,
-            MonitorDirection::Up => IpcCommand::FocusMonitorUp,
-            MonitorDirection::Down => IpcCommand::FocusMonitorDown,
+            FocusMonitorTarget::Left => IpcCommand::FocusMonitorLeft,
+            FocusMonitorTarget::Right => IpcCommand::FocusMonitorRight,
+            FocusMonitorTarget::Up => IpcCommand::FocusMonitorUp,
+            FocusMonitorTarget::Down => IpcCommand::FocusMonitorDown,
+            FocusMonitorTarget::Next => IpcCommand::FocusMonitorNext,
         },
         Commands::MoveToMonitor { direction } => match direction {
             MonitorDirection::Left => IpcCommand::MoveWindowToMonitorLeft,

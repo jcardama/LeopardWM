@@ -262,10 +262,26 @@ pub fn find_monitor_by_id(monitors: &[MonitorInfo], id: MonitorId) -> Option<&Mo
 pub fn monitors_by_position(monitors: &[MonitorInfo]) -> Vec<&MonitorInfo> {
     let mut sorted: Vec<_> = monitors.iter().collect();
     sorted.sort_by(|a, b| {
-        // Sort by x first, then by y
-        a.rect.x.cmp(&b.rect.x).then(a.rect.y.cmp(&b.rect.y))
+        // Sort by x first, then by y, then by id for deterministic order.
+        a.rect
+            .x
+            .cmp(&b.rect.x)
+            .then(a.rect.y.cmp(&b.rect.y))
+            .then(a.id.cmp(&b.id))
     });
     sorted
+}
+
+/// Find the next monitor in [`monitors_by_position`] order, wrapping to the first.
+///
+/// Returns `None` when fewer than two monitors exist or `current_id` is not present.
+pub fn monitor_next(monitors: &[MonitorInfo], current_id: MonitorId) -> Option<&MonitorInfo> {
+    if monitors.len() < 2 {
+        return None;
+    }
+    let sorted = monitors_by_position(monitors);
+    let current_idx = sorted.iter().position(|m| m.id == current_id)?;
+    Some(sorted[(current_idx + 1) % sorted.len()])
 }
 
 /// Find the monitor to the left of the given monitor.
@@ -1036,6 +1052,88 @@ mod tests {
         let sorted = monitors_by_position(&monitors);
         assert_eq!(sorted[0].id, 1);
         assert_eq!(sorted[1].id, 2);
+    }
+
+    #[test]
+    fn test_monitor_next_single_and_empty_return_none() {
+        assert!(monitor_next(&[], 1).is_none());
+
+        let single = vec![MonitorInfo {
+            monitor_path: None,
+            id: 1,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: 1.0,
+        }];
+        assert!(monitor_next(&single, 1).is_none());
+        assert!(monitor_next(&single, 99).is_none());
+    }
+
+    #[test]
+    fn test_monitor_next_cycles_in_position_order_and_wraps() {
+        // Inserted out of position order, with different heights and a shared x column.
+        let monitors = vec![
+            MonitorInfo {
+                monitor_path: None,
+                id: 30,
+                rect: Rect::new(1920, 0, 1440, 2560),
+                work_area: Rect::new(1920, 0, 1440, 2560),
+                is_primary: false,
+                device_name: "DISPLAY3".to_string(),
+                scale_factor: 1.0,
+            },
+            MonitorInfo {
+                monitor_path: None,
+                id: 20,
+                rect: Rect::new(0, 1080, 1920, 1200),
+                work_area: Rect::new(0, 1080, 1920, 1200),
+                is_primary: false,
+                device_name: "DISPLAY2".to_string(),
+                scale_factor: 1.0,
+            },
+            MonitorInfo {
+                monitor_path: None,
+                id: 10,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            },
+        ];
+
+        assert!(monitor_next(&monitors, 999).is_none());
+        assert_eq!(monitor_next(&monitors, 10).unwrap().id, 20);
+        assert_eq!(monitor_next(&monitors, 20).unwrap().id, 30);
+        assert_eq!(monitor_next(&monitors, 30).unwrap().id, 10);
+
+        // Identical origin ties break deterministically by monitor id regardless of input order.
+        let tied = vec![
+            MonitorInfo {
+                monitor_path: None,
+                id: 200,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1080),
+                is_primary: false,
+                device_name: "DISPLAY_B".to_string(),
+                scale_factor: 1.0,
+            },
+            MonitorInfo {
+                monitor_path: None,
+                id: 100,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1080),
+                is_primary: true,
+                device_name: "DISPLAY_A".to_string(),
+                scale_factor: 1.0,
+            },
+        ];
+        assert_eq!(monitors_by_position(&tied)[0].id, 100);
+        assert_eq!(monitors_by_position(&tied)[1].id, 200);
+        assert_eq!(monitor_next(&tied, 100).unwrap().id, 200);
+        assert_eq!(monitor_next(&tied, 200).unwrap().id, 100);
     }
 
     #[test]

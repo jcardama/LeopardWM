@@ -242,6 +242,7 @@ Settings gesture menus:
 | `focus_floating` / `focus_tiling` | Focus the remembered floating window / return focus to the tiled layer |
 | `switch_focus_floating_tiling` | Switch focus between the floating and tiled layers |
 | `focus_row_up` / `focus_row_down` | Focus the row above / below |
+| `focus_monitor_next` | Focus the next monitor left to right, then top to bottom, wrapping around |
 | `move_window_to_row_up` / `move_window_to_row_down` | Move the focused window to the row above / below |
 | `scroll_left` / `scroll_right` | Move the strip viewport left / right by 100 px without changing focus |
 | `nudge_left` / `nudge_right` | Move a floating window or shift tiled windows left / right by `move_step` |

@@ -114,7 +114,7 @@ pub(crate) enum Commands {
     /// Focus a different monitor
     FocusMonitor {
         #[command(subcommand)]
-        direction: MonitorDirection,
+        direction: FocusMonitorTarget,
     },
     /// Move the focused window to a different monitor
     MoveToMonitor {
@@ -363,6 +363,20 @@ pub(crate) enum ConsumeDirection {
     Left,
     /// Pull the right column's window into the focused column
     Right,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum FocusMonitorTarget {
+    /// Focus the monitor on the left
+    Left,
+    /// Focus the monitor on the right
+    Right,
+    /// Focus the monitor above
+    Up,
+    /// Focus the monitor below
+    Down,
+    /// Focus the next monitor in position order, wrapping around
+    Next,
 }
 
 #[derive(Subcommand)]

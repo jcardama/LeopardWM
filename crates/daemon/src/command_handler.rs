@@ -14,7 +14,7 @@ use leopardwm_ipc::{
 };
 use leopardwm_platform_win32::{
     enumerate_windows, get_process_executable, monitor_above, monitor_below, monitor_left_of,
-    monitor_right_of, ManageBlock, MonitorId, MonitorInfo,
+    monitor_next, monitor_right_of, ManageBlock, MonitorId, MonitorInfo,
 };
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
@@ -190,6 +190,7 @@ fn is_focus_navigation(cmd: &IpcCommand) -> bool {
             | FocusMonitorRight
             | FocusMonitorUp
             | FocusMonitorDown
+            | FocusMonitorNext
             | MoveWindowToMonitorLeft
             | MoveWindowToMonitorRight
             | MoveWindowToMonitorUp
@@ -1252,6 +1253,7 @@ impl AppState {
             IpcCommand::FocusMonitorRight => self.focus_monitor(cross_selector.unwrap_or(monitor_right_of), "right"),
             IpcCommand::FocusMonitorUp => self.focus_monitor(monitor_above, "up"),
             IpcCommand::FocusMonitorDown => self.focus_monitor(monitor_below, "down"),
+            IpcCommand::FocusMonitorNext => self.focus_monitor(monitor_next, "next"),
             IpcCommand::MoveWindowToMonitorLeft => self.dispatch_horizontal_monitor_move(cross_selector, false),
             IpcCommand::MoveWindowToMonitorRight => self.dispatch_horizontal_monitor_move(cross_selector, true),
             IpcCommand::MoveWindowToMonitorUp => self.move_to_monitor(None, monitor_above, "up"),
@@ -3374,6 +3376,7 @@ mod focus_nav_tests {
             IpcCommand::FocusMonitorRight,
             IpcCommand::FocusMonitorUp,
             IpcCommand::FocusMonitorDown,
+            IpcCommand::FocusMonitorNext,
             IpcCommand::MoveWindowToMonitorLeft,
             IpcCommand::MoveWindowToMonitorRight,
             IpcCommand::MoveWindowToMonitorUp,
