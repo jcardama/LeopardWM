@@ -3,7 +3,7 @@ use crate::state::*;
 use std::collections::HashMap;
 use tracing::info;
 
-fn interpolate_rect(
+pub(crate) fn interpolate_rect(
     start: leopardwm_core_layout::Rect,
     target: leopardwm_core_layout::Rect,
     progress: f64,
@@ -279,6 +279,7 @@ impl AppState {
             ghosted_wids,
             suppress_landing_focus_resync: false,
             defer_focus_border,
+            reorder_highlight_start: None,
         });
     }
 
@@ -324,6 +325,7 @@ impl AppState {
             ghosted_wids: std::collections::HashSet::new(),
             suppress_landing_focus_resync: false,
             defer_focus_border: false,
+            reorder_highlight_start: None,
         });
     }
 

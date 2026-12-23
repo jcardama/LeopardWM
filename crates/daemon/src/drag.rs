@@ -599,8 +599,34 @@ impl AppState {
             .drag_state
             .as_ref()
             .is_some_and(|drag| drag.removed_from_source);
+        let mut preview_rect = None;
+        let mut dragged_snapshot_rect = None;
         if preview_is_body || needs_source_restore {
             let mut snapshot = preview_is_body.then(|| self.snapshot_layout());
+            if preview_is_body {
+                dragged_snapshot_rect = snapshot.as_ref().and_then(|s| s.get(&hwnd).copied());
+                let is_new_column = self
+                    .drag_state
+                    .as_ref()
+                    .and_then(|drag| drag.last_drop_target)
+                    .is_some_and(|target| target.window_slot.is_none());
+                preview_rect = self.find_window_workspace(DRAG_PLACEHOLDER_HWND).and_then(
+                    |(monitor_id, ws_idx)| {
+                        self.monitors.contains_key(&monitor_id).then_some(())?;
+                        let viewport = self.layout_viewport(monitor_id);
+                        let ws = self.workspaces.get(&monitor_id)?.get(ws_idx)?;
+                        match Self::merge_drop_ghost_action(
+                            ws,
+                            viewport,
+                            DRAG_PLACEHOLDER_HWND,
+                            is_new_column,
+                        ) {
+                            Some(DragHintAction::ShowGhost { rect }) => Some(rect),
+                            _ => None,
+                        }
+                    },
+                );
+            }
             let restore = self
                 .drag_state
                 .as_ref()
@@ -670,6 +696,13 @@ impl AppState {
             }
             self.shift_drag_cross_monitor_hint(cursor_x, cursor_y, target_monitor_id);
         } else {
+            let mut reorder_highlight_start = None;
+            if let Some(snapshot) = restoration_snapshot.as_mut() {
+                reorder_highlight_start = preview_rect.or(dragged_snapshot_rect);
+                if let Some(start_rect) = reorder_highlight_start {
+                    snapshot.insert(hwnd, start_rect);
+                }
+            }
             let current_col = self
                 .drag_state
                 .as_ref()
@@ -682,6 +715,7 @@ impl AppState {
                 source_row,
                 current_col,
                 restoration_snapshot,
+                reorder_highlight_start,
             );
         }
     }
@@ -1079,7 +1113,20 @@ impl AppState {
         });
     }
 
+    fn start_reorder_transition(
+        &mut self,
+        snapshot: std::collections::HashMap<u64, Rect>,
+        highlight_start: Option<Rect>,
+    ) {
+        if self.start_layout_transition_without_ghosts(snapshot) {
+            if let Some(ref mut transition) = self.layout_transition {
+                transition.reorder_highlight_start = highlight_start;
+            }
+        }
+    }
+
     /// Live-reorder the dragged column on the source monitor and show its ghost.
+    #[allow(clippy::too_many_arguments)]
     fn shift_drag_reorder_hint(
         &mut self,
         cursor_x: i32,
@@ -1088,6 +1135,7 @@ impl AppState {
         source_row: usize,
         current_col: usize,
         restoration_snapshot: Option<std::collections::HashMap<u64, Rect>>,
+        reorder_highlight_start: Option<Rect>,
     ) {
         if !self.monitors.contains_key(&source_monitor) {
             return;
@@ -1109,7 +1157,7 @@ impl AppState {
             // Cursor is in the gap between columns — keep current position.
             // Still show the ghost at the current column.
             if let Some(snapshot) = restoration_snapshot {
-                self.start_layout_transition(snapshot);
+                self.start_reorder_transition(snapshot, reorder_highlight_start);
                 if let Err(e) = self.apply_layout() {
                     warn!("Failed to restore layout before reorder drag: {}", e);
                 }
@@ -1144,12 +1192,12 @@ impl AppState {
             if let Some(ref mut drag) = self.drag_state {
                 drag.current_column_index = target_idx;
             }
-            self.start_layout_transition_without_ghosts(snapshot);
+            self.start_reorder_transition(snapshot, reorder_highlight_start);
             if let Err(e) = self.apply_layout() {
                 warn!("Failed to apply layout during live drag reorder: {}", e);
             }
         } else if let Some(snapshot) = restoration_snapshot {
-            self.start_layout_transition(snapshot);
+            self.start_reorder_transition(snapshot, reorder_highlight_start);
             if let Err(e) = self.apply_layout() {
                 warn!("Failed to restore layout before reorder drag: {}", e);
             }
@@ -1189,6 +1237,14 @@ impl AppState {
         let workspace = self.workspaces.get(&monitor_id)?.get(workspace_idx)?;
         let mut placements = workspace.compute_placements_animated(viewport);
         if let Some(ref transition) = self.layout_transition {
+            if let Some(start) = transition.reorder_highlight_start {
+                let target = column_rect_from_placements(&placements, row_index, column_index)?;
+                return Some(crate::transitions::interpolate_rect(
+                    start,
+                    target,
+                    transition.eased_progress(),
+                ));
+            }
             Self::interpolate_existing_placements(transition, &mut placements);
         }
         column_rect_from_placements(&placements, row_index, column_index)
@@ -1377,6 +1433,66 @@ impl AppState {
         Some(target_is_tabbed_final)
     }
 
+    fn merge_drop_ghost_action(
+        workspace: &Workspace,
+        viewport: Rect,
+        ghost_id: u64,
+        is_new_column: bool,
+    ) -> Option<DragHintAction> {
+        let (ghost_row, ghost_col, _) = workspace.find_window_location_rc(ghost_id)?;
+        if let Some(ghost_col_rect) = compute_column_rect(workspace, viewport, ghost_row, ghost_col)
+        {
+            let ghost_col_is_tabbed = workspace
+                .rows()
+                .get(ghost_row)
+                .and_then(|r| r.column(ghost_col))
+                .is_some_and(|c| c.is_tabbed());
+            let ghost = if ghost_col_is_tabbed {
+                // Tabbed targets drop-as-tab (Chrome semantics —
+                // always append rightmost), so the ghost should
+                // communicate "this whole column is the target,"
+                // not "this specific Y-slot." A slot-sized ghost
+                // reads as vertical-stack semantics and misleads
+                // the user about where the window will actually
+                // land.
+                ghost_col_rect
+            } else {
+                let Some(placement) = workspace
+                    .compute_placements_animated(viewport)
+                    .into_iter()
+                    .find(|p| p.window_id == ghost_id && p.visibility == Visibility::Visible)
+                else {
+                    return Some(DragHintAction::Hide);
+                };
+                placement.rect
+            };
+            Some(DragHintAction::ShowGhost { rect: ghost })
+        } else if is_new_column {
+            let row_rect = workspace
+                .row_rects(viewport)
+                .get(ghost_row)
+                .copied()
+                .unwrap_or(viewport);
+            let width = row_rect.width.clamp(0, 4);
+            if width > 0 && row_rect.height > 0 {
+                let bounds = column_bounds_from_placements_for_row(workspace, viewport, ghost_row);
+                let hint_x = if bounds.is_empty() {
+                    row_rect.x + workspace.gap()
+                } else {
+                    compute_insertion_hint_x(&bounds, ghost_col, workspace.gap())
+                };
+                let x = (hint_x - width / 2).clamp(row_rect.x, row_rect.x + row_rect.width - width);
+                Some(DragHintAction::ShowGhost {
+                    rect: Rect::new(x, row_rect.y, width, row_rect.height),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
     /// Show the drop ghost at the dragged window's (or placeholder's) slot in the target column.
     fn show_merge_drop_ghost(
         &mut self,
@@ -1387,13 +1503,12 @@ impl AppState {
         viewport: Rect,
     ) {
         let ws_idx = self.active_workspace_idx(target_monitor_id);
-        let workspace = match self
+        let Some(workspace) = self
             .workspaces
             .get(&target_monitor_id)
             .and_then(|v| v.get(ws_idx))
-        {
-            Some(ws) => ws,
-            None => return,
+        else {
+            return;
         };
 
         // For cross-column, ghost at the placeholder position; for same-column, at the window.
@@ -1402,58 +1517,10 @@ impl AppState {
         } else {
             DRAG_PLACEHOLDER_HWND
         };
-        if let Some((ghost_row, ghost_col, _)) = workspace.find_window_location_rc(ghost_id) {
-            if let Some(ghost_col_rect) =
-                compute_column_rect(workspace, viewport, ghost_row, ghost_col)
-            {
-                let ghost_col_is_tabbed = workspace
-                    .rows()
-                    .get(ghost_row)
-                    .and_then(|r| r.column(ghost_col))
-                    .is_some_and(|c| c.is_tabbed());
-                let ghost = if ghost_col_is_tabbed {
-                    // Tabbed targets drop-as-tab (Chrome semantics —
-                    // always append rightmost), so the ghost should
-                    // communicate "this whole column is the target,"
-                    // not "this specific Y-slot." A slot-sized ghost
-                    // reads as vertical-stack semantics and misleads
-                    // the user about where the window will actually
-                    // land.
-                    ghost_col_rect
-                } else {
-                    let Some(placement) = workspace
-                        .compute_placements_animated(viewport)
-                        .into_iter()
-                        .find(|p| p.window_id == ghost_id && p.visibility == Visibility::Visible)
-                    else {
-                        self.pending_drag_hint = Some(DragHintAction::Hide);
-                        return;
-                    };
-                    placement.rect
-                };
-                self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect: ghost });
-            } else if is_new_column {
-                let row_rect = workspace
-                    .row_rects(viewport)
-                    .get(ghost_row)
-                    .copied()
-                    .unwrap_or(viewport);
-                let width = row_rect.width.clamp(0, 4);
-                if width > 0 && row_rect.height > 0 {
-                    let bounds =
-                        column_bounds_from_placements_for_row(workspace, viewport, ghost_row);
-                    let hint_x = if bounds.is_empty() {
-                        row_rect.x + workspace.gap()
-                    } else {
-                        compute_insertion_hint_x(&bounds, ghost_col, workspace.gap())
-                    };
-                    let x =
-                        (hint_x - width / 2).clamp(row_rect.x, row_rect.x + row_rect.width - width);
-                    self.pending_drag_hint = Some(DragHintAction::ShowGhost {
-                        rect: Rect::new(x, row_rect.y, width, row_rect.height),
-                    });
-                }
-            }
+        if let Some(action) =
+            Self::merge_drop_ghost_action(workspace, viewport, ghost_id, is_new_column)
+        {
+            self.pending_drag_hint = Some(action);
         }
     }
 

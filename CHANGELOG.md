@@ -11,6 +11,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Fixes
 
 - **A frozen app no longer stalls LeopardWM when you switch workspaces, move a window to another workspace, open a window in the background, or exit fullscreen on an inactive workspace.** Other windows and commands keep working, and the frozen window catches up when it responds.
+- **When a tiled drag changes from a merge preview to a reorder, the highlight and focus border now slide from the preview instead of jumping.**
 - **A frozen app no longer stalls LeopardWM when you show, hide, stash, or release its scratchpad.** Other windows and commands keep working, and the scratchpad catches up when it responds.
 - **A frozen app no longer stalls LeopardWM when you switch workspaces or quit.** Other windows and commands keep working, and the app's window catches up when it responds. Quitting also brings back windows that were still off-screen, even when their app is frozen.
 - **With `mouse_follows_focus` enabled, focusing a window across a workspace switch or horizontal scroll animation now moves the pointer to its settled position instead of the top-left corner of the screen.** (#265)

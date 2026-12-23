@@ -854,6 +854,7 @@ fn test_inactive_workspace_escape_replays_after_layout_transition() {
         ghosted_wids: Default::default(),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     });
     let request_seq = state.physical_request_seq;
     assert_eq!(state.current_physical_visibility(owner.window_id), None);

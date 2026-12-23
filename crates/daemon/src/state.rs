@@ -345,6 +345,10 @@ pub(crate) struct LayoutTransition {
     /// slide completes. Focus-follow switches leave this false so adoption
     /// can show the replacement immediately and later frames can track it.
     pub(crate) defer_focus_border: bool,
+    /// Start rect for the live column-reorder highlight when switching from a
+    /// merge preview, so a stacked source column does not stretch the union
+    /// across source and target columns on the first frame.
+    pub(crate) reorder_highlight_start: Option<Rect>,
 }
 
 /// Owns a registered DWM thumbnail handle for a single window across a

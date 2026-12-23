@@ -3075,6 +3075,7 @@ fn test_current_maximize_hold_cleans_only_target_ghost_state() {
         ghosted_wids: HashSet::from([100, 200]),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     });
     state.ghost_handles.insert(
         100,
@@ -3143,6 +3144,7 @@ fn test_application_fullscreen_entry_removes_only_its_ghost_transition_state() {
         ghosted_wids,
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     });
     state.ghost_handles.insert(
         100,
@@ -3443,6 +3445,7 @@ fn test_partition_for_animation_routes_ghosted_wids_to_ghost_stream() {
         ghosted_wids,
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     };
 
     // GhostEntry with handle_isize=0 has a no-op Drop, so it's safe to
@@ -4328,6 +4331,7 @@ fn test_partition_for_animation_missing_handle_drops_placement() {
         ghosted_wids,
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     };
 
     let placements = vec![WindowPlacement {
@@ -4611,6 +4615,7 @@ fn departing_ghost_fixture() -> AppState {
         ghosted_wids: HashSet::from([100, 200]),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     });
     state.ghost_handles.insert(
         100,
@@ -5524,6 +5529,10 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
 
     let target = *state.snapshot_layout().get(&200).unwrap();
     state.update_drag_hint_at(100, target.x + 10, target.y + 300, 1, false);
+    let preview_rect = match state.pending_drag_hint {
+        Some(DragHintAction::ShowGhost { rect }) => rect,
+        ref other => panic!("expected merge preview ShowGhost, got {other:?}"),
+    };
     let source_after_body = state.focused_workspace().unwrap();
     assert_eq!(source_after_body.rows()[0].find_window_location(100), None);
     assert_eq!(
@@ -5554,7 +5563,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         .as_ref()
         .expect("restoration/reorder transition");
     assert_eq!(transition.start_rects.get(&101), Some(&shifted_peer_rect));
-    assert!(!transition.start_rects.contains_key(&100));
+    assert_eq!(transition.start_rects.get(&100), Some(&preview_rect));
     assert!(!transition.start_rects.contains_key(&DRAG_PLACEHOLDER_HWND));
 }
 
@@ -5600,6 +5609,10 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
 
     let target = *state.snapshot_layout().get(&200).unwrap();
     state.update_drag_hint_at(100, target.x + 10, target.y + 300, 1, false);
+    let preview_rect = match state.pending_drag_hint {
+        Some(DragHintAction::ShowGhost { rect }) => rect,
+        ref other => panic!("expected merge preview ShowGhost, got {other:?}"),
+    };
     let shifted_peer_rect = *state.snapshot_layout().get(&101).unwrap();
     let current_column_rect = *state.snapshot_layout().get(&101).unwrap();
 
@@ -5621,8 +5634,264 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         .as_ref()
         .expect("restoration transition");
     assert_eq!(transition.start_rects.get(&101), Some(&shifted_peer_rect));
-    assert!(!transition.start_rects.contains_key(&100));
+    assert_eq!(transition.start_rects.get(&100), Some(&preview_rect));
     assert!(!transition.start_rects.contains_key(&DRAG_PLACEHOLDER_HWND));
+}
+
+#[test]
+fn test_body_preview_to_live_reorder_starts_highlight_and_border_from_preview() {
+    for case in ["single_source", "stacked_source", "tabbed_target"] {
+        let mut state = safe_band_drag_fixture();
+        state.config.animation.layout_duration_ms = 1_000_000;
+        if case == "stacked_source" {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .insert_window_in_column(101, 0)
+                .unwrap();
+        } else if case == "tabbed_target" {
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window_in_column(201, 1).unwrap();
+            ws.column_mut(1).unwrap().set_tabbed(0);
+        }
+
+        let target = *state.snapshot_layout().get(&200).unwrap();
+        let cursor = (target.x + 10, target.y + 700);
+        state.update_drag_hint_at(100, cursor.0, cursor.1, 1, false);
+        let preview_rect = match state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => rect,
+            ref other => panic!("{case}: expected merge preview ShowGhost, got {other:?}"),
+        };
+        if case == "tabbed_target" {
+            assert_eq!(
+                preview_rect, target,
+                "{case}: tabbed merge preview must highlight the whole column"
+            );
+        }
+
+        state.update_drag_hint_at(100, cursor.0, cursor.1, 1, true);
+        let first_highlight = match state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => rect,
+            ref other => panic!("{case}: expected reorder ShowGhost, got {other:?}"),
+        };
+        let first_border = state
+            .compute_window_layout_rect(100)
+            .expect("first-frame border rect");
+        assert_eq!(
+            first_highlight, preview_rect,
+            "{case}: first reorder highlight frame must start at preview rect"
+        );
+        assert_eq!(
+            first_border, preview_rect,
+            "{case}: first reorder border frame must start at preview rect"
+        );
+
+        let viewport = state.layout_viewport(1);
+        let final_placements = state
+            .focused_workspace()
+            .unwrap()
+            .compute_placements_animated(viewport);
+        let final_window_rect = final_placements
+            .iter()
+            .find(|p| {
+                p.window_id == 100 && p.visibility == leopardwm_core_layout::Visibility::Visible
+            })
+            .expect("dragged window final placement")
+            .rect;
+        let dragged_col = state.drag_state.as_ref().unwrap().current_column_index;
+        let final_col_union = final_placements
+            .iter()
+            .filter(|p| {
+                p.row_index == 0
+                    && p.column_index == dragged_col
+                    && p.visibility == leopardwm_core_layout::Visibility::Visible
+            })
+            .map(|p| p.rect)
+            .reduce(|a, b| {
+                let min_x = a.x.min(b.x);
+                let min_y = a.y.min(b.y);
+                let max_right = (a.x + a.width).max(b.x + b.width);
+                let max_bottom = (a.y + a.height).max(b.y + b.height);
+                Rect::new(min_x, min_y, max_right - min_x, max_bottom - min_y)
+            })
+            .expect("dragged column final union");
+        if case == "stacked_source" {
+            assert_ne!(
+                final_col_union, final_window_rect,
+                "{case}: stacked source union must cover more than the dragged window"
+            );
+        }
+
+        if case == "single_source" {
+            let duration = state.config.animation.layout_duration_ms;
+            assert!(state.tick_animations(duration / 2));
+            state.pending_drag_hint = None;
+            state.refresh_live_reorder_drag_hint();
+            let mid_highlight = match state.pending_drag_hint {
+                Some(DragHintAction::ShowGhost { rect }) => rect,
+                ref other => panic!("{case}: expected midpoint ShowGhost, got {other:?}"),
+            };
+            let mid_border = state
+                .compute_window_layout_rect(100)
+                .expect("midpoint border rect");
+            assert_eq!(
+                mid_highlight, mid_border,
+                "{case}: midpoint highlight must match border"
+            );
+            let min_y = preview_rect.y.min(final_window_rect.y);
+            let max_y = preview_rect.y.max(final_window_rect.y);
+            assert!(
+                mid_highlight.y > min_y && mid_highlight.y < max_y,
+                "{case}: midpoint y ({}) must be strictly between {} and {}",
+                mid_highlight.y,
+                min_y,
+                max_y
+            );
+            let min_h = preview_rect.height.min(final_window_rect.height);
+            let max_h = preview_rect.height.max(final_window_rect.height);
+            assert!(
+                mid_highlight.height > min_h && mid_highlight.height < max_h,
+                "{case}: midpoint height ({}) must be strictly between {} and {}",
+                mid_highlight.height,
+                min_h,
+                max_h
+            );
+        }
+
+        let duration = state.config.animation.layout_duration_ms;
+        state.tick_animations(duration);
+        assert!(state.layout_transition.is_none());
+        state.pending_drag_hint = None;
+        state.refresh_live_reorder_drag_hint();
+        let landed_highlight = match state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => rect,
+            ref other => panic!("{case}: expected landed ShowGhost, got {other:?}"),
+        };
+        let landed_border = state
+            .compute_window_layout_rect(100)
+            .expect("landed border rect");
+        assert_eq!(
+            landed_highlight, final_col_union,
+            "{case}: landed highlight must equal final column union"
+        );
+        assert_eq!(
+            landed_border, final_window_rect,
+            "{case}: landed border must equal final window rect"
+        );
+    }
+}
+
+#[test]
+fn test_body_preview_to_same_column_and_gap_reorder_starts_from_preview_without_ghosts() {
+    use crate::config::DragAction;
+
+    for branch in ["same_column", "gap"] {
+        let mut fixture = live_reorder_ghost_fixture(DragAction::Merge, false);
+        fixture.state.config.animation.layout_duration_ms = 1_000_000;
+        let viewport = fixture.state.layout_viewport(1);
+        let placements = fixture
+            .state
+            .focused_workspace()
+            .unwrap()
+            .compute_placements_animated(viewport);
+        fixture.state.apply_physical_projection(placements.clone());
+        let (request_id, invalidation_id) = fixture.state.physical_request_ids();
+        let landings: Vec<_> = placements
+            .iter()
+            .map(|placement| leopardwm_platform_win32::PlacementLanding {
+                window_id: placement.window_id,
+                requested_rect: placement.rect,
+                requested_visibility: placement.visibility,
+                actual_visible_rect: Some(placement.rect),
+                actual_outer_rect: Some(placement.rect),
+                failed: false,
+                unreadable: false,
+                measurement_deferred: false,
+                submitted_outer_rect: None,
+                used_frame_insets: None,
+                actual_visible_from_dwm: false,
+            })
+            .collect();
+        fixture
+            .state
+            .consume_physical_landings(request_id, invalidation_id, &landings, &[]);
+        assert!(fixture
+            .state
+            .physical_landing_is_safe_to_expose(fixture.source_id));
+        let snapshot = fixture.state.snapshot_layout();
+        let col0_rect = snapshot[&fixture.dragged_id];
+        let col1_rect = snapshot[&fixture.source_id];
+        let merge_cursor = (col1_rect.x + 10, col1_rect.y + 300);
+
+        fixture.state.update_drag_hint_at(
+            fixture.dragged_id,
+            merge_cursor.0,
+            merge_cursor.1,
+            1,
+            false,
+        );
+        let preview_rect = match fixture.state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => rect,
+            ref other => panic!("{branch}: expected merge preview ShowGhost, got {other:?}"),
+        };
+
+        let reorder_cursor = match branch {
+            "same_column" => (
+                col0_rect.x + col0_rect.width / 2,
+                col0_rect.y + col0_rect.height / 2,
+            ),
+            "gap" => {
+                let col0_right = col0_rect.x + col0_rect.width;
+                assert!(
+                    col0_right < col1_rect.x,
+                    "fixture must have a horizontal gap between columns"
+                );
+                ((col0_right + col1_rect.x) / 2, col0_rect.y + 300)
+            }
+            _ => unreachable!(),
+        };
+        fixture.state.update_drag_hint_at(
+            fixture.dragged_id,
+            reorder_cursor.0,
+            reorder_cursor.1,
+            1,
+            true,
+        );
+
+        let first_highlight = match fixture.state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => rect,
+            ref other => panic!("{branch}: expected reorder ShowGhost, got {other:?}"),
+        };
+        let first_border = fixture
+            .state
+            .compute_window_layout_rect(fixture.dragged_id)
+            .expect("first-frame border rect");
+        assert_eq!(
+            first_highlight, preview_rect,
+            "{branch}: first reorder highlight frame must start at preview rect"
+        );
+        assert_eq!(
+            first_border, preview_rect,
+            "{branch}: first reorder border frame must start at preview rect"
+        );
+        let transition = fixture
+            .state
+            .layout_transition
+            .as_ref()
+            .expect("reorder transition");
+        assert!(
+            fixture.state.ghost_handles.is_empty(),
+            "{branch}: reorder transition must leave no ghost handles"
+        );
+        assert!(
+            transition.ghosted_wids.is_empty(),
+            "{branch}: reorder transition must mark no ghosted windows"
+        );
+        assert!(
+            !leopardwm_platform_win32::is_placement_cloaked(fixture.source_id),
+            "{branch}: neighbor must not be ghost-cloaked"
+        );
+    }
 }
 
 #[test]
@@ -6209,6 +6478,10 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
     // reordered slot — not the drag-start slot — must be tracked.
     let target = *state.snapshot_layout().get(&200).unwrap();
     state.update_drag_hint_at(100, target.x + 10, target.y + 300, 1, false);
+    let preview_rect = match state.pending_drag_hint {
+        Some(DragHintAction::ShowGhost { rect }) => rect,
+        ref other => panic!("expected merge preview ShowGhost, got {other:?}"),
+    };
     {
         let workspace = state.focused_workspace().unwrap();
         assert_eq!(workspace.rows()[0].find_window_location(100), None);
@@ -6247,7 +6520,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         .as_ref()
         .expect("restoration transition");
     assert_eq!(transition.start_rects.get(&101), Some(&shifted_peer_rect));
-    assert!(!transition.start_rects.contains_key(&100));
+    assert_eq!(transition.start_rects.get(&100), Some(&preview_rect));
     assert!(!transition.start_rects.contains_key(&DRAG_PLACEHOLDER_HWND));
 
     let reorder_target = *state.snapshot_layout().get(&200).unwrap();
@@ -22180,6 +22453,7 @@ fn test_protected_only_animation_frame_dispatches_and_settles_transition() {
         ghosted_wids: HashSet::new(),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     });
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
@@ -23017,6 +23291,7 @@ async fn test_animation_frame_handler_updates_border_once() {
         ghosted_wids: HashSet::new(),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
+        reorder_highlight_start: None,
     });
     let cancelled = app.apply_worker_cancelled.clone();
     let epoch = app.apply_epoch.clone();
