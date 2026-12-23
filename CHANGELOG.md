@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## Unreleased
 
+### Features
+
+- **Wrap horizontal focus left/right with `[behavior] focus_wrap = true` (off by default).** At the ends of the focused row, focus wraps between the first and last visible columns (including in monocle fullscreen when `fullscreen_follows_focus = true`); among floating windows, it wraps between the leftmost and rightmost visible floats without crossing layers. When `focus_crosses_monitors` is also enabled, focus moves to the neighboring monitor first and wraps only when none exists in that direction. (#263)
+
 ### Fixes
 
 - **A frozen app no longer stalls LeopardWM when you switch workspaces, move a window to another workspace, open a window in the background, or exit fullscreen on an inactive workspace.** Other windows and commands keep working, and the frozen window catches up when it responds.

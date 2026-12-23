@@ -310,6 +310,8 @@
 "settings.behavior.skip_empty_workspaces.description" = "Previous/next workspace and edge-wrap focus skip workspaces without tiled or floating windows (sticky windows do not count)"
 "settings.behavior.focus_crosses_monitors.label" = "Focus across monitors"
 "settings.behavior.focus_crosses_monitors.description" = "At a horizontal tiled edge, focus the neighboring monitor; independent of vertical workspace edge wrap"
+"settings.behavior.focus_wrap.label" = "Wrap horizontal focus"
+"settings.behavior.focus_wrap.description" = "Wrap focus left/right between the ends of the current row or floating layer; crosses to a neighboring monitor first when Focus across monitors is enabled"
 "settings.behavior.move_crosses_monitors.label" = "Move across monitors"
 "settings.behavior.move_crosses_monitors.description" = "At a horizontal tiled edge, move the focused column to the neighboring monitor; independent of vertical workspace edge wrap"
 "settings.behavior.move_window_across_rows.label" = "Move window across rows"

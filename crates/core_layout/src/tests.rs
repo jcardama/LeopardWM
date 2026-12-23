@@ -4855,6 +4855,65 @@ mod tests {
     }
 
     #[test]
+    fn test_focus_left_and_right_with_wrap() {
+        // Multi-column strip with minimized-only outer columns (1 and 5).
+        let mut ws = Workspace::new();
+        for id in 1..=5 {
+            ws.insert_window(id, Some(400)).unwrap();
+        }
+        ws.mark_minimized(1);
+        ws.mark_minimized(5);
+
+        ws.focus_window(2).unwrap();
+        ws.focus_left_with_wrap(false);
+        assert_eq!(ws.focused_window(), Some(2));
+        ws.focus_left_with_wrap(true);
+        assert_eq!(ws.focused_window(), Some(4));
+
+        ws.focus_right_with_wrap(false);
+        assert_eq!(ws.focused_window(), Some(4));
+        ws.focus_right_with_wrap(true);
+        assert_eq!(ws.focused_window(), Some(2));
+
+        // Interior move still steps one visible column when wrap is enabled.
+        ws.focus_right_with_wrap(true);
+        assert_eq!(ws.focused_window(), Some(3));
+        ws.focus_left_with_wrap(true);
+        assert_eq!(ws.focused_window(), Some(2));
+
+        // Multi-row workspace: wrapping stays within the focused row.
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window_in_row(10, 1, Some(400)).unwrap();
+        ws.insert_window_in_row(11, 1, Some(400)).unwrap();
+        ws.focus_window(10).unwrap();
+        ws.focus_left_with_wrap(true);
+        assert_eq!(ws.focused_row(), 1);
+        assert_eq!(ws.focused_window(), Some(11));
+        ws.focus_right_with_wrap(true);
+        assert_eq!(ws.focused_row(), 1);
+        assert_eq!(ws.focused_window(), Some(10));
+
+        // Single visible column, empty row, and all-minimized row are safe no-ops.
+        let mut single = Workspace::new();
+        single.insert_window(1, Some(400)).unwrap();
+        single.focus_left_with_wrap(true);
+        assert_eq!(single.focused_window(), Some(1));
+        single.focus_right_with_wrap(true);
+        assert_eq!(single.focused_window(), Some(1));
+
+        single.mark_minimized(1);
+        single.focus_left_with_wrap(true);
+        assert_eq!(single.focused_column_index(), 0);
+        single.focus_right_with_wrap(true);
+        assert_eq!(single.focused_column_index(), 0);
+
+        let mut empty = Workspace::new();
+        empty.focus_left_with_wrap(true);
+        empty.focus_right_with_wrap(true);
+        assert_eq!(empty.focused_window(), None);
+    }
+
+    #[test]
     fn test_focused_visible_window_skips_minimized() {
         let mut ws = Workspace::new();
         ws.insert_window(1, Some(400)).unwrap();

@@ -709,10 +709,11 @@ impl AppState {
     }
 
     fn focus_in_fullscreen(&mut self, cmd: &IpcCommand) -> IpcResponse {
+        let focus_wrap = self.config.behavior.focus_wrap;
         let resp = self.execute_workspace_command(false, true, |ws, vw| {
             match cmd {
-                IpcCommand::FocusLeft => ws.focus_left(),
-                IpcCommand::FocusRight => ws.focus_right(),
+                IpcCommand::FocusLeft => ws.focus_left_with_wrap(focus_wrap),
+                IpcCommand::FocusRight => ws.focus_right_with_wrap(focus_wrap),
                 IpcCommand::FocusUp => ws.focus_up(),
                 IpcCommand::FocusDown => ws.focus_down(),
                 IpcCommand::FocusNext => ws.focus_next(),
@@ -1097,7 +1098,8 @@ impl AppState {
 
     // Focus stays among the floating windows and the strip is left alone.
     // With no floating window that way, focus stays put, except that up/down
-    // switch workspace according to workspace_edge_wrap, as they do in the strip.
+    // switch workspace according to workspace_edge_wrap, as they do in the strip,
+    // and left/right wrap to the opposite floating edge when focus_wrap is true.
     fn focus_among_floating(&mut self, hwnd: u64, to: FloatingFocus) -> IpcResponse {
         let Some(ws) = self.focused_workspace() else {
             return IpcResponse::Ok;
@@ -1111,6 +1113,19 @@ impl AppState {
             self.previous_focused_hwnd = Some(target);
             self.sync_foreground_window();
             return IpcResponse::Ok;
+        }
+        if self.config.behavior.focus_wrap {
+            let wrap_to = match to {
+                FloatingFocus::Left => Some(FloatingFocus::Rightmost),
+                FloatingFocus::Right => Some(FloatingFocus::Leftmost),
+                _ => None,
+            };
+            if let Some(target) = wrap_to.and_then(|edge| ws.floating_focus_target(hwnd, edge)) {
+                info!("Floating focus {:?} (wrap) -> {}", to, target);
+                self.previous_focused_hwnd = Some(target);
+                self.sync_foreground_window();
+                return IpcResponse::Ok;
+            }
         }
         let wrap = match to {
             FloatingFocus::Up => Some(IpcCommand::WorkspacePrev),
@@ -1164,16 +1179,8 @@ impl AppState {
             IpcCommand::FocusFloating
             | IpcCommand::FocusTiling
             | IpcCommand::SwitchFocusFloatingTiling => self.focus_layer(&cmd),
-            IpcCommand::FocusLeft => self.execute_workspace_command(false, true, |ws, vw| {
-                ws.focus_left();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Focus left -> column {}", ws.focused_column_index());
-            }),
-            IpcCommand::FocusRight => self.execute_workspace_command(false, true, |ws, vw| {
-                ws.focus_right();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Focus right -> column {}", ws.focused_column_index());
-            }),
+            IpcCommand::FocusLeft => self.focus_horizontal(true),
+            IpcCommand::FocusRight => self.focus_horizontal(false),
             IpcCommand::FocusUp => self.focus_vertical(true),
             IpcCommand::FocusDown => self.focus_vertical(false),
             IpcCommand::FocusNext => self.execute_workspace_command(false, true, |ws, vw| {
@@ -1901,6 +1908,23 @@ impl AppState {
             (current + COUNT - 1) % COUNT
         };
         (target + 1) as u8
+    }
+
+    fn focus_horizontal(&mut self, left: bool) -> IpcResponse {
+        let focus_wrap = self.config.behavior.focus_wrap;
+        self.execute_workspace_command(false, true, |ws, vw| {
+            if left {
+                ws.focus_left_with_wrap(focus_wrap);
+            } else {
+                ws.focus_right_with_wrap(focus_wrap);
+            }
+            ws.ensure_focused_visible_animated(vw);
+            info!(
+                "Focus {} -> column {}",
+                if left { "left" } else { "right" },
+                ws.focused_column_index()
+            );
+        })
     }
 
     fn focus_vertical(&mut self, up: bool) -> IpcResponse {

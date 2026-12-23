@@ -911,6 +911,9 @@ pub struct BehaviorConfig {
     pub focus_crosses_monitors: bool,
 
     #[serde(default)]
+    pub focus_wrap: bool,
+
+    #[serde(default)]
     pub move_crosses_monitors: bool,
 
     #[serde(default = "default_move_step")]
@@ -999,6 +1002,7 @@ impl Default for BehaviorConfig {
             skip_empty_workspaces: false,
             follow_window_to_workspace: false,
             focus_crosses_monitors: false,
+            focus_wrap: false,
             move_crosses_monitors: false,
             move_step: default_move_step(),
             move_window_across_rows: false,
@@ -3117,6 +3121,34 @@ outer_gap = 65536",
         }
         let _: Config =
             toml::from_str(&leopardwm_ipc::config_template::render_default_config()).unwrap();
+    }
+
+    #[test]
+    fn focus_wrap_defaults_parses_and_reloads() {
+        let omitted: Config = toml::from_str("[behavior]").unwrap();
+        assert!(!omitted.behavior.focus_wrap);
+        assert_eq!(omitted.behavior.workspace_edge_wrap, WorkspaceEdgeWrap::Off);
+
+        let enabled: Config = toml::from_str("[behavior]\nfocus_wrap = true").unwrap();
+        assert!(enabled.behavior.focus_wrap);
+        assert_eq!(enabled.behavior.workspace_edge_wrap, WorkspaceEdgeWrap::Off);
+
+        let fixture = ConfigFileFixture::new();
+        let path = fixture.0.join("config.toml");
+        ConfigFile::default()
+            .save(&enabled, std::slice::from_ref(&path))
+            .unwrap();
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert!(reloaded.behavior.focus_wrap);
+        assert_eq!(
+            reloaded.behavior.workspace_edge_wrap,
+            WorkspaceEdgeWrap::Off
+        );
+
+        let json = serde_json::to_value(&reloaded).unwrap();
+        assert_eq!(json["behavior"]["focus_wrap"], true);
+        let round_tripped: Config = serde_json::from_value(json).unwrap();
+        assert!(round_tripped.behavior.focus_wrap);
     }
 
     #[test]

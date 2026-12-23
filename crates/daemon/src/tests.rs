@@ -37974,3 +37974,194 @@ fn test_persisted_signature_detects_unfocused_row_changes() {
         "persisted_signature must hash all rows, not only focused_row"
     );
 }
+
+#[test]
+fn test_focus_wrap_tiled_wraps_and_scrolls_and_reload_applies() {
+    let mut cfg = test_config();
+    cfg.animation.scroll_duration_ms = 0;
+    let mut state = AppState::new_with_config(cfg, test_monitors());
+    {
+        let ws = state.focused_workspace_mut().unwrap();
+        // Three wide columns overflow the 1920px viewport so wrapping must scroll.
+        ws.insert_window(101, Some(1000)).unwrap();
+        ws.insert_window(102, Some(1000)).unwrap();
+        ws.insert_window(103, Some(1000)).unwrap();
+        ws.focus_window(101).unwrap();
+        ws.ensure_focused_visible_animated(1920);
+    }
+    let scroll_at_start = state.focused_workspace().unwrap().effective_scroll_offset();
+
+    // Default focus_wrap = false stays put at the left edge.
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(101)
+    );
+
+    // Reloading a config with focus_wrap = true enables wrapping and adjusts scroll.
+    let reloaded: Config =
+        toml::from_str("[behavior]\nfocus_wrap = true\n[animation]\nscroll_duration_ms = 0")
+            .unwrap();
+    state.apply_config(reloaded);
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.focused_window(), Some(103));
+    assert!(
+        ws.effective_scroll_offset() > scroll_at_start,
+        "wrapping to the last column must scroll the strip right (before={scroll_at_start}, after={})",
+        ws.effective_scroll_offset()
+    );
+
+    let scroll_at_end = ws.effective_scroll_offset();
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.focused_window(), Some(101));
+    assert!(
+        ws.effective_scroll_offset() < scroll_at_end,
+        "wrapping to the first column must scroll the strip left (before={scroll_at_end}, after={})",
+        ws.effective_scroll_offset()
+    );
+}
+
+#[test]
+fn test_focus_wrap_floating_wraps_without_crossing_layers_and_skips_minimized() {
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    {
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(800)).unwrap();
+        ws.add_floating(201, Rect::new(100, 100, 300, 200)).unwrap();
+        ws.add_floating(202, Rect::new(700, 100, 300, 200)).unwrap();
+        // Rightmost float is minimized and must be skipped when wrapping.
+        ws.add_floating(203, Rect::new(1300, 100, 300, 200))
+            .unwrap();
+        ws.mark_minimized(203);
+    }
+
+    // With focus_wrap = false, edge focus stays put in the floating layer.
+    state.previous_focused_hwnd = Some(201);
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(state.focused_floating_window(), Some(201));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(100)
+    );
+
+    // With focus_wrap = true, edge focus wraps between leftmost and rightmost visible floats.
+    state.config.behavior.focus_wrap = true;
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(state.focused_floating_window(), Some(202));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(100)
+    );
+
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_floating_window(), Some(201));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(100)
+    );
+
+    // A single visible floating window never drops focus to the tiled layer.
+    state.focused_workspace_mut().unwrap().mark_minimized(202);
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(state.focused_floating_window(), Some(201));
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_floating_window(), Some(201));
+    assert_eq!(
+        state.focused_workspace().unwrap().focused_window(),
+        Some(100)
+    );
+}
+
+#[test]
+fn test_focus_wrap_crosses_monitor_before_wrapping() {
+    let mut state = AppState::new_with_config(test_config(), two_monitors());
+    state.config.behavior.focus_crosses_monitors = true;
+    state.config.behavior.focus_wrap = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+
+    {
+        let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        ws1.insert_window(101, Some(600)).unwrap();
+        ws1.insert_window(102, Some(600)).unwrap();
+        ws1.focus_window(101).unwrap();
+    }
+    {
+        let ws2 = &mut state.workspaces.get_mut(&2).unwrap()[0];
+        ws2.insert_window(201, Some(600)).unwrap();
+        ws2.insert_window(202, Some(600)).unwrap();
+        ws2.focus_window(202).unwrap();
+    }
+
+    // Monitor 1 has no left neighbor: FocusLeft wraps within monitor 1's row.
+    state.focused_monitor = 1;
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(state.focused_monitor, 1);
+    assert_eq!(state.workspaces[&1][0].focused_window(), Some(102));
+
+    // Monitor 1 has a right neighbor: FocusRight crosses to monitor 2 instead of wrapping.
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.workspaces[&1][0].focused_window(), Some(102));
+
+    // Monitor 2 has no right neighbor: FocusRight wraps within monitor 2's row.
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .focus_window(202)
+        .unwrap();
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_monitor, 2);
+    assert_eq!(state.workspaces[&2][0].focused_window(), Some(201));
+
+    // Monitor 2 has a left neighbor: FocusLeft crosses back to monitor 1 instead of wrapping.
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    assert_eq!(state.focused_monitor, 1);
+}
+
+#[test]
+fn test_focus_wrap_fullscreen_monocle_wraps() {
+    let mut state = fullscreen_state_two_columns();
+    state.config.behavior.fullscreen_follows_focus = true;
+    state.config.behavior.focus_wrap = false;
+    // Starts focused and fullscreen on window 200 (column 1).
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        state.focused_workspace().unwrap().fullscreen_window_id(),
+        Some(200)
+    );
+
+    state.config.behavior.focus_wrap = true;
+    assert_eq!(
+        state.handle_command(IpcCommand::FocusRight),
+        IpcResponse::Ok
+    );
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.is_fullscreen());
+    assert_eq!(ws.focused_window(), Some(100));
+    assert_eq!(ws.fullscreen_window_id(), Some(100));
+
+    assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
+    let ws = state.focused_workspace().unwrap();
+    assert!(ws.is_fullscreen());
+    assert_eq!(ws.focused_window(), Some(200));
+    assert_eq!(ws.fullscreen_window_id(), Some(200));
+}

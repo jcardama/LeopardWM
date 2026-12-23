@@ -479,6 +479,26 @@ impl Workspace {
         self.sync_active_tab_to_focus();
     }
 
+    /// Move focus to the column on the left in the focused row, wrapping to the
+    /// last visible column when `wrap` is true and no visible column lies to the left.
+    pub fn focus_left_with_wrap(&mut self, wrap: bool) {
+        if wrap && !self.has_visible_column(true) {
+            self.focus_end();
+        } else {
+            self.focus_left();
+        }
+    }
+
+    /// Move focus to the column on the right in the focused row, wrapping to the
+    /// first visible column when `wrap` is true and no visible column lies to the right.
+    pub fn focus_right_with_wrap(&mut self, wrap: bool) {
+        if wrap && !self.has_visible_column(false) {
+            self.focus_start();
+        } else {
+            self.focus_right();
+        }
+    }
+
     /// Move focus to the first (leftmost) column with a visible window in the focused row.
     pub fn focus_start(&mut self) {
         self.focus_to_strip_end(false);

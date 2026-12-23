@@ -310,6 +310,8 @@
 "settings.behavior.skip_empty_workspaces.description" = "上一个／下一个工作区及跨边缘聚焦会跳过没有平铺或浮动窗口的工作区（不计固定窗口）"
 "settings.behavior.focus_crosses_monitors.label" = "跨显示器切换焦点"
 "settings.behavior.focus_crosses_monitors.description" = "在平铺区域的水平边缘，将焦点切换到相邻显示器；不受垂直工作区边缘设置影响"
+"settings.behavior.focus_wrap.label" = "水平焦点循环"
+"settings.behavior.focus_wrap.description" = "在当前行或浮动层的两端之间循环左右切换焦点；启用跨显示器切换焦点时会先切换到相邻显示器"
 "settings.behavior.move_crosses_monitors.label" = "跨显示器移动列"
 "settings.behavior.move_crosses_monitors.description" = "在平铺区域的水平边缘，将焦点列移动到相邻显示器；不受垂直工作区边缘设置影响"
 "settings.behavior.move_window_across_rows.label" = "跨行移动窗口"
