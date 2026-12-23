@@ -377,6 +377,27 @@ impl Workspace {
         self.compute_non_fullscreen_placements(viewport, &offsets, true)
     }
 
+    /// Compute the placements the workspace comes to rest at once its running
+    /// scroll animations finish.
+    pub fn compute_settled_placements(&self, viewport: Rect) -> Vec<WindowPlacement> {
+        let offsets: Vec<i32> = self
+            .rows
+            .iter()
+            .map(|r| {
+                r.active_animation
+                    .as_ref()
+                    .map_or(r.scroll_offset, |anim| anim.target())
+                    .round() as i32
+            })
+            .collect();
+
+        if let Some(fs_wid) = self.fullscreen_window {
+            return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
+        }
+
+        self.compute_non_fullscreen_placements(viewport, &offsets, true)
+    }
+
     /// Compute placements when a window is fullscreen.
     ///
     /// The fullscreen window gets the full viewport; all others are marked
