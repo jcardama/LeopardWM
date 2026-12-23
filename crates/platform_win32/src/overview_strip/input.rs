@@ -82,7 +82,9 @@ pub(super) fn click_event(hit: Option<Hit>, middle: bool, cycle: u64) -> Option<
     match (hit, middle) {
         (Some(Hit::Window { window_id }), true) => Some(OverviewEvent::CloseWindow(window_id)),
         (_, true) => None,
-        (Some(Hit::Window { window_id }), false) => Some(OverviewEvent::ActivateWindow(window_id)),
+        (Some(Hit::Window { window_id } | Hit::Tab { window_id }), false) => {
+            Some(OverviewEvent::ActivateWindow(window_id))
+        }
         (Some(Hit::Workspace { workspace_index }), false) => {
             Some(OverviewEvent::SwitchWorkspace(workspace_index))
         }
@@ -209,13 +211,16 @@ mod tests {
     #[test]
     fn clicks_act_on_what_they_hit() {
         let window = Some(Hit::Window { window_id: 42 });
+        let tab = Some(Hit::Tab { window_id: 43 });
         let workspace = Some(Hit::Workspace { workspace_index: 2 });
         let left = |hit| click_event(hit, false, 3);
         let middle = |hit| click_event(hit, true, 3);
         assert_eq!(left(window), Some(OverviewEvent::ActivateWindow(42)));
+        assert_eq!(left(tab), Some(OverviewEvent::ActivateWindow(43)));
         assert_eq!(left(workspace), Some(OverviewEvent::SwitchWorkspace(2)));
         assert_eq!(left(None), Some(OverviewEvent::Close { cycle: 3 }));
         assert_eq!(middle(window), Some(OverviewEvent::CloseWindow(42)));
+        assert_eq!(middle(tab), None);
         assert_eq!(middle(workspace), None);
         assert_eq!(middle(None), None);
     }

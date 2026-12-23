@@ -23,20 +23,45 @@ use self::lifecycle::{Closer, Lifecycle};
 use self::window::{Command, WM_STRIP_COMMAND, WM_STRIP_QUIT};
 use crate::border::BorderPosition;
 use crate::overview::{release_input_session, OverviewEvent, INPUT_SESSION};
+use crate::tab_strip::{TabLabel, TabStripColors};
 use crate::Win32Error;
 
 /// One window on the strip.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StripWindow {
     pub window_id: u64,
     /// Where the window sits while its workspace is on screen, relative to
     /// the work area. Scrolled-out columns lie outside the work area.
     pub rect: Rect,
     pub focused: bool,
+    /// The tab strip above it, if it is the visible tab of a tabbed column.
+    pub tab_strip: Option<Arc<StripTabs>>,
+}
+
+/// The tab strip of a tabbed column, as wide as the window below it. Lengths
+/// are physical pixels at desktop zoom.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StripTabs {
+    /// Left to right, never empty.
+    pub tabs: Vec<StripTab>,
+    /// Index into `tabs`.
+    pub active: usize,
+    pub height: i32,
+    /// Distance to the window below.
+    pub gap: i32,
+    pub colors: TabStripColors,
+    /// DPI scale of the monitor.
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripTab {
+    pub window_id: u64,
+    pub label: TabLabel,
 }
 
 /// One workspace, the size of the work area.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StripWorkspace {
     pub workspace_index: usize,
     /// Back to front: tiled windows, then floating ones.

@@ -4,11 +4,12 @@
 //! that world onto the overlay's client area. Time is always passed in, so the
 //! motion is a pure function of the models received and when they arrived.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use leopardwm_core_layout::{Easing, Rect};
 
-use super::{StripBorder, StripModel, StripWorkspace};
+use super::{StripBorder, StripModel, StripTabs, StripWorkspace};
 use crate::border::BorderPosition;
 
 /// Distance between the tops of neighboring workspaces, in work area
@@ -34,6 +35,18 @@ impl Area {
             top: self.top - by,
             right: self.right + by,
             bottom: self.bottom + by,
+        }
+    }
+}
+
+impl Area {
+    /// Where `strip` goes when this is the window below it.
+    fn tab_strip(self, strip: &StripTabs) -> Self {
+        let bottom = self.top - f64::from(strip.gap);
+        Self {
+            top: bottom - f64::from(strip.height),
+            bottom,
+            ..self
         }
     }
 }
@@ -119,6 +132,7 @@ struct Tile {
     window_id: u64,
     area: Glide,
     focused: bool,
+    tab_strip: Option<Arc<StripTabs>>,
 }
 
 /// Destination rects for one frame, in client pixels and model order.
@@ -126,6 +140,9 @@ struct Tile {
 pub(super) struct Frame {
     /// The whole area of each workspace, which is where its wallpaper goes.
     pub(super) workspaces: Vec<WorkspaceFrame>,
+    /// Drawn behind the windows. Tiled ones leave room for them, and floating
+    /// ones may cover them.
+    pub(super) tab_strips: Vec<TabStripFrame>,
     /// Later entries are drawn over earlier ones.
     pub(super) windows: Vec<WindowFrame>,
     /// `None` when there is no border to draw.
@@ -143,6 +160,14 @@ pub(super) struct BorderFrame {
     pub(super) style: StripBorder,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TabStripFrame {
+    pub(super) strip: Arc<StripTabs>,
+    pub(super) rect: Rect,
+    /// Width and height at desktop zoom, once the column has come to rest.
+    pub(super) size: (i32, i32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WorkspaceFrame {
     pub(super) workspace_index: usize,
@@ -158,8 +183,16 @@ pub(super) struct WindowFrame {
 /// What lies under a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hit {
-    Window { window_id: u64 },
-    Workspace { workspace_index: usize },
+    Window {
+        window_id: u64,
+    },
+    /// A tab standing for this window, which may be hidden.
+    Tab {
+        window_id: u64,
+    },
+    Workspace {
+        workspace_index: usize,
+    },
 }
 
 /// The camera and everything it looks at.
@@ -309,6 +342,7 @@ impl Scene {
                     rect: project(lane.area.at(progress)),
                 })
                 .collect(),
+            tab_strips: self.tab_strip_frames(progress, project),
             windows: self
                 .lanes
                 .iter()
@@ -321,6 +355,25 @@ impl Scene {
                 .collect(),
             border: self.border_frame(progress, project),
         }
+    }
+
+    /// Like the border, each follows the window it belongs to.
+    fn tab_strip_frames(
+        &self,
+        progress: f64,
+        project: impl Fn(Area) -> Rect,
+    ) -> Vec<TabStripFrame> {
+        let tiles = self.lanes.iter().flat_map(|lane| &lane.tiles);
+        let frame = |tile: &Tile| {
+            let strip = tile.tab_strip.as_ref()?;
+            let settled = tile.area.to;
+            Some(TabStripFrame {
+                strip: Arc::clone(strip),
+                rect: project(tile.area.at(progress).tab_strip(strip)),
+                size: ((settled.right - settled.left).round() as i32, strip.height),
+            })
+        };
+        tiles.filter_map(frame).collect()
     }
 
     /// Worked out in the world from where the focused window is displayed, so
@@ -354,7 +407,7 @@ impl Scene {
         self.openness_clock.is_done(now) && self.motion_clock.is_done(now)
     }
 
-    /// The topmost window drawn at a client point, else the workspace there.
+    /// The topmost window drawn at a client point, else the tab or workspace there.
     /// Windows count even outside their workspace's area, where scrolled-out
     /// columns are.
     pub(super) fn hit_test(&self, x: i32, y: i32, now: Instant) -> Option<Hit> {
@@ -365,6 +418,14 @@ impl Scene {
         if let Some(window) = frame.windows.iter().rev().find(|w| contains(w.rect)) {
             return Some(Hit::Window {
                 window_id: window.window_id,
+            });
+        }
+        if let Some(TabStripFrame { strip, rect, .. }) =
+            frame.tab_strips.iter().find(|s| contains(s.rect))
+        {
+            let index = (x - rect.x) as usize * strip.tabs.len() / rect.width as usize;
+            return strip.tabs.get(index).map(|tab| Hit::Tab {
+                window_id: tab.window_id,
             });
         }
         frame
@@ -420,6 +481,7 @@ fn arrange(width: f64, height: f64, model: &StripModel) -> (Vec<Lane>, f64) {
                     bottom: window_top + f64::from(window.rect.height),
                 }),
                 focused: window.focused,
+                tab_strip: window.tab_strip.clone(),
             }
         });
         Lane {
@@ -444,8 +506,9 @@ fn arrange(width: f64, height: f64, model: &StripModel) -> (Vec<Lane>, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::StripWindow;
+    use super::super::{StripTab, StripWindow};
     use super::*;
+    use crate::tab_strip::{TabLabel, TabStripColors};
 
     const WIDTH: i32 = 1000;
     const HEIGHT: i32 = 600;
@@ -455,6 +518,7 @@ mod tests {
             window_id,
             rect: Rect::new(x, 10, width, 580),
             focused: false,
+            tab_strip: None,
         }
     }
 
@@ -686,6 +750,68 @@ mod tests {
         let empty_spot = Some(Hit::Workspace { workspace_index: 0 });
         assert_eq!(scene.hit_test(700, 300, open), empty_spot);
         assert_eq!(scene.hit_test(100, 300, open), None);
+    }
+
+    /// `three(0)` with window 1 the visible one of three tabs.
+    fn tabbed() -> StripModel {
+        let mut model = three(0);
+        let tab = |window_id| StripTab {
+            window_id,
+            label: TabLabel {
+                title: String::new(),
+                icon: None,
+            },
+        };
+        let window = &mut model.workspaces[0].windows[0];
+        window.rect = Rect::new(10, 50, 480, 540);
+        window.tab_strip = Some(Arc::new(StripTabs {
+            tabs: [21, 1, 22].map(tab).into(),
+            active: 1,
+            height: 30,
+            gap: 6,
+            colors: TabStripColors::default(),
+            scale_factor: 1.0,
+        }));
+        model
+    }
+
+    #[test]
+    fn tab_strip_stays_above_its_window() {
+        let now = Instant::now();
+        let mut scene = opened(&tabbed(), now);
+        let desktop = scene.frame(now).tab_strips.remove(0);
+        assert_eq!(desktop.rect, Rect::new(10, 14, 480, 30));
+        assert_eq!(desktop.size, (480, 30));
+        let open = scene.frame(ms(now, 200)).tab_strips.remove(0);
+        assert_eq!(open.rect, Rect::new(255, 157, 240, 15));
+        assert_eq!(open.size, (480, 30));
+
+        // Halfway through a scroll it is still over the window.
+        let mut scrolled = tabbed();
+        scrolled.workspaces[0].windows[0].rect.x -= 400;
+        scene.update(&scrolled, ms(now, 200));
+        let frame = scene.frame(ms(now, 250));
+        assert_eq!(frame.tab_strips[0].rect.x, 155);
+        assert_eq!(frame.windows[0].rect.x, 155);
+    }
+
+    #[test]
+    fn hit_test_finds_the_tab_unless_a_window_covers_it() {
+        let now = Instant::now();
+        let open = ms(now, 200);
+        let mut model = tabbed();
+        let scene = opened(&model, now);
+        let hit_tab = |window_id| Some(Hit::Tab { window_id });
+        assert_eq!(scene.hit_test(255, 160, open), hit_tab(21));
+        assert_eq!(scene.hit_test(340, 160, open), hit_tab(1));
+        assert_eq!(scene.hit_test(494, 160, open), hit_tab(22));
+        // The gap between the strip and the window.
+        let workspace = Some(Hit::Workspace { workspace_index: 0 });
+        assert_eq!(scene.hit_test(340, 173, open), workspace);
+
+        model.workspaces[0].windows.push(window(9, 10, 200));
+        let covered = opened(&model, now).hit_test(255, 160, open);
+        assert_eq!(covered, Some(Hit::Window { window_id: 9 }));
     }
 
     #[test]

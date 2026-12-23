@@ -1,7 +1,7 @@
 //! Build the strip overview's model from the daemon state, and host whichever
 //! overview overlay the config selects.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_ipc::{IpcCommand, IpcResponse};
@@ -9,7 +9,7 @@ use leopardwm_platform_win32::overview::{
     OverviewDirection, OverviewEvent, OverviewModel, OverviewOverlay,
 };
 use leopardwm_platform_win32::overview_strip::{
-    StripBorder, StripModel, StripOverlay, StripWindow, StripWorkspace,
+    StripBorder, StripModel, StripOverlay, StripTab, StripTabs, StripWindow, StripWorkspace,
 };
 use leopardwm_platform_win32::{MonitorId, Win32Error};
 use tracing::warn;
@@ -137,9 +137,11 @@ impl AppState {
             OverviewLayout::Grid => self
                 .build_overview_model()
                 .map(|(area, model)| (area, OverlayModel::Grid(model))),
-            OverviewLayout::Strip => self
-                .build_strip_model()
-                .map(|(area, model)| (area, OverlayModel::Strip(model))),
+            OverviewLayout::Strip => {
+                self.load_strip_tab_icons();
+                self.build_strip_model()
+                    .map(|(area, model)| (area, OverlayModel::Strip(model)))
+            }
         }
     }
 
@@ -148,11 +150,9 @@ impl AppState {
     /// settled. These are the ones prev/next stop at and the active one.
     /// `None` when the monitor is gone.
     pub(crate) fn build_strip_model(&self) -> Option<(Rect, StripModel)> {
-        let monitor = self
-            .open_strip
-            .as_ref()
-            .map_or(self.focused_monitor, |strip| strip.monitor);
+        let monitor = self.strip_monitor();
         let work_area = self.monitors.get(&monitor)?.work_area;
+        let scale = self.monitors.get(&monitor)?.scale_factor;
         let ws_vec = self.workspaces.get(&monitor)?;
         let active_workspace = self.active_workspace_idx(monitor);
         let focused = self
@@ -169,7 +169,9 @@ impl AppState {
                     .map(|ws| {
                         let own_fullscreen =
                             |wid| self.application_fullscreen.get(&wid).map(|s| s.rect);
-                        strip_windows(ws, work_area, focused, own_fullscreen)
+                        strip_windows(ws, work_area, focused, own_fullscreen, |wid| {
+                            self.strip_tabs(ws, wid, scale)
+                        })
                     })
                     .unwrap_or_default(),
             })
@@ -208,6 +210,55 @@ impl AppState {
             workspaces,
         };
         Some((work_area, model))
+    }
+
+    /// The monitor the strip overview is open on or would open on.
+    fn strip_monitor(&self) -> MonitorId {
+        self.open_strip
+            .as_ref()
+            .map_or(self.focused_monitor, |strip| strip.monitor)
+    }
+
+    /// Building the model only reads icons.
+    fn load_strip_tab_icons(&mut self) {
+        let workspaces = self.workspaces.get(&self.strip_monitor());
+        let tabbed = workspaces
+            .into_iter()
+            .flatten()
+            .flat_map(|ws| ws.rows())
+            .flat_map(|row| row.columns())
+            .filter(|col| col.is_tabbed());
+        let wids = tabbed.flat_map(|col| col.windows()).copied();
+        let missing = wids.filter(|wid| !self.tab_icon_cache.contains_key(wid));
+        self.fill_overview_icon_cache(missing.collect());
+    }
+
+    /// The tab strip the desktop shows above `wid`, or would if its workspace
+    /// were on screen.
+    fn strip_tabs(&self, ws: &Workspace, wid: u64, scale: f64) -> Option<Arc<StripTabs>> {
+        if self.paused || ws.is_fullscreen() || self.is_application_fullscreen(wid) {
+            return None;
+        }
+        let mut columns = ws.rows().iter().flat_map(|row| row.columns());
+        let col = columns.find(|col| col.is_tabbed() && col.windows().contains(&wid))?;
+        let visible_tab = col.effective_visible_tab(|w| ws.is_minimized(w))?;
+        // The desktop's own strips follow icon changes.
+        let icon = |w| {
+            let cached = self.tab_icon_cache.get(&w);
+            let cached = cached.or_else(|| self.overview_icon_cache.get(&w));
+            cached.copied().flatten()
+        };
+        let (tabs, active) = self.column_tabs(ws, col, visible_tab, icon);
+        let (height, gap) = self.tab_strip_height_and_gap(scale);
+        let tab = |(window_id, label)| StripTab { window_id, label };
+        Some(Arc::new(StripTabs {
+            tabs: tabs.into_iter().map(tab).collect(),
+            active,
+            height,
+            gap,
+            colors: self.tab_strip_colors(),
+            scale_factor: scale,
+        }))
     }
 
     /// Record the strip overview as open, before its overlay takes the
@@ -250,6 +301,7 @@ impl AppState {
         if self.open_strip.is_none() || self.strip_closes_itself() {
             return;
         }
+        self.load_strip_tab_icons();
         let built = self.build_strip_model();
         let Some(strip) = self.open_strip.as_mut() else {
             return;
@@ -520,6 +572,7 @@ fn strip_windows(
     work_area: Rect,
     focused: Option<u64>,
     own_fullscreen: impl Fn(u64) -> Option<Rect>,
+    tab_strip_of: impl Fn(u64) -> Option<Arc<StripTabs>>,
 ) -> Vec<StripWindow> {
     let fullscreen = ws
         .fullscreen_window_id()
@@ -554,6 +607,7 @@ fn strip_windows(
             window_id: p.window_id,
             rect: relative(own_fullscreen(p.window_id).unwrap_or(p.rect)),
             focused: Some(p.window_id) == focused,
+            tab_strip: tab_strip_of(p.window_id),
         })
         .collect()
 }
@@ -766,6 +820,71 @@ mod tests {
         ws.focus_window(102).unwrap();
         ws.toggle_focused_column_tabbed_mode();
         assert_eq!(window_ids(&state, 0), [102]);
+    }
+
+    /// Workspace `ws_idx` with one tabbed column of 101, 102 (active) and 103.
+    fn add_tabbed_column(state: &mut AppState, ws_idx: usize) {
+        let ws = workspace(state, ws_idx);
+        ws.insert_window(101, None).unwrap();
+        ws.insert_window_in_column(102, 0).unwrap();
+        ws.insert_window_in_column(103, 0).unwrap();
+        ws.focus_window(102).unwrap();
+        ws.toggle_focused_column_tabbed_mode();
+        for (wid, title) in [(101, "a"), (102, "b"), (103, "c")] {
+            state.tab_title_overrides.insert(wid, title.to_string());
+            state.overview_icon_cache.insert(wid, Some(wid as isize));
+        }
+    }
+
+    #[test]
+    fn tab_strips_look_as_they_do_on_the_desktop() {
+        let mut state = test_state();
+        state.paused = false;
+        state.monitors.get_mut(&1).unwrap().scale_factor = 1.5;
+        state.config.appearance.tab_strip_height = 20;
+        state.config.layout.gap = 10;
+        // Not only on the workspace that is on screen.
+        add_tabbed_column(&mut state, 3);
+        state.tab_icon_cache.insert(103, Some(7));
+        add_windows(&mut state, 3, &[104]);
+        let shown = windows(&state, 3);
+        let strip = shown[0].tab_strip.as_deref().expect("tab strip");
+        let tabs: Vec<_> = strip
+            .tabs
+            .iter()
+            .map(|tab| (tab.window_id, tab.label.title.as_str(), tab.label.icon))
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                (101, "a", Some(101)),
+                (102, "b", Some(102)),
+                (103, "c", Some(7)),
+            ]
+        );
+        assert_eq!((strip.active, strip.height, strip.gap), (1, 30, 15));
+        assert_eq!(strip.colors, state.tab_strip_colors());
+        assert_eq!(shown[1].tab_strip, None);
+
+        state.paused = true;
+        assert_eq!(windows(&state, 3)[0].tab_strip, None);
+        state.paused = false;
+        workspace(&mut state, 3).focus_window(102).unwrap();
+        workspace(&mut state, 3).toggle_fullscreen();
+        assert_eq!(windows(&state, 3)[0].tab_strip, None);
+    }
+
+    #[test]
+    fn clicking_a_tab_shows_its_window_and_closes_the_strip() {
+        let mut state = test_state();
+        state.paused = false;
+        add_tabbed_column(&mut state, 1);
+        open(&mut state);
+        send(&mut state, OverviewEvent::ActivateWindow(103));
+        assert!(!state.overview_open);
+        assert_eq!(state.active_workspace_idx(1), 1);
+        assert_eq!(window_ids(&state, 1), [103]);
+        assert_eq!(focused_ids(&state), [103]);
     }
 
     #[test]

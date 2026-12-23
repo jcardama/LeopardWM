@@ -5,6 +5,7 @@
 //! still composes its content.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use leopardwm_core_layout::{Rect, WindowId};
 use windows::core::{w, BOOL, PCWSTR};
@@ -12,14 +13,22 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::StripBorder;
+use super::thumbnails::OPAQUE;
+use super::{StripBorder, StripTabs};
+use crate::tab_strip::TabStripColors;
 
 const CLASS: PCWSTR = w!("LeopardWMOverviewPicture");
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Subject {
+    Border(StripBorder),
+    TabStrip(Arc<StripTabs>),
+}
 
 /// Belongs to the thread that created it, which its `HWND` keeps it on.
 pub(super) struct Picture {
     hwnd: HWND,
-    painted: Option<(Rect, StripBorder)>,
+    painted: Option<(Rect, Subject)>,
 }
 
 impl Picture {
@@ -74,20 +83,48 @@ impl Picture {
         self.hwnd.0 as WindowId
     }
 
-    /// Fill `area` (screen coordinates) with `border`, unless it looks so already.
-    pub(super) fn paint(&mut self, area: Rect, border: StripBorder) {
-        if self.painted == Some((area, border)) {
+    /// Opacity for the thumbnail to have, as DWM leaves out that of the window
+    /// it shows.
+    pub(super) fn opacity(&self) -> u8 {
+        match &self.painted {
+            Some((_, Subject::TabStrip(strip))) => strip.colors.opacity,
+            _ => OPAQUE,
+        }
+    }
+
+    /// Fill `area` (screen coordinates) with `subject`, unless it looks so
+    /// already.
+    pub(super) fn paint(&mut self, area: Rect, subject: Subject) {
+        let wanted = Some((area, subject));
+        if self.painted == wanted {
             return;
         }
-        crate::border::paint_frame(
-            self.hwnd,
-            area,
-            border.width,
-            border.position,
-            border.color_bgr,
-            border.corner_radius,
-        );
-        self.painted = Some((area, border));
+        self.painted = wanted;
+        match &self.painted {
+            Some((_, Subject::Border(border))) => crate::border::paint_frame(
+                self.hwnd,
+                area,
+                border.width,
+                border.position,
+                border.color_bgr,
+                border.corner_radius,
+            ),
+            Some((_, Subject::TabStrip(strip))) => {
+                let labels: Vec<_> = strip.tabs.iter().map(|tab| tab.label.clone()).collect();
+                crate::tab_strip::paint_at_rest(
+                    self.hwnd,
+                    area,
+                    &labels,
+                    strip.active,
+                    TabStripColors {
+                        opacity: OPAQUE,
+                        ..strip.colors
+                    },
+                    strip.scale_factor,
+                );
+            }
+            None => {}
+        }
     }
 }
 

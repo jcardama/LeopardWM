@@ -664,6 +664,7 @@ mod tests {
                 window_id,
                 rect: Rect::new(0, 0, 100, 100),
                 focused: false,
+                tab_strip: None,
             }],
         };
         StripModel {

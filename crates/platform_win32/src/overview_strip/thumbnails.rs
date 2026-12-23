@@ -1,16 +1,18 @@
 //! The DWM thumbnails the strip is made of.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use leopardwm_core_layout::{Rect, WindowId};
 use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
-use super::camera::{BorderFrame, Frame};
-use super::picture::Picture;
+use super::camera::Frame;
+use super::picture::{Picture, Subject};
+use super::StripTabs;
 use crate::placement::frame_rect_to_visible_rect;
 use crate::thumbnail::{self, ThumbnailHandle};
 
-const OPAQUE: u8 = 255;
+pub(super) const OPAQUE: u8 = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
@@ -19,6 +21,15 @@ enum Source {
     Window(WindowId),
     /// The focus border.
     Border,
+    /// The tab strip whose first tab stands for this window.
+    TabStrip(WindowId),
+}
+
+impl Source {
+    /// Whether it is shown through a [`Picture`].
+    fn is_picture(self) -> bool {
+        matches!(self, Self::Border | Self::TabStrip(_))
+    }
 }
 
 struct Slot {
@@ -41,9 +52,9 @@ pub(super) struct Thumbnails {
     /// Sources that failed since the overlay opened. They are not tried again,
     /// which also keeps the log to one warning each.
     failed: HashSet<Source>,
-    /// Outer `None` until the open overlay draws a border, inner `None` when
-    /// the window could not be created.
-    border: Option<Option<Picture>>,
+    /// Pictures the open overlay has needed so far, `None` for those whose
+    /// window could not be created.
+    pictures: HashMap<Source, Option<Picture>>,
 }
 
 impl Thumbnails {
@@ -55,7 +66,7 @@ impl Thumbnails {
             wallpaper_crop: Rect::new(0, 0, 0, 0),
             slots: Vec::new(),
             failed: HashSet::new(),
-            border: None,
+            pictures: HashMap::new(),
         }
     }
 
@@ -73,7 +84,7 @@ impl Thumbnails {
     /// composites it once more with only its backdrop.
     pub(super) fn clear(&mut self) {
         self.slots.clear();
-        self.border = None;
+        self.pictures.clear();
     }
 
     /// Read the crops again, as windows may have been resized or restyled.
@@ -86,7 +97,7 @@ impl Thumbnails {
                     .handle
                     .as_ref()
                     .and_then(|handle| measure_window(handle, window_id, high_contrast)),
-                Source::Border => None,
+                Source::Border | Source::TabStrip(_) => None,
             };
         }
     }
@@ -94,11 +105,10 @@ impl Thumbnails {
     /// Put everything where `frame` has it, registering what is missing.
     pub(super) fn draw(&mut self, frame: &Frame) {
         let mut wanted = contents(frame);
-        if let Some(border) = frame.border {
-            if !self.paint_border(&border) {
-                wanted.retain(|&(source, _)| source != Source::Border);
-            }
-        }
+        self.paint_pictures(frame);
+        wanted.retain(|(source, _)| {
+            !source.is_picture() || self.pictures.get(source).is_some_and(Option::is_some)
+        });
         let kept = kept_slots(self.slots.iter().map(|slot| slot.source), &wanted);
         // Unregistered only once the replacements are in place, so that DWM
         // cannot composite a frame with holes.
@@ -120,8 +130,10 @@ impl Thumbnails {
             };
             // DWM rejects empty rects, which small windows can shrink to.
             let rect = Rect::new(rect.x, rect.y, rect.width.max(1), rect.height.max(1));
+            let picture = self.pictures.get(&slot.source).and_then(Option::as_ref);
+            let opacity = picture.map_or(OPAQUE, Picture::opacity);
             let updated =
-                thumbnail::update_cropped(handle.as_isize(), rect, slot.crop, OPAQUE, true);
+                thumbnail::update_cropped(handle.as_isize(), rect, slot.crop, opacity, true);
             if let Err(error) = updated {
                 tracing::warn!(
                     "overview thumbnail update({:?}) failed: {error}",
@@ -134,27 +146,29 @@ impl Thumbnails {
         drop(replaced);
     }
 
-    /// Have the picture of `border` ready. Returns false when there is none.
-    fn paint_border(&mut self, border: &BorderFrame) -> bool {
-        let picture = self.border.get_or_insert_with(|| {
+    /// Have everything ready that `frame` shows through a picture.
+    fn paint_pictures(&mut self, frame: &Frame) {
+        if let Some(border) = frame.border {
+            self.paint(Source::Border, border.size, Subject::Border(border.style));
+        }
+        for tab_strip in &frame.tab_strips {
+            let subject = Subject::TabStrip(Arc::clone(&tab_strip.strip));
+            self.paint(tab_strip_source(&tab_strip.strip), tab_strip.size, subject);
+        }
+    }
+
+    fn paint(&mut self, source: Source, (width, height): (i32, i32), subject: Subject) {
+        let picture = self.pictures.entry(source).or_insert_with(|| {
             Picture::new()
                 .inspect_err(|error| {
-                    tracing::warn!("overview focus border unavailable: {error}");
+                    tracing::warn!("overview picture of {source:?} unavailable: {error}");
                 })
                 .ok()
         });
-        let Some(picture) = picture else {
-            return false;
-        };
-        let (width, height) = border.size;
-        let area = Rect::new(
-            self.work_area.x,
-            self.work_area.y,
-            width.max(1),
-            height.max(1),
-        );
-        picture.paint(area, border.style);
-        true
+        if let Some(picture) = picture {
+            let (x, y) = (self.work_area.x, self.work_area.y);
+            picture.paint(Rect::new(x, y, width.max(1), height.max(1)), subject);
+        }
     }
 
     fn register(&mut self, source: Source) -> Option<ThumbnailHandle> {
@@ -164,7 +178,9 @@ impl Thumbnails {
         let window_id = match source {
             Source::Wallpaper(_) => self.desktop,
             Source::Window(window_id) => window_id,
-            Source::Border => self.border.as_ref()?.as_ref()?.window_id(),
+            Source::Border | Source::TabStrip(_) => {
+                self.pictures.get(&source)?.as_ref()?.window_id()
+            }
         };
         thumbnail::register_for_window(self.overlay, window_id)
             .inspect_err(|error| {
@@ -175,6 +191,11 @@ impl Thumbnails {
     }
 }
 
+/// Switching tabs keeps the first one, so the strip is only painted again.
+fn tab_strip_source(strip: &StripTabs) -> Source {
+    Source::TabStrip(strip.tabs.first().map_or(0, |tab| tab.window_id))
+}
+
 /// What `frame` shows, back to front. The border lies directly above its
 /// window, as on the desktop, so windows drawn later cover it.
 fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
@@ -182,6 +203,10 @@ fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
         .workspaces
         .iter()
         .map(|workspace| (Source::Wallpaper(workspace.workspace_index), workspace.rect));
+    let tab_strips = frame
+        .tab_strips
+        .iter()
+        .map(|tab_strip| (tab_strip_source(&tab_strip.strip), tab_strip.rect));
     let windows = frame.windows.iter().flat_map(|window| {
         let border = frame
             .border
@@ -189,7 +214,7 @@ fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
             .map(|border| (Source::Border, border.rect));
         std::iter::once((Source::Window(window.window_id), window.rect)).chain(border)
     });
-    wallpapers.chain(windows).collect()
+    wallpapers.chain(tab_strips).chain(windows).collect()
 }
 
 /// How many registered sources can stay. From the first difference on, all
@@ -240,10 +265,11 @@ fn window_crop(
 
 #[cfg(test)]
 mod tests {
-    use super::super::camera::{WindowFrame, WorkspaceFrame};
-    use super::super::StripBorder;
+    use super::super::camera::{BorderFrame, TabStripFrame, WindowFrame, WorkspaceFrame};
+    use super::super::{StripBorder, StripTab};
     use super::*;
     use crate::border::BorderPosition;
+    use crate::tab_strip::{TabLabel, TabStripColors};
 
     const RECT: Rect = Rect {
         x: 0,
@@ -272,6 +298,7 @@ mod tests {
                     rect: RECT,
                 })
                 .collect(),
+            tab_strips: Vec::new(),
             border: None,
         }
     }
@@ -338,6 +365,38 @@ mod tests {
         assert_eq!(kept(&focused(3), &focused(2)), 3);
         assert_eq!(kept(&plain, &focused(3)), 4);
         assert_eq!(kept(&focused(1), &plain), 2);
+    }
+
+    #[test]
+    fn switching_tabs_registers_only_the_windows_again() {
+        let showing = |active: usize| {
+            let tabs = [4, 5].map(|window_id| StripTab {
+                window_id,
+                label: TabLabel {
+                    title: String::new(),
+                    icon: None,
+                },
+            });
+            let mut frame = frame(&[0], &[tabs[active].window_id, 3]);
+            frame.tab_strips.push(TabStripFrame {
+                strip: Arc::new(StripTabs {
+                    tabs: tabs.into(),
+                    active,
+                    height: 28,
+                    gap: 8,
+                    colors: TabStripColors::default(),
+                    scale_factor: 1.0,
+                }),
+                rect: RECT,
+                size: (20, 20),
+            });
+            contents(&frame)
+        };
+        let order: Vec<_> = showing(1).into_iter().map(|s| s.0).collect();
+        let mut expected = vec![Source::Wallpaper(0), Source::TabStrip(4)];
+        expected.extend([Source::Window(5), Source::Window(3)]);
+        assert_eq!(order, expected);
+        assert_eq!(kept(&showing(0), &showing(1)), 2);
     }
 
     #[test]
