@@ -524,10 +524,7 @@ impl AppState {
             // The overlay zooms into whatever its last model made active, so a
             // click changes the desktop first and closes afterwards.
             OverviewEvent::ActivateWindow(wid) => {
-                self.activate_overview_window(wid);
-                self.refresh_strip();
-                self.close_strip(true);
-                IpcResponse::Ok
+                self.activate_from_strip(wid, leopardwm_platform_win32::restore_window_no_activate)
             }
             OverviewEvent::SwitchWorkspace(idx) => {
                 let response = self.focus_strip_workspace(monitor, idx);
@@ -545,6 +542,27 @@ impl AppState {
         }
         self.refresh_strip();
         true
+    }
+
+    /// Go to a clicked window and close the strip overview. A minimized one, which
+    /// only its tab shows, is restored first, as on the desktop.
+    fn activate_from_strip(
+        &mut self,
+        wid: u64,
+        restore: impl FnOnce(u64) -> Result<(), Win32Error>,
+    ) -> IpcResponse {
+        let place = self.find_window_workspace(wid);
+        let ws = place.and_then(|(monitor, idx)| self.workspaces.get_mut(&monitor)?.get_mut(idx));
+        if let Some(ws) = ws.filter(|ws| ws.is_minimized(wid)) {
+            if let Err(error) = restore(wid) {
+                return IpcResponse::error(format!("restore tab failed: {error}"));
+            }
+            ws.mark_restored(wid);
+        }
+        self.activate_overview_window(wid);
+        self.refresh_strip();
+        self.close_strip(true);
+        IpcResponse::Ok
     }
 
     fn focus_strip_workspace(&mut self, monitor: MonitorId, idx: usize) -> IpcResponse {
@@ -894,6 +912,43 @@ mod tests {
         assert_eq!(state.active_workspace_idx(1), 1);
         assert_eq!(window_ids(&state, 1), [103]);
         assert_eq!(focused_ids(&state), [103]);
+    }
+
+    #[test]
+    fn clicking_the_tab_of_a_minimized_window_restores_it() {
+        for ws_idx in [0, 1] {
+            let mut state = test_state();
+            state.paused = false;
+            add_tabbed_column(&mut state, ws_idx);
+            assert!(workspace(&mut state, ws_idx).mark_minimized(103));
+            open(&mut state);
+            let mut restored = Vec::new();
+            let response = state.activate_from_strip(103, |wid| {
+                restored.push(wid);
+                Ok(())
+            });
+            assert_eq!(response, IpcResponse::Ok);
+            assert_eq!(restored, [103]);
+            assert!(!state.overview_open);
+            assert_eq!(state.active_workspace_idx(1), ws_idx);
+            assert_eq!(window_ids(&state, ws_idx), [103]);
+            assert_eq!(state.foreground_sync_targets, [Some(103)]);
+        }
+    }
+
+    #[test]
+    fn strip_stays_open_when_a_clicked_window_cannot_be_restored() {
+        let mut state = test_state();
+        add_tabbed_column(&mut state, 0);
+        // Never a valid window.
+        let ws = workspace(&mut state, 0);
+        ws.insert_window_in_column(0, 0).unwrap();
+        ws.focus_window(102).unwrap();
+        assert!(ws.mark_minimized(0));
+        open(&mut state);
+        send(&mut state, OverviewEvent::ActivateWindow(0));
+        assert!(state.overview_open);
+        assert_eq!(sent(&state), (0, Some(102)));
     }
 
     #[test]
