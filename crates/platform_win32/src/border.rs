@@ -328,6 +328,11 @@ impl BorderFrame {
         }
     }
 
+    /// Whether the frame is always on top, as it is around a window that is.
+    pub fn is_topmost(&self) -> bool {
+        window_is_topmost(self.hwnd)
+    }
+
     fn live_target(&self, target_hwnd: u64) -> Option<HWND> {
         let target = HWND(target_hwnd as *mut c_void);
         if target.is_invalid() || unsafe { !IsWindow(Some(target)).as_bool() } {

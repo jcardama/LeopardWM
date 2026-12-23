@@ -277,6 +277,11 @@ impl AppState {
             closes_itself: false,
         });
         self.covered_monitor = Some(self.focused_monitor);
+        // The border of an always-on-top window would stay above the overlay. Any
+        // other is left for the overlay to cover, as hiding it now makes it blink.
+        if self.border_is_topmost() {
+            self.hide_border();
+        }
         // Closing hands the foreground out again.
         self.overview_focus_pending = false;
     }
@@ -411,6 +416,15 @@ impl AppState {
             Some(Overlay::Strip(overlay)) => Some(overlay.window_id()),
             _ => None,
         }
+    }
+
+    fn border_is_topmost(&self) -> bool {
+        #[cfg(test)]
+        return tests::BORDER_IS_TOPMOST.get();
+        #[cfg(not(test))]
+        self.border_frame
+            .as_ref()
+            .is_some_and(|frame| frame.is_topmost())
     }
 
     fn os_foreground(&self) -> Option<u64> {
@@ -645,6 +659,7 @@ mod tests {
     use crate::config::Config;
     use leopardwm_core_layout::Easing;
     use leopardwm_platform_win32::MonitorInfo;
+    use std::cell::Cell;
 
     /// Off the origin, so a rect left in screen coordinates shows up.
     const WORK_AREA: Rect = Rect {
@@ -654,7 +669,12 @@ mod tests {
         height: 1040,
     };
 
+    thread_local! {
+        pub(super) static BORDER_IS_TOPMOST: Cell<bool> = const { Cell::new(false) };
+    }
+
     fn test_state() -> AppState {
+        BORDER_IS_TOPMOST.set(false);
         let mut config = Config::default();
         config.overview.layout = OverviewLayout::Strip;
         let mut state = AppState::new_with_config(
@@ -1118,6 +1138,24 @@ mod tests {
         // An empty workspace has no focus to mark.
         state.active_workspace.insert(1, 1);
         assert_eq!(model(&state).border, None);
+    }
+
+    #[test]
+    fn an_always_on_top_border_is_hidden_while_the_strip_is_open() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for topmost in [false, true] {
+            let mut state = navigation_state();
+            BORDER_IS_TOPMOST.set(topmost);
+            let hidden = state.border_hide_count.load(Relaxed);
+            open(&mut state);
+            let hides = state.border_hide_count.load(Relaxed) - hidden;
+            assert_eq!(hides, usize::from(topmost));
+            let shown = state.border_show_count.load(Relaxed);
+            command(&mut state, IpcCommand::FocusRight);
+            assert_eq!(state.border_show_count.load(Relaxed), shown);
+            state.toggle_overview();
+            assert!(state.border_show_count.load(Relaxed) > shown);
+        }
     }
 
     #[test]
