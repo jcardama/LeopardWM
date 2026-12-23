@@ -1258,10 +1258,10 @@ fn restore_managed_window_for_orderly_quit(
 ///
 /// Captures admission-checked identities before stopping the mover or probing
 /// owners (at most once per GUI thread per batch). Responsive off-screen
-/// windows without an unmarked `owner_wait` are restored directly; hung or
-/// `owner_wait` off-screen windows receive an async restore. Visible hung,
-/// marked, parked, or `owner_wait` windows preserve their current location with
-/// `SWP_NOSIZE | SWP_ASYNCWINDOWPOS` behind any pending off-screen frame.
+/// windows are restored directly and, when an older off-screen move may still
+/// be pending, receive a queued guard to the same position. Unresponsive
+/// off-screen windows receive a queued restore only. Visible windows that may
+/// still have a pending off-screen move preserve their position behind it.
 pub fn restore_managed_windows_for_orderly_quit(
     windows: &[(WindowId, Option<u64>)],
 ) -> Result<usize, Win32Error> {
