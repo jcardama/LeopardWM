@@ -631,6 +631,20 @@ With `[behavior] focus_follows_mouse = true`, set `focus_lock_modifier` to `"Ctr
 | Watchdog log | `%LOCALAPPDATA%\leopardwm\logs\leopardwm-watchdog.log` (previous: `leopardwm-watchdog.old.log`) |
 | Gesture capture | `%LOCALAPPDATA%\leopardwm\logs\leopardwm-gesture-capture.log` |
 
+### Editor validation (opt-in)
+
+Editors that use [Taplo](https://taplo.tamasfe.dev/) (such as VS Code's Even Better TOML) can check and autocomplete `config.toml` against [`config.schema.json`](config.schema.json). Add this line to the top of your `config.toml` if you want it (new configs do not add it automatically):
+
+```toml
+#:schema https://raw.githubusercontent.com/jcardama/LeopardWM/main/config.schema.json
+```
+
+When config definitions or validation rules change, regenerate `config.schema.json` with:
+
+```powershell
+cargo test -p leopardwm-daemon --bin leopardwm config::config_schema::regenerate_config_schema -- --ignored --exact
+```
+
 ## Architecture
 
 LeopardWM is a Rust workspace with five crates:

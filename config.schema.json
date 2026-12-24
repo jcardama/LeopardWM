@@ -1,0 +1,1702 @@
+{
+  "$id": "https://raw.githubusercontent.com/jcardama/LeopardWM/main/config.schema.json",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "AnimationConfig": {
+      "additionalProperties": false,
+      "description": "Animation timing configuration.\n\nDurations are in milliseconds; 0 means snap instantly (no animation).\nValues are clamped to `[0, MAX_ANIMATION_DURATION_MS]` during validation.",
+      "properties": {
+        "easing": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Easing"
+            }
+          ],
+          "default": "ease_out",
+          "description": "Easing curve applied to all of the above."
+        },
+        "layout_duration_ms": {
+          "default": 150,
+          "description": "Column move / resize / tab-change transitions.",
+          "maximum": 2000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "overview_duration_ms": {
+          "default": 150,
+          "description": "Overview open/close zoom.",
+          "maximum": 2000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reduce_motion_on_battery": {
+          "default": true,
+          "description": "Reduce motion (skip animations) while on battery or in Windows power\nsaver. On by default to save power; set `false` to keep animations\nrunning on battery. The Windows \"show animations\" accessibility setting\nis always honored regardless of this.",
+          "type": "boolean"
+        },
+        "scroll_duration_ms": {
+          "default": 200,
+          "description": "Scroll animations (column-into-view, center, maximize).",
+          "maximum": 2000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace_switch_duration_ms": {
+          "default": 200,
+          "description": "Workspace switch transitions (intentionally a touch slower).",
+          "maximum": 2000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "AppearanceConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "active_border": {
+          "default": true,
+          "description": "Whether to highlight the active window with a border overlay.",
+          "type": "boolean"
+        },
+        "active_border_color": {
+          "default": "4285F4",
+          "description": "Active window border color as hex RGB (e.g., \"4285F4\").",
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
+        "active_border_position": {
+          "default": "outside",
+          "description": "Active window border position: \"outside\" or \"inside\".",
+          "enum": [
+            "outside",
+            "inside"
+          ],
+          "type": "string"
+        },
+        "active_border_width": {
+          "default": 2,
+          "description": "Active window border width in pixels.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "language": {
+          "default": "en",
+          "enum": [
+            "en",
+            "zh-CN"
+          ],
+          "type": "string"
+        },
+        "tab_strip_active_bg": {
+          "default": "303030",
+          "description": "Active-tab background color as hex RGB.",
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
+        "tab_strip_active_text": {
+          "default": "FFFFFF",
+          "description": "Active-tab text color as hex RGB.",
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
+        "tab_strip_bg": {
+          "default": "1F1F1F",
+          "description": "Tab strip background color as hex RGB (e.g., \"1F1F1F\").",
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
+        "tab_strip_height": {
+          "default": 28,
+          "description": "Tab strip height in pixels at 96 DPI (DPI-scaled at render).",
+          "maximum": 64,
+          "minimum": 16,
+          "type": "integer"
+        },
+        "tab_strip_inactive_text": {
+          "default": "A0A0A0",
+          "description": "Inactive-tab text color as hex RGB.",
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
+        "tab_strip_opacity": {
+          "default": 230,
+          "description": "Tab strip opacity (0..=255). 255 is fully opaque; default ~90%.",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BehaviorConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "focus_follows_mouse": {
+                "const": true
+              }
+            },
+            "required": [
+              "focus_follows_mouse"
+            ]
+          },
+          "then": {
+            "properties": {
+              "focus_follows_mouse_delay_ms": {
+                "minimum": 50
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "check_for_updates": {
+          "default": true,
+          "description": "Whether to check GitHub Releases once a day for a newer version.\nSingle anonymous HTTPS GET to api.github.com; no other telemetry.",
+          "type": "boolean"
+        },
+        "disable_snap_layouts": {
+          "default": true,
+          "description": "Whether to disable Windows 11 Snap Layouts for tiled windows.\nRemoves WS_MAXIMIZEBOX from managed tiled windows to prevent edge-drag\nsnapping and the snap layout flyout. Restored when windows leave tiling.",
+          "type": "boolean"
+        },
+        "fixed_size_windows": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FixedSizeWindows"
+            }
+          ],
+          "default": "float"
+        },
+        "floating_above_tiled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "focus_crosses_monitors": {
+          "default": false,
+          "type": "boolean"
+        },
+        "focus_follows_mouse": {
+          "default": false,
+          "description": "Whether focus follows the mouse cursor.\nWhen enabled, windows receive focus when the mouse enters them.",
+          "type": "boolean"
+        },
+        "focus_follows_mouse_delay_ms": {
+          "default": 100,
+          "description": "Delay in milliseconds before focus changes on mouse enter.\nOnly applies when focus_follows_mouse is true.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "focus_follows_mouse_skip_shrunk": {
+          "default": false,
+          "description": "With `layout.fit_unfocused`, don't focus a column on hover while it is\nshrunk to fit; a click focuses it and restores its width. Avoids\naccidental hovers re-expanding a full-width window. Default false.",
+          "type": "boolean"
+        },
+        "focus_lock_modifier": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "Ctrl",
+                "Alt",
+                "Shift",
+                "Win",
+                "F13",
+                "F14",
+                "F15",
+                "F16",
+                "F17",
+                "F18",
+                "F19",
+                "F20",
+                "F21",
+                "F22",
+                "F23",
+                "F24"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^([Nn][Oo][Nn][Ee]|[Cc][Tt][Rr][Ll]|[Aa][Ll][Tt]|[Ss][Hh][Ii][Ff][Tt]|[Ww][Ii][Nn]|[Ff]13|[Ff]14|[Ff]15|[Ff]16|[Ff]17|[Ff]18|[Ff]19|[Ff]20|[Ff]21|[Ff]22|[Ff]23|[Ff]24)$",
+              "type": "string"
+            }
+          ],
+          "default": "none"
+        },
+        "focus_new_windows": {
+          "default": true,
+          "description": "Whether to focus new windows automatically.",
+          "type": "boolean"
+        },
+        "focus_wrap": {
+          "default": false,
+          "type": "boolean"
+        },
+        "follow_window_to_workspace": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fullscreen_follows_focus": {
+          "default": true,
+          "description": "When a window is fullscreen, carry fullscreen to the newly focused\nwindow on a focus command (monocle mode) instead of dropping back to the\ntiled layout. On by default. Turn off so fullscreen only ever affects\nthe one window it was toggled on.",
+          "type": "boolean"
+        },
+        "hide_offscreen_taskbar_buttons": {
+          "deprecated": true,
+          "description": "Legacy boolean alias for `taskbar_buttons` (`true` = \"hide_offscreen\", `false` = \"show_all\"). `taskbar_buttons` takes precedence when both are set.",
+          "type": "boolean"
+        },
+        "keep_awake": {
+          "default": false,
+          "type": "boolean"
+        },
+        "log_level": {
+          "anyOf": [
+            {
+              "enum": [
+                "trace",
+                "debug",
+                "info",
+                "warn",
+                "error"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^([Tt][Rr][Aa][Cc][Ee]|[Dd][Ee][Bb][Uu][Gg]|[Ii][Nn][Ff][Oo]|[Ww][Aa][Rr][Nn]|[Ee][Rr][Rr][Oo][Rr])$",
+              "type": "string"
+            }
+          ],
+          "default": "info",
+          "description": "Log level (trace, debug, info, warn, error)."
+        },
+        "mouse_follows_focus": {
+          "default": false,
+          "description": "Warp the mouse cursor onto the focused window after a focus-navigation\ncommand (focus left/right/up/down/next/prev/start/end and the monitor\nfocus/move commands). Off by default.",
+          "type": "boolean"
+        },
+        "move_crosses_monitors": {
+          "default": false,
+          "type": "boolean"
+        },
+        "move_step": {
+          "default": 50,
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "move_window_across_rows": {
+          "default": false,
+          "description": "Move a window into the adjacent row when moving up/down at its column edge.\nDefault: false (no-op, current behavior).",
+          "type": "boolean"
+        },
+        "new_window_monitor": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/NewWindowMonitor"
+            }
+          ],
+          "default": "opening"
+        },
+        "new_window_placement": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/NewWindowPlacement"
+            }
+          ],
+          "default": "new_column",
+          "description": "Where newly opened windows go: their own new column (default) or\nstacked into the focused column."
+        },
+        "plain_drag_action": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/DragAction"
+            }
+          ],
+          "default": "merge"
+        },
+        "skip_empty_workspaces": {
+          "default": false,
+          "type": "boolean"
+        },
+        "swap_chain_ghost_animation": {
+          "default": true,
+          "description": "Use DWM thumbnails to animate Chromium / Electron / Mozilla /\nCascadia windows during layout transitions instead of per-frame\n`SetWindowPos` on the live HWND. Eliminates the visible 1px\nwobble and Chrome stutter during column scroll.",
+          "type": "boolean"
+        },
+        "switch_to_rule_workspace": {
+          "default": false,
+          "description": "When a window rule's `open_on_workspace` targets an inactive workspace,\nswitch to it and focus the window instead of opening it in the\nbackground. Per-rule `switch_to_workspace` overrides. Default false.",
+          "type": "boolean"
+        },
+        "tab_close_action": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TabCloseAction"
+            }
+          ],
+          "default": "close_window",
+          "description": "Default action for implicit \"close tab\" gestures (X-button click,\nmiddle-click on a tab). The right-click menu items are unaffected."
+        },
+        "taskbar_buttons": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TaskbarButtons"
+            }
+          ],
+          "default": "hide_offscreen",
+          "description": "Taskbar button visibility policy. Inactive workspaces hide all buttons\nunless ShowAll is selected. On the active workspace, HideOffscreen\nkeeps buttons for visible, floating, and minimized windows."
+        },
+        "track_focus_changes": {
+          "default": true,
+          "description": "Whether to track window focus changes from Windows.",
+          "type": "boolean"
+        },
+        "workspace_edge_wrap": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WorkspaceEdgeWrap"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "default": "off",
+          "description": "Vertical focus and moves at a column edge stay put (off), switch\nworkspaces with wrapping (wrap), or stop at the ends (clamp)."
+        }
+      },
+      "type": "object"
+    },
+    "CenterColumnsConfig": {
+      "enum": [
+        "off",
+        "single",
+        "fit"
+      ],
+      "type": "string"
+    },
+    "CenteringModeConfig": {
+      "oneOf": [
+        {
+          "const": "center",
+          "description": "Center the focused column in the viewport.",
+          "type": "string"
+        },
+        {
+          "const": "just_in_view",
+          "description": "Only scroll if the focused column would be outside the viewport.",
+          "type": "string"
+        },
+        {
+          "const": "on_overflow",
+          "description": "Center only when the focused column is wider than the viewport;\notherwise behave like `JustInView`.",
+          "type": "string"
+        }
+      ]
+    },
+    "CornerStyle": {
+      "description": "Border corner style override. Auto-detection (the default) reads each\nwindow's actual `DWMWA_WINDOW_CORNER_PREFERENCE` so the border tracks\nwhat Windows itself draws. Use this to force a specific style for an app\nthat misreports.",
+      "oneOf": [
+        {
+          "const": "square",
+          "description": "Square corners (radius = 0 px).",
+          "type": "string"
+        },
+        {
+          "const": "rounded",
+          "description": "Standard Win11 rounded corners (radius = 8 px).",
+          "type": "string"
+        },
+        {
+          "const": "small_rounded",
+          "description": "Smaller Win11 rounding (radius = 4 px).",
+          "type": "string"
+        }
+      ]
+    },
+    "DragAction": {
+      "enum": [
+        "merge",
+        "reorder"
+      ],
+      "type": "string"
+    },
+    "Easing": {
+      "enum": [
+        "linear",
+        "ease_out",
+        "ease_in",
+        "ease_in_out"
+      ],
+      "type": "string"
+    },
+    "FixedSizeWindows": {
+      "enum": [
+        "float",
+        "tile"
+      ],
+      "type": "string"
+    },
+    "GestureConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "diagnostic_capture_secs": {
+          "description": "Startup-only bounded diagnostic capture duration in seconds.\n`0` disables capture (default). Clamped to [`MAX_DIAGNOSTIC_CAPTURE_SECS`].\nReload does not start or stop a capture; restart with `lwm stop` then `lwm run`.",
+          "maximum": 120,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether gesture support is enabled. Takes effect on config reload.",
+          "type": "boolean"
+        },
+        "raw_input": {
+          "description": "Use native Precision Touchpad Raw Input for three-finger swipes.\nTakes effect on daemon restart; the wheel hook remains the fallback.",
+          "type": "boolean"
+        },
+        "scroll_down": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/hotkey_action_variant"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action_variant"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "default": "focus_prev",
+          "description": "Command for modifier+scroll down (physical mouse wheel)."
+        },
+        "scroll_up": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/hotkey_action_variant"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action_variant"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "default": "focus_next",
+          "description": "Command for modifier+scroll up (physical mouse wheel)."
+        },
+        "swipe_down": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/hotkey_action_variant"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action_variant"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "default": "focus_down",
+          "description": "Command for three-finger swipe down."
+        },
+        "swipe_left": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/hotkey_action_variant"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action_variant"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "default": "focus_left",
+          "description": "Command for three-finger swipe left."
+        },
+        "swipe_right": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/hotkey_action_variant"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action_variant"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "default": "focus_right",
+          "description": "Command for three-finger swipe right."
+        },
+        "swipe_up": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/hotkey_action_variant"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action"
+            },
+            {
+              "$ref": "#/definitions/renamed_hotkey_action_variant"
+            },
+            {
+              "const": ""
+            }
+          ],
+          "default": "focus_up",
+          "description": "Command for three-finger swipe up."
+        },
+        "wheel_swipes": {
+          "default": true,
+          "description": "Detect swipes delivered as injected wheel events by touchpad or mouse drivers.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "GlazewmCompatConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "port": {
+          "default": 6123,
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "HotkeyConfig": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/hotkey_action"
+          },
+          {
+            "$ref": "#/definitions/hotkey_action_variant"
+          },
+          {
+            "$ref": "#/definitions/renamed_hotkey_action"
+          },
+          {
+            "$ref": "#/definitions/renamed_hotkey_action_variant"
+          },
+          {
+            "$ref": "#/definitions/deprecated_hotkey_action"
+          }
+        ]
+      },
+      "description": "Hotkey bindings configuration.\n\nEach key is a hotkey string (e.g., \"Ctrl+Alt+H\") and each value is a command\n(e.g., \"focus_left\"). Available actions and labels come from\n`leopardwm_ipc::hotkeys::hotkey_catalog`.\nUnbound actions include focus_next/focus_prev (linear window navigation)\nscroll_left/scroll_right (move the strip viewport by 100 px),\nnudge_left/nudge_right (move windows by the configured step), and\nalign_column_left/align_column_right (align to a work-area edge).",
+      "properties": {
+        "disabled": {
+          "default": [],
+          "description": "Commands the user has intentionally left unbound. The defaults-merge\nskips re-adding their default binding, so a cleared binding stays\ncleared instead of springing back on the next load.",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/hotkey_action"
+              },
+              {
+                "$ref": "#/definitions/hotkey_action_variant"
+              },
+              {
+                "$ref": "#/definitions/renamed_hotkey_action"
+              },
+              {
+                "$ref": "#/definitions/renamed_hotkey_action_variant"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "scroll_modifier": {
+          "default": "Ctrl+Alt",
+          "description": "Modifier keys required for scroll wheel navigation (e.g., \"Ctrl+Alt\").",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "LayoutConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "center_columns": {
+          "$ref": "#/definitions/CenterColumnsConfig",
+          "default": "off"
+        },
+        "center_past_edges": {
+          "default": false,
+          "description": "Whether center-column can scroll past content edges.\nWhen true, the first/last column will be truly centered with empty space.\nWhen false (default), scroll is clamped to content boundaries.",
+          "type": "boolean"
+        },
+        "center_single_column": {
+          "deprecated": true,
+          "description": "Legacy boolean alias for `center_columns` (`true` = \"single\", `false` = \"off\"). `center_columns` takes precedence when both are set.",
+          "type": "boolean"
+        },
+        "centering_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CenteringModeConfig"
+            }
+          ],
+          "default": "center",
+          "description": "Centering mode for focus navigation."
+        },
+        "default_column_width": {
+          "deprecated": true,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer",
+          "writeOnly": true
+        },
+        "default_width_preset": {
+          "default": 1,
+          "description": "Which width preset new columns open at, as a 1-based index into\n`width_presets`. Defaults to 1 (the first preset). Out-of-range values\nfall back to the first preset.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "fit_unfocused": {
+          "default": false,
+          "description": "Shrink a partially visible, unfocused column to the visible part of the\nviewport instead of letting it overflow onto a neighbouring monitor.\nThe column gets its normal width back when focused. Default false.",
+          "type": "boolean"
+        },
+        "gap": {
+          "default": 10,
+          "description": "Gap between columns in pixels.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height_presets": {
+          "default": [
+            0.333,
+            0.5,
+            0.667
+          ],
+          "description": "Height presets for cycling (fractions of column height / weight).",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "max_column_width": {
+          "deprecated": true,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer",
+          "writeOnly": true
+        },
+        "min_column_width": {
+          "deprecated": true,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer",
+          "writeOnly": true
+        },
+        "mouse_resize": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MouseResize"
+            }
+          ],
+          "default": "presets"
+        },
+        "offscreen_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OffscreenMode"
+            }
+          ],
+          "default": "bleed"
+        },
+        "outer_gap": {
+          "deprecated": true,
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer",
+          "writeOnly": true
+        },
+        "outer_gap_bottom": {
+          "default": 10,
+          "description": "Outer gap at the bottom edge of the viewport.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outer_gap_left": {
+          "default": 10,
+          "description": "Outer gap at the left edge of the viewport.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outer_gap_right": {
+          "default": 10,
+          "description": "Outer gap at the right edge of the viewport.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outer_gap_top": {
+          "default": 10,
+          "description": "Outer gap at the top edge of the viewport.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RowsConfig"
+            }
+          ],
+          "default": {
+            "gap": 8,
+            "split": [
+              "100%"
+            ],
+            "workspaces": []
+          },
+          "description": "Multi-row layout configuration."
+        },
+        "secondary_default_width_preset": {
+          "description": "Optional 1-based `width_presets` index new columns open at on monitors\nthat are not the primary one. Unset: same as `default_width_preset`.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "single_column_full_width": {
+          "default": false,
+          "type": "boolean"
+        },
+        "width_presets": {
+          "default": [
+            0.333,
+            0.5,
+            0.667
+          ],
+          "description": "Width presets for cycling (fractions of usable viewport width).",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "MouseResize": {
+      "enum": [
+        "presets",
+        "free"
+      ],
+      "type": "string"
+    },
+    "NewWindowMonitor": {
+      "oneOf": [
+        {
+          "enum": [
+            "opening",
+            "focused"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "cursor",
+          "description": "The monitor currently under the mouse cursor, even when it has no\nwindows (and so no focus).",
+          "type": "string"
+        }
+      ]
+    },
+    "NewWindowPlacement": {
+      "oneOf": [
+        {
+          "const": "new_column",
+          "description": "Each new window opens as its own column to the right of the focused\ncolumn (scroll-tiling default; never resizes neighbors).",
+          "type": "string"
+        },
+        {
+          "const": "in_column",
+          "description": "New windows stack into the focused column.",
+          "type": "string"
+        }
+      ]
+    },
+    "OffscreenMode": {
+      "enum": [
+        "bleed",
+        "park"
+      ],
+      "type": "string"
+    },
+    "OverviewConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "background_opacity": {
+          "description": "Background tint opacity (0–255); omitted preserves the mode's default.",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "render": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OverviewRender"
+            }
+          ],
+          "default": "live",
+          "description": "How overview cards render their body."
+        }
+      },
+      "type": "object"
+    },
+    "OverviewRender": {
+      "description": "How overview cards render their body: live DWM thumbnails of the\nwindows, cached capture-on-hide snapshots, or the static icon\nplaceholder.",
+      "oneOf": [
+        {
+          "const": "live",
+          "description": "Live DWM thumbnail previews (last frame for windows on hidden\nworkspaces).",
+          "type": "string"
+        },
+        {
+          "const": "placeholder",
+          "description": "Static placeholder bodies (app icon only).",
+          "type": "string"
+        },
+        {
+          "const": "snapshot",
+          "description": "`PrintWindow` snapshots captured right before windows leave the\nscreen (workspace switch) and on overview open; icon placeholder\nwhen no snapshot is cached yet.",
+          "type": "string"
+        }
+      ]
+    },
+    "RowsConfig": {
+      "additionalProperties": false,
+      "description": "Multi-row layout configuration.",
+      "properties": {
+        "gap": {
+          "default": 8,
+          "description": "Vertical gap between rows in pixels. Default: 8.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "split": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/row_split"
+            }
+          ],
+          "default": [
+            "100%"
+          ],
+          "description": "Global/fallback row split as percentages, fractions, or weights, top to bottom.\nDefault: [\"100%\"] (single row)."
+        },
+        "workspaces": {
+          "default": [],
+          "description": "Per-workspace row configurations.\nCan specify 1 or more workspaces and the split for those workspaces.",
+          "items": {
+            "$ref": "#/definitions/WorkspaceRowsConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SnapHintConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "enabled": {
+                  "const": false
+                }
+              },
+              "required": [
+                "enabled"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "duration_ms": {
+                "minimum": 50
+              }
+            }
+          }
+        }
+      ],
+      "description": "Configuration for visual snap hints.\n\nSnap hints provide visual feedback during resize operations,\nshowing column boundaries and snap targets.",
+      "properties": {
+        "duration_ms": {
+          "default": 200,
+          "description": "Duration to show hints in milliseconds.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether snap hints are enabled.",
+          "type": "boolean"
+        },
+        "opacity": {
+          "default": 128,
+          "description": "Opacity of the hint overlay (0-255).",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "TabCloseAction": {
+      "description": "Default action for the implicit \"close tab\" gestures (X-button click,\nmiddle-click). The right-click menu items always carry their literal\naction and never consult this toggle.",
+      "enum": [
+        "close_window",
+        "untab"
+      ],
+      "type": "string"
+    },
+    "TaskbarButtons": {
+      "enum": [
+        "hide_offscreen",
+        "hide_inactive_workspaces",
+        "show_all"
+      ],
+      "type": "string"
+    },
+    "WindowAction": {
+      "description": "Action to take for a matching window.",
+      "oneOf": [
+        {
+          "const": "tile",
+          "description": "Tile the window normally (default behavior).",
+          "type": "string"
+        },
+        {
+          "const": "float",
+          "description": "Float the window outside the tiling layout.",
+          "type": "string"
+        },
+        {
+          "const": "ignore",
+          "description": "Ignore the window (don't manage it at all).",
+          "type": "string"
+        }
+      ]
+    },
+    "WindowRule": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "float"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "row"
+              ]
+            }
+          }
+        }
+      ],
+      "description": "A rule for per-window behavior.\n\nWindow rules are evaluated in order; the first matching rule wins.\n\n# Example Config\n\n```toml\n[[window_rules]]\nmatch_class = \"Chrome_WidgetWin_1\"\nmatch_title = \".*DevTools.*\"\naction = \"float\"\n\n[[window_rules]]\nmatch_executable = \"spotify.exe\"\naction = \"float\"\n\n[[window_rules]]\nmatch_class = \"#32770\"  # Windows dialogs\naction = \"ignore\"\n```",
+      "properties": {
+        "action": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WindowAction"
+            }
+          ],
+          "default": "tile",
+          "description": "Action to take when the rule matches."
+        },
+        "border": {
+          "type": "boolean"
+        },
+        "border_color": {
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
+        "column_width": {
+          "description": "Initial column width as a fraction of the viewport (0.05 to 1.0)\nfor tiled windows.",
+          "maximum": 1.0,
+          "minimum": 0.05,
+          "type": "number"
+        },
+        "corner_style": {
+          "$ref": "#/definitions/CornerStyle",
+          "description": "`None` = auto-detect from DWM corner preference."
+        },
+        "height": {
+          "description": "Fixed height for floating windows (optional).",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer"
+        },
+        "match_class": {
+          "description": "Regex pattern to match window class name.",
+          "type": "string"
+        },
+        "match_executable": {
+          "description": "Executable name to match (e.g., \"notepad.exe\").",
+          "type": "string"
+        },
+        "match_max_height": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "match_max_width": {
+          "description": "Maximum outer window size in logical pixels at admission.",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "match_title": {
+          "description": "Regex pattern to match window title.",
+          "type": "string"
+        },
+        "open_in_column": {
+          "description": "Open the window at this 1-based column slot as its own column. Slots\npast the end append; 0 is ignored. Tiled windows only.",
+          "maximum": 255,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "open_maximized": {
+          "default": false,
+          "description": "Maximize the window's column to the viewport width after opening.",
+          "type": "boolean"
+        },
+        "open_on_monitor": {
+          "description": "Open the window on this monitor: `\"primary\"` or a display device name\nsuch as `\"DISPLAY1\"` (case and a leading `\\.\\` are ignored). Combined with\n`open_on_workspace`, selects that workspace on that monitor. An unknown\nor disconnected monitor falls back to the normal placement.",
+          "type": "string"
+        },
+        "open_on_workspace": {
+          "description": "Open the window on this workspace (1-9) instead of the active one.",
+          "maximum": 9,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "row": {
+          "description": "Open the window on this row (1-based, 1-4). Clamped to workspace row\ncount; 0 is ignored; ignored if action is float. Tiled windows only.",
+          "maximum": 4,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sticky": {
+          "default": false,
+          "description": "Make the window sticky on open so it follows across workspaces. Pair\nwith `action = \"float\"` for a floating overlay; on its own the window\nstays tiled and follows as a column. Opens on the active workspace.",
+          "type": "boolean"
+        },
+        "switch_to_workspace": {
+          "description": "When `open_on_workspace` names a workspace that is not active, switch\nto it (and focus the window) or open in the background. Unset follows\n`behavior.switch_to_rule_workspace`.",
+          "type": "boolean"
+        },
+        "width": {
+          "description": "Fixed width for floating windows (optional).",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer"
+        },
+        "x": {
+          "description": "Floating window's left offset from the opening monitor's work-area left edge,\nin 96-DPI logical pixels, scaled by that monitor's DPI. If either offset\nis set, both axes are clamped into that work area, with oversized\ndimensions aligned to its start.",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer"
+        },
+        "y": {
+          "description": "Floating window's top offset from the opening monitor's work-area top edge,\nin 96-DPI logical pixels. An unset axis retains the window's own position\nbefore the work-area clamp.",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "WorkspaceEdgeWrap": {
+      "enum": [
+        "off",
+        "wrap",
+        "clamp"
+      ],
+      "type": "string"
+    },
+    "WorkspaceRowsConfig": {
+      "additionalProperties": false,
+      "description": "Configuration for row splits in specific workspace(s).",
+      "properties": {
+        "split": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/row_split"
+            }
+          ],
+          "default": [
+            "100%"
+          ],
+          "description": "Row split as percentages, fractions, or weights, top to bottom (max 4 rows)."
+        },
+        "workspace": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/workspace_selector"
+            }
+          ],
+          "description": "Alias for `workspaces`. Target workspaces (1-based, 1..=9).\nAccepts a single number (`workspace = 1`), an array (`workspaces = [1, 2]`),\nor a comma-separated string (`workspaces = \"1, 2\"`)."
+        },
+        "workspaces": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/workspace_selector"
+            }
+          ],
+          "default": [],
+          "description": "Target workspaces (1-based, 1..=9).\nAccepts a single number (`workspace = 1`), an array (`workspaces = [1, 2]`),\nor a comma-separated string (`workspaces = \"1, 2\"`)."
+        }
+      },
+      "type": "object"
+    },
+    "WorkspacesConfig": {
+      "additionalProperties": false,
+      "description": "Workspace configuration.\n\n`names` is position-based: index 0 names workspace 1, index 1 names\nworkspace 2, and so on (up to 9). An empty string leaves that\nworkspace unnamed (shown by its number). Trailing entries may be\nomitted; only workspaces you want to name need an entry.",
+      "properties": {
+        "names": {
+          "default": [],
+          "description": "Display names for workspaces 1-9, by position.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "deprecated_hotkey_action": {
+      "deprecated": true,
+      "description": "Deprecated hotkey action stripped during binding migration (exact lowercase, bindings only).",
+      "enum": [
+        "width_half",
+        "width_third",
+        "width_two_thirds"
+      ],
+      "type": "string"
+    },
+    "hotkey_action": {
+      "description": "Bindable action ID from the LeopardWM hotkey catalog.",
+      "enum": [
+        "align_column_left",
+        "align_column_right",
+        "center_column",
+        "close_window",
+        "consume_from_left",
+        "consume_from_right",
+        "cycle_height",
+        "cycle_height_down",
+        "cycle_height_up",
+        "cycle_width",
+        "cycle_width_down",
+        "cycle_width_up",
+        "equalize_heights",
+        "equalize_widths",
+        "expel_to_left",
+        "expel_to_right",
+        "float",
+        "focus_down",
+        "focus_end",
+        "focus_floating",
+        "focus_left",
+        "focus_monitor_down",
+        "focus_monitor_left",
+        "focus_monitor_next",
+        "focus_monitor_right",
+        "focus_monitor_up",
+        "focus_next",
+        "focus_prev",
+        "focus_right",
+        "focus_row_down",
+        "focus_row_up",
+        "focus_start",
+        "focus_tiling",
+        "focus_up",
+        "maximize_column",
+        "move_column_left",
+        "move_column_right",
+        "move_column_to_end",
+        "move_column_to_start",
+        "move_to_monitor_down",
+        "move_to_monitor_left",
+        "move_to_monitor_right",
+        "move_to_monitor_up",
+        "move_to_workspace_1",
+        "move_to_workspace_2",
+        "move_to_workspace_3",
+        "move_to_workspace_4",
+        "move_to_workspace_5",
+        "move_to_workspace_6",
+        "move_to_workspace_7",
+        "move_to_workspace_8",
+        "move_to_workspace_9",
+        "move_to_workspace_next",
+        "move_to_workspace_prev",
+        "move_window_down",
+        "move_window_left",
+        "move_window_right",
+        "move_window_to_row_down",
+        "move_window_to_row_up",
+        "move_window_up",
+        "nudge_left",
+        "nudge_right",
+        "panic_revert",
+        "refresh",
+        "reload",
+        "scratchpad_stash",
+        "scratchpad_toggle",
+        "scroll_left",
+        "scroll_right",
+        "switch_focus_floating_tiling",
+        "switch_workspace_1",
+        "switch_workspace_2",
+        "switch_workspace_3",
+        "switch_workspace_4",
+        "switch_workspace_5",
+        "switch_workspace_6",
+        "switch_workspace_7",
+        "switch_workspace_8",
+        "switch_workspace_9",
+        "tile",
+        "toggle_floating",
+        "toggle_fullscreen",
+        "toggle_ignore",
+        "toggle_new_window_placement",
+        "toggle_overview",
+        "toggle_pause",
+        "toggle_sticky",
+        "toggle_tabbed",
+        "workspace_last",
+        "workspace_next",
+        "workspace_prev"
+      ],
+      "type": "string"
+    },
+    "hotkey_action_variant": {
+      "description": "Case-insensitive or hyphenated equivalent of a catalog action ID.",
+      "pattern": "^([Aa][Ll][Ii][Gg][Nn][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Ll][Ee][Ff][Tt]|[Aa][Ll][Ii][Gg][Nn][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Ee][Nn][Tt][Ee][Rr][_-][Cc][Oo][Ll][Uu][Mm][Nn]|[Cc][Ll][Oo][Ss][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Ff][Rr][Oo][Mm][_-][Ll][Ee][Ff][Tt]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Ff][Rr][Oo][Mm][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][_-][Dd][Oo][Ww][Nn]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][_-][Uu][Pp]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh][_-][Dd][Oo][Ww][Nn]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh][_-][Uu][Pp]|[Ee][Qq][Uu][Aa][Ll][Ii][Zz][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][Ss]|[Ee][Qq][Uu][Aa][Ll][Ii][Zz][Ee][_-][Ww][Ii][Dd][Tt][Hh][Ss]|[Ee][Xx][Pp][Ee][Ll][_-][Tt][Oo][_-][Ll][Ee][Ff][Tt]|[Ee][Xx][Pp][Ee][Ll][_-][Tt][Oo][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Ll][Oo][Aa][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Ee][Nn][Dd]|[Ff][Oo][Cc][Uu][Ss][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg]|[Ff][Oo][Cc][Uu][Ss][_-][Ll][Ee][Ff][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Ll][Ee][Ff][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Nn][Ee][Xx][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Uu][Pp]|[Ff][Oo][Cc][Uu][Ss][_-][Nn][Ee][Xx][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Pp][Rr][Ee][Vv]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Oo][Ww][_-][Uu][Pp]|[Ff][Oo][Cc][Uu][Ss][_-][Ss][Tt][Aa][Rr][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Tt][Ii][Ll][Ii][Nn][Gg]|[Ff][Oo][Cc][Uu][Ss][_-][Uu][Pp]|[Mm][Aa][Xx][Ii][Mm][Ii][Zz][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Ee][Nn][Dd]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Ss][Tt][Aa][Rr][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Uu][Pp]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]1|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]2|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]3|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]4|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]5|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]6|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]7|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]8|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]9|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Nn][Ee][Xx][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Pp][Rr][Ee][Vv]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Tt][Oo][_-][Rr][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Tt][Oo][_-][Rr][Oo][Ww][_-][Uu][Pp]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Uu][Pp]|[Nn][Uu][Dd][Gg][Ee][_-][Ll][Ee][Ff][Tt]|[Nn][Uu][Dd][Gg][Ee][_-][Rr][Ii][Gg][Hh][Tt]|[Pp][Aa][Nn][Ii][Cc][_-][Rr][Ee][Vv][Ee][Rr][Tt]|[Rr][Ee][Ff][Rr][Ee][Ss][Hh]|[Rr][Ee][Ll][Oo][Aa][Dd]|[Ss][Cc][Rr][Aa][Tt][Cc][Hh][Pp][Aa][Dd][_-][Ss][Tt][Aa][Ss][Hh]|[Ss][Cc][Rr][Aa][Tt][Cc][Hh][Pp][Aa][Dd][_-][Tt][Oo][Gg][Gg][Ll][Ee]|[Ss][Cc][Rr][Oo][Ll][Ll][_-][Ll][Ee][Ff][Tt]|[Ss][Cc][Rr][Oo][Ll][Ll][_-][Rr][Ii][Gg][Hh][Tt]|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ff][Oo][Cc][Uu][Ss][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg][_-][Tt][Ii][Ll][Ii][Nn][Gg]|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]1|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]2|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]3|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]4|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]5|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]6|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]7|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]8|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]9|[Tt][Ii][Ll][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ff][Uu][Ll][Ll][Ss][Cc][Rr][Ee][Ee][Nn]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ii][Gg][Nn][Oo][Rr][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Nn][Ee][Ww][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Pp][Ll][Aa][Cc][Ee][Mm][Ee][Nn][Tt]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Oo][Vv][Ee][Rr][Vv][Ii][Ee][Ww]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Pp][Aa][Uu][Ss][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ss][Tt][Ii][Cc][Kk][Yy]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Tt][Aa][Bb][Bb][Ee][Dd]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Ll][Aa][Ss][Tt]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Nn][Ee][Xx][Tt]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Pp][Rr][Ee][Vv])$",
+      "type": "string"
+    },
+    "renamed_hotkey_action": {
+      "deprecated": true,
+      "description": "Renamed hotkey action accepted for backward compatibility.",
+      "enum": [
+        "resize_grow",
+        "resize_shrink"
+      ],
+      "type": "string"
+    },
+    "renamed_hotkey_action_variant": {
+      "deprecated": true,
+      "description": "Case-insensitive or hyphenated equivalent of a renamed hotkey action.",
+      "pattern": "^([Rr][Ee][Ss][Ii][Zz][Ee][_-][Gg][Rr][Oo][Ww]|[Rr][Ee][Ss][Ii][Zz][Ee][_-][Ss][Hh][Rr][Ii][Nn][Kk])$",
+      "type": "string"
+    },
+    "row_split": {
+      "anyOf": [
+        {
+          "pattern": "^\\s*(?:,\\s*)*(?:\\+?(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]*)?|0*\\.[0-9]*[1-9][0-9]*)(?:[eE][+-]?[0-9]+)?(?:\\s*/\\s*\\+?(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]*)?|0*\\.[0-9]*[1-9][0-9]*)(?:[eE][+-]?[0-9]+)?)?\\s*%?(?:\\s*,\\s*(?:,\\s*)*\\+?(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]*)?|0*\\.[0-9]*[1-9][0-9]*)(?:[eE][+-]?[0-9]+)?(?:\\s*/\\s*\\+?(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]*)?|0*\\.[0-9]*[1-9][0-9]*)(?:[eE][+-]?[0-9]+)?)?\\s*%?){0,3})?(?:\\s*,)*\\s*$",
+          "type": "string"
+        },
+        {
+          "items": {
+            "pattern": "^\\s*\\+?(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]*)?|0*\\.[0-9]*[1-9][0-9]*)(?:[eE][+-]?[0-9]+)?(?:\\s*/\\s*\\+?(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]*)?|0*\\.[0-9]*[1-9][0-9]*)(?:[eE][+-]?[0-9]+)?)?\\s*%?\\s*$",
+            "type": "string"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "items": {
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+        }
+      ],
+      "description": "Row split as percentages, fractions, or positive weights, top to bottom (1-4 rows). Accepts a comma-separated string, an array of strings, or an array of positive numbers."
+    },
+    "workspace_selector": {
+      "anyOf": [
+        {
+          "maximum": 9,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "items": {
+            "maximum": 9,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "^\\s*(?:\\+?0*[1-9](?:\\s*-\\s*\\+?0*[1-9])?)?(?:\\s*,\\s*(?:\\+?0*[1-9](?:\\s*-\\s*\\+?0*[1-9])?)?)*\\s*$",
+          "type": "string"
+        },
+        {
+          "items": {
+            "pattern": "^\\s*(?:\\+?0*[1-9](?:\\s*-\\s*\\+?0*[1-9])?)?(?:\\s*,\\s*(?:\\+?0*[1-9](?:\\s*-\\s*\\+?0*[1-9])?)?)*\\s*$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Target workspace number(s) (1-9): single number, array of numbers, comma-separated string/ranges, or array of strings."
+    }
+  },
+  "description": "JSON Schema (draft-07) for LeopardWM config.toml. Generated from daemon definitions and validation rules.",
+  "properties": {
+    "animation": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AnimationConfig"
+        }
+      ],
+      "default": {
+        "easing": "ease_out",
+        "layout_duration_ms": 150,
+        "overview_duration_ms": 150,
+        "reduce_motion_on_battery": true,
+        "scroll_duration_ms": 200,
+        "workspace_switch_duration_ms": 200
+      },
+      "description": "Animation timing configuration."
+    },
+    "appearance": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AppearanceConfig"
+        }
+      ],
+      "default": {
+        "active_border": true,
+        "active_border_color": "4285F4",
+        "active_border_position": "outside",
+        "active_border_width": 2,
+        "language": "en",
+        "tab_strip_active_bg": "303030",
+        "tab_strip_active_text": "FFFFFF",
+        "tab_strip_bg": "1F1F1F",
+        "tab_strip_height": 28,
+        "tab_strip_inactive_text": "A0A0A0",
+        "tab_strip_opacity": 230
+      },
+      "description": "Appearance configuration."
+    },
+    "behavior": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/BehaviorConfig"
+        }
+      ],
+      "default": {
+        "check_for_updates": true,
+        "disable_snap_layouts": true,
+        "fixed_size_windows": "float",
+        "floating_above_tiled": false,
+        "focus_crosses_monitors": false,
+        "focus_follows_mouse": false,
+        "focus_follows_mouse_delay_ms": 100,
+        "focus_follows_mouse_skip_shrunk": false,
+        "focus_lock_modifier": "none",
+        "focus_new_windows": true,
+        "focus_wrap": false,
+        "follow_window_to_workspace": false,
+        "fullscreen_follows_focus": true,
+        "keep_awake": false,
+        "log_level": "info",
+        "mouse_follows_focus": false,
+        "move_crosses_monitors": false,
+        "move_step": 50,
+        "move_window_across_rows": false,
+        "new_window_monitor": "opening",
+        "new_window_placement": "new_column",
+        "plain_drag_action": "merge",
+        "skip_empty_workspaces": false,
+        "swap_chain_ghost_animation": true,
+        "switch_to_rule_workspace": false,
+        "tab_close_action": "close_window",
+        "taskbar_buttons": "hide_offscreen",
+        "track_focus_changes": true,
+        "workspace_edge_wrap": "off"
+      },
+      "description": "Behavior configuration."
+    },
+    "gestures": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/GestureConfig"
+        }
+      ],
+      "default": {
+        "enabled": true,
+        "scroll_down": "focus_prev",
+        "scroll_up": "focus_next",
+        "swipe_down": "focus_down",
+        "swipe_left": "focus_left",
+        "swipe_right": "focus_right",
+        "swipe_up": "focus_up",
+        "wheel_swipes": true
+      },
+      "description": "Gesture bindings for touchpad support."
+    },
+    "glazewm_compat": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/GlazewmCompatConfig"
+        }
+      ],
+      "default": {
+        "enabled": false,
+        "port": 6123
+      }
+    },
+    "hotkeys": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/HotkeyConfig"
+        }
+      ],
+      "default": {
+        "Ctrl+Alt+,": "consume_from_left",
+        "Ctrl+Alt+-": "cycle_width_down",
+        "Ctrl+Alt+.": "consume_from_right",
+        "Ctrl+Alt+0": "equalize_widths",
+        "Ctrl+Alt+1": "switch_workspace_1",
+        "Ctrl+Alt+2": "switch_workspace_2",
+        "Ctrl+Alt+3": "switch_workspace_3",
+        "Ctrl+Alt+4": "switch_workspace_4",
+        "Ctrl+Alt+5": "switch_workspace_5",
+        "Ctrl+Alt+6": "switch_workspace_6",
+        "Ctrl+Alt+7": "switch_workspace_7",
+        "Ctrl+Alt+8": "switch_workspace_8",
+        "Ctrl+Alt+9": "switch_workspace_9",
+        "Ctrl+Alt+=": "cycle_width_up",
+        "Ctrl+Alt+C": "center_column",
+        "Ctrl+Alt+End": "focus_end",
+        "Ctrl+Alt+F": "toggle_floating",
+        "Ctrl+Alt+H": "focus_left",
+        "Ctrl+Alt+Home": "focus_start",
+        "Ctrl+Alt+J": "focus_down",
+        "Ctrl+Alt+K": "focus_up",
+        "Ctrl+Alt+L": "focus_right",
+        "Ctrl+Alt+M": "maximize_column",
+        "Ctrl+Alt+P": "toggle_pause",
+        "Ctrl+Alt+R": "refresh",
+        "Ctrl+Alt+S": "scratchpad_toggle",
+        "Ctrl+Alt+Shift+-": "cycle_height_down",
+        "Ctrl+Alt+Shift+0": "equalize_heights",
+        "Ctrl+Alt+Shift+1": "move_to_workspace_1",
+        "Ctrl+Alt+Shift+2": "move_to_workspace_2",
+        "Ctrl+Alt+Shift+3": "move_to_workspace_3",
+        "Ctrl+Alt+Shift+4": "move_to_workspace_4",
+        "Ctrl+Alt+Shift+5": "move_to_workspace_5",
+        "Ctrl+Alt+Shift+6": "move_to_workspace_6",
+        "Ctrl+Alt+Shift+7": "move_to_workspace_7",
+        "Ctrl+Alt+Shift+8": "move_to_workspace_8",
+        "Ctrl+Alt+Shift+9": "move_to_workspace_9",
+        "Ctrl+Alt+Shift+=": "cycle_height_up",
+        "Ctrl+Alt+Shift+End": "move_column_to_end",
+        "Ctrl+Alt+Shift+F": "toggle_fullscreen",
+        "Ctrl+Alt+Shift+H": "move_column_left",
+        "Ctrl+Alt+Shift+Home": "move_column_to_start",
+        "Ctrl+Alt+Shift+J": "move_window_down",
+        "Ctrl+Alt+Shift+K": "move_window_up",
+        "Ctrl+Alt+Shift+L": "move_column_right",
+        "Ctrl+Alt+Shift+Left": "workspace_prev",
+        "Ctrl+Alt+Shift+PageDown": "move_to_workspace_next",
+        "Ctrl+Alt+Shift+PageUp": "move_to_workspace_prev",
+        "Ctrl+Alt+Shift+R": "reload",
+        "Ctrl+Alt+Shift+Right": "workspace_next",
+        "Ctrl+Alt+Shift+S": "scratchpad_stash",
+        "Ctrl+Alt+Shift+[": "expel_to_left",
+        "Ctrl+Alt+Shift+]": "expel_to_right",
+        "Ctrl+Alt+Space": "toggle_overview",
+        "Ctrl+Alt+T": "toggle_tabbed",
+        "Ctrl+Alt+W": "close_window",
+        "Ctrl+Alt+Win+,": "focus_monitor_left",
+        "Ctrl+Alt+Win+.": "focus_monitor_right",
+        "Ctrl+Alt+Win+Down": "focus_monitor_down",
+        "Ctrl+Alt+Win+Shift+,": "move_to_monitor_left",
+        "Ctrl+Alt+Win+Shift+.": "move_to_monitor_right",
+        "Ctrl+Alt+Win+Shift+Down": "move_to_monitor_down",
+        "Ctrl+Alt+Win+Shift+Up": "move_to_monitor_up",
+        "Ctrl+Alt+Win+Up": "focus_monitor_up",
+        "Ctrl+Alt+Y": "toggle_sticky",
+        "Ctrl+Alt+[": "move_window_left",
+        "Ctrl+Alt+]": "move_window_right",
+        "Ctrl+Alt+`": "workspace_last",
+        "Win+Ctrl+Escape": "panic_revert",
+        "disabled": [],
+        "scroll_modifier": "Ctrl+Alt"
+      },
+      "description": "Hotkey bindings."
+    },
+    "layout": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/LayoutConfig"
+        }
+      ],
+      "default": {
+        "center_columns": "off",
+        "center_past_edges": false,
+        "centering_mode": "center",
+        "default_width_preset": 1,
+        "fit_unfocused": false,
+        "gap": 10,
+        "height_presets": [
+          0.333,
+          0.5,
+          0.667
+        ],
+        "mouse_resize": "presets",
+        "offscreen_mode": "bleed",
+        "outer_gap_bottom": 10,
+        "outer_gap_left": 10,
+        "outer_gap_right": 10,
+        "outer_gap_top": 10,
+        "rows": {
+          "gap": 8,
+          "split": [
+            "100%"
+          ],
+          "workspaces": []
+        },
+        "single_column_full_width": false,
+        "width_presets": [
+          0.333,
+          0.5,
+          0.667
+        ]
+      },
+      "description": "Layout configuration."
+    },
+    "overview": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/OverviewConfig"
+        }
+      ],
+      "default": {
+        "render": "live"
+      },
+      "description": "Overview-mode configuration."
+    },
+    "snap_hints": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/SnapHintConfig"
+        }
+      ],
+      "default": {
+        "duration_ms": 200,
+        "enabled": true,
+        "opacity": 128
+      },
+      "description": "Snap hint configuration."
+    },
+    "window_rules": {
+      "default": [],
+      "description": "Window rules for per-window behavior.",
+      "items": {
+        "$ref": "#/definitions/WindowRule"
+      },
+      "type": "array"
+    },
+    "workspaces": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/WorkspacesConfig"
+        }
+      ],
+      "default": {
+        "names": []
+      },
+      "description": "Per-workspace display names."
+    }
+  },
+  "title": "LeopardWM Configuration",
+  "type": "object"
+}

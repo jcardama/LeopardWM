@@ -7,10 +7,10 @@ All notable changes to LeopardWM will be documented in this file.
 ### Features
 
 - **You can now cycle focus through your monitors.** Bind `focus_monitor_next` under `[hotkeys]` or run `lwm focus-monitor next` to move left to right, then top to bottom, wrapping back to the first monitor. No default shortcut is assigned. (#268)
-
 - **A single tiled column can fill its row.** Set `single_column_full_width = true` under `[layout]` to enable it. (#254)
 - **Focus left and right can now wrap around.** Set `focus_wrap = true` under `[behavior]`, or turn on **Wrap horizontal focus** in Settings, to go from the last column to the first and back. Floating windows wrap among themselves. If `focus_crosses_monitors` is also on, focus from a tiled column goes to a neighboring monitor first. Off by default. (#263)
 - **Hotkeys in the config file can now name the left or right modifier key.** Use `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin` or `RWin` under `[hotkeys]`, for example `RAlt+H`. Existing hotkeys work as before. If a general and a one-sided hotkey match the same keys, the one-sided one wins. (#135)
+- **Added `config.schema.json` for opt-in editor validation and autocomplete of `config.toml`.** (#262)
 
 ### Fixes
 
