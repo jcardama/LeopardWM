@@ -20,7 +20,7 @@ semver = "1"
 time = "0.3"
 
 [dev-dependencies]
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
 proc-macro2 = "1"
 
 [lints]

@@ -1256,7 +1256,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "syn 2.0.117",
+ "syn 3.0.10",
  "time",
  "toml",
  "tracing",
