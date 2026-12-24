@@ -199,6 +199,15 @@ pub(crate) fn defer_snapback_while_settling(
     settling && recently_maximized
 }
 
+/// Preserve an applied width rule only on a newly created standalone column.
+fn protect_admitted_rule_width(workspace: &mut Workspace, hwnd: u64) {
+    if let Some((row, column, _)) = workspace.find_window_location_rc(hwnd) {
+        if workspace.columns_for_row(row)[column].len() == 1 {
+            workspace.set_manual_width_for_window(hwnd, true);
+        }
+    }
+}
+
 fn is_transient_console_host(title: &str, class_name: &str, executable: &str) -> bool {
     let title_lower = title.to_ascii_lowercase();
     class_name == "ConsoleWindowClass"
@@ -993,6 +1002,31 @@ impl AppState {
         }
     }
 
+    fn admission_column_width_policy(
+        &mut self,
+        hwnd: u64,
+        kind: AdmissionKind,
+        has_rule_width: bool,
+    ) -> (Option<i32>, bool) {
+        let manual = self
+            .hidden_column_widths
+            .get(&hwnd)
+            .is_some_and(|entry| entry.manual_width);
+        let remembered = if kind == AdmissionKind::ExplicitReadmit {
+            None
+        } else {
+            self.take_remembered_column_width(hwnd)
+        };
+        (
+            remembered,
+            if remembered.is_some() {
+                manual
+            } else {
+                has_rule_width
+            },
+        )
+    }
+
     /// Changed titles or block reasons get a fresh notification; identical records
     /// stay deduped until management becomes possible or the window departs.
     pub(crate) fn note_elevation_block(
@@ -1533,11 +1567,8 @@ impl AppState {
 
             // Automatic re-admission preserves the hidden window's width; explicit
             // readmission instead reapplies the rule's viewport fraction.
-            let remembered_width = if kind == AdmissionKind::ExplicitReadmit {
-                None
-            } else {
-                self.take_remembered_column_width(hwnd)
-            };
+            let (remembered_width, protected_width) =
+                self.admission_column_width_policy(hwnd, kind, rule_column_width.is_some());
             let take_workspace_focus = if recreated_slot.is_some() {
                 self.config.behavior.focus_new_windows && !opens_in_background
             } else {
@@ -1582,6 +1613,11 @@ impl AppState {
                             recreated_slot.as_ref(),
                             viewport_width,
                         );
+                        // A width rule only applies when admission created a column.
+                        // Joining an existing stack must not change its width policy.
+                        if result.is_some() && protected_width && recreated_slot.is_none() {
+                            protect_admitted_rule_width(workspace, hwnd);
+                        }
                         if result.is_some()
                             && recreated_slot.is_none()
                             && (rule_maximized || native_maximized_at_admission)
@@ -1875,6 +1911,17 @@ impl AppState {
             self.pending_workspace_switch_focus = None;
         }
 
+        let hidden_manual_width = self
+            .workspaces
+            .values()
+            .flatten()
+            .any(|workspace| workspace.manual_width_for_window(hwnd))
+            || self.drag_state.as_ref().is_some_and(|drag| {
+                drag.hwnd == hwnd
+                    && drag.is_tiled
+                    && drag.removed_from_source
+                    && drag.source_manual_width
+            });
         let matching_drag = self.drag_state.as_ref().filter(|d| d.hwnd == hwnd);
         let drag_source = matching_drag.map(|d| (d.source_monitor, d.source_workspace_idx));
         let detached_width = matching_drag
@@ -2035,6 +2082,7 @@ impl AppState {
                     self.hidden_column_widths.insert(
                         hwnd,
                         HiddenColumnWidth {
+                            manual_width: hidden_manual_width,
                             hidden_at: std::time::Instant::now(),
                             width: w,
                             managed_token: self
@@ -2053,6 +2101,7 @@ impl AppState {
                     self.hidden_column_widths.insert(
                         hwnd,
                         HiddenColumnWidth {
+                            manual_width: hidden_manual_width,
                             hidden_at: std::time::Instant::now(),
                             width,
                             managed_token: self
@@ -2264,6 +2313,7 @@ impl AppState {
             return false;
         }
         let tiled_width = self.tiled_column_width(from_mid, from_widx, hwnd);
+        let manual_width = self.workspaces[&from_mid][from_widx].manual_width_for_window(hwnd);
         let snapshot = self.snapshot_layout();
         self.ensure_workspace_exists(to_mid, to_widx);
         let removed = self
@@ -2280,7 +2330,13 @@ impl AppState {
             .workspaces
             .get_mut(&to_mid)
             .and_then(|v| v.get_mut(to_widx))
-            .is_some_and(|ws| ws.insert_window(hwnd, tiled_width).is_ok());
+            .is_some_and(|ws| {
+                let inserted = ws.insert_window(hwnd, tiled_width).is_ok();
+                if inserted {
+                    ws.set_manual_width_for_window(hwnd, manual_width);
+                }
+                inserted
+            });
         if !inserted {
             if let Some(ws) = self
                 .workspaces
@@ -2288,6 +2344,7 @@ impl AppState {
                 .and_then(|v| v.get_mut(from_widx))
             {
                 let _ = ws.insert_window(hwnd, tiled_width);
+                ws.set_manual_width_for_window(hwnd, manual_width);
             }
             return false;
         }
@@ -2384,16 +2441,7 @@ impl AppState {
 
         self.set_active_workspace_with_history(monitor_id, ws_idx);
         self.rehome_sticky_windows();
-        let viewport_width = self.viewport_width_for(monitor_id);
-        if let Some(workspace) = self
-            .workspaces
-            .get_mut(&monitor_id)
-            .and_then(|v| v.get_mut(ws_idx))
-        {
-            workspace.commit_pending_min_size_clears();
-            workspace.reconcile_scroll_bounds(viewport_width);
-        }
-
+        self.prepare_workspace_geometry(monitor_id, ws_idx);
         let mut new_placements = self.workspace_placements(monitor_id, ws_idx);
         let sticky_followers = self.sticky_followers();
         old_placements.retain(|p| !sticky_followers.contains(&p.window_id));
@@ -3549,6 +3597,11 @@ impl AppState {
                 None,
             )
         };
+        let source_manual_width = self
+            .workspaces
+            .get(&source_monitor)
+            .and_then(|v| v.get(source_ws_idx))
+            .is_some_and(|ws| ws.manual_width_for_window(hwnd));
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
@@ -3572,6 +3625,7 @@ impl AppState {
             source_maximized_column: None,
             source_left_neighbor: None,
             source_column_width,
+            source_manual_width,
             reorder_highlight_active: false,
         });
         if !self.paused && self.find_window_workspace(hwnd).is_some() {
@@ -4872,13 +4926,14 @@ impl AppState {
                 if free_resize {
                     ws.preview_resize_free(hwnd, visible_rect.width, visible_rect.height, work_area)
                 } else {
-                    ws.preview_resize_snap(
+                    ws.preview_resize_snap_with_auto_width(
                         hwnd,
                         visible_rect.width,
                         visible_rect.height,
                         &width_presets,
                         &height_presets,
                         work_area,
+                        self.config.layout.auto_column_width,
                     )
                 }
             });
@@ -4971,13 +5026,14 @@ impl AppState {
                         leopardwm_core_layout::Rect::new(0, 0, viewport_width, viewport_height),
                     );
                 } else {
-                    ws.resize_snap(
+                    ws.resize_snap_with_auto_width(
                         hwnd,
                         visible_rect.width,
                         visible_rect.height,
                         &width_presets,
                         &height_presets,
                         leopardwm_core_layout::Rect::new(0, 0, viewport_width, viewport_height),
+                        self.config.layout.auto_column_width,
                     );
                 }
 
@@ -5157,6 +5213,16 @@ impl AppState {
             monitor_id, active_ws_empty, foreground_is_managed_here
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod auto_width_switch_tests {
+    #[test]
+    fn auto_width_focus_follow_switch_prepares_incoming_geometry() {
+        let mut state = crate::tests::auto_width_destination_test_state();
+        state.follow_workspace_without_stealing_focus(1, 1, None);
+        crate::tests::assert_auto_width_incoming_geometry(&state);
     }
 }
 
@@ -5598,6 +5664,7 @@ mod failed_drop_lookup_tests {
             source_fallback_tab: None,
             source_maximized_column: None,
             source_left_neighbor: None,
+            source_manual_width: false,
             reorder_highlight_active: false,
         });
         state

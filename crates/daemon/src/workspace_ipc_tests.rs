@@ -598,6 +598,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
         reorder_highlight_active: false,
     });
     state.publish_workspace_state_if_changed();

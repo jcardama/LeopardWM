@@ -237,6 +237,11 @@ impl AppState {
             );
 
             for (ws_idx, workspace) in ws_vec.iter_mut().enumerate() {
+                // Clear cached automatic sizing on every workspace, even inactive
+                // ones: an off/on cycle must not retain an old manual width.
+                if !self.config.layout.auto_column_width {
+                    workspace.auto_size_columns(viewport_width, None);
+                }
                 // Read the previously-applied scaled gap values from the workspace
                 // (not the raw config values) so rescale_column_widths works correctly.
                 let old_gap = workspace.gap();

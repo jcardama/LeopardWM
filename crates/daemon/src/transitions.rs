@@ -8,6 +8,8 @@ fn interpolate_rect(
     target: leopardwm_core_layout::Rect,
     progress: f64,
 ) -> leopardwm_core_layout::Rect {
+    // Position and size share one eased progress value: automatic width changes
+    // resize and move together rather than starting a separate resize animation.
     leopardwm_core_layout::Rect::new(
         start.x + ((target.x - start.x) as f64 * progress).round() as i32,
         start.y + ((target.y - start.y) as f64 * progress).round() as i32,
@@ -178,6 +180,7 @@ impl AppState {
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
         if self.reduce_motion {
+            self.prepare_layout_geometry();
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -194,6 +197,7 @@ impl AppState {
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
         if self.reduce_motion {
+            self.prepare_layout_geometry();
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -215,6 +219,8 @@ impl AppState {
         duration_ms: u64,
         allow_ghosts: bool,
     ) {
+        // Finalize target geometry before ghosts capture it or interpolation begins.
+        self.prepare_layout_geometry();
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
         // sources, and tells the worker to abort the fade.
@@ -276,6 +282,7 @@ impl AppState {
     /// Workspace-switch transitions never use ghosts: windows slide offscreen
     /// or enter from offscreen, rather than the rapid visible async bursts
     /// that trigger the swap-chain bug.
+    /// Callers prepare destination geometry before constructing incoming rectangles.
     pub(crate) fn start_workspace_switch_transition(
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,

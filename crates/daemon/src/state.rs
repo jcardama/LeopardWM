@@ -66,6 +66,7 @@ pub(crate) struct DragState {
     /// Column width of the dragged window at drag start, used to preserve
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,
+    pub(crate) source_manual_width: bool,
     pub(crate) reorder_highlight_active: bool,
 }
 
@@ -187,6 +188,7 @@ pub(crate) struct RecentlyHiddenEntry {
 /// `None` means this session never recorded a token.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HiddenColumnWidth {
+    pub(crate) manual_width: bool,
     pub(crate) hidden_at: std::time::Instant,
     pub(crate) width: i32,
     pub(crate) managed_token: Option<u64>,
