@@ -343,6 +343,10 @@ struct HotkeyState {
     /// when installation failed.
     hook: Option<KeyboardHookHandle>,
     mapping: HashMap<HotkeyId, IpcCommand>,
+    /// Binding generation of the binds `mapping` was built from. The hook
+    /// stamps it on every hotkey it emits, so a press queued before a reload
+    /// is told apart from one matched against the new binds.
+    generation: u64,
     requested_count: usize,
     /// Number of hotkeys the hook is matching (equals `requested_count` when
     /// the hook installed, 0 when it failed).
@@ -408,12 +412,6 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     let mouse_hook_handle = &mut *ctx.mouse_hook_handle;
     let keep_awake = ctx.keep_awake;
     let glazewm_compat = &mut *ctx.glazewm_compat;
-    // Drop both handles BEFORE setup_hotkeys rebuilds them: assignment drops the
-    // old HotkeyState last, so an unhook-then-reinstall must happen here or the
-    // keyboard hook's double-install guard would reject the new one.
-    let was_recording = hotkey_state.recording;
-    hotkey_state.handle = None;
-    hotkey_state.hook = None;
     let new_config = {
         let state = state.lock().await;
         state.config.clone()
@@ -422,11 +420,7 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     glazewm_compat
         .configure(&new_config.glazewm_compat, event_tx.clone())
         .await;
-    *hotkey_state = setup_hotkeys(&new_config, event_tx.clone());
-    if was_recording {
-        set_recording(true);
-        hotkey_state.recording = true;
-    }
+    apply_hotkey_config(hotkey_state, &new_config, event_tx);
     sync_mouse_hook(
         new_config.behavior.focus_follows_mouse,
         mouse_hook_handle,
@@ -458,6 +452,55 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     }
 }
 
+async fn finish_successful_config_reload(ctx: &mut EventLoopCtx<'_>) {
+    reload_config_and_hotkeys(ctx).await;
+    settings::push_reload_config(&ctx.state.lock().await.config);
+    info!("Hotkeys reloaded after config reload");
+}
+
+/// Point the daemon at `config`'s hotkeys. The installed hook is rebound in
+/// place, which keeps the key state it tracks across the reload: a hook
+/// reinstall would lose any key release that lands between the old hook and
+/// the new one. Only a missing hook, or one that no longer owns the keyboard,
+/// is rebuilt from scratch.
+fn apply_hotkey_config(
+    hotkey_state: &mut HotkeyState,
+    config: &Config,
+    event_tx: &mpsc::Sender<DaemonEvent>,
+) {
+    let resolved = resolve_hotkey_binds(config);
+    let rebound = hotkey_state
+        .hook
+        .as_ref()
+        .and_then(|hook| hook.rebind(resolved.binds.clone()));
+    let Some(generation) = rebound else {
+        let was_recording = hotkey_state.recording;
+        // Drop both handles BEFORE install_hotkeys rebuilds them: assignment drops
+        // the old HotkeyState last, so an unhook-then-reinstall must happen here
+        // or the keyboard hook's double-install guard would reject the new one.
+        hotkey_state.handle = None;
+        hotkey_state.hook = None;
+        *hotkey_state = install_hotkeys(resolved, event_tx.clone());
+        if was_recording {
+            set_recording(true);
+            hotkey_state.recording = true;
+        }
+        return;
+    };
+    // A reload used to recreate this window, so one that failed to open earlier
+    // is retried here.
+    if hotkey_state.handle.is_none() {
+        hotkey_state.handle = setup_system_event_handle();
+    }
+    let requested_count = resolved.binds.len();
+    log_hook_outcome(true, requested_count);
+    hotkey_state.mapping = resolved.mapping;
+    hotkey_state.generation = generation;
+    hotkey_state.requested_count = requested_count;
+    hotkey_state.registered_count = requested_count;
+    hotkey_state.failed_binds = resolved.failed_binds;
+}
+
 /// A parsed binding: its id, display string, modifiers, and virtual key.
 type BindInfo = (HotkeyId, String, Modifiers, u32);
 
@@ -481,6 +524,17 @@ fn protected_binds(bind_labels: &[BindInfo]) -> Vec<String> {
         .collect()
 }
 
+fn forward_keyboard_event(event: KeyboardHookEvent) -> DaemonEvent {
+    match event {
+        KeyboardHookEvent::Hotkey(event, foreground, generation) => {
+            DaemonEvent::Hotkey(event, foreground, generation)
+        }
+        KeyboardHookEvent::Recorded { modifiers, vk } => {
+            DaemonEvent::RecordedHotkey { modifiers, vk }
+        }
+    }
+}
+
 fn install_hotkey_hook(
     binds: Vec<HotkeyBind>,
     event_tx: mpsc::Sender<DaemonEvent>,
@@ -491,21 +545,17 @@ fn install_hotkey_hook(
                 .name("hotkey-fwd".to_string())
                 .spawn(move || {
                     while let Ok(event) = rx.recv() {
-                        let event = match event {
-                            KeyboardHookEvent::Hotkey(event, foreground) => {
-                                DaemonEvent::Hotkey(event, foreground)
-                            }
-                            KeyboardHookEvent::Recorded { modifiers, vk } => {
-                                DaemonEvent::RecordedHotkey { modifiers, vk }
-                            }
-                        };
+                        let event = forward_keyboard_event(event);
                         if event_tx.blocking_send(event).is_err() {
                             break;
                         }
                     }
                 })
             {
+                // Dropping the handle unhooks: a hook whose events nobody forwards
+                // must not stay installed, so a reload reinstalls it.
                 warn!("Failed to spawn hotkey-fwd thread: {}", e);
+                return None;
             }
             Some(handle)
         }
@@ -530,13 +580,14 @@ fn setup_input_hooks(
             handle: setup_system_event_handle(),
             hook: None,
             mapping: HashMap::new(),
+            generation: 0,
             requested_count: 0,
             registered_count: 0,
             failed_binds: Vec::new(),
             recording: false,
         }
     } else {
-        setup_hotkeys(config, event_tx)
+        install_hotkeys(resolve_hotkey_binds(config), event_tx)
     };
     let mouse_presses = match leopardwm_platform_win32::install_mouse_press_hook() {
         Ok(handle) => Some(handle),
@@ -561,7 +612,15 @@ fn setup_system_event_handle() -> Option<leopardwm_platform_win32::SystemEventHa
     }
 }
 
-fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> HotkeyState {
+/// What a config asks the keyboard hook to match.
+struct ResolvedHotkeys {
+    binds: Vec<HotkeyBind>,
+    mapping: HashMap<HotkeyId, IpcCommand>,
+    /// Binds Windows reserves below the hook, in display form.
+    failed_binds: Vec<String>,
+}
+
+fn resolve_hotkey_binds(config: &Config) -> ResolvedHotkeys {
     let resolved = hotkey_resolution::resolve_hotkeys(&config.hotkeys);
     let mut binds: Vec<HotkeyBind> = Vec::new();
     let mut mapping = HashMap::new();
@@ -591,6 +650,40 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         mapping.insert(id, entry.command);
         bind_labels.push((id, entry.binding, modifiers, vk));
     }
+
+    let failed_binds = protected_binds(&bind_labels);
+    if !failed_binds.is_empty() {
+        warn!(
+            "These hotkeys are reserved by Windows and can't be intercepted: {}",
+            log_text::text(failed_binds.join(", "))
+        );
+    }
+    ResolvedHotkeys {
+        binds,
+        mapping,
+        failed_binds,
+    }
+}
+
+fn log_hook_outcome(installed: bool, requested_count: usize) {
+    if installed && requested_count == 0 {
+        info!("Keyboard hook installed in pass-through mode for Settings recording");
+    } else if installed {
+        info!(
+            "Matching {} global hotkeys via the keyboard hook",
+            requested_count
+        );
+    } else {
+        warn!("Keyboard hook unavailable; global shortcuts are disabled.");
+    }
+}
+
+fn install_hotkeys(resolved: ResolvedHotkeys, event_tx: mpsc::Sender<DaemonEvent>) -> HotkeyState {
+    let ResolvedHotkeys {
+        binds,
+        mapping,
+        failed_binds,
+    } = resolved;
     let requested_count = binds.len();
 
     // The system-event window (display/work-area/power/session-end) is
@@ -603,31 +696,18 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         );
     }
 
-    let failed_binds = protected_binds(&bind_labels);
-    if !failed_binds.is_empty() {
-        warn!(
-            "These hotkeys are reserved by Windows and can't be intercepted: {}",
-            log_text::text(failed_binds.join(", "))
-        );
-    }
-
     let hook = install_hotkey_hook(binds, event_tx);
+    log_hook_outcome(hook.is_some(), requested_count);
+    let generation = hook
+        .as_ref()
+        .map_or(0, KeyboardHookHandle::initial_binding_generation);
     let registered_count = if hook.is_some() { requested_count } else { 0 };
-    if hook.is_some() && requested_count == 0 {
-        info!("Keyboard hook installed in pass-through mode for Settings recording");
-    } else if hook.is_some() {
-        info!(
-            "Matching {} global hotkeys via the keyboard hook",
-            requested_count
-        );
-    } else {
-        warn!("Keyboard hook unavailable; global shortcuts are disabled.");
-    }
 
     HotkeyState {
         handle,
         hook,
         mapping,
+        generation,
         requested_count,
         registered_count,
         failed_binds,
@@ -1982,9 +2062,7 @@ async fn handle_ipc_command(
     };
 
     if is_reload && matches!(response, IpcResponse::Ok) {
-        reload_config_and_hotkeys(ctx).await;
-        settings::push_reload_config(&ctx.state.lock().await.config);
-        info!("Hotkeys reloaded after config reload");
+        finish_successful_config_reload(ctx).await;
     }
 
     if responder.send(response).is_err() {
@@ -2123,7 +2201,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
         }));
         return;
     }
-    if let WindowEvent::MouseEnterWindow(hwnd, locked) = win_event {
+    if let WindowEvent::MouseEnterWindow(hwnd, locked, hover_id) = win_event {
         let (enabled, delay_ms, generation) = {
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
@@ -2139,7 +2217,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             schedule_mouse_focus(
                 ctx.focus_follows_mouse_timer,
                 ctx.event_tx,
-                events::FocusFollowsMouseTarget::Window(hwnd),
+                events::FocusFollowsMouseTarget::Window(hwnd, hover_id),
                 delay_ms,
                 locked,
                 generation,
@@ -2397,7 +2475,12 @@ async fn handle_hotkey_event(
     ctx: &mut EventLoopCtx<'_>,
     hotkey_event: leopardwm_platform_win32::HotkeyEvent,
     foreground: Option<u64>,
+    generation: u64,
 ) -> bool {
+    if generation != ctx.hotkey_state.generation {
+        debug!("Discarding hotkey from an old hook installation");
+        return false;
+    }
     let mut requested_shutdown: Option<ShutdownMode> = None;
     let (should_animate, is_resize, column_rect, hint_duration) =
         if let Some(cmd) = ctx.hotkey_state.mapping.get(&hotkey_event.id).cloned() {
@@ -2407,21 +2490,28 @@ async fn handle_hotkey_event(
                 (false, false, None, 200)
             } else {
                 let is_resize = matches!(cmd, IpcCommand::Resize { .. });
-                let mut state = ctx.state.lock().await;
-                let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
-                    return false;
+                let is_reload = matches!(cmd, IpcCommand::Reload);
+                let (animating, rect, duration, reloaded) = {
+                    let mut state = ctx.state.lock().await;
+                    let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
+                        return false;
+                    };
+                    let reloaded = is_reload && matches!(response, IpcResponse::Ok);
+                    if let IpcResponse::Error { message } = response {
+                        warn!("Hotkey command failed: {}", log_text::text(message));
+                    }
+                    let animating = state.is_animating();
+                    let rect = if is_resize && state.config.snap_hints.enabled {
+                        state.get_focused_column_rect()
+                    } else {
+                        None
+                    };
+                    let duration = state.config.snap_hints.duration_ms;
+                    (animating, rect, duration, reloaded)
                 };
-                if let IpcResponse::Error { message } = response {
-                    warn!("Hotkey command failed: {}", log_text::text(message));
+                if reloaded {
+                    finish_successful_config_reload(ctx).await;
                 }
-                let animating = state.is_animating();
-
-                let rect = if is_resize && state.config.snap_hints.enabled {
-                    state.get_focused_column_rect()
-                } else {
-                    None
-                };
-                let duration = state.config.snap_hints.duration_ms;
 
                 (animating, is_resize, rect, duration)
             }
@@ -2725,9 +2815,7 @@ async fn handle_tray_event(ctx: &mut EventLoopCtx<'_>, tray_event: tray::TrayEve
             };
 
             if matches!(response, IpcResponse::Ok) {
-                reload_config_and_hotkeys(ctx).await;
-                settings::push_reload_config(&ctx.state.lock().await.config);
-                info!("Hotkeys reloaded after tray config reload");
+                finish_successful_config_reload(ctx).await;
             } else if let IpcResponse::Error { message } = response {
                 warn!("Reload failed: {}", log_text::text(message));
             }
@@ -3510,10 +3598,13 @@ async fn handle_overview_event(
             window_id,
             forward,
             generation,
+            binding_generation,
         } => {
+            let binding_current =
+                binding_generation.is_none_or(|bound| bound == ctx.hotkey_state.generation);
             let mut s = ctx.state.lock().await;
             if let IpcResponse::Error { message } =
-                s.move_overview_window(window_id, forward, generation)
+                s.move_overview_window(window_id, forward, generation, binding_current)
             {
                 warn!("Overview window move failed: {}", log_text::text(message));
             }
@@ -3864,12 +3955,15 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                     state.show_border(hwnd);
                 }
             }
+            state.refresh_live_reorder_drag_hint();
         }
-        if running || state.is_animating() {
+        let still_animating = if running || state.is_animating() {
             matches!(state.send_animation_frame(ctx.animation_worker), Ok(true))
         } else {
             false
-        }
+        };
+        flush_drag_hint(&mut state, ctx.snap_hint_overlay);
+        still_animating
     };
     if !still_animating {
         *ctx.animation_active = false;
@@ -4059,7 +4153,7 @@ async fn handle_focus_follows_mouse(
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
         match request.target {
-            events::FocusFollowsMouseTarget::Window(window_id) => {
+            events::FocusFollowsMouseTarget::Window(window_id, hover_id) => {
                 // Last gate before forcing foreground: the debounce may have elapsed
                 // after the cursor moved off this window without a cancel reaching us
                 // (window closed mid-delay, or an event we never got). Skip unless the
@@ -4083,7 +4177,7 @@ async fn handle_focus_follows_mouse(
                         return;
                     }
                 }
-                let applied = state.apply_focus_follows_mouse(window_id);
+                let applied = state.apply_focus_follows_mouse_for_hover(window_id, hover_id);
                 if applied && state.is_animating() && !*ctx.animation_active {
                     kick_animation_locked(
                         &mut state,
@@ -4423,6 +4517,34 @@ fn notify_rejected_config() {
     }
 }
 
+fn acquire_window_ownership(timeout: std::time::Duration) -> Result<()> {
+    // The mutex guard is thread-bound, so keep its owner parked until process exit.
+    let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        match leopardwm_platform_win32::window_owner_lock::acquire(timeout) {
+            Ok(guard) => {
+                if owner_tx.send(Ok(())).is_ok() {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                drop(guard);
+            }
+            Err(err) => {
+                let _ = owner_tx.send(Err(err));
+            }
+        }
+    });
+    match owner_rx.recv()? {
+        Ok(()) => {}
+        Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut) => {
+            anyhow::bail!("window recovery is still running");
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -4438,6 +4560,8 @@ async fn main() -> Result<()> {
         );
         std::process::exit(1);
     }
+
+    acquire_window_ownership(std::time::Duration::from_secs(5))?;
 
     // `logging` keeps the recording guard alive until main returns.
     let (config, config_warnings, _gesture_capture, logging) = bootstrap_config()?;
@@ -4645,8 +4769,8 @@ async fn main() -> Result<()> {
                 }
             }
             DaemonEvent::WindowEvent(win_event) => process_window_event(&mut ctx, win_event).await,
-            DaemonEvent::Hotkey(hotkey_event, foreground) => {
-                if handle_hotkey_event(&mut ctx, hotkey_event, foreground).await {
+            DaemonEvent::Hotkey(hotkey_event, foreground, generation) => {
+                if handle_hotkey_event(&mut ctx, hotkey_event, foreground, generation).await {
                     break;
                 }
             }

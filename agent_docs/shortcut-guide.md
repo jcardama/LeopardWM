@@ -65,7 +65,7 @@ The hotkey catalog includes four row actions:
 ## Shared resolution and collision precedence
 
 `daemon::hotkey_resolution::resolve_hotkeys` is a pure resolver used by both
-`setup_hotkeys` (startup/reload) and `handle_query_hotkeys`. It consumes the
+`resolve_hotkey_binds` (startup/reload) and `handle_query_hotkeys`. It consumes the
 already-loaded configuration, after normal config migration/default merging and
 disabled-action handling; the CLI does not reread config files.
 

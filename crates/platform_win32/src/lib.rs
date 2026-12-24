@@ -28,6 +28,7 @@ pub mod taskbar;
 pub mod thumbnail;
 pub mod toast;
 pub mod window_ops;
+pub mod window_owner_lock;
 
 pub use tab_strip::{TabAction, TabActionEvent, TabCloseAction};
 
@@ -102,9 +103,9 @@ pub use visibility::{
     cascade_windows, emergency_restore_windows, is_move_offscreen_sentinel_position,
     is_move_offscreen_sentinel_rect, move_window_offscreen, position_window,
     queue_window_offscreen, restore_all_windows_moved_offscreen_best_effort,
-    restore_window_moved_offscreen, restore_windows_moved_offscreen,
-    restore_windows_moved_offscreen_and_uncloak_managed, uncloak_all_managed_windows,
-    uncloak_all_visible_windows,
+    restore_parked_windows_before_exit, restore_window_moved_offscreen,
+    restore_windows_moved_offscreen, restore_windows_moved_offscreen_and_uncloak,
+    uncloak_all_managed_windows, uncloak_all_visible_windows, ParkedRestore,
 };
 pub use window_identity::{
     clear_window_lifetime_token, read_managed_lifetime_token, read_window_lifetime_token,
@@ -121,9 +122,8 @@ pub use window_query::{
 pub use window_style::{
     forget_maximizebox, forget_stale_frame_refresh, maximized_restore_completion_available,
     queue_defocused_maximized_window_restore, queue_maximized_window_restore, remove_maximizebox,
-    reset_window_border_color, restore_maximizebox, restore_maximizebox_all,
-    restore_maximizebox_panic_recovery, set_window_border_color, wait_for_window_style_requests,
-    DefocusRestoreIntent,
+    restore_maximizebox, restore_maximizebox_all, restore_maximizebox_panic_recovery,
+    wait_for_window_style_requests, DefocusRestoreIntent,
 };
 
 use leopardwm_core_layout::WindowId;

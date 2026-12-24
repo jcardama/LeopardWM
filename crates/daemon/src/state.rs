@@ -43,6 +43,7 @@ pub(crate) struct DragState {
     pub(crate) current_column_index: usize,
     pub(crate) last_drop_target: Option<DropTarget>,
     pub(crate) last_hint_update: Option<std::time::Instant>,
+    pub(crate) preview_reorders: Option<bool>,
     /// Whether the tiled window was detached from its source during drag.
     pub(crate) removed_from_source: bool,
     pub(crate) preview_mode: DragPreviewMode,
@@ -66,6 +67,7 @@ pub(crate) struct DragState {
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,
     pub(crate) source_manual_width: bool,
+    pub(crate) reorder_highlight_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -730,6 +732,8 @@ pub(crate) struct AppState {
     /// Lightweight daemon-side mirror — the platform-layer global static is
     /// the authoritative recovery set.
     pub(crate) snap_disabled_hwnds: HashSet<u64>,
+    /// Windows animation effects setting as last applied by `refresh_reduce_motion`.
+    pub(crate) windows_animations_enabled: bool,
     pub(crate) on_battery_or_saver: bool,
     /// Skip animations when accessibility disables them, or on battery/power
     /// saver when `animation.reduce_motion_on_battery` is enabled.
@@ -1116,8 +1120,6 @@ impl AppState {
             }
         }
 
-        let platform_config = PlatformConfig::default();
-
         let compiled_rules = config.compile_window_rules();
 
         Self {
@@ -1127,7 +1129,7 @@ impl AppState {
             floating_focus: HashMap::new(),
             monitors: monitor_map,
             focused_monitor,
-            platform_config,
+            platform_config: PlatformConfig::default(),
             config,
             compiled_rules,
             scratchpad: None,
@@ -1260,6 +1262,7 @@ impl AppState {
             post_admission_maximize_restore_eligible: HashMap::new(),
             window_last_maximized_at: HashMap::new(),
             snap_disabled_hwnds: HashSet::new(),
+            windows_animations_enabled: animations_enabled,
             on_battery_or_saver,
             reduce_motion: initial_reduce_motion,
             high_contrast: leopardwm_platform_win32::is_high_contrast_enabled(),
@@ -1819,8 +1822,7 @@ pub(crate) fn merged_cleanup_window_ids(
 pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_label: &str) {
     leopardwm_platform_win32::stop_placement_mover();
     use leopardwm_platform_win32::{
-        enumerate_windows, restore_windows_moved_offscreen_and_uncloak_managed,
-        uncloak_all_managed_windows,
+        enumerate_windows, restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
     };
     use tracing::warn;
 
@@ -1836,10 +1838,7 @@ pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_l
     };
     let recovery_window_ids = merged_cleanup_window_ids(managed_window_ids, &discovered_window_ids);
 
-    match restore_windows_moved_offscreen_and_uncloak_managed(
-        &recovery_window_ids,
-        managed_window_ids,
-    ) {
+    match restore_windows_moved_offscreen_and_uncloak(&recovery_window_ids) {
         Ok(restored) => {
             if restored > 0 {
                 info!(

@@ -10,6 +10,35 @@ pub(crate) static SETTINGS_CONFIG_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
 #[test]
+fn window_ownership_gate_times_out_and_holds_lock_after_success() {
+    assert!(
+        test_desktop::on_private_desktop(),
+        "private desktop required"
+    );
+    if run_in_placement_test_process(
+        "tests::window_ownership_gate_times_out_and_holds_lock_after_success",
+    ) {
+        return;
+    }
+    let timeout = Duration::from_millis(100);
+    let contender = leopardwm_platform_win32::window_owner_lock::acquire(timeout).unwrap();
+    let error = acquire_window_ownership(timeout).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("window recovery is still running"),
+        "{error:#}"
+    );
+    drop(contender);
+
+    acquire_window_ownership(timeout).unwrap();
+    assert!(matches!(
+        leopardwm_platform_win32::window_owner_lock::acquire(timeout),
+        Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut)
+    ));
+}
+
+#[test]
 fn crash_report_preserves_existing_file_in_temp_root() {
     let dir = std::env::temp_dir();
     let name = format!(
@@ -301,7 +330,9 @@ fn auto_width_target_is_ready_before_layout_transition_starts() {
 
 #[test]
 fn auto_width_and_position_share_animation_progress_or_apply_immediately() {
-    for reduce_motion in [false, true] {
+    for (without_ghosts, reduce_motion) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut config = test_config();
         config.layout.auto_column_width = true;
         config.layout.auto_column_widths = [0.5, 0.5, 1.0 / 3.0];
@@ -315,10 +346,12 @@ fn auto_width_and_position_share_animation_progress_or_apply_immediately() {
         workspace.set_center_columns(leopardwm_core_layout::CenterColumns::Single);
         workspace.insert_window(0, Some(400)).unwrap();
         let before = state.snapshot_layout();
-        assert_eq!(
-            state.start_layout_transition(before.clone()),
-            !reduce_motion
-        );
+        let started = if without_ghosts {
+            state.start_layout_transition_without_ghosts(before.clone())
+        } else {
+            state.start_layout_transition(before.clone())
+        };
+        assert_eq!(started, !reduce_motion);
         let target = state.snapshot_layout();
         assert_ne!(before[&0].x, target[&0].x);
         assert_ne!(before[&0].width, target[&0].width);
@@ -1743,6 +1776,9 @@ fn test_outer_animation_pump_preserves_newer_frame_and_resumes_after_sync_supers
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
         &[],
     );
@@ -1934,6 +1970,9 @@ fn test_interrupted_recovery_settles_ghosts_scroll_nudge_and_focus_after_retry()
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
+                    actual_visible_from_dwm: false,
                 }],
             },
         },
@@ -2374,6 +2413,9 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         })
         .collect();
     state.consume_physical_landings(request_id, invalidation_id, &landings, &[]);
@@ -2432,6 +2474,9 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
                         failed: false,
                         unreadable: false,
                         measurement_deferred: false,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
+                        actual_visible_from_dwm: false,
                     },
                     leopardwm_platform_win32::PlacementLanding {
                         window_id: PEER,
@@ -2442,6 +2487,9 @@ fn test_drain_then_pending_fresh_ghost_recovers_without_exposing_stale_rects() {
                         failed: false,
                         unreadable: false,
                         measurement_deferred: false,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
+                        actual_visible_from_dwm: false,
                     },
                 ],
             },
@@ -2529,6 +2577,9 @@ fn test_filtered_empty_apply_releases_only_safe_pending_ghost_sources() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
         &[],
     );
@@ -2678,6 +2729,9 @@ fn test_apply_layout_preserves_full_partial_native_width_without_parking_follow_
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
+                    actual_visible_from_dwm: false,
                 }],
             },
         },
@@ -2732,6 +2786,9 @@ fn test_primary_feedback_survives_ordinary_contained_landing() {
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
+                    actual_visible_from_dwm: false,
                 }],
             },
         },
@@ -2777,6 +2834,9 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
         &[],
     );
@@ -2800,6 +2860,9 @@ fn test_failed_landing_retries_before_releasing_pending_ghost() {
                     failed: false,
                     unreadable: false,
                     measurement_deferred: false,
+                    submitted_outer_rect: None,
+                    used_frame_insets: None,
+                    actual_visible_from_dwm: false,
                 }],
             },
         },
@@ -2846,6 +2909,9 @@ fn test_landing_origin_drift() {
             failed,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }
     };
 
@@ -2976,6 +3042,9 @@ fn test_animation_projection_runs_once_and_preserves_full_partial_geometry() {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
     };
     assert!(matches!(
@@ -3745,6 +3814,583 @@ fn test_layout_command_while_paused_registers_no_ghost() {
     assert!(state.ghost_sources_pending_safe_landing.is_empty());
 }
 
+struct LiveReorderGhostFixture {
+    source_hwnd: windows::Win32::Foundation::HWND,
+    source_id: u64,
+    dragged_id: u64,
+    _cloak_guard: GhostCloakGuard,
+    state: AppState,
+}
+
+impl Drop for LiveReorderGhostFixture {
+    fn drop(&mut self) {
+        self.state.stop_ghosting_window_visuals(self.source_id);
+        self.state.abort_active_ghost_transition();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.source_hwnd) };
+    }
+}
+
+fn live_reorder_ghost_fixture(
+    action: crate::config::DragAction,
+    reduce_motion: bool,
+) -> LiveReorderGhostFixture {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    const DRAGGED: u64 = u64::MAX - 86;
+
+    unsafe extern "system" fn source_wndproc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    // Registration reads the live window class and registers a DWM thumbnail,
+    // so only a real window of a ghost-animated class can be ghosted. This one
+    // is never shown.
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(source_wndproc),
+        lpszClassName: w!("HwndWrapper[LeopardWMLiveReorderGhostTest]"),
+        ..Default::default()
+    };
+    let source_hwnd = unsafe {
+        RegisterClassW(&class);
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class.lpszClassName,
+            None,
+            WINDOW_STYLE(WS_POPUP.0),
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let source_id = source_hwnd.0 as u64;
+    let cloak_guard = GhostCloakGuard(source_id);
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.paused = false;
+    state.reduce_motion = reduce_motion;
+    state.config.behavior.swap_chain_ghost_animation = true;
+    state.config.behavior.plain_drag_action = action;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.injected_window_info.insert(
+        DRAGGED,
+        leopardwm_platform_win32::WindowInfo {
+            hwnd: DRAGGED,
+            title: "Dragged Test Window".to_string(),
+            class_name: "TestWindowClass".to_string(),
+            process_id: 1000,
+            rect: Rect::new(100, 100, 800, 600),
+            visible: true,
+        },
+    );
+    {
+        let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        workspace.insert_window(DRAGGED, Some(800)).unwrap();
+        workspace.insert_window(source_id, Some(800)).unwrap();
+        workspace.focus_window(DRAGGED).unwrap();
+    }
+    state.previous_focused_hwnd = Some(DRAGGED);
+    state.drag_state = Some(DragState {
+        hwnd: DRAGGED,
+        is_tiled: true,
+        drop_toggled: false,
+        start_visible_rect: None,
+        source_monitor: 1,
+        source_workspace_idx: 0,
+        source_row: 0,
+        source_window_slot: 0,
+        current_row_index: 0,
+        current_column_index: 0,
+        last_drop_target: None,
+        last_hint_update: None,
+        preview_reorders: None,
+        removed_from_source: false,
+        preview_mode: crate::state::DragPreviewMode::None,
+        target_column_peers: Vec::new(),
+        source_column_peers: Vec::new(),
+        source_column_snapshot: None,
+        source_fallback_tab: None,
+        source_maximized_column: None,
+        source_left_neighbor: None,
+        source_column_width: None,
+        source_manual_width: false,
+        reorder_highlight_active: false,
+    });
+
+    LiveReorderGhostFixture {
+        source_hwnd,
+        source_id,
+        dragged_id: DRAGGED,
+        _cloak_guard: cloak_guard,
+        state,
+    }
+}
+
+#[test]
+fn test_live_same_row_tiled_reorder_registers_no_ghost_and_keeps_neighbor_live() {
+    use crate::config::DragAction;
+
+    for (action, shift_held) in [(DragAction::Merge, true), (DragAction::Reorder, false)] {
+        let mut fixture = live_reorder_ghost_fixture(action, false);
+        let start_neighbor_rect = fixture.state.snapshot_layout()[&fixture.source_id];
+        let cursor = (
+            start_neighbor_rect.x + start_neighbor_rect.width / 2,
+            start_neighbor_rect.y + start_neighbor_rect.height / 2,
+        );
+
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+
+        let columns: Vec<Vec<u64>> = fixture.state.focused_workspace().unwrap().rows()[0]
+            .columns()
+            .iter()
+            .map(|c| c.windows().to_vec())
+            .collect();
+        assert_eq!(
+            columns,
+            vec![vec![fixture.source_id], vec![fixture.dragged_id]],
+            "{action:?}, shift_held={shift_held}: reorder must move neighbor into column 0"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .drag_state
+                .as_ref()
+                .unwrap()
+                .current_column_index,
+            1,
+            "{action:?}, shift_held={shift_held}"
+        );
+
+        // During a live reorder, layout_transition is active so apply_layout()
+        // returns early and frames flow through send_animation_frame(). Drive
+        // that real production path with a blocked worker so no Win32 moves run,
+        // and verify the production drag filter excludes the dragged window.
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let worker = animation_worker::AnimationWorkerHandle::spawn(
+            event_tx,
+            fixture.state.apply_worker_cancelled.clone(),
+        )
+        .expect("spawn animation worker");
+        let release = worker.block_for_test();
+        assert!(
+            fixture
+                .state
+                .send_animation_frame(&worker)
+                .expect("live reorder animation frame must not error"),
+            "{action:?}, shift_held={shift_held}: live reorder must dispatch an animation frame"
+        );
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        drop(worker);
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(false, Ordering::SeqCst);
+
+        assert!(
+            fixture
+                .state
+                .pending_physical_presentations
+                .contains_key(&fixture.source_id),
+            "{action:?}, shift_held={shift_held}: live reorder frame must include moving neighbor"
+        );
+        assert!(
+            !fixture
+                .state
+                .pending_physical_presentations
+                .contains_key(&fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: dragged window must not be repositioned"
+        );
+        assert!(
+            !fixture
+                .state
+                .pending_physical_presentations
+                .contains_key(&DRAG_PLACEHOLDER_HWND),
+            "{action:?}, shift_held={shift_held}: drag placeholder must not be repositioned"
+        );
+
+        let transition = fixture
+            .state
+            .layout_transition
+            .as_ref()
+            .expect("live reorder must start a layout transition");
+        assert!(
+            fixture.state.ghost_handles.is_empty(),
+            "{action:?}, shift_held={shift_held}: live reorder must register no ghost handle"
+        );
+        assert!(
+            transition.ghosted_wids.is_empty(),
+            "{action:?}, shift_held={shift_held}: live reorder must mark no ghosted window"
+        );
+        assert!(
+            !leopardwm_platform_win32::is_placement_cloaked(fixture.source_id),
+            "{action:?}, shift_held={shift_held}: neighbor must not be ghost-cloaked"
+        );
+
+        let viewport = fixture.state.layout_viewport(1);
+        let mut placements = fixture
+            .state
+            .focused_workspace()
+            .unwrap()
+            .compute_placements_animated(viewport);
+        let final_neighbor_rect = placements
+            .iter()
+            .find(|p| p.window_id == fixture.source_id)
+            .unwrap()
+            .rect;
+        AppState::apply_transition_interpolation(transition, &mut placements);
+        let (live, ghosts) = AppState::partition_for_animation(
+            placements,
+            Some(transition),
+            &fixture.state.ghost_handles,
+        );
+
+        assert!(
+            ghosts.is_empty(),
+            "{action:?}, shift_held={shift_held}: no ghost frame may be emitted"
+        );
+        let neighbor = live
+            .iter()
+            .find(|p| p.window_id == fixture.source_id)
+            .expect("moving neighbor must be animated in live placements");
+        assert_ne!(
+            neighbor.rect, start_neighbor_rect,
+            "{action:?}, shift_held={shift_held}: neighbor must advance from its start slot"
+        );
+        assert_ne!(
+            neighbor.rect, final_neighbor_rect,
+            "{action:?}, shift_held={shift_held}: neighbor must still be interpolating"
+        );
+    }
+}
+
+#[test]
+fn test_live_same_row_tiled_reorder_highlight_tracks_transition_and_stops_on_mode_change() {
+    use crate::config::DragAction;
+
+    // Protects live same-row tiled column reorder highlight synchronization:
+    // the hint must start at the transition's initial interpolated rect
+    // (elapsed_ms=16, matching the focus border rect, not the final rect),
+    // advance with the interpolated column union on each animation frame and on
+    // repeated pointer updates without a new reorder, land at the exact final
+    // rect when the transition ends while dragging, and stop refreshing after a
+    // mode switch or drop toggle.
+    // Fails if reorder hints use un-interpolated bounds, miss frame/landing
+    // refreshes, pollute the union with exit rects, or leak the active flag.
+    for (action, shift_held) in [(DragAction::Merge, true), (DragAction::Reorder, false)] {
+        let mut fixture = live_reorder_ghost_fixture(action, false);
+        let ghost_rect = |state: &AppState| match state.pending_drag_hint {
+            Some(DragHintAction::ShowGhost { rect }) => Some(rect),
+            _ => None,
+        };
+        let viewport = fixture.state.layout_viewport(1);
+        let start_layout = fixture.state.snapshot_layout();
+        let start_dragged_rect = start_layout[&fixture.dragged_id];
+        let start_neighbor_rect = start_layout[&fixture.source_id];
+        let cursor = (
+            start_neighbor_rect.x + start_neighbor_rect.width / 2,
+            start_neighbor_rect.y + start_neighbor_rect.height / 2,
+        );
+
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+
+        let final_dragged_rect = fixture
+            .state
+            .focused_workspace()
+            .unwrap()
+            .compute_placements_animated(viewport)
+            .into_iter()
+            .find(|p| {
+                p.window_id == fixture.dragged_id
+                    && p.visibility == leopardwm_core_layout::Visibility::Visible
+            })
+            .expect("dragged window must have a final placement")
+            .rect;
+        assert_ne!(
+            start_dragged_rect, final_dragged_rect,
+            "{action:?}, shift_held={shift_held}: fixture must move the dragged column"
+        );
+        let interpolated_col_rect = |state: &AppState| {
+            let transition = state
+                .layout_transition
+                .as_ref()
+                .expect("transition must be active");
+            let mut placements = state
+                .focused_workspace()
+                .unwrap()
+                .compute_placements_animated(viewport);
+            AppState::interpolate_existing_placements(transition, &mut placements);
+            let dragged_col = state.drag_state.as_ref().unwrap().current_column_index;
+            placements
+                .iter()
+                .find(|p| {
+                    p.row_index == 0
+                        && p.column_index == dragged_col
+                        && p.visibility == leopardwm_core_layout::Visibility::Visible
+                })
+                .expect("dragged column must have an interpolated placement")
+                .rect
+        };
+        let expected_initial_rect = interpolated_col_rect(&fixture.state);
+        let initial_rect =
+            ghost_rect(&fixture.state).expect("initial reorder hint must emit ShowGhost");
+        assert_ne!(
+            initial_rect, final_dragged_rect,
+            "{action:?}, shift_held={shift_held}: initial reorder hint must not jump to final rect"
+        );
+        assert_eq!(
+            initial_rect, expected_initial_rect,
+            "{action:?}, shift_held={shift_held}: initial reorder hint must match transition's initial interpolated rect"
+        );
+        assert_eq!(
+            Some(initial_rect),
+            fixture.state.compute_window_layout_rect(fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: initial reorder hint must match focus border rect"
+        );
+
+        fixture.state.pending_drag_hint = None;
+        let duration = fixture.state.config.animation.layout_duration_ms;
+        assert!(
+            fixture.state.tick_animations((duration / 2).max(1)),
+            "{action:?}, shift_held={shift_held}: transition must still be running at midpoint"
+        );
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+        let worker = animation_worker::AnimationWorkerHandle::spawn(
+            event_tx,
+            fixture.state.apply_worker_cancelled.clone(),
+        )
+        .expect("spawn animation worker");
+        let release = worker.block_for_test();
+        assert!(
+            fixture
+                .state
+                .send_animation_frame(&worker)
+                .expect("live reorder animation frame must not error"),
+            "{action:?}, shift_held={shift_held}: live reorder must dispatch an animation frame"
+        );
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        drop(worker);
+        fixture
+            .state
+            .apply_worker_cancelled
+            .store(false, Ordering::SeqCst);
+
+        let expected_mid_rect = interpolated_col_rect(&fixture.state);
+        let Some(DragHintAction::ShowGhost { rect: mid_rect }) = fixture.state.pending_drag_hint
+        else {
+            panic!(
+                "{action:?}, shift_held={shift_held}: send_animation_frame must refresh reorder ShowGhost"
+            );
+        };
+        assert_ne!(
+            mid_rect, start_dragged_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must advance past start"
+        );
+        assert_ne!(
+            mid_rect, initial_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must advance past initial frame"
+        );
+        assert_ne!(
+            mid_rect, final_dragged_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must not jump to final"
+        );
+        assert_eq!(
+            mid_rect, expected_mid_rect,
+            "{action:?}, shift_held={shift_held}: midpoint hint must match interpolated column placements"
+        );
+        assert_eq!(
+            Some(mid_rect),
+            fixture.state.compute_window_layout_rect(fixture.dragged_id),
+            "{action:?}, shift_held={shift_held}: midpoint hint must match focus border rect"
+        );
+
+        // Repeated pointer update over the same target must keep current progress.
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+        assert_eq!(
+            ghost_rect(&fixture.state),
+            Some(mid_rect),
+            "{action:?}, shift_held={shift_held}: repeated pointer update must not jump ahead to final"
+        );
+
+        // Landing refresh (direct AppState call; main.rs landing branch needs EventLoopCtx).
+        // The completing tick clears layout_transition and requests one final frame.
+        fixture.state.tick_animations(duration.max(1));
+        assert!(
+            fixture.state.layout_transition.is_none(),
+            "{action:?}, shift_held={shift_held}: finished transition must be cleared"
+        );
+        assert!(
+            !fixture.state.tick_animations(1) && !fixture.state.is_animating(),
+            "{action:?}, shift_held={shift_held}: landing tick must report animation stopped"
+        );
+        assert!(
+            fixture.state.drag_state.is_some(),
+            "{action:?}, shift_held={shift_held}: drag must remain held at landing"
+        );
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert_eq!(
+            ghost_rect(&fixture.state),
+            Some(final_dragged_rect),
+            "{action:?}, shift_held={shift_held}: landing refresh must yield exact final column rect"
+        );
+
+        // No stale resurrection after drop toggle (both toggled on and back off).
+        fixture.state.toggle_drag_drop(fixture.dragged_id);
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert!(
+            fixture.state.pending_drag_hint.is_none(),
+            "{action:?}, shift_held={shift_held}: drop toggle must suppress reorder hint refresh"
+        );
+        fixture.state.toggle_drag_drop(fixture.dragged_id);
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert!(
+            fixture.state.pending_drag_hint.is_none(),
+            "{action:?}, shift_held={shift_held}: toggling drop back off must not resurrect stale reorder hint"
+        );
+
+        // Re-enter reorder, then switch to non-reorder mode: no stale resurrection.
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, shift_held);
+        assert!(
+            matches!(
+                fixture.state.pending_drag_hint,
+                Some(DragHintAction::ShowGhost { .. })
+            ),
+            "{action:?}, shift_held={shift_held}: re-entering reorder must re-enable hint"
+        );
+        fixture
+            .state
+            .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, !shift_held);
+        fixture.state.pending_drag_hint = None;
+        fixture.state.refresh_live_reorder_drag_hint();
+        assert!(
+            fixture.state.pending_drag_hint.is_none(),
+            "{action:?}, shift_held={shift_held}: switching to non-reorder mode must stop reorder hint refresh"
+        );
+    }
+}
+
+#[test]
+fn test_non_reorder_layout_transition_still_registers_ghost_for_neighbor() {
+    let mut fixture = live_reorder_ghost_fixture(crate::config::DragAction::Merge, false);
+    fixture.state.drag_state = None;
+
+    assert_eq!(
+        fixture
+            .state
+            .handle_command(IpcCommand::Resize { delta: 100 }),
+        IpcResponse::Ok
+    );
+
+    let transition = fixture
+        .state
+        .layout_transition
+        .as_ref()
+        .expect("resize must start a layout transition");
+    assert!(
+        fixture.state.ghost_handles.contains_key(&fixture.source_id),
+        "non-reorder layout transition must still register a ghost for the neighbor"
+    );
+    assert!(
+        transition.ghosted_wids.contains(&fixture.source_id),
+        "non-reorder layout transition must mark the neighbor as ghosted"
+    );
+
+    let viewport = fixture.state.layout_viewport(1);
+    let mut placements = fixture
+        .state
+        .focused_workspace()
+        .unwrap()
+        .compute_placements_animated(viewport);
+    AppState::apply_transition_interpolation(transition, &mut placements);
+    let (live, ghosts) = AppState::partition_for_animation(
+        placements,
+        Some(transition),
+        &fixture.state.ghost_handles,
+    );
+
+    assert_eq!(
+        ghosts.len(),
+        1,
+        "ghosted neighbor must be routed to the ghost stream"
+    );
+    assert!(
+        !live.iter().any(|p| p.window_id == fixture.source_id),
+        "ghosted neighbor must be omitted from live placements"
+    );
+
+    fixture
+        .state
+        .stop_ghosting_window_visuals(fixture.source_id);
+    assert!(fixture.state.ghost_handles.is_empty());
+    assert!(!leopardwm_platform_win32::is_placement_cloaked(
+        fixture.source_id
+    ));
+}
+
+#[test]
+fn test_live_same_row_tiled_reorder_respects_reduce_motion() {
+    let mut fixture = live_reorder_ghost_fixture(crate::config::DragAction::Merge, true);
+    let start_neighbor_rect = fixture.state.snapshot_layout()[&fixture.source_id];
+    let cursor = (
+        start_neighbor_rect.x + start_neighbor_rect.width / 2,
+        start_neighbor_rect.y + start_neighbor_rect.height / 2,
+    );
+
+    fixture
+        .state
+        .update_drag_hint_at(fixture.dragged_id, cursor.0, cursor.1, 1, true);
+
+    let columns: Vec<Vec<u64>> = fixture.state.focused_workspace().unwrap().rows()[0]
+        .columns()
+        .iter()
+        .map(|c| c.windows().to_vec())
+        .collect();
+    assert_eq!(
+        columns,
+        vec![vec![fixture.source_id], vec![fixture.dragged_id]]
+    );
+    assert!(
+        fixture.state.layout_transition.is_none(),
+        "reduce_motion must still suppress layout_transition during live reorder"
+    );
+    assert!(fixture.state.ghost_handles.is_empty());
+}
+
 #[test]
 fn test_abort_active_crossfade_clears_state_without_worker_panic() {
     // No animation_worker_control installed (None) — abort should be a
@@ -4305,6 +4951,7 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4315,6 +4962,7 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
     if let Some(ws) = state
         .workspaces
@@ -4351,6 +4999,7 @@ fn safe_band_drag_fixture() -> AppState {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4361,8 +5010,395 @@ fn safe_band_drag_fixture() -> AppState {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
     state
+}
+
+fn drop_mode_change_result(
+    action: crate::config::DragAction,
+    reorder_drop: bool,
+    final_motion: bool,
+    dragged: u64,
+    peer: u64,
+    target: u64,
+) -> (Vec<Vec<u64>>, Option<u64>) {
+    let mut state = safe_band_drag_fixture();
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.config.behavior.plain_drag_action = action;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(100).unwrap();
+    ws.remove_window(200).unwrap();
+    ws.insert_window(dragged, Some(300)).unwrap();
+    ws.insert_window_in_column(peer, 0).unwrap();
+    ws.insert_window(target, Some(800)).unwrap();
+    ws.focus_window(dragged).unwrap();
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.hwnd = dragged;
+    drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
+    let target_rect = state.snapshot_layout()[&target];
+    let cursor = (target_rect.x + 10, target_rect.y + 300);
+    let drop_shift = match action {
+        crate::config::DragAction::Merge => reorder_drop,
+        crate::config::DragAction::Reorder => !reorder_drop,
+    };
+    state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, !drop_shift);
+    if final_motion {
+        state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, drop_shift);
+    }
+    state.finish_tiled_drop_at(
+        dragged,
+        1,
+        1,
+        &target_rect,
+        cursor,
+        drop_shift,
+        Some(Rect::new(1, 0, 100, 100)),
+    );
+    let ws = state.focused_workspace().unwrap();
+    let columns: Vec<Vec<u64>> = ws.columns().iter().map(|c| c.windows().to_vec()).collect();
+    assert_eq!(
+        columns
+            .iter()
+            .flatten()
+            .filter(|&&id| id == dragged)
+            .count(),
+        1
+    );
+    assert!(!columns
+        .iter()
+        .flatten()
+        .any(|&id| id == DRAG_PLACEHOLDER_HWND));
+    (columns, ws.focused_window())
+}
+
+fn assert_changed_drop_mode_matches_final_motion(reorder_drop: bool) {
+    use crate::config::DragAction;
+    let dragged = ResizeTestWindow::new(800);
+    let peer = ResizeTestWindow::new(800);
+    let target = ResizeTestWindow::new(800);
+    for action in [DragAction::Merge, DragAction::Reorder] {
+        let actual = drop_mode_change_result(
+            action,
+            reorder_drop,
+            false,
+            dragged.id(),
+            peer.id(),
+            target.id(),
+        );
+        let expected = drop_mode_change_result(
+            action,
+            reorder_drop,
+            true,
+            dragged.id(),
+            peer.id(),
+            target.id(),
+        );
+        assert_eq!(actual, expected, "{action:?}, reorder_drop={reorder_drop}");
+        if reorder_drop {
+            assert_eq!(
+                actual.0,
+                vec![vec![target.id()], vec![dragged.id(), peer.id()]]
+            );
+        } else {
+            assert!(actual
+                .0
+                .iter()
+                .any(|column| column.contains(&target.id()) && column.contains(&dragged.id())));
+            assert!(actual.0.iter().any(|column| column == &[peer.id()]));
+            assert_eq!(actual.1, Some(dragged.id()));
+        }
+    }
+}
+
+#[test]
+fn changed_drop_mode_reorders_after_merge_preview() {
+    assert_changed_drop_mode_matches_final_motion(true);
+}
+
+#[test]
+fn changed_drop_mode_merges_after_reorder_preview() {
+    assert_changed_drop_mode_matches_final_motion(false);
+}
+
+fn attached_drop_after_merge_preview(
+    ids: [u64; 4],
+    departure: bool,
+    start: Option<Rect>,
+    end: Option<Rect>,
+    replaced: bool,
+) -> Vec<Vec<u64>> {
+    let [first, dragged, neighbor, target] = ids;
+    let mut state = safe_band_drag_fixture();
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(100).unwrap();
+    ws.remove_window(200).unwrap();
+    for id in ids {
+        ws.insert_window(id, Some(300)).unwrap();
+    }
+    ws.focus_window(dragged).unwrap();
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.hwnd = dragged;
+    drag.current_column_index = 1;
+    drag.start_visible_rect = start;
+    if replaced {
+        state.injected_live_hwnds.insert(dragged);
+        state.record_managed_lifetime(dragged, None);
+        *state.injected_managed_tokens.get_mut(&dragged).unwrap() += 1;
+    }
+    let neighbor_rect = state.snapshot_layout()[&neighbor];
+    state.update_drag_hint_at(
+        dragged,
+        neighbor_rect.x + 10,
+        neighbor_rect.y + 100,
+        1,
+        false,
+    );
+    if departure {
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .remove_window(first)
+            .unwrap();
+    }
+    let rect = state.snapshot_layout()[&target];
+    let cursor = (rect.x + 10, rect.y + 100);
+    state.finish_tiled_drop_at(dragged, 1, 1, &rect, cursor, true, end);
+    state
+        .focused_workspace()
+        .unwrap()
+        .columns()
+        .iter()
+        .map(|column| column.windows().to_vec())
+        .collect()
+}
+
+#[test]
+fn changed_drop_mode_reorders_attached_source_after_column_departure() {
+    let windows: Vec<_> = (0..4).map(|_| ResizeTestWindow::new(800)).collect();
+    let ids = [
+        windows[0].id(),
+        windows[1].id(),
+        windows[2].id(),
+        windows[3].id(),
+    ];
+    assert_eq!(
+        attached_drop_after_merge_preview(
+            ids,
+            true,
+            Some(Rect::new(0, 0, 100, 100)),
+            Some(Rect::new(1, 0, 100, 100)),
+            false
+        ),
+        vec![vec![ids[2]], vec![ids[3]], vec![ids[1]]]
+    );
+    assert_eq!(
+        attached_drop_after_merge_preview(
+            ids,
+            false,
+            Some(Rect::new(0, 0, 100, 100)),
+            Some(Rect::new(1, 0, 100, 100)),
+            false
+        ),
+        vec![vec![ids[0]], vec![ids[2]], vec![ids[3]], vec![ids[1]]]
+    );
+}
+
+#[test]
+fn changed_drop_mode_attached_reorder_preserves_other_columns_after_departures() {
+    let windows: Vec<_> = (0..6).map(|_| ResizeTestWindow::new(800)).collect();
+    let ids: Vec<_> = windows.iter().map(ResizeTestWindow::id).collect();
+    let cases = [
+        ("no departure", 1, None, false, vec![2, 0, 1, 3, 4]),
+        ("plain left", 1, Some(0), false, vec![2, 1, 3, 4]),
+        ("plain right", 1, Some(4), false, vec![2, 0, 1, 3]),
+        ("target left", 1, Some(1), false, vec![2, 0, 3, 4]),
+        ("target right", 3, Some(3), false, vec![2, 0, 1, 4]),
+        (
+            "target peer survives",
+            1,
+            Some(1),
+            true,
+            vec![2, 0, 5, 3, 4],
+        ),
+    ];
+
+    for (name, target, departed, add_peer, expected) in cases {
+        let mut state = safe_band_drag_fixture();
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.remove_window(100).unwrap();
+        ws.remove_window(200).unwrap();
+        for &id in &ids[..5] {
+            ws.insert_window(id, Some(300)).unwrap();
+        }
+        if add_peer {
+            ws.insert_window_in_column(ids[5], target).unwrap();
+        }
+        ws.focus_window(ids[2]).unwrap();
+        let drag = state.drag_state.as_mut().unwrap();
+        drag.hwnd = ids[2];
+        drag.current_column_index = 2;
+        drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
+
+        let preview_rect = state.snapshot_layout()[&ids[target]];
+        state.update_drag_hint_at(ids[2], preview_rect.x + 10, preview_rect.y + 100, 1, false);
+        let ws = state.focused_workspace().unwrap();
+        let (_, placeholder_col, _) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+        assert!(
+            ws.columns()[placeholder_col].contains(ids[target]),
+            "{name}"
+        );
+        if let Some(departed) = departed {
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .remove_window(ids[departed])
+                .unwrap();
+        }
+        let ws = state.focused_workspace().unwrap();
+        let (_, placeholder_col, _) = ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap();
+        let occupants = ws.columns()[placeholder_col].windows();
+        assert_eq!(
+            occupants.len(),
+            if departed == Some(target) && !add_peer {
+                1
+            } else {
+                2
+            },
+            "{name}"
+        );
+        let first = if departed == Some(0) { ids[1] } else { ids[0] };
+        let rect = state.snapshot_layout()[&first];
+        let cursor = (rect.x + 10, rect.y + 100);
+        state.finish_tiled_drop_at(
+            ids[2],
+            1,
+            1,
+            &rect,
+            cursor,
+            true,
+            Some(Rect::new(1, 0, 100, 100)),
+        );
+        let columns: Vec<Vec<u64>> = state
+            .focused_workspace()
+            .unwrap()
+            .columns()
+            .iter()
+            .map(|column| column.windows().to_vec())
+            .collect();
+        let expected: Vec<Vec<u64>> = expected.into_iter().map(|index| vec![ids[index]]).collect();
+        assert_eq!(columns, expected, "{name}");
+    }
+}
+
+#[test]
+fn changed_drop_mode_canceled_at_start_rect_does_not_reorder() {
+    let windows: Vec<_> = (0..4).map(|_| ResizeTestWindow::new(800)).collect();
+    let ids = [
+        windows[0].id(),
+        windows[1].id(),
+        windows[2].id(),
+        windows[3].id(),
+    ];
+    assert_eq!(
+        attached_drop_after_merge_preview(
+            ids,
+            false,
+            Some(Rect::new(0, 0, 100, 100)),
+            Some(Rect::new(0, 0, 100, 100)),
+            false
+        ),
+        ids.into_iter().map(|id| vec![id]).collect::<Vec<_>>()
+    );
+}
+
+fn assert_changed_drop_mode_keeps_attached_columns(
+    start: Option<Rect>,
+    end: Option<Rect>,
+    replaced: bool,
+) {
+    let windows: Vec<_> = (0..4).map(|_| ResizeTestWindow::new(800)).collect();
+    let ids = [
+        windows[0].id(),
+        windows[1].id(),
+        windows[2].id(),
+        windows[3].id(),
+    ];
+    assert_eq!(
+        attached_drop_after_merge_preview(ids, false, start, end, replaced),
+        ids.into_iter().map(|id| vec![id]).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn changed_drop_mode_replaced_attached_lifetime_keeps_columns() {
+    assert_changed_drop_mode_keeps_attached_columns(
+        Some(Rect::new(0, 0, 100, 100)),
+        Some(Rect::new(1, 0, 100, 100)),
+        true,
+    );
+}
+
+#[test]
+fn changed_drop_mode_missing_start_rect_keeps_columns() {
+    assert_changed_drop_mode_keeps_attached_columns(None, Some(Rect::new(1, 0, 100, 100)), false);
+}
+
+#[test]
+fn changed_drop_mode_missing_end_rect_keeps_columns() {
+    assert_changed_drop_mode_keeps_attached_columns(Some(Rect::new(0, 0, 100, 100)), None, false);
+}
+
+#[test]
+fn changed_drop_mode_preserves_cross_row_insertion_edge() {
+    let dragged = ResizeTestWindow::new(800);
+    let target = ResizeTestWindow::new(800);
+    let mut state = safe_band_drag_fixture();
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.remove_window(100).unwrap();
+    ws.remove_window(200).unwrap();
+    ws.set_row_gap(0);
+    ws.set_row_layout(&[0.5, 0.5]);
+    ws.insert_window_in_row(dragged.id(), 0, Some(300)).unwrap();
+    ws.insert_window_in_row(target.id(), 1, Some(800)).unwrap();
+    let drag = state.drag_state.as_mut().unwrap();
+    drag.hwnd = dragged.id();
+    drag.start_visible_rect = Some(Rect::new(0, 0, 100, 100));
+    let rect = state.snapshot_layout()[&target.id()];
+    let cursor = (rect.x + 10, rect.y + rect.height / 2);
+    state.update_drag_hint_at(dragged.id(), cursor.0, cursor.1, 1, true);
+
+    state.finish_tiled_drop_at(
+        dragged.id(),
+        1,
+        1,
+        &rect,
+        cursor,
+        false,
+        Some(Rect::new(1, 0, 100, 100)),
+    );
+
+    let ws = state.focused_workspace().unwrap();
+    let columns: Vec<Vec<u64>> = ws.rows()[1]
+        .columns()
+        .iter()
+        .map(|column| column.windows().to_vec())
+        .collect();
+    assert_eq!(columns, vec![vec![dragged.id()], vec![target.id()]]);
 }
 
 #[test]
@@ -4622,6 +5658,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4632,6 +5669,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -4697,6 +5735,7 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4707,6 +5746,7 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -4778,6 +5818,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -4788,6 +5829,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -4887,7 +5929,7 @@ fn assert_drag_to_other_workspace_repairs_source_scroll(
         state.workspaces.get_mut(&target_monitor).unwrap()[target_idx]
             .insert_window(DRAG_PLACEHOLDER_HWND, Some(1000))
             .unwrap();
-        state.finalize_drag_merge(0, &drag, target_monitor, &drop_rect);
+        state.finalize_drag_merge(0, &drag, target_monitor, &drop_rect, None);
         assert!(
             !state.workspaces[&target_monitor][target_idx].contains_window(DRAG_PLACEHOLDER_HWND)
         );
@@ -4932,7 +5974,7 @@ fn detached_manual_drag_restores_policy_on_cancel_and_standalone_drop() {
             state.workspaces.get_mut(&2).unwrap()[0]
                 .insert_window(DRAG_PLACEHOLDER_HWND, Some(300))
                 .unwrap();
-            state.finalize_drag_merge(0, &drag, 2, &Rect::new(0, 0, 420, 400));
+            state.finalize_drag_merge(0, &drag, 2, &Rect::new(0, 0, 420, 400), None);
         }
         let ws = &state.workspaces[&if cancel { 1 } else { 2 }][0];
         assert!(ws.manual_width_for_window(0));
@@ -4965,7 +6007,7 @@ fn detached_manual_drag_keeps_destination_stack_policy() {
         state.workspaces.get_mut(&2).unwrap()[0]
             .insert_window_in_column(DRAG_PLACEHOLDER_HWND, 0)
             .unwrap();
-        state.finalize_drag_merge(0, &drag, 2, &Rect::new(0, 0, 420, 400));
+        state.finalize_drag_merge(0, &drag, 2, &Rect::new(0, 0, 420, 400), None);
         let dest = &state.workspaces[&2][0];
         assert_eq!(dest.manual_width_for_window(0), destination_manual);
         assert_eq!(dest.manual_width_for_window(200), destination_manual);
@@ -5045,7 +6087,7 @@ fn plain_drag_from_maximized_column_restores_width_in_new_row() {
         drag.last_drop_target.map(|target| target.target_row),
         Some(1)
     );
-    state.finalize_drag_merge(0, &drag, monitor, &Rect::new(200, 700, 550, 400));
+    state.finalize_drag_merge(0, &drag, monitor, &Rect::new(200, 700, 550, 400), None);
 
     let workspace = state.focused_workspace().unwrap();
     let (row, column, _) = workspace.find_window_location_rc(0).unwrap();
@@ -5100,6 +6142,7 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5110,6 +6153,7 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5230,6 +6274,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5240,6 +6285,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5352,6 +6398,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5362,6 +6409,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let source_layout = state.snapshot_layout();
@@ -5474,7 +6522,7 @@ fn test_safe_band_drop_uses_no_placeholder_fallback_target() {
     state.update_drag_hint_at(100, target.x + 10, target.y, 1, false);
     let drag = state.drag_state.take().unwrap();
 
-    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040));
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040), None);
 
     let workspace = state.focused_workspace().unwrap();
     let (column, slot) = workspace.rows()[0].find_window_location(100).unwrap();
@@ -5514,6 +6562,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5524,6 +6573,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5546,7 +6596,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
     );
 
     let drag = state.drag_state.take().unwrap();
-    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040));
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(900, 0, 800, 1040), None);
 
     let workspace = state.focused_workspace().unwrap();
     // Must land in the column that still contains 200/201 (now index 1),
@@ -5593,6 +6643,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5603,6 +6654,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5622,7 +6674,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
     // resolution is safe: it either recomputes onto the source column
     // itself (single-window-onto-itself snap-back) or finds nothing
     // (out-of-bounds snap-back) — never an unrelated/fallback column.
-    state.finalize_drag_merge(100, &drag, 1, &Rect::new(100_000, 0, 800, 600));
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(100_000, 0, 800, 600), None);
 
     let workspace = state.focused_workspace().unwrap();
     assert_eq!(workspace.column_count(), 1);
@@ -5660,6 +6712,7 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         current_column_index: 1,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5670,6 +6723,7 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     // Body-preview onto the target column (below its safe band) so the
@@ -5755,6 +6809,7 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         current_column_index: 1,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -5765,6 +6820,7 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target_rect = *state.snapshot_layout().get(&200).unwrap();
@@ -6494,6 +7550,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -6504,6 +7561,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
     state.reconcile_monitors(vec![primary, returning, destination]);
@@ -6841,6 +7899,7 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         current_column_index: 1,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -6851,6 +7910,7 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         source_left_neighbor: None,
         source_column_width: Some(420),
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
     state
 }
@@ -7867,7 +8927,7 @@ fn detached_drag_return_restores_weights_by_window() {
             state.clear_drag_placeholder();
         }
         let drag = state.drag_state.take().unwrap();
-        state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, y, 400, 300));
+        state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, y, 400, 300), None);
         let col = state.focused_workspace().unwrap().column(1).unwrap();
         let expected = if slot == 0 {
             vec![100, 101, 102]
@@ -7930,7 +8990,13 @@ fn detached_drag_return_preserves_edited_peer_weights() {
                 state.clear_drag_placeholder();
             }
             let drag = state.drag_state.take().unwrap();
-            state.finalize_drag_merge(100, &drag, 1, &Rect::new(first.x, first.y + 1, 400, 300));
+            state.finalize_drag_merge(
+                100,
+                &drag,
+                1,
+                &Rect::new(first.x, first.y + 1, 400, 300),
+                None,
+            );
             let col = state.focused_workspace().unwrap().column(1).unwrap();
             assert_eq!(col.windows(), &[100, 101, 102]);
             let expected = if equalize {
@@ -7981,7 +9047,7 @@ fn detached_drag_onto_expelled_peer_keeps_target_weights() {
             state.clear_drag_placeholder();
         }
         let drag = state.drag_state.take().unwrap();
-        state.finalize_drag_merge(100, &drag, 1, &p);
+        state.finalize_drag_merge(100, &drag, 1, &p, None);
         let ws = state.focused_workspace().unwrap();
         let (row, col, _) = ws.find_window_location_rc(101).unwrap();
         let column = ws.rows()[row].column(col).unwrap();
@@ -15780,6 +16846,446 @@ fn test_reconcile_remove_monitor() {
     assert!(!state.workspaces.contains_key(&2));
 }
 
+fn column_width_of(ws: &Workspace, wid: u64) -> i32 {
+    let (col_idx, _) = ws.rows()[0].find_window_location(wid).unwrap();
+    ws.column(col_idx).unwrap().width()
+}
+
+#[test]
+fn test_reconcile_promoted_primary_width_change_uses_new_default_width() {
+    // Regression: inserting migrated tiled windows before apply_reconciled_geometry
+    // scaled already-new-geometry migrated columns a second time whenever the
+    // newly promoted primary also changed work-area width or DPI/gaps.
+    for secondary_preset in [None, Some(3)] {
+        for (new_width, new_scale, expected_default, expected_resident) in [
+            (1280, 1.0, 412, 625),
+            (1920, 1.5, 619, 938),
+            (2560, 1.5, 832, 1258),
+        ] {
+            let mut config = test_config();
+            config.layout.default_width_preset = 1;
+            config.layout.secondary_default_width_preset = secondary_preset;
+            let mut state = AppState::new_with_config(config, two_monitors());
+            state.workspaces.get_mut(&1).unwrap()[0]
+                .insert_window(100, Some(600))
+                .unwrap();
+            let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+            secondary_ws.insert_window(200, Some(945)).unwrap();
+            secondary_ws.insert_window(201, Some(945)).unwrap();
+            secondary_ws.set_scroll_offset(0.0);
+
+            let mut promoted = two_monitors()[1].clone();
+            promoted.is_primary = true;
+            promoted.rect = Rect::new(0, 0, new_width, 1080);
+            promoted.work_area = Rect::new(0, 0, new_width, 1040);
+            promoted.scale_factor = new_scale;
+
+            state.reconcile_monitors(vec![promoted]);
+
+            let ws = state.workspaces.get_mut(&2).unwrap().get_mut(0).unwrap();
+            let migrated_width = column_width_of(ws, 100);
+            let resident_200 = column_width_of(ws, 200);
+            let resident_201 = column_width_of(ws, 201);
+
+            let placements = ws.compute_placements(Rect::new(0, 0, new_width, 1040));
+            let focused = placements.iter().find(|p| p.window_id == 100).unwrap();
+            assert!(
+                focused.rect.x >= 0 && focused.rect.x + focused.rect.width <= new_width,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}: migrated focused column should stay visible"
+            );
+
+            ws.insert_window(999, None).unwrap();
+            let fresh_width = column_width_of(ws, 999);
+
+            assert_eq!(
+                migrated_width, fresh_width,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}: migrated column must match fresh insert_window(None)"
+            );
+            assert_eq!(
+                migrated_width, expected_default,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}"
+            );
+            assert_eq!(
+                resident_200, expected_resident,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}"
+            );
+            assert_eq!(
+                resident_201, expected_resident,
+                "secondary_preset={secondary_preset:?}, width={new_width}, scale={new_scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_reconcile_promoted_primary_unchanged_width_uses_primary_default_width() {
+    let mut config = test_config();
+    config.layout.default_width_preset = 1;
+    config.layout.secondary_default_width_preset = Some(3);
+    let mut state = AppState::new_with_config(config, two_monitors());
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(600))
+        .unwrap();
+    let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    secondary_ws.insert_window(200, Some(1263)).unwrap();
+    secondary_ws.insert_window(201, Some(1263)).unwrap();
+    secondary_ws.set_scroll_offset(250.0);
+
+    let mut promoted = two_monitors()[1].clone();
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1920, 1080);
+    promoted.work_area = Rect::new(0, 0, 1920, 1040);
+
+    state.reconcile_monitors(vec![promoted]);
+
+    let ws = state.workspaces.get_mut(&2).unwrap().get_mut(0).unwrap();
+    let scroll_after = ws.scroll_offset();
+    let migrated_width = column_width_of(ws, 100);
+    let resident_200 = column_width_of(ws, 200);
+    let resident_201 = column_width_of(ws, 201);
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_width, fresh_width);
+    assert_eq!(migrated_width, 626);
+    assert_eq!(resident_200, 1263);
+    assert_eq!(resident_201, 1263);
+    assert_eq!(scroll_after, 250.0);
+}
+
+#[test]
+fn test_reconcile_promoted_rekeyed_primary_width_change_migrates_once() {
+    let mut config = test_config();
+    config.layout.default_width_preset = 1;
+    config.layout.secondary_default_width_preset = Some(3);
+    let mut state = AppState::new_with_config(config, two_monitors());
+    {
+        let primary_ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        primary_ws.insert_window(100, Some(600)).unwrap();
+        primary_ws.insert_window(102, Some(600)).unwrap();
+        primary_ws.mark_minimized(102);
+        primary_ws
+            .add_floating(101, Rect::new(1700, 900, 400, 300))
+            .unwrap();
+    }
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(200, Some(945))
+        .unwrap();
+
+    // Same-pass handle change (2 -> 99) plus an added monitor (3) skips the
+    // equal-count re-key shortcut while promoting 99 and shrinking its work area.
+    let mut promoted = two_monitors()[1].clone();
+    promoted.id = 99;
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1280, 1040);
+    promoted.work_area = Rect::new(0, 0, 1280, 1000);
+    let added = MonitorInfo {
+        monitor_path: None,
+        id: 3,
+        rect: Rect::new(1280, 0, 1920, 1080),
+        work_area: Rect::new(1280, 0, 1920, 1040),
+        is_primary: false,
+        device_name: "DISPLAY3".to_string(),
+        scale_factor: 1.0,
+    };
+
+    state.reconcile_monitors(vec![promoted, added]);
+
+    let ws = state.workspaces.get_mut(&99).unwrap().get_mut(0).unwrap();
+    let migrated_100 = column_width_of(ws, 100);
+    let migrated_102 = column_width_of(ws, 102);
+    let resident_200 = column_width_of(ws, 200);
+    assert!(ws.is_minimized(102));
+    let floating = ws
+        .floating_windows()
+        .iter()
+        .find(|fw| fw.id == 101)
+        .unwrap()
+        .rect;
+    assert_eq!(floating, Rect::new(880, 700, 400, 300));
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_100, fresh_width);
+    assert_eq!(migrated_102, fresh_width);
+    assert_eq!(migrated_100, 412);
+    assert_eq!(resident_200, 625);
+}
+
+#[test]
+fn test_reconcile_promoted_stashed_primary_width_change_migrates_once() {
+    let mut config = test_config();
+    config.layout.default_width_preset = 1;
+    config.layout.secondary_default_width_preset = Some(3);
+    let mut initial = two_monitors();
+    initial[0].monitor_path = Some("path-1".to_string());
+    initial[1].monitor_path = Some("path-2".to_string());
+    let mut state = AppState::new_with_config(config, initial.clone());
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(100, Some(600))
+        .unwrap();
+    state.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(200, Some(945))
+        .unwrap();
+
+    // Disconnect DISPLAY2 so its layout (with window 200 at 945px) is stashed.
+    state.reconcile_monitors(vec![initial[0].clone()]);
+    assert!(!state.stashed_monitor_layouts.is_empty());
+
+    // Reconnect DISPLAY2 as a new handle promoted to primary with a smaller
+    // work area while removing DISPLAY1 so 100 migrates onto the restored stash.
+    let mut returned = initial[1].clone();
+    returned.id = 99;
+    returned.is_primary = true;
+    returned.rect = Rect::new(0, 0, 1280, 1080);
+    returned.work_area = Rect::new(0, 0, 1280, 1040);
+
+    state.reconcile_monitors(vec![returned]);
+
+    let ws = state.workspaces.get_mut(&99).unwrap().get_mut(0).unwrap();
+    let migrated_100 = column_width_of(ws, 100);
+    let resident_200 = column_width_of(ws, 200);
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_100, fresh_width);
+    assert_eq!(migrated_100, 412);
+    assert_eq!(resident_200, 625);
+}
+
+#[test]
+fn test_reconcile_promoted_primary_just_in_view_scroll_boundaries() {
+    struct Case {
+        name: &'static str,
+        zero_gaps: bool,
+        resident_ids: &'static [u64],
+        resident_width: i32,
+        resident_focus: u64,
+        initial_scroll: f64,
+        migrate_tiled: bool,
+        migrate_floating: bool,
+        expected_scroll: f64,
+        expected_focus: u64,
+    }
+
+    let cases = [
+        Case {
+            name: "within resident max_scroll and migrated visible",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 200,
+            initial_scroll: 400.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 400.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "above resident max_scroll (635) but within post-migration max_scroll",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 201,
+            initial_scroll: 850.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 850.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "zero gaps above resident max_scroll (186) but within post-migration max_scroll",
+            zero_gaps: true,
+            resident_ids: &[200, 201],
+            resident_width: 1100,
+            resident_focus: 200,
+            initial_scroll: 240.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 240.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "above post-migration max_scroll clamps to post-migration max_scroll",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 201,
+            initial_scroll: 2000.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 1057.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "zero offset with migrated focus off-screen right scrolls to reveal",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 202,
+            initial_scroll: 0.0,
+            migrate_tiled: true,
+            migrate_floating: false,
+            expected_scroll: 1057.0,
+            expected_focus: 100,
+        },
+        Case {
+            name: "floating-only migration clamps and reveals resident focus",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 200,
+            initial_scroll: 900.0,
+            migrate_tiled: false,
+            migrate_floating: true,
+            expected_scroll: 0.0,
+            expected_focus: 200,
+        },
+        Case {
+            name: "empty removed monitor clamps and reveals resident focus",
+            zero_gaps: false,
+            resident_ids: &[200, 201, 202],
+            resident_width: 945,
+            resident_focus: 200,
+            initial_scroll: 900.0,
+            migrate_tiled: false,
+            migrate_floating: false,
+            expected_scroll: 0.0,
+            expected_focus: 200,
+        },
+    ];
+
+    for case in cases {
+        let mut config = test_config();
+        config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
+        config.layout.center_past_edges = false;
+        config.layout.default_width_preset = 1;
+        if case.zero_gaps {
+            config.layout.gap = 0;
+            config.layout.outer_gap_left = 0;
+            config.layout.outer_gap_right = 0;
+            config.layout.outer_gap_top = 0;
+            config.layout.outer_gap_bottom = 0;
+        }
+        let mut state = AppState::new_with_config(config, two_monitors());
+        let primary_ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        if case.migrate_tiled {
+            primary_ws.insert_window(100, Some(600)).unwrap();
+        }
+        if case.migrate_floating {
+            primary_ws
+                .add_floating(300, Rect::new(100, 100, 400, 300))
+                .unwrap();
+        }
+        let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+        for &id in case.resident_ids {
+            secondary_ws
+                .insert_window(id, Some(case.resident_width))
+                .unwrap();
+        }
+        secondary_ws.focus_window(case.resident_focus).unwrap();
+        secondary_ws.set_scroll_offset(case.initial_scroll);
+
+        let mut promoted = two_monitors()[1].clone();
+        promoted.is_primary = true;
+        promoted.rect = Rect::new(0, 0, 1280, 1080);
+        promoted.work_area = Rect::new(0, 0, 1280, 1040);
+
+        state.reconcile_monitors(vec![promoted]);
+
+        let ws = &state.workspaces[&2][0];
+        assert_eq!(
+            ws.scroll_offset(),
+            case.expected_scroll,
+            "case: {}",
+            case.name
+        );
+
+        let (focus_col, _) = ws.rows()[0]
+            .find_window_location(case.expected_focus)
+            .unwrap_or_else(|| panic!("case {}: missing focus {}", case.name, case.expected_focus));
+        let vis_w = ws.visible_width(1280);
+        let col_x = ws.column_x_for_row(0, focus_col);
+        let col_right = col_x + ws.column(focus_col).unwrap().width();
+        let scroll_left = ws.scroll_offset().round() as i32;
+        let scroll_right = scroll_left + vis_w;
+        assert!(
+            col_x >= scroll_left && col_right <= scroll_right,
+            "case {}: focus column [{}, {}] not visible in [{}, {}]",
+            case.name,
+            col_x,
+            col_right,
+            scroll_left,
+            scroll_right
+        );
+
+        if case.migrate_tiled && !case.zero_gaps {
+            assert_eq!(column_width_of(ws, 100), 412, "case: {}", case.name);
+            for &id in case.resident_ids {
+                assert_eq!(column_width_of(ws, id), 625, "case: {}", case.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_reconcile_promoted_primary_preserves_mid_animation_scroll_offset() {
+    let mut config = test_config();
+    config.layout.centering_mode = crate::config::CenteringModeConfig::JustInView;
+    config.layout.center_past_edges = false;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    config.layout.outer_gap_top = 0;
+    config.layout.outer_gap_bottom = 0;
+    config.animation.scroll_duration_ms = 200;
+    config.animation.easing = leopardwm_core_layout::Easing::Linear;
+    config.animation.reduce_motion_on_battery = false;
+
+    let mut state = AppState::new_with_config(config, two_monitors());
+    state.reduce_motion = false;
+
+    let primary_ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    primary_ws.insert_window(100, Some(600)).unwrap();
+
+    let secondary_ws = &mut state.workspaces.get_mut(&2).unwrap()[0];
+    secondary_ws.set_reduce_motion(false);
+    secondary_ws.set_scroll_animation(200, leopardwm_core_layout::Easing::Linear);
+    secondary_ws.insert_window(200, Some(1100)).unwrap();
+    secondary_ws.insert_window(201, Some(1100)).unwrap();
+    secondary_ws.focus_window(201).unwrap();
+    secondary_ws.set_scroll_offset(280.0);
+
+    // Animate back toward column 200 at 0.0 and stop halfway so the live
+    // animated position diverges from the stale backing scroll_offset().
+    secondary_ws.focus_window(200).unwrap();
+    secondary_ws.ensure_focused_visible_animated(1920);
+    assert!(secondary_ws.tick_animation(100));
+    assert_eq!(secondary_ws.effective_scroll_offset(), 140.0);
+    assert_eq!(secondary_ws.scroll_offset(), 280.0);
+
+    let mut promoted = two_monitors()[1].clone();
+    promoted.is_primary = true;
+    promoted.rect = Rect::new(0, 0, 1280, 1080);
+    promoted.work_area = Rect::new(0, 0, 1280, 1040);
+
+    state.reconcile_monitors(vec![promoted]);
+
+    let ws = state.workspaces.get_mut(&2).unwrap().get_mut(0).unwrap();
+    assert_eq!(ws.scroll_offset(), 140.0);
+    assert_eq!(ws.effective_scroll_offset(), 140.0);
+
+    let resident_200 = column_width_of(ws, 200);
+    let resident_201 = column_width_of(ws, 201);
+    let migrated_100 = column_width_of(ws, 100);
+    ws.insert_window(999, None).unwrap();
+    let fresh_width = column_width_of(ws, 999);
+
+    assert_eq!(migrated_100, fresh_width);
+    assert_eq!(resident_200, 733);
+    assert_eq!(resident_201, 733);
+}
+
 fn display_change_focus_state() -> AppState {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     let primary = &mut state.workspaces.get_mut(&1).unwrap()[0];
@@ -17186,6 +18692,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             current_column_index: 0,
                             last_drop_target: None,
                             last_hint_update: None,
+                            preview_reorders: None,
                             removed_from_source: false,
                             preview_mode: crate::state::DragPreviewMode::None,
                             target_column_peers: Vec::new(),
@@ -17196,6 +18703,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             source_left_neighbor: None,
                             source_column_width: Some(500),
                             source_manual_width: false,
+                            reorder_highlight_active: false,
                         };
                         let rect = Rect::new(3840, 0, 500, 500);
                         if mode == "float_drop" {
@@ -17206,9 +18714,9 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             state.workspaces.get_mut(&3).unwrap()[0]
                                 .insert_window(DRAG_PLACEHOLDER_HWND, Some(500))
                                 .unwrap();
-                            state.finalize_drag_merge(100, &drag, 3, &rect);
+                            state.finalize_drag_merge(100, &drag, 3, &rect, None);
                         } else {
-                            state.execute_window_merge(100, &drag, 3, &rect);
+                            state.execute_window_merge(100, &drag, 3, &rect, None);
                         }
                     }
                 }
@@ -18527,6 +20035,85 @@ fn test_startup_banner_high_contrast() {
 }
 
 #[test]
+fn test_startup_banner_power_and_motion_separate() {
+    let cases = [
+        (
+            false,
+            false,
+            "  Motion:   full",
+            "  Motion:   reduced (animations disabled)",
+            "  Power:    neither battery nor power saver",
+            "  Power:    battery or power saver",
+        ),
+        (
+            false,
+            true,
+            "  Motion:   full",
+            "  Motion:   reduced (animations disabled)",
+            "  Power:    battery or power saver",
+            "  Power:    neither battery nor power saver",
+        ),
+        (
+            true,
+            false,
+            "  Motion:   reduced (animations disabled)",
+            "  Motion:   full",
+            "  Power:    neither battery nor power saver",
+            "  Power:    battery or power saver",
+        ),
+        (
+            true,
+            true,
+            "  Motion:   reduced (animations disabled)",
+            "  Motion:   full",
+            "  Power:    battery or power saver",
+            "  Power:    neither battery nor power saver",
+        ),
+    ];
+
+    for (
+        reduce_motion,
+        on_battery_or_saver,
+        expected_motion,
+        opposite_motion,
+        expected_power,
+        opposite_power,
+    ) in cases
+    {
+        let mut info = make_banner_info();
+        info.reduce_motion = reduce_motion;
+        info.on_battery_or_saver = on_battery_or_saver;
+        let banner = format_startup_banner(&info);
+        let ctx =
+            format!("reduce_motion={reduce_motion}, on_battery_or_saver={on_battery_or_saver}");
+        let motion_lines: Vec<&str> = banner
+            .lines()
+            .filter(|line| line.starts_with("  Motion:"))
+            .collect();
+        let power_lines: Vec<&str> = banner
+            .lines()
+            .filter(|line| line.starts_with("  Power:"))
+            .collect();
+        assert_eq!(motion_lines, vec![expected_motion], "{ctx}");
+        assert_eq!(power_lines, vec![expected_power], "{ctx}");
+        assert!(
+            !banner.contains(opposite_motion),
+            "{ctx}: unexpected motion line {opposite_motion:?} in:\n{banner}"
+        );
+        assert!(
+            !banner.contains(opposite_power),
+            "{ctx}: unexpected power line {opposite_power:?} in:\n{banner}"
+        );
+        if !reduce_motion {
+            assert!(
+                !banner.contains("animations disabled"),
+                "{ctx}: full-motion banner must not say animations disabled:\n{banner}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_join_with_timeout_hanging_thread() {
     let mut handle = Some(std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(300));
@@ -18961,6 +20548,7 @@ macro_rules! test_event_loop_ctx {
                 handle: None,
                 hook: None,
                 mapping: HashMap::new(),
+                generation: 0,
                 requested_count: 0,
                 registered_count: 0,
                 failed_binds: Vec::new(),
@@ -19020,9 +20608,135 @@ async fn dispatch_test_input(
                 ctx,
                 leopardwm_platform_win32::HotkeyEvent { id: 42 },
                 captured,
+                ctx.hotkey_state.generation,
             )
             .await;
         }
+    }
+}
+
+#[tokio::test]
+async fn hotkey_reload_preserves_installation_identity() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    for (case, replacement, reload, fresh, expected_focus) in [
+        (
+            "remapped close",
+            Some(IpcCommand::CloseWindow),
+            true,
+            false,
+            0,
+        ),
+        ("removed", None, true, false, 0),
+        (
+            "remapped shutdown",
+            Some(IpcCommand::PanicRevert),
+            true,
+            false,
+            0,
+        ),
+        (
+            "failed reload",
+            Some(IpcCommand::FocusRight),
+            false,
+            false,
+            200,
+        ),
+        ("fresh press", Some(IpcCommand::FocusRight), true, true, 200),
+        ("fresh close", Some(IpcCommand::CloseWindow), true, true, 0),
+    ] {
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        let ws = app.focused_workspace_mut().unwrap();
+        ws.insert_window(0, Some(400)).unwrap();
+        ws.insert_window(200, Some(400)).unwrap();
+        ws.insert_window(300, Some(400)).unwrap();
+        let initial_focus = if reload { 0 } else { 300 };
+        ws.focus_window(initial_focus).unwrap();
+        app.previous_focused_hwnd = Some(initial_focus);
+        app.injected_foreground_hwnd = Some(Some(initial_focus));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+        ctx.hotkey_state.generation = 10;
+        ctx.hotkey_state.mapping.insert(42, IpcCommand::FocusLeft);
+        // The hook stamps each press with the generation of the binds that matched it.
+        let queued = forward_keyboard_event(KeyboardHookEvent::Hotkey(
+            leopardwm_platform_win32::HotkeyEvent { id: 42 },
+            Some(initial_focus),
+            10,
+        ));
+        if reload {
+            // What a successful rebind leaves behind: the hook's new generation and mapping.
+            ctx.hotkey_state.generation = 11;
+            ctx.hotkey_state.mapping.clear();
+            if let Some(command) = replacement {
+                ctx.hotkey_state.mapping.insert(42, command);
+            }
+        }
+        let event = if fresh {
+            forward_keyboard_event(KeyboardHookEvent::Hotkey(
+                leopardwm_platform_win32::HotkeyEvent { id: 42 },
+                Some(0),
+                11,
+            ))
+        } else {
+            queued
+        };
+        let DaemonEvent::Hotkey(event, foreground, generation) = event else {
+            panic!("{case}: expected a hotkey event");
+        };
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let shutdown = handle_hotkey_event(&mut ctx, event, foreground, generation)
+            .with_subscriber(subscriber)
+            .await;
+        assert!(!shutdown, "{case}: requested shutdown");
+        assert_eq!(
+            warnings.load(Ordering::Relaxed),
+            usize::from(case == "fresh close"),
+            "{case}: unexpected warning or close request"
+        );
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .focused_workspace()
+                .unwrap()
+                .focused_window(),
+            Some(expected_focus),
+            "{case}: wrong number of navigation actions"
+        );
     }
 }
 
@@ -19873,6 +21587,91 @@ async fn title_and_uncloak_notify_without_pending_retry_through_event_loop() {
 }
 
 #[tokio::test]
+async fn hover_notification_carries_identity_through_debounce_and_admission() {
+    use crate::event_handler::hover_notification_test::{
+        ADMISSION_NOTIFICATIONS, MISSED_NOTIFICATIONS, NOTIFICATIONS,
+    };
+    use crate::state::TestApplyPlacementsBehavior;
+
+    for (deliver_miss, already_focused) in [(true, false), (false, false), (true, true)] {
+        let mut app = AppState::new_with_config(test_config(), test_monitors());
+        app.config.behavior.focus_follows_mouse = true;
+        app.config.behavior.focus_follows_mouse_delay_ms = 0;
+        app.config.behavior.focus_lock_modifier = "none".into();
+        app.config.behavior.focus_new_windows = false;
+        app.paused = false;
+        app.reduce_motion = true;
+        app.injected_window_info.insert(0, make_test_window_info(0));
+        app.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        let cancelled = app.apply_worker_cancelled.clone();
+        let epoch = app.apply_epoch.clone();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(app));
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
+        let settings_tx = Arc::new(settings_tx);
+        let worker =
+            animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
+                .unwrap();
+        let quit = quit_fallback::QuitFallback::new(
+            cancelled,
+            epoch,
+            || {},
+            |_| {},
+            |_| {},
+            quit_fallback::QuitTiming::default(),
+        );
+        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+
+        MISSED_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        ADMISSION_NOTIFICATIONS.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(0, false, 71)).await;
+        let Some(DaemonEvent::FocusFollowsMouse(request)) =
+            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a focus request");
+        };
+        assert_eq!(
+            request.target,
+            events::FocusFollowsMouseTarget::Window(0, 71)
+        );
+        if deliver_miss {
+            handle_focus_follows_mouse(&mut ctx, request).await;
+        } else {
+            process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(0, false, 72)).await;
+        }
+        assert_eq!(
+            MISSED_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap()),
+            if deliver_miss { vec![(0, 71)] } else { vec![] }
+        );
+        let mut app = state.lock().await;
+        if already_focused {
+            app.previous_focused_hwnd = Some(0);
+        }
+        let outcome = app.try_admit_window_at_with_native_ops(
+            0,
+            crate::event_handler::AdmissionKind::Automatic,
+            None,
+            |_| false,
+            |_| Ok(false),
+        );
+        assert_eq!(outcome, crate::event_handler::AdmitOutcome::Admitted);
+        assert_eq!(
+            ADMISSION_NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap()),
+            if already_focused { vec![] } else { vec![0] }
+        );
+        assert_eq!(
+            NOTIFICATIONS.with(|n| n.borrow_mut().take().unwrap()),
+            if already_focused { vec![0] } else { vec![] }
+        );
+    }
+}
+
+#[tokio::test]
 async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     let mut app = AppState::new_with_config(test_config(), test_monitors());
     app.config.behavior.focus_follows_mouse = true;
@@ -19902,9 +21701,9 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
         quit_fallback::QuitTiming::default(),
     );
     let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false, 1)).await;
     assert!(ctx.focus_follows_mouse_timer.is_some());
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true, 2)).await;
     assert!(ctx.focus_follows_mouse_timer.is_none());
     assert!(
         tokio::time::timeout(Duration::from_millis(150), event_rx.recv())
@@ -19912,7 +21711,7 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
             .is_err()
     );
 
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false, 1)).await;
     let Some(DaemonEvent::FocusFollowsMouse(request)) =
         tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
@@ -19920,12 +21719,12 @@ async fn locked_mouse_enters_cancel_pending_and_invalidate_queued_focus() {
     else {
         panic!("expected a queued focus request");
     };
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, true)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true, 2)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, true, 1)).await;
     handle_focus_follows_mouse(&mut ctx, request).await;
     assert_eq!(state.lock().await.previous_focused_hwnd, None);
 
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(100, false, 1)).await;
     let Some(DaemonEvent::FocusFollowsMouse(request)) =
         tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
@@ -19947,7 +21746,7 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
     schedule_mouse_focus(
         &mut timer,
         &tx,
-        events::FocusFollowsMouseTarget::Window(100),
+        events::FocusFollowsMouseTarget::Window(100, 1),
         200,
         false,
         1,
@@ -19961,7 +21760,7 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
     schedule_mouse_focus(
         &mut timer,
         &tx,
-        events::FocusFollowsMouseTarget::Window(200),
+        events::FocusFollowsMouseTarget::Window(200, 2),
         20,
         false,
         2,
@@ -19973,7 +21772,7 @@ async fn focus_timer_drops_event_if_locked_at_expiry_before_release() {
             .unwrap(),
         Some(DaemonEvent::FocusFollowsMouse(
             events::FocusFollowsMouseRequest {
-                target: events::FocusFollowsMouseTarget::Window(200),
+                target: events::FocusFollowsMouseTarget::Window(200, 2),
                 generation: 2
             }
         ))
@@ -21937,6 +23736,9 @@ fn floating_mismatched_landing_state(owner: &OffscreenResizeOwner, readable: boo
             failed: false,
             unreadable: !readable,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
         &[],
     );
@@ -22255,6 +24057,7 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     current_column_index: 0,
                     last_drop_target: None,
                     last_hint_update: None,
+                    preview_reorders: None,
                     removed_from_source: false,
                     preview_mode: crate::state::DragPreviewMode::None,
                     target_column_peers: Vec::new(),
@@ -22265,6 +24068,7 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     source_left_neighbor: None,
                     source_column_width: None,
                     source_manual_width: false,
+                    reorder_highlight_active: false,
                 });
             }
             "transition" => state.start_layout_transition_with_duration(
@@ -22632,6 +24436,9 @@ fn consume_visible_recheck_landing(
             failed,
             unreadable: !readable && !measurement_deferred,
             measurement_deferred,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
         &[],
     );
@@ -29818,6 +31625,48 @@ fn test_cmd_health_check_paused() {
 }
 
 #[test]
+fn test_cmd_health_check_reports_live_motion_status() {
+    use leopardwm_ipc::MotionStatus;
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let cases = [
+        ("A", true, true, false, false),
+        ("B", false, false, true, true),
+        ("C", false, true, false, true),
+        ("D", true, true, true, true),
+    ];
+
+    for (
+        label,
+        windows_animations_enabled,
+        on_battery_or_saver,
+        reduce_motion_on_battery,
+        reduced,
+    ) in cases
+    {
+        state.windows_animations_enabled = windows_animations_enabled;
+        state.on_battery_or_saver = on_battery_or_saver;
+        state.config.animation.reduce_motion_on_battery = reduce_motion_on_battery;
+        state.reduce_motion = reduced;
+        match state.handle_command(IpcCommand::HealthCheck) {
+            IpcResponse::HealthInfo { motion, .. } => {
+                assert_eq!(
+                    motion,
+                    Some(MotionStatus {
+                        windows_animations_enabled,
+                        on_battery_or_saver,
+                        reduce_motion_on_battery,
+                        reduced,
+                    }),
+                    "state {label}"
+                );
+            }
+            other => panic!("state {label}: Expected HealthInfo, got {:?}", other),
+        }
+    }
+}
+
+#[test]
 fn test_cmd_health_check_elevation_records_sorted_with_daemon_integrity() {
     use leopardwm_ipc::{ElevationBlockReason, ElevationBlockedWindow};
     use leopardwm_platform_win32::ManageBlock;
@@ -31649,7 +33498,7 @@ fn test_cross_row_placeholder_drop_repairs_source_scroll() {
         .insert_window_in_row(DRAG_PLACEHOLDER_HWND, 1, Some(400))
         .unwrap();
     let drag = state.drag_state.take().unwrap();
-    state.finalize_drag_merge(101, &drag, 1, &Rect::new(0, 700, 400, 300));
+    state.finalize_drag_merge(101, &drag, 1, &Rect::new(0, 700, 400, 300), None);
     assert_eq!(
         state
             .focused_workspace()
@@ -31986,6 +33835,7 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: true,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: vec![],
@@ -31996,6 +33846,7 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         source_left_neighbor: None,
         source_column_width: Some(500),
         source_manual_width: false,
+        reorder_highlight_active: false,
     };
     assert!(state.restore_drag_source(&drag));
     let ws = state.focused_workspace().unwrap();
@@ -32055,6 +33906,7 @@ fn test_drag_window_to_empty_row_creates_column() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32065,6 +33917,7 @@ fn test_drag_window_to_empty_row_creates_column() {
         source_left_neighbor: None,
         source_column_width: Some(400),
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     // Move cursor to row 1 (y = 700)
@@ -32074,7 +33927,7 @@ fn test_drag_window_to_empty_row_creates_column() {
     assert_eq!(drag.last_drop_target.map(|t| t.insert_index), Some(0));
 
     // Finalize drop
-    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 400, 400));
+    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 400, 400), None);
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(100), Some((1, 0, 0)));
     assert_eq!(ws.find_window_location_rc(101), Some((0, 0, 0)));
@@ -32109,6 +33962,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32119,6 +33973,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         source_left_neighbor: None,
         source_column_width: Some(400),
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -32135,7 +33990,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
     assert_eq!(drag.last_drop_target.map(|t| t.insert_index), Some(0));
     assert_eq!(drag.last_drop_target.and_then(|t| t.window_slot), Some(1));
 
-    state.finalize_drag_merge(100, &drag, mon, &target);
+    state.finalize_drag_merge(100, &drag, mon, &target, None);
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(200), Some((1, 0, 0)));
     assert_eq!(ws.find_window_location_rc(100), Some((1, 0, 1)));
@@ -32170,6 +34025,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32180,6 +34036,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         source_left_neighbor: None,
         source_column_width: Some(400),
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -32201,6 +34058,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         &drag,
         mon,
         &Rect::new(target.x + target.width + 100, target.y, 400, 400),
+        None,
     );
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(200), Some((1, 0, 0)));
@@ -32237,6 +34095,7 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32247,6 +34106,7 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         source_left_neighbor: None,
         source_column_width: Some(400),
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -32307,6 +34167,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -32317,6 +34178,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         source_left_neighbor: None,
         source_column_width: Some(550),
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
 
     // Move cursor to empty row 1 (y = 700)
@@ -32327,7 +34189,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
     assert_eq!(ws.rows()[1].column(0).unwrap().width(), 550);
 
     let drag = state.drag_state.take().unwrap();
-    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 550, 400));
+    state.finalize_drag_merge(100, &drag, mon, &Rect::new(200, 700, 550, 400), None);
     let ws = state.focused_workspace().unwrap();
     assert_eq!(ws.find_window_location_rc(100), Some((1, 0, 0)));
     // Window in row 1 preserved custom width 550
@@ -33187,7 +35049,7 @@ async fn sticky_slide_rejected_mouse_events_keep_retry_until_a_valid_hover() {
     handle_focus_follows_mouse(
         &mut ctx,
         events::FocusFollowsMouseRequest {
-            target: events::FocusFollowsMouseTarget::Window(200),
+            target: events::FocusFollowsMouseTarget::Window(200, 2),
             generation,
         },
     )
@@ -33198,17 +35060,17 @@ async fn sticky_slide_rejected_mouse_events_keep_retry_until_a_valid_hover() {
     handle_focus_follows_mouse(
         &mut ctx,
         events::FocusFollowsMouseRequest {
-            target: events::FocusFollowsMouseTarget::Window(200),
+            target: events::FocusFollowsMouseTarget::Window(200, 2),
             generation: generation.wrapping_sub(1),
         },
     )
     .await;
     assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
 
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, true, 2)).await;
     assert!(ctx.focus_follows_mouse_timer.is_none());
     assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
-    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, false)).await;
+    process_window_event(&mut ctx, WindowEvent::MouseEnterWindow(200, false, 2)).await;
     assert!(ctx.focus_follows_mouse_timer.is_some());
     assert_eq!(state.lock().await.pending_sticky_refocus, Some(100));
     let Some(DaemonEvent::FocusFollowsMouse(request)) =
@@ -36458,6 +38320,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: false,
         preview_mode: crate::state::DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -36468,6 +38331,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         source_left_neighbor: None,
         source_column_width: Some(600),
         source_manual_width: false,
+        reorder_highlight_active: false,
     };
 
     // Window rect center y = 100 + 900/2 = 550 (row 1 on 1040p work_area), but cursor target_row is 0

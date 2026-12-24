@@ -1,6 +1,6 @@
 use crate::event_handler::{AdmissionKind, AdmitOutcome};
 use crate::layout_apply::LayoutApplyOutcome;
-use crate::monitors::MonitorIdentities;
+use crate::monitors::{AssignedSource, MonitorIdentities};
 use crate::state::AppState;
 use leopardwm_ipc::log_text;
 use leopardwm_ipc::IpcResponse;
@@ -17,6 +17,13 @@ pub(crate) struct TemporaryIgnoreEntry {
     monitor_identity: Option<IgnoreMonitorIdentity>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathedContinuity {
+    Live,
+    MissingOnRetainedHandle,
+    Disconnected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IgnoreMonitorIdentity {
     id: MonitorId,
@@ -24,6 +31,7 @@ struct IgnoreMonitorIdentity {
     path: Option<String>,
     learned_path: Option<String>,
     handle_observed_absent: bool,
+    continuity: PathedContinuity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,22 +346,70 @@ impl AppState {
                 .map(str::to_owned),
             learned_path: None,
             handle_observed_absent: false,
+            continuity: PathedContinuity::Live,
         })
     }
 
-    pub(crate) fn learn_ignore_monitor_paths(
+    pub(crate) fn update_ignore_monitor_identities(
         &mut self,
         new_monitors: &[leopardwm_platform_win32::MonitorInfo],
+        assignments: &std::collections::HashMap<MonitorId, AssignedSource>,
     ) {
         let identities = MonitorIdentities::new(new_monitors);
         for entry in self.temporary_ignores.values_mut() {
-            let Some(identity) = entry
-                .monitor_identity
-                .as_mut()
-                .filter(|identity| identity.path.is_none())
-            else {
+            let Some(identity) = entry.monitor_identity.as_mut() else {
                 continue;
             };
+            if identity.path.is_some() {
+                let mut handle_present =
+                    new_monitors.iter().any(|monitor| monitor.id == identity.id);
+                let confirmed_path_monitor = new_monitors
+                    .iter()
+                    .find(|monitor| identities.usable_path(monitor) == identity.path.as_deref());
+                if let Some(monitor) = confirmed_path_monitor {
+                    identity.id = monitor.id;
+                    identity.handle_observed_absent = false;
+                    identity.continuity = PathedContinuity::Live;
+                    continue;
+                }
+                if identity.continuity != PathedContinuity::Disconnected
+                    && !handle_present
+                    && !identity.handle_observed_absent
+                {
+                    if let Some(&new_id) = assignments.iter().find_map(|(new_id, source)| {
+                        matches!(source, AssignedSource::Live(old_id) if *old_id == identity.id)
+                            .then_some(new_id)
+                    }) {
+                        identity.id = new_id;
+                        handle_present = true;
+                    }
+                }
+                if !handle_present {
+                    identity.handle_observed_absent = true;
+                    if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
+                        identity.continuity = PathedContinuity::Disconnected;
+                    }
+                }
+                if identity.continuity == PathedContinuity::MissingOnRetainedHandle {
+                    if handle_present
+                        && identities.match_live_identity(&identity.name, identity.path.as_deref())
+                            == Some(identity.id)
+                    {
+                        identity.continuity = PathedContinuity::Live;
+                    }
+                } else if identity.continuity == PathedContinuity::Live
+                    && identities
+                        .match_live_identity(&identity.name, identity.path.as_deref())
+                        .is_none()
+                {
+                    identity.continuity = if identity.handle_observed_absent || !handle_present {
+                        PathedContinuity::Disconnected
+                    } else {
+                        PathedContinuity::MissingOnRetainedHandle
+                    };
+                }
+                continue;
+            }
             if identity.handle_observed_absent {
                 continue;
             }
@@ -377,19 +433,27 @@ impl AppState {
             .temporary_ignores
             .get(&hwnd)
             .and_then(|entry| entry.monitor_identity.as_ref());
+        let current_monitor = self.find_window_workspace(hwnd).map(|(id, _)| id);
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let matched_monitor = original_monitor.and_then(|original| {
             let identities = MonitorIdentities::new(&monitors);
-            identities
-                .match_live_identity(&original.name, original.path.as_deref())
-                .or_else(|| {
-                    original
-                        .learned_path
-                        .as_deref()
-                        .and_then(|path| identities.match_live_identity(&original.name, Some(path)))
-                })
+            let use_detached = match original.continuity {
+                PathedContinuity::Live => false,
+                PathedContinuity::MissingOnRetainedHandle => current_monitor != Some(original.id),
+                PathedContinuity::Disconnected => true,
+            };
+            let matched = if use_detached {
+                identities.match_detached_identity(&original.name, original.path.as_deref())
+            } else {
+                identities.match_live_identity(&original.name, original.path.as_deref())
+            };
+            matched.or_else(|| {
+                original
+                    .learned_path
+                    .as_deref()
+                    .and_then(|path| identities.match_live_identity(&original.name, Some(path)))
+            })
         });
-        let current_monitor = self.find_window_workspace(hwnd).map(|(id, _)| id);
         if !matched_monitor
             .zip(current_monitor)
             .is_some_and(|(original, current)| original == current)

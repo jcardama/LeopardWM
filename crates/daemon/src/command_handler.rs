@@ -146,6 +146,7 @@ mod unknown_config_key_health_tests {
             daemon_log: None,
             unknown_config_keys: Some(bounded),
             window_ops: None,
+            motion: None,
         };
         assert!(serde_json::to_vec(&response).unwrap().len() < leopardwm_ipc::MAX_IPC_MESSAGE_SIZE);
         assert_eq!(limit_unknown_config_keys(vec!["short".into()]), ["short"]);
@@ -2953,6 +2954,12 @@ impl AppState {
             window_ops: Some(crate::diagnostic_snapshot::window_ops_report(
                 leopardwm_platform_win32::window_ops::snapshot(),
             )),
+            motion: Some(leopardwm_ipc::MotionStatus {
+                windows_animations_enabled: self.windows_animations_enabled,
+                on_battery_or_saver: self.on_battery_or_saver,
+                reduce_motion_on_battery: self.config.animation.reduce_motion_on_battery,
+                reduced: self.reduce_motion,
+            }),
         }
     }
 

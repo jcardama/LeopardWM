@@ -79,8 +79,8 @@ pub enum WindowEvent {
     /// taskbar toggled between auto-hide and always-on). Reconciled on a
     /// shorter debounce than `DisplayChange` since it settles quickly.
     WorkAreaChanged,
-    /// Mouse cursor entered a window, with focus-lock state captured on entry.
-    MouseEnterWindow(WindowId, bool),
+    /// Mouse cursor entered a window, with focus-lock state and hover identity captured on entry.
+    MouseEnterWindow(WindowId, bool, u64),
     /// Mouse cursor entered the desktop background of a different monitor,
     /// with focus-lock state captured on entry. Lets focus-follows-mouse
     /// switch `focused_monitor` to an empty monitor so workspace commands

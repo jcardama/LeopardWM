@@ -523,6 +523,7 @@ mod response_frame_tests {
             daemon_log: None,
             unknown_config_keys: None,
             window_ops,
+            motion: None,
         };
 
         for (case, report) in [

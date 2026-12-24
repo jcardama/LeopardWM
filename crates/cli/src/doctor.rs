@@ -4,7 +4,7 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use leopardwm_ipc::{
     DaemonLogStatus, ElevationBlockReason, ElevationBlockedWindow, IpcCommand, IpcResponse,
-    NativeSwipeStatus, WindowOpsReport,
+    MotionStatus, NativeSwipeStatus, WindowOpsReport,
 };
 pub(crate) use leopardwm_platform_win32::get_windows_version;
 use std::fs;
@@ -36,6 +36,28 @@ pub(crate) fn native_swipes_check(status: Option<&NativeSwipeStatus>) -> CheckRe
         None => CheckResult::Warn(
             "Native three-finger swipe status unavailable (daemon did not report it; older daemon)"
                 .to_string(),
+        ),
+    }
+}
+
+pub(crate) fn motion_check(status: Option<&MotionStatus>) -> CheckResult {
+    match status {
+        Some(s) => {
+            let on_off = |enabled: bool| if enabled { "on" } else { "off" };
+            CheckResult::Pass(format!(
+                "Motion: {} (Windows animation effects {} when last applied by the daemon; {}; Reduce motion on battery {})",
+                if s.reduced { "reduced" } else { "full" },
+                on_off(s.windows_animations_enabled),
+                if s.on_battery_or_saver {
+                    "on battery or power saver"
+                } else {
+                    "not on battery or power saver"
+                },
+                on_off(s.reduce_motion_on_battery),
+            ))
+        }
+        None => CheckResult::Warn(
+            "Motion status unavailable (daemon did not report it; older daemon)".to_string(),
         ),
     }
 }
@@ -518,6 +540,7 @@ pub(crate) async fn handle_doctor() -> Result<()> {
                 daemon_log,
                 unknown_config_keys,
                 window_ops,
+                motion,
                 uptime_seconds,
                 ..
             }) => {
@@ -540,6 +563,7 @@ pub(crate) async fn handle_doctor() -> Result<()> {
                 .print();
 
                 native_swipes_check(native_swipes.as_ref()).print();
+                motion_check(motion.as_ref()).print();
                 print_daemon_log_check(daemon_log.as_ref(), Some(uptime_seconds));
                 println!(
                     "{}",
@@ -688,6 +712,64 @@ pub(crate) async fn handle_collect_logs() -> Result<()> {
     println!("{}", path.display());
     println!("Daemon data unavailable: {reason}.");
     Ok(())
+}
+
+#[cfg(test)]
+mod motion_check_tests {
+    use super::*;
+
+    #[test]
+    fn motion_check_formats_status_and_handles_missing() {
+        let cases = [
+            (
+                Some(MotionStatus {
+                    windows_animations_enabled: true,
+                    on_battery_or_saver: true,
+                    reduce_motion_on_battery: false,
+                    reduced: false,
+                }),
+                CheckResult::Pass(
+                    "Motion: full (Windows animation effects on when last applied by the daemon; on battery or power saver; Reduce motion on battery off)"
+                        .to_string(),
+                ),
+            ),
+            (
+                Some(MotionStatus {
+                    windows_animations_enabled: false,
+                    on_battery_or_saver: false,
+                    reduce_motion_on_battery: true,
+                    reduced: true,
+                }),
+                CheckResult::Pass(
+                    "Motion: reduced (Windows animation effects off when last applied by the daemon; not on battery or power saver; Reduce motion on battery on)"
+                        .to_string(),
+                ),
+            ),
+            (
+                Some(MotionStatus {
+                    windows_animations_enabled: true,
+                    on_battery_or_saver: true,
+                    reduce_motion_on_battery: true,
+                    reduced: true,
+                }),
+                CheckResult::Pass(
+                    "Motion: reduced (Windows animation effects on when last applied by the daemon; on battery or power saver; Reduce motion on battery on)"
+                        .to_string(),
+                ),
+            ),
+            (
+                None,
+                CheckResult::Warn(
+                    "Motion status unavailable (daemon did not report it; older daemon)"
+                        .to_string(),
+                ),
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(motion_check(input.as_ref()), expected);
+        }
+    }
 }
 
 #[cfg(test)]

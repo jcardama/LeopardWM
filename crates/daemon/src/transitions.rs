@@ -188,10 +188,36 @@ impl AppState {
         true
     }
 
+    /// Start a layout transition that animates live windows directly without
+    /// registering DWM ghost thumbnails (e.g., live tiled column reorder,
+    /// where a topmost thumbnail would draw over the OS-dragged window and
+    /// leave a stationary duplicate behind).
+    pub(crate) fn start_layout_transition_without_ghosts(
+        &mut self,
+        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+    ) -> bool {
+        if self.reduce_motion {
+            self.prepare_layout_geometry();
+            return false;
+        }
+        let duration = self.config.animation.layout_duration_ms;
+        self.start_layout_transition_inner(start_rects, duration, false);
+        true
+    }
+
     pub(crate) fn start_layout_transition_with_duration(
+        &mut self,
+        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+        duration_ms: u64,
+    ) {
+        self.start_layout_transition_inner(start_rects, duration_ms, true);
+    }
+
+    fn start_layout_transition_inner(
         &mut self,
         mut start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
+        allow_ghosts: bool,
     ) {
         // Finalize target geometry before ghosts capture it or interpolation begins.
         self.prepare_layout_geometry();
@@ -232,7 +258,7 @@ impl AppState {
         let mut ghosted_wids = std::collections::HashSet::new();
         // No frame animates or lands a ghost while tiling is paused, so a
         // source cloaked now would stay cloaked until tiling resumes.
-        if self.config.behavior.swap_chain_ghost_animation && !self.paused {
+        if allow_ghosts && self.config.behavior.swap_chain_ghost_animation && !self.paused {
             self.register_ghosts_for_transition(&start_rects, &mut ghosted_wids);
         }
 
@@ -694,8 +720,10 @@ impl AppState {
     }
 
     pub(crate) fn refresh_reduce_motion(&mut self) {
+        let windows_animations_enabled = leopardwm_platform_win32::are_animations_enabled();
+        self.windows_animations_enabled = windows_animations_enabled;
         let should_reduce = reduce_motion_enabled(
-            leopardwm_platform_win32::are_animations_enabled(),
+            windows_animations_enabled,
             self.on_battery_or_saver,
             self.config.animation.reduce_motion_on_battery,
         );

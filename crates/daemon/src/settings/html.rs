@@ -2597,7 +2597,7 @@ function addRuleRow(r) {
         '<div class="menu-item has-sub rule-workspace" data-value="' + ws + '">' +
           '<span class="menu-label" data-i18n="settings.text.open_on_workspace">' + escHtml(t('settings.text.open_on_workspace')) + '</span><span class="menu-value">' + escHtml(ws === '' ? t('settings.text.none') : ws) + '</span>' + menuArrow +
           '<div class="menu-sub">' + wsRadios + '</div></div>' +
-        '<div class="menu-item input-row"><span class="menu-label" data-i18n="settings.text.max_width">' + escHtml(t('settings.text.max_width')) + '</span>' +
+        '<div class="menu-item input-row" data-i18n-title="settings.text.max_width_tooltip" title="' + escAttr(t('settings.text.max_width_tooltip')) + '"><span class="menu-label" data-i18n="settings.text.max_width">' + escHtml(t('settings.text.max_width')) + '</span>' +
           '<input type="number" min="1" step="1" class="rule-max-width opt-num" placeholder="-" value="' + escAttr(maxWidth) + '"></div>' +
         '<div class="menu-item input-row"><span class="menu-label" data-i18n="settings.text.max_height">' + escHtml(t('settings.text.max_height')) + '</span>' +
           '<input type="number" min="1" step="1" class="rule-max-height opt-num" placeholder="-" value="' + escAttr(maxHeight) + '"></div>' +
@@ -2605,7 +2605,7 @@ function addRuleRow(r) {
           '<input type="number" min="1" class="rule-slot opt-num" placeholder="-" value="' + slot + '"></div>' +
         '<div class="menu-item input-row"><span class="menu-label" data-i18n="settings.text.open_on_row">' + escHtml(t('settings.text.open_on_row')) + '</span>' +
           '<input type="number" min="1" max="4" class="rule-row opt-num" placeholder="-" value="' + row + '"></div>' +
-        '<div class="menu-item input-row"><span class="menu-label" data-i18n="settings.text.column_width">' + escHtml(t('settings.text.column_width')) + '</span>' +
+        '<div class="menu-item input-row" data-i18n-title="settings.text.column_width_tooltip" title="' + escAttr(t('settings.text.column_width_tooltip')) + '"><span class="menu-label" data-i18n="settings.text.column_width">' + escHtml(t('settings.text.column_width')) + '</span>' +
           '<input type="number" min="0.05" max="1" step="any" class="rule-column-width opt-num" data-i18n-placeholder="settings.text.auto" placeholder="' + escAttr(t('settings.text.auto')) + '" value="' + escAttr(columnWidth) + '"></div>' +
         '<div class="rule-column-width-error" role="alert" aria-live="polite" hidden></div>' +
         '<div class="menu-sep"></div>' +

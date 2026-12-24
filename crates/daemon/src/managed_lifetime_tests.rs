@@ -727,6 +727,7 @@ fn removed_tiled_drag(hwnd: u64) -> DragState {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: true,
         preview_mode: DragPreviewMode::None,
         target_column_peers: Vec::new(),
@@ -737,6 +738,7 @@ fn removed_tiled_drag(hwnd: u64) -> DragState {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     }
 }
 

@@ -54,10 +54,12 @@ fn old_health_info_parses_without_new_fields() {
             daemon_log,
             unknown_config_keys,
             window_ops,
+            motion,
             ..
         } => {
             assert_eq!(unknown_config_keys, None);
             assert_eq!(window_ops, None);
+            assert_eq!(motion, None);
             assert!(elevation_blocked_windows.is_empty());
             assert_eq!(daemon_integrity, None);
             assert_eq!(elevation_blocked_records, None);
@@ -90,6 +92,7 @@ fn new_health_info_legacy_field_readable_by_old_shape() {
         }),
         unknown_config_keys: Some(vec![]),
         window_ops: Some(WindowOpsReport::default()),
+        motion: None,
     };
     let json = serde_json::to_value(&resp).unwrap();
     assert_eq!(json["elevation_blocked_windows"][0][0], 16);
@@ -247,6 +250,63 @@ enum OldRecord {
         is_floating: bool,
         is_sticky: bool,
     },
+}
+
+#[test]
+fn health_info_motion_round_trips_and_omits_when_none() {
+    let motion = MotionStatus {
+        windows_animations_enabled: true,
+        on_battery_or_saver: true,
+        reduce_motion_on_battery: false,
+        reduced: false,
+    };
+    let with_motion = IpcResponse::HealthInfo {
+        healthy: true,
+        uptime_seconds: 5,
+        total_windows: 2,
+        monitors: 1,
+        paused: false,
+        thumbnail_register_balance: 0,
+        elevation_blocked_windows: vec![],
+        daemon_integrity: None,
+        elevation_blocked_records: None,
+        native_swipes: None,
+        daemon_log: None,
+        unknown_config_keys: None,
+        window_ops: None,
+        motion: Some(motion.clone()),
+    };
+    let json = serde_json::to_value(&with_motion).unwrap();
+    assert_eq!(
+        json["motion"],
+        serde_json::json!({
+            "windows_animations_enabled": true,
+            "on_battery_or_saver": true,
+            "reduce_motion_on_battery": false,
+            "reduced": false,
+        })
+    );
+    let decoded: IpcResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, with_motion);
+
+    let without_motion = IpcResponse::HealthInfo {
+        healthy: true,
+        uptime_seconds: 5,
+        total_windows: 2,
+        monitors: 1,
+        paused: false,
+        thumbnail_register_balance: 0,
+        elevation_blocked_windows: vec![],
+        daemon_integrity: None,
+        elevation_blocked_records: None,
+        native_swipes: None,
+        daemon_log: None,
+        unknown_config_keys: None,
+        window_ops: None,
+        motion: None,
+    };
+    let json_none = serde_json::to_value(&without_motion).unwrap();
+    assert!(json_none.get("motion").is_none());
 }
 
 #[test]

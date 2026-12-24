@@ -588,6 +588,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
         current_column_index: 0,
         last_drop_target: None,
         last_hint_update: None,
+        preview_reorders: None,
         removed_from_source: true,
         preview_mode: DragPreviewMode::Body,
         target_column_peers: Vec::new(),
@@ -598,6 +599,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
         source_left_neighbor: None,
         source_column_width: None,
         source_manual_width: false,
+        reorder_highlight_active: false,
     });
     state.publish_workspace_state_if_changed();
     assert!(records(&state).iter().any(|r| matches!(r, R::Window { monitor_device_name, hwnd: 10, row_index: Some(1), .. } if monitor_device_name == "DISPLAY1")));

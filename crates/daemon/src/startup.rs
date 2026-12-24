@@ -69,16 +69,18 @@ pub fn format_startup_banner(info: &StartupInfo) -> String {
         writeln!(out, "  Warning:  {}", w).unwrap();
     }
     writeln!(out, "  Logs:     {}", info.log_path).unwrap();
-    if info.reduce_motion {
-        writeln!(out, "  Motion:   reduced (animations disabled)").unwrap();
-    }
-    if info.on_battery_or_saver {
-        writeln!(
-            out,
-            "  Power:    battery / power saver (animations disabled)"
-        )
-        .unwrap();
-    }
+    let motion = if info.reduce_motion {
+        "reduced (animations disabled)"
+    } else {
+        "full"
+    };
+    writeln!(out, "  Motion:   {motion}").unwrap();
+    let power = if info.on_battery_or_saver {
+        "battery or power saver"
+    } else {
+        "neither battery nor power saver"
+    };
+    writeln!(out, "  Power:    {power}").unwrap();
     if info.high_contrast {
         writeln!(out, "  Display:  high contrast").unwrap();
     }

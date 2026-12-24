@@ -11,7 +11,7 @@ use crate::{
 };
 use std::cell::Cell;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Mutex, MutexGuard,
 };
 use std::thread::JoinHandle;
@@ -41,8 +41,9 @@ pub struct HotkeyBind {
 /// Event produced by the global keyboard hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardHookEvent {
-    /// A configured hotkey matched.
-    Hotkey(HotkeyEvent, Option<u64>),
+    /// A configured hotkey matched. The last field is the binding generation
+    /// of the binds that matched it, which a later `rebind` supersedes.
+    Hotkey(HotkeyEvent, Option<u64>, u64),
     /// A Settings recorder captured a chord.
     Recorded { modifiers: Modifiers, vk: u32 },
 }
@@ -187,7 +188,34 @@ pub(crate) fn stop_hook_thread(thread_id: u32, thread: Option<JoinHandle<()>>) {
 static KEYBOARD_OWNER: HookOwner = HookOwner::new();
 static HOOK_SENDER: std::sync::Mutex<Option<mpsc::Sender<KeyboardHookEvent>>> =
     std::sync::Mutex::new(None);
-static HOOK_BINDS: std::sync::Mutex<Vec<HotkeyBind>> = std::sync::Mutex::new(Vec::new());
+
+/// The binds the hook matches, with the generation that stamps whatever they
+/// match. A decision reads both under one lock, so a hotkey is always stamped
+/// with the generation of the binds that matched it.
+struct HookBindings {
+    binds: Vec<HotkeyBind>,
+    generation: u64,
+}
+
+/// Advanced by every claim and every `rebind`, so no binding generation is
+/// ever reused. 0 stays free for "no hook".
+static NEXT_BINDING_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+impl HookBindings {
+    const EMPTY: Self = Self {
+        binds: Vec::new(),
+        generation: 0,
+    };
+
+    fn next(binds: Vec<HotkeyBind>) -> Self {
+        Self {
+            binds,
+            generation: NEXT_BINDING_GENERATION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+static HOOK_BINDS: std::sync::Mutex<HookBindings> = std::sync::Mutex::new(HookBindings::EMPTY);
 #[derive(Default)]
 struct HeldKeys {
     physical: Vec<i32>,
@@ -326,10 +354,15 @@ enum Action {
     },
     RecordingControl,
     Swallow,
+    /// `generation` and `overview_action` come from the bind that matched, read
+    /// at decision time. A `rebind` before the action is routed or sent must
+    /// not change what this key press does.
     SwallowHotkey {
         event: HotkeyEvent,
         emit: bool,
         mask: Option<u16>,
+        generation: u64,
+        overview_action: Option<crate::overview::OverviewAction>,
     },
     SwallowRecorded {
         modifiers: Modifiers,
@@ -401,7 +434,7 @@ fn decide(
     vk: u32,
     held: Modifiers,
     recording: bool,
-    binds: &[HotkeyBind],
+    bindings: &HookBindings,
     fn_mask: u16,
     fn_held: u16,
     recording_fn_held: u16,
@@ -460,11 +493,18 @@ fn decide(
         return Action::Swallow;
     }
 
+    // A rebind can end a held F-key's modifier role. Its press was swallowed and
+    // so is its release, so its repeats are too: the app must never see a down
+    // without its up.
+    if !is_new_press && fn_mod_bit(vk).is_some_and(|bit| fn_held & bit != 0) {
+        return Action::Swallow;
+    }
+
     if alt_gr {
         return Action::Pass;
     }
 
-    if let Some(bind) = find_bind(binds, held, vk) {
+    if let Some(bind) = find_bind(&bindings.binds, held, vk) {
         return Action::SwallowHotkey {
             event: HotkeyEvent { id: bind.id },
             emit: is_new_press,
@@ -473,6 +513,8 @@ fn decide(
             } else {
                 None
             },
+            generation: bindings.generation,
+            overview_action: bind.overview_action,
         };
     }
 
@@ -500,7 +542,7 @@ fn retain_overview_press(
                 action,
                 Action::SwallowHotkey { .. }
                     | Action::SwallowOverview {
-                        input: crate::overview::OverviewInput::Action(_),
+                        input: crate::overview::OverviewInput::Action(..),
                         ..
                     }
             )
@@ -523,7 +565,6 @@ fn route_overview_action(
     vk: u32,
     action: Action,
     overview_active: bool,
-    overview_action: Option<crate::overview::OverviewAction>,
 ) -> Action {
     use crate::overview::OverviewInput;
 
@@ -532,14 +573,16 @@ fn route_overview_action(
     }
     match action {
         Action::SwallowHotkey {
-            emit: true, mask, ..
+            emit: true,
+            mask,
+            generation,
+            overview_action: Some(overview_action),
+            ..
         } => {
-            if let Some(action) = overview_action {
-                return Action::SwallowOverview {
-                    input: OverviewInput::Action(action),
-                    mask,
-                };
-            }
+            return Action::SwallowOverview {
+                input: OverviewInput::Action(overview_action, generation),
+                mask,
+            };
         }
         Action::Pass
             if native_key_down && matches!(vk, 0x1B | 0x0D | 0x25..=0x28 | 0x31..=0x39) =>
@@ -574,7 +617,29 @@ pub fn set_recording(enabled: bool) {
 pub struct KeyboardHookHandle {
     thread_id: u32,
     generation: u64,
+    binding_generation: u64,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeyboardHookHandle {
+    /// The binding generation the install published. `rebind` returns the
+    /// later ones.
+    pub fn initial_binding_generation(&self) -> u64 {
+        self.binding_generation
+    }
+
+    /// Replace the running hook's binds in place and return their new binding
+    /// generation, or `None` if this handle no longer owns the hook, in which
+    /// case nothing changed and the caller must install a new hook.
+    ///
+    /// Nothing else changes: held keys, overview press ownership, held
+    /// F13-F24 modifiers, recording state and the event channel follow the
+    /// physical keyboard, not the binds. Reinstalling resets them and loses any
+    /// key release that lands between the old hook and the new one. A hotkey
+    /// decided before this call keeps the generation it was stamped with.
+    pub fn rebind(&self, binds: Vec<HotkeyBind>) -> Option<u64> {
+        KEYBOARD_OWNER.commit_for(self.generation, || publish_bindings(binds))
+    }
 }
 
 impl Drop for KeyboardHookHandle {
@@ -608,31 +673,51 @@ fn reset_held_keys() {
     HOOK_RECORDING.store(false, Ordering::SeqCst);
 }
 
-/// Become the keyboard hook's owner with a fresh state, or `None` if a hook is
-/// already installed.
-fn claim_keyboard_owner(
-    binds: Vec<HotkeyBind>,
-    sender: mpsc::Sender<KeyboardHookEvent>,
-) -> Option<u64> {
+/// The binding generation of the binds the hook matches now, 0 when no hook is
+/// installed. A mapped overview action decided under another generation is
+/// stale: a `rebind` has replaced the binds that produced it.
+pub(crate) fn current_binding_generation() -> u64 {
+    HOOK_BINDS
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex)
+        .generation
+}
+
+/// Replace the binds and the F13-F24 modifier mask they imply, and return the
+/// binding generation that now stamps what they match. Rust-only: callers hold
+/// the owner lock.
+fn publish_bindings(binds: Vec<HotkeyBind>) -> u64 {
     let fn_mod_mask = binds
         .iter()
         .fold(0u16, |mask, b| mask | b.modifiers.fn_mods);
-    KEYBOARD_OWNER.claim(|| {
-        *HOOK_SENDER.lock().unwrap_or_else(recover_poisoned_mutex) = Some(sender);
-        *HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex) = binds;
-        *HOOK_FN_MOD_MASK
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex) = fn_mod_mask;
-        reset_held_keys();
-    })
+    let bindings = HookBindings::next(binds);
+    let generation = bindings.generation;
+    *HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex) = bindings;
+    *HOOK_FN_MOD_MASK
+        .lock()
+        .unwrap_or_else(recover_poisoned_mutex) = fn_mod_mask;
+    generation
+}
+
+/// Become the keyboard hook's owner with a fresh state, or `None` if a hook is
+/// already installed. Returns the owner generation and the binding generation.
+fn claim_keyboard_owner(
+    binds: Vec<HotkeyBind>,
+    sender: mpsc::Sender<KeyboardHookEvent>,
+) -> Option<(u64, u64)> {
+    let mut binding_generation = 0;
+    KEYBOARD_OWNER
+        .claim(|| {
+            *HOOK_SENDER.lock().unwrap_or_else(recover_poisoned_mutex) = Some(sender);
+            binding_generation = publish_bindings(binds);
+            reset_held_keys();
+        })
+        .map(|owner| (owner, binding_generation))
 }
 
 fn clear_keyboard_state() {
     *HOOK_SENDER.lock().unwrap_or_else(recover_poisoned_mutex) = None;
-    HOOK_BINDS
-        .lock()
-        .unwrap_or_else(recover_poisoned_mutex)
-        .clear();
+    *HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex) = HookBindings::EMPTY;
     *HOOK_FN_MOD_MASK
         .lock()
         .unwrap_or_else(recover_poisoned_mutex) = 0;
@@ -665,7 +750,7 @@ fn install_keyboard_hook_with(
 ) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
     let count = binds.len();
     let (tx, rx) = mpsc::channel();
-    let generation = claim_keyboard_owner(binds, tx).ok_or_else(|| {
+    let (generation, binding_generation) = claim_keyboard_owner(binds, tx).ok_or_else(|| {
         Win32Error::HookInstallFailed(
             "Keyboard hook already installed - drop existing handle first".to_string(),
         )
@@ -693,6 +778,7 @@ fn install_keyboard_hook_with(
         KeyboardHookHandle {
             thread_id,
             generation,
+            binding_generation,
             thread: Some(thread),
         },
         rx,
@@ -896,23 +982,7 @@ fn route_key(
     overview_open: bool,
 ) -> Action {
     let overview_active = overview_open && !HOOK_RECORDING.load(Ordering::SeqCst);
-    let overview_action = if let Action::SwallowHotkey { event, .. } = action {
-        HOOK_BINDS
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex)
-            .iter()
-            .find(|bind| bind.id == event.id)
-            .and_then(|bind| bind.overview_action)
-    } else {
-        None
-    };
-    let action = route_overview_action(
-        native_key_down,
-        vk,
-        action,
-        overview_active,
-        overview_action,
-    );
+    let action = route_overview_action(native_key_down, vk, action, overview_active);
     retain_overview_press(
         msg,
         vk,
@@ -938,7 +1008,7 @@ fn decide_key_up(kb: &KBDLLHOOKSTRUCT, recording: bool) -> Action {
         vk,
         Modifiers::default(),
         recording,
-        &[],
+        &HookBindings::EMPTY,
         0,
         fn_held,
         recording_fn_held,
@@ -977,17 +1047,15 @@ fn decide_key_down(
     let fn_mask = *HOOK_FN_MOD_MASK
         .lock()
         .unwrap_or_else(recover_poisoned_mutex);
-    let is_new_press = if is_modifier_vk(vk as i32)
-        || (fn_mod_bit(vk).is_some()
-            && (recording || fn_mod_bit(vk).is_some_and(|bit| fn_mask & bit != 0)))
-    {
-        false
-    } else {
-        HOOK_HELD
+    let acts_as_fn_modifier = fn_mod_bit(vk).is_some_and(|bit| recording || fn_mask & bit != 0);
+    // A held F13-F24 modifier is tracked too, though it never counts as a press:
+    // if a `rebind` turns it into a trigger, its repeat must not be a new press.
+    let is_new_press = !is_modifier_vk(vk as i32)
+        && HOOK_HELD
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .press(vk as i32, injected)
-    };
+        && !acts_as_fn_modifier;
 
     if is_new_press && kb.dwExtraInfo != crate::user_press::SELF_INJECTED_INPUT_TAG {
         crate::user_press::record_user_press();
@@ -1015,7 +1083,7 @@ fn decide_key_down(
         .lock()
         .unwrap_or_else(recover_poisoned_mutex);
     held.fn_mods = fn_held | recording_fn_held;
-    let binds = HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex);
+    let bindings = HOOK_BINDS.lock().unwrap_or_else(recover_poisoned_mutex);
     let pending_recorded_vk = *HOOK_RECORDED_PENDING
         .lock()
         .unwrap_or_else(recover_poisoned_mutex);
@@ -1024,7 +1092,7 @@ fn decide_key_down(
         vk,
         held,
         recording,
-        &binds,
+        &bindings,
         fn_mask,
         fn_held,
         recording_fn_held,
@@ -1032,7 +1100,7 @@ fn decide_key_down(
         alt_gr,
         pending_recorded_vk,
     );
-    drop(binds);
+    drop(bindings);
     action
 }
 
@@ -1043,8 +1111,11 @@ fn commit_action_if_owner(action: Action, foreground: Option<u64>) -> bool {
     KEYBOARD_OWNER
         .commit(|| match action {
             Action::SwallowHotkey {
-                event, emit: true, ..
-            } => send_event(KeyboardHookEvent::Hotkey(event, foreground)),
+                event,
+                emit: true,
+                generation,
+                ..
+            } => send_event(KeyboardHookEvent::Hotkey(event, foreground, generation)),
             Action::SwallowRecorded { modifiers, vk, .. } => {
                 send_event(KeyboardHookEvent::Recorded { modifiers, vk });
                 // One-shot capture closes the swallow window before JS posts its stop event.
@@ -1210,6 +1281,17 @@ impl Drop for BoundThread {
     }
 }
 
+/// An installed hook with no OS hook behind it, for tests that need a live
+/// binding generation. Hold `HOOK_STATE_TEST_LOCK` while it exists.
+#[cfg(test)]
+pub(crate) fn install_idle_hook(
+    binds: Vec<HotkeyBind>,
+) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
+    install_keyboard_hook_with(binds, HOOK_TEST_WAIT, |generation, startup| {
+        fake_hook_thread(generation, startup, || {})
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,14 +1306,6 @@ mod tests {
         }
     }
 
-    fn install_idle_hook(
-        binds: Vec<HotkeyBind>,
-    ) -> Result<(KeyboardHookHandle, mpsc::Receiver<KeyboardHookEvent>), Win32Error> {
-        install_keyboard_hook_with(binds, TEST_WAIT, |generation, startup| {
-            fake_hook_thread(generation, startup, || {})
-        })
-    }
-
     /// Owns the keyboard hook state on the calling thread, as a hook thread does.
     struct OwnedHook {
         generation: u64,
@@ -1241,13 +1315,22 @@ mod tests {
     impl OwnedHook {
         fn claim() -> Self {
             let (sender, _receiver) = mpsc::channel();
-            let generation =
+            let (generation, _) =
                 claim_keyboard_owner(Vec::new(), sender).expect("keyboard hook slot is free");
             Self {
                 generation,
                 _bound: BoundThread::new(generation),
             }
         }
+    }
+
+    /// Swap the binds the claimed hook matches, keeping its binding generation.
+    fn set_binds(binds: Vec<HotkeyBind>) {
+        HOOK_BINDS.lock().unwrap().binds = binds;
+    }
+
+    fn binding_generation() -> u64 {
+        HOOK_BINDS.lock().unwrap().generation
     }
 
     impl Drop for OwnedHook {
@@ -1396,6 +1479,8 @@ mod tests {
                 },
                 emit: true,
                 mask: None,
+                generation: replaced.replacement.initial_binding_generation(),
+                overview_action: None,
             }),
             "a stale key-down must not consume the replacement's first press"
         );
@@ -1406,6 +1491,8 @@ mod tests {
             event: HotkeyEvent { id: 7 },
             emit: true,
             mask: Some(VK_MENU_MASK),
+            generation: 5,
+            overview_action: None,
         }
     }
 
@@ -1483,7 +1570,11 @@ mod tests {
         );
         assert!(matches!(
             replaced.events.try_recv(),
-            Ok(KeyboardHookEvent::Hotkey(HotkeyEvent { id: 7 }, Some(123)))
+            Ok(KeyboardHookEvent::Hotkey(
+                HotkeyEvent { id: 7 },
+                Some(123),
+                5
+            ))
         ));
     }
 
@@ -1553,6 +1644,8 @@ mod tests {
                     event: HotkeyEvent { id: mapped.id },
                     emit: true,
                     mask: None,
+                    generation: binding_generation(),
+                    overview_action: Some(navigate),
                 },
             ),
             // The overview opened after matching began: the key goes to it.
@@ -1560,13 +1653,13 @@ mod tests {
                 false,
                 true,
                 Action::SwallowOverview {
-                    input: crate::overview::OverviewInput::Action(navigate),
+                    input: crate::overview::OverviewInput::Action(navigate, binding_generation()),
                     mask: None,
                 },
             ),
         ] {
             reset_held_keys();
-            *HOOK_BINDS.lock().unwrap() = vec![mapped];
+            set_binds(vec![mapped]);
             HOOK_OVERVIEW_HELD.lock().unwrap().push(0x50);
 
             let matched = decide_key_if_owner(
@@ -1599,7 +1692,7 @@ mod tests {
         let owner = OwnedHook::claim();
         let modifiers = ctrl_alt();
         let (mapped, _) = overview_mapped_bind(modifiers);
-        *HOOK_BINDS.lock().unwrap() = vec![mapped];
+        set_binds(vec![mapped]);
         let matched = decide_key_if_owner(
             KeyMsg::Down,
             &self_injected_key(0x48),
@@ -1751,7 +1844,7 @@ mod tests {
         let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
         let _owner = OwnedHook::claim();
         let modifiers = ctrl_alt();
-        *HOOK_BINDS.lock().unwrap() = vec![bind(modifiers, 0x48)];
+        set_binds(vec![bind(modifiers, 0x48)]);
         let events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let press = || {
             decide_key_if_owner(
@@ -1822,6 +1915,8 @@ mod tests {
                 },
                 emit: true,
                 mask: None,
+                generation: replacement.initial_binding_generation(),
+                overview_action: None,
             })
         );
     }
@@ -1894,7 +1989,7 @@ mod tests {
             let result = install_keyboard_hook_with(vec![bind(ctrl_alt(), 0x48)], TEST_WAIT, spawn);
             assert!(matches!(result, Err(Win32Error::HookInstallFailed(_))));
             assert!(HOOK_SENDER.lock().unwrap().is_none());
-            assert!(HOOK_BINDS.lock().unwrap().is_empty());
+            assert!(HOOK_BINDS.lock().unwrap().binds.is_empty());
         }
         assert!(
             install_idle_hook(Vec::new()).is_ok(),
@@ -1995,7 +2090,7 @@ mod tests {
             ..Default::default()
         };
         let bind = bind(modifiers, 0x48);
-        *HOOK_BINDS.lock().unwrap() = vec![bind];
+        set_binds(vec![bind]);
         let physical = test_key(0x48, false);
         let injected = test_key(0x48, true);
         assert_eq!(
@@ -2008,6 +2103,8 @@ mod tests {
                 event: HotkeyEvent { id: bind.id },
                 emit: true,
                 mask: None,
+                generation: binding_generation(),
+                overview_action: None,
             }
         );
         release_key(&physical);
@@ -2029,7 +2126,7 @@ mod tests {
             decide_key_down(&injected, false, modifiers, false),
             Action::SwallowHotkey { emit: false, .. }
         ));
-        HOOK_BINDS.lock().unwrap().clear();
+        set_binds(Vec::new());
         reset_held_keys();
     }
 
@@ -2044,7 +2141,7 @@ mod tests {
             alt: true,
             ..Default::default()
         };
-        *HOOK_BINDS.lock().unwrap() = vec![bind(modifiers, 0x48)];
+        set_binds(vec![bind(modifiers, 0x48)]);
         let physical = test_key(0x48, false);
         let injected = test_key(0x48, true);
         assert!(matches!(
@@ -2067,8 +2164,16 @@ mod tests {
             decide_key_down(&physical, false, modifiers, false),
             Action::SwallowHotkey { emit: true, .. }
         ));
-        HOOK_BINDS.lock().unwrap().clear();
+        set_binds(Vec::new());
         reset_held_keys();
+    }
+
+    /// Binds as `decide` reads them, stamped with generation 0.
+    fn bindings(binds: &[HotkeyBind]) -> HookBindings {
+        HookBindings {
+            binds: binds.to_vec(),
+            generation: 0,
+        }
     }
 
     fn win_ctrl() -> Modifiers {
@@ -2111,7 +2216,8 @@ mod tests {
         assert!(HOOK_OVERVIEW_HELD.lock().unwrap().is_empty());
 
         let modifiers = win_ctrl();
-        let binds = [bind(modifiers, 0x48)];
+        let (mapped, navigate) = overview_mapped_bind(modifiers);
+        let binds = [mapped];
         for expected_emit in [false, true] {
             let is_new_press = !HOOK_HELD.lock().unwrap().physical.contains(&0x48);
             let action = decide(
@@ -2119,7 +2225,7 @@ mod tests {
                 0x48,
                 modifiers,
                 false,
-                &binds,
+                &bindings(&binds),
                 0,
                 0,
                 0,
@@ -2127,15 +2233,7 @@ mod tests {
                 false,
                 None,
             );
-            let routed = route_overview_action(
-                true,
-                0x48,
-                action,
-                false,
-                Some(crate::overview::OverviewAction::Navigate(
-                    crate::overview::OverviewDirection::Right,
-                )),
-            );
+            let routed = route_overview_action(true, 0x48, action, false);
             assert_eq!(
                 retain_overview_press(
                     KeyMsg::Down,
@@ -2148,6 +2246,8 @@ mod tests {
                     event: HotkeyEvent { id: binds[0].id },
                     emit: expected_emit,
                     mask: None,
+                    generation: 0,
+                    overview_action: Some(navigate),
                 }
             );
             assert_eq!(
@@ -2169,10 +2269,12 @@ mod tests {
     fn navigation_and_enter_share_ordered_overview_ingress() {
         use crate::overview::{OverviewAction, OverviewDirection, OverviewInput};
         let navigate = OverviewAction::Navigate(OverviewDirection::Right);
-        let hotkey = Action::SwallowHotkey {
+        let hotkey = |overview_action| Action::SwallowHotkey {
             event: HotkeyEvent { id: 123 },
             emit: true,
             mask: None,
+            generation: 7,
+            overview_action,
         };
         for mapped in [
             navigate,
@@ -2181,30 +2283,30 @@ mod tests {
             OverviewAction::Noop,
         ] {
             let mut queued = Vec::new();
-            for (vk, action, metadata) in [(0x48, hotkey, Some(mapped)), (0x0D, Action::Pass, None)]
-            {
-                match route_overview_action(true, vk, action, true, metadata) {
+            for (vk, action) in [(0x48, hotkey(Some(mapped))), (0x0D, Action::Pass)] {
+                match route_overview_action(true, vk, action, true) {
                     Action::SwallowOverview { input, .. } => queued.push(input),
                     other => panic!("overview input escaped the ordered queue: {other:?}"),
                 }
             }
             assert_eq!(
                 queued,
-                [OverviewInput::Action(mapped), OverviewInput::Key(0x0D)]
+                [OverviewInput::Action(mapped, 7), OverviewInput::Key(0x0D)],
+                "a mapped action keeps the binding generation the hook stamped on it"
             );
             assert_eq!(
-                route_overview_action(true, 0x48, hotkey, false, Some(mapped)),
-                hotkey,
+                route_overview_action(true, 0x48, hotkey(Some(mapped)), false),
+                hotkey(Some(mapped)),
                 "hidden, closing, or non-foreground overview keeps normal command dispatch"
             );
         }
-        assert_eq!(OverviewInput::Action(navigate).key(), 0x27);
+        assert_eq!(OverviewInput::Action(navigate, 7).key(), 0x27);
         assert_eq!(
-            route_overview_action(true, 0x48, hotkey, true, None),
-            hotkey
+            route_overview_action(true, 0x48, hotkey(None), true),
+            hotkey(None)
         );
         assert_eq!(
-            route_overview_action(false, 0x0D, Action::Pass, true, None),
+            route_overview_action(false, 0x0D, Action::Pass, true),
             Action::Pass
         );
     }
@@ -2216,7 +2318,7 @@ mod tests {
             let active = crate::overview::foreground_input_target(hwnd, foreground).is_some();
             assert_eq!(active, expected_active);
             for vk in [0x0D, 0x1B, 0x25, 0x28, 0x31] {
-                let routed = route_overview_action(true, vk, Action::Pass, active, None);
+                let routed = route_overview_action(true, vk, Action::Pass, active);
                 if expected_active {
                     assert!(matches!(routed, Action::SwallowOverview { .. }));
                 } else {
@@ -2275,10 +2377,8 @@ mod tests {
         *HOOK_FN_MOD_MASK.lock().unwrap() = 0;
     }
 
-    #[test]
-    fn hook_install_reset_clears_every_held_key_tracker() {
-        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
-        reset_held_keys();
+    /// Put every tracker a hook replacement resets into a non-default state.
+    fn set_transient_hook_state() {
         HOOK_HELD.lock().unwrap().press(0x48, false);
         HOOK_HELD.lock().unwrap().press(0x49, true);
         HOOK_OVERVIEW_HELD.lock().unwrap().push(0x48);
@@ -2286,7 +2386,9 @@ mod tests {
         *HOOK_RECORDING_FN_HELD.lock().unwrap() = 2;
         *HOOK_RECORDED_PENDING.lock().unwrap() = Some(0x49);
         HOOK_RECORDING.store(true, Ordering::SeqCst);
-        reset_held_keys();
+    }
+
+    fn assert_hook_state_clear() {
         assert!(HOOK_HELD.lock().unwrap().physical.is_empty());
         assert!(HOOK_HELD.lock().unwrap().injected.is_empty());
         assert!(HOOK_OVERVIEW_HELD.lock().unwrap().is_empty());
@@ -2294,6 +2396,319 @@ mod tests {
         assert_eq!(*HOOK_RECORDING_FN_HELD.lock().unwrap(), 0);
         assert_eq!(*HOOK_RECORDED_PENDING.lock().unwrap(), None);
         assert!(!HOOK_RECORDING.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn hook_install_reset_clears_every_held_key_tracker() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
+        set_transient_hook_state();
+        reset_held_keys();
+        assert_hook_state_clear();
+    }
+
+    #[test]
+    fn claim_and_retire_clear_all_hook_state_and_binding_generations_only_grow() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        reset_held_keys();
+        let (first, _first_events) = install_idle_hook(vec![bind(ctrl_alt(), 0x48)]).unwrap();
+        let installed = first.initial_binding_generation();
+        let rebound = first.rebind(vec![bind(ctrl_alt(), 0x49)]).unwrap();
+        set_transient_hook_state();
+
+        drop(first);
+        assert_hook_state_clear();
+        assert!(HOOK_BINDS.lock().unwrap().binds.is_empty());
+
+        // State left behind while no hook owns the keyboard must not reach the next hook.
+        set_transient_hook_state();
+        let (second, _second_events) = install_idle_hook(vec![bind(ctrl_alt(), 0x4A)]).unwrap();
+        assert_hook_state_clear();
+        assert!(
+            installed < rebound && rebound < second.initial_binding_generation(),
+            "a fresh install must never reuse a binding generation: {installed}, {rebound}, {}",
+            second.initial_binding_generation()
+        );
+    }
+
+    #[test]
+    fn rebind_from_a_handle_that_lost_the_hook_changes_nothing() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        // The pump exits after startup, so the handle outlives its ownership.
+        let (exit, exit_rx) = mpsc::channel();
+        let (exited_tx, exited) = mpsc::channel();
+        let (lost, _lost_events) =
+            install_keyboard_hook_with(Vec::new(), TEST_WAIT, |generation, startup| {
+                Ok(std::thread::spawn(move || {
+                    bind_hook_thread(generation);
+                    if startup.report(Ok(0)) {
+                        let _ = exit_rx.recv_timeout(TEST_WAIT);
+                        retire_keyboard_owner(generation);
+                        let _ = exited_tx.send(());
+                    }
+                }))
+            })
+            .unwrap();
+        exit.send(()).unwrap();
+        exited.recv_timeout(TEST_WAIT).unwrap();
+        let replacement_bind = bind(ctrl_alt(), 0x49);
+        let (replacement, _events) = install_idle_hook(vec![replacement_bind]).unwrap();
+
+        let rebound = lost.rebind(vec![bind(ctrl_alt(), 0x4A)]);
+
+        assert_eq!(rebound, None);
+        let bindings = HOOK_BINDS.lock().unwrap();
+        assert_eq!(
+            bindings.generation,
+            replacement.initial_binding_generation(),
+            "a stale rebind must not advance the replacement's binding generation"
+        );
+        assert_eq!(
+            bindings.binds.iter().map(|b| b.id).collect::<Vec<_>>(),
+            [replacement_bind.id],
+            "a stale rebind must not replace the replacement's binds"
+        );
+    }
+
+    /// An installed hook, with the calling thread acting as its hook thread.
+    struct BoundHook {
+        handle: KeyboardHookHandle,
+        events: mpsc::Receiver<KeyboardHookEvent>,
+        _bound: BoundThread,
+    }
+
+    impl BoundHook {
+        fn install(binds: Vec<HotkeyBind>) -> Self {
+            let (handle, events) = install_idle_hook(binds).unwrap();
+            let bound = BoundThread::new(handle.generation);
+            Self {
+                handle,
+                events,
+                _bound: bound,
+            }
+        }
+    }
+
+    fn f13() -> Modifiers {
+        Modifiers {
+            fn_mods: fn_mod_bit(0x7C).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    /// A physical key-down as the hook decides it, with the overview closed.
+    fn key_down(vk: u32, held: Modifiers) -> Action {
+        decide_key_if_owner(KeyMsg::Down, &test_key(vk, false), held, false, false)
+            .expect("the test thread must own the hook")
+    }
+
+    fn key_up(vk: u32) {
+        release_key(&test_key(vk, false));
+    }
+
+    /// The action a hook stamped with `generation` decides when `bind` matches.
+    fn matched(bind: HotkeyBind, emit: bool, generation: u64) -> Action {
+        Action::SwallowHotkey {
+            event: HotkeyEvent { id: bind.id },
+            emit,
+            mask: None,
+            generation,
+            overview_action: bind.overview_action,
+        }
+    }
+
+    #[test]
+    fn rebind_keeps_a_held_function_modifier_so_the_next_key_still_matches_its_chord() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let with_f13 = bind(f13(), 0x4A);
+        let bare = bind(Modifiers::default(), 0x4A);
+        let hook = BoundHook::install(vec![with_f13, bare]);
+
+        let modifier_press = key_down(0x7C, Modifiers::default());
+        let generation = hook.handle.rebind(vec![with_f13, bare]).unwrap();
+        let chord = key_down(0x4A, Modifiers::default());
+        key_up(0x4A);
+        key_up(0x7C);
+        let after_release = key_down(0x4A, Modifiers::default());
+
+        assert_eq!(modifier_press, Action::Swallow);
+        assert_eq!(
+            chord,
+            matched(with_f13, true, generation),
+            "F13 is still held, so J must match F13+J and not bare J"
+        );
+        assert_eq!(
+            after_release,
+            matched(bare, true, generation),
+            "once F13 is released J is bare again"
+        );
+    }
+
+    #[test]
+    fn rebind_turning_a_held_modifier_into_a_trigger_does_not_treat_its_repeat_as_a_press() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        // The press count is available only with both observers published.
+        let mouse_generation = crate::user_press::next_observer_generation();
+        crate::user_press::set_mouse_observer_installed(mouse_generation, true);
+        let trigger = bind(Modifiers::default(), 0x7C);
+        let hook = BoundHook::install(vec![bind(f13(), 0x4A)]);
+        let presses = || crate::user_press_count().unwrap();
+
+        let before = presses();
+        let modifier_press = key_down(0x7C, Modifiers::default());
+        let after_modifier_press = presses();
+        let generation = hook.handle.rebind(vec![trigger]).unwrap();
+        let repeat = key_down(0x7C, Modifiers::default());
+        let after_repeat = presses();
+        let release = decide_key_if_owner(
+            KeyMsg::Up,
+            &test_key(0x7C, false),
+            Modifiers::default(),
+            false,
+            false,
+        );
+        let fresh = key_down(0x7C, Modifiers::default());
+        let fresh_repeat = key_down(0x7C, Modifiers::default());
+        let after_fresh = presses();
+        crate::user_press::set_mouse_observer_installed(mouse_generation, false);
+
+        assert_eq!(modifier_press, Action::Swallow);
+        assert_eq!(after_modifier_press, before, "a modifier is not a press");
+        assert_eq!(
+            repeat,
+            Action::Swallow,
+            "the held key's repeat is swallowed like its press and release, and does not run the new trigger"
+        );
+        assert_eq!(
+            after_repeat, after_modifier_press,
+            "the held key's repeat is not a new press"
+        );
+        assert_eq!(
+            release,
+            Some(Action::Swallow),
+            "the app never saw the press, so it must not see the release"
+        );
+        assert_eq!(fresh, matched(trigger, true, generation));
+        assert!(matches!(
+            fresh_repeat,
+            Action::SwallowHotkey { emit: false, .. }
+        ));
+        assert_eq!(
+            after_fresh,
+            after_repeat + 1,
+            "a fresh press after the release counts once"
+        );
+    }
+
+    #[test]
+    fn rebind_keeps_overview_press_ownership_so_a_held_key_is_not_routed_as_native_input() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let hook = BoundHook::install(vec![bind(ctrl, 0x0D)]);
+        let enter = test_key(0x0D, false);
+        // Match and route Enter as the hook callback does with the overview open.
+        let route = |msg: KeyMsg, held: Modifiers| {
+            let decided = decide_key_if_owner(msg, &enter, held, false, true).unwrap();
+            route_key_if_owner(msg, 0x0D, msg == KeyMsg::Down, decided, || true).unwrap()
+        };
+
+        let first = route(KeyMsg::Down, ctrl);
+        hook.handle.rebind(Vec::new()).unwrap();
+        let repeat = route(KeyMsg::Down, ctrl);
+        route(KeyMsg::Up, Modifiers::default());
+        let fresh = route(KeyMsg::Down, ctrl);
+
+        assert!(matches!(first, Action::SwallowHotkey { emit: true, .. }));
+        assert_eq!(
+            repeat,
+            Action::Swallow,
+            "the repeat of a press the overview owns must not reach it as native Enter"
+        );
+        assert_eq!(
+            fresh,
+            Action::SwallowOverview {
+                input: crate::overview::OverviewInput::Key(0x0D),
+                mask: None,
+            },
+            "after release the removed binding is gone, so Enter is native input again"
+        );
+    }
+
+    #[test]
+    fn rebind_keeps_a_held_trigger_so_its_repeat_does_not_run_the_new_binding() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let modifiers = ctrl_alt();
+        let old = HotkeyBind {
+            id: 11,
+            ..bind(modifiers, 0x48)
+        };
+        let new = HotkeyBind { id: 12, ..old };
+        let hook = BoundHook::install(vec![old]);
+
+        let first = key_down(0x48, modifiers);
+        let generation = hook.handle.rebind(vec![new]).unwrap();
+        let repeat = key_down(0x48, modifiers);
+        key_up(0x48);
+        let fresh = key_down(0x48, modifiers);
+        let fresh_repeat = key_down(0x48, modifiers);
+
+        assert_eq!(
+            first,
+            matched(old, true, hook.handle.initial_binding_generation())
+        );
+        assert_eq!(
+            repeat,
+            matched(new, false, generation),
+            "the key is still held, so the new binding must not run on its repeat"
+        );
+        assert_eq!(fresh, matched(new, true, generation));
+        assert_eq!(fresh_repeat, matched(new, false, generation));
+    }
+
+    #[test]
+    fn a_hotkey_decided_before_a_rebind_keeps_its_generation_and_overview_action() {
+        let _guard = HOOK_STATE_TEST_LOCK.lock().unwrap();
+        let _counter_guard = crate::user_press::PRESS_COUNT_TEST_LOCK.lock().unwrap();
+        let modifiers = ctrl_alt();
+        let (mapped, navigate) = overview_mapped_bind(modifiers);
+        let hook = BoundHook::install(vec![mapped]);
+        let old_generation = hook.handle.initial_binding_generation();
+
+        let decided = key_down(0x48, modifiers);
+        // The reload lands after matching and before routing: the chord is unmapped now.
+        let new_generation = hook.handle.rebind(vec![bind(modifiers, 0x48)]).unwrap();
+        let to_overview = route_key_if_owner(KeyMsg::Down, 0x48, true, decided, || true);
+        let to_daemon = route_key_if_owner(KeyMsg::Down, 0x48, true, decided, || false).unwrap();
+        let sent = commit_action_if_owner(to_daemon, Some(99)).then(|| hook.events.try_recv());
+
+        assert_ne!(old_generation, new_generation);
+        assert_eq!(decided, matched(mapped, true, old_generation));
+        assert_eq!(
+            to_overview,
+            Some(Action::SwallowOverview {
+                input: crate::overview::OverviewInput::Action(navigate, old_generation),
+                mask: None,
+            }),
+            "routing must use the overview action and binding generation captured at decision time"
+        );
+        assert_eq!(
+            sent,
+            Some(Ok(KeyboardHookEvent::Hotkey(
+                HotkeyEvent { id: mapped.id },
+                Some(99),
+                old_generation
+            ))),
+            "the event must carry the generation of the binds that matched it"
+        );
     }
 
     #[test]
@@ -2306,7 +2721,7 @@ mod tests {
             0x25,
             modifiers,
             false,
-            &binds,
+            &bindings(&binds),
             0,
             0,
             0,
@@ -2324,7 +2739,7 @@ mod tests {
                 0x25,
                 held,
                 false,
-                &binds,
+                &bindings(&binds),
                 0,
                 0,
                 0,
@@ -2374,6 +2789,8 @@ mod tests {
             event: HotkeyEvent { id: 123 },
             emit: true,
             mask: None,
+            generation: 0,
+            overview_action: None,
         };
         assert_eq!(
             retain_overview_press(KeyMsg::Down, 0x25, action, false, &mut owned),
@@ -2475,7 +2892,7 @@ mod tests {
                 0x48,
                 held,
                 true,
-                &binds,
+                &bindings(&binds),
                 0,
                 0,
                 0,
@@ -2495,7 +2912,7 @@ mod tests {
                 0x48,
                 held,
                 true,
-                &binds,
+                &bindings(&binds),
                 0,
                 0,
                 0,
@@ -2516,7 +2933,7 @@ mod tests {
                 VK_LWIN as u32,
                 empty,
                 true,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2533,7 +2950,7 @@ mod tests {
                     vk,
                     empty,
                     true,
-                    &[],
+                    &HookBindings::EMPTY,
                     0,
                     0,
                     0,
@@ -2554,7 +2971,7 @@ mod tests {
                 VK_TAB,
                 shift,
                 true,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2574,7 +2991,7 @@ mod tests {
                 VK_BACK,
                 ctrl,
                 true,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2590,7 +3007,19 @@ mod tests {
     fn recording_chords_mask_start_and_alt_menus() {
         for (held, vk, mask) in [(win(), 0x24, Some(0x11)), (alt(), 0x4A, Some(0xE8))] {
             assert_eq!(
-                decide(KeyMsg::Down, vk, held, true, &[], 0, 0, 0, true, true, None,),
+                decide(
+                    KeyMsg::Down,
+                    vk,
+                    held,
+                    true,
+                    &HookBindings::EMPTY,
+                    0,
+                    0,
+                    0,
+                    true,
+                    true,
+                    None,
+                ),
                 Action::SwallowRecorded {
                     modifiers: held,
                     vk,
@@ -2645,7 +3074,7 @@ mod tests {
                         0x4A,
                         modifiers,
                         false,
-                        &binds,
+                        &bindings(&binds),
                         0,
                         0,
                         0,
@@ -2657,6 +3086,8 @@ mod tests {
                         event: HotkeyEvent { id: binds[0].id },
                         emit: is_new_press,
                         mask: if is_new_press { mask } else { None },
+                        generation: 0,
+                        overview_action: None,
                     },
                     "modifiers={modifiers:?}, is_new_press={is_new_press}"
                 );
@@ -2677,7 +3108,7 @@ mod tests {
                 0x48,
                 held,
                 true,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 f13,
@@ -2697,7 +3128,7 @@ mod tests {
                 0x7C,
                 held,
                 true,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 f13,
@@ -2721,7 +3152,7 @@ mod tests {
                 0x24,
                 held,
                 false,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2737,7 +3168,7 @@ mod tests {
                 0x23,
                 held,
                 false,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2753,7 +3184,7 @@ mod tests {
                 0x24,
                 Modifiers::default(),
                 false,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2769,7 +3200,7 @@ mod tests {
                 0x24,
                 held,
                 false,
-                &[],
+                &HookBindings::EMPTY,
                 0,
                 0,
                 0,
@@ -2790,7 +3221,7 @@ mod tests {
                 0x48,
                 win_ctrl(),
                 false,
-                &binds,
+                &bindings(&binds),
                 0,
                 0,
                 0,
@@ -2806,7 +3237,7 @@ mod tests {
                 0x48,
                 win_ctrl(),
                 false,
-                &binds,
+                &bindings(&binds),
                 0,
                 0,
                 0,
