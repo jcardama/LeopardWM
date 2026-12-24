@@ -5847,6 +5847,7 @@ mod failed_drop_lookup_tests {
         let rows = state.focused_workspace().unwrap().row_rects(viewport);
         let midpoint = (rows[0].y + rows[0].height + rows[1].y) / 2;
         let x = viewport.x + 50;
+        let target_window = crate::tests::VisibleTabTarget::new();
         let (tx, _rx) = std::sync::mpsc::channel();
         let strip = TabStripOverlay::new(tx).unwrap();
         strip.show_overlay_rect(
@@ -5863,6 +5864,7 @@ mod failed_drop_lookup_tests {
             0,
             1.25,
             TabCloseAction::default(),
+            target_window.id(),
         );
         let strip_cursor = (x + 10, midpoint - 1);
         assert_eq!(

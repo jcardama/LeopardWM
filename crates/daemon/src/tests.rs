@@ -39225,9 +39225,105 @@ fn test_focus_wrap_fullscreen_monocle_wraps() {
     assert_eq!(ws.fullscreen_window_id(), Some(200));
 }
 
+pub(crate) struct VisibleTabTarget {
+    window_id: u64,
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VisibleTabTarget {
+    pub(crate) fn new() -> Self {
+        use windows::core::w;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, WINDOW_EX_STYLE,
+            WS_CHILD, WS_POPUP, WS_VISIBLE,
+        };
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetThreadDesktop(thread: u32) -> *mut std::ffi::c_void;
+            fn SetThreadDesktop(desktop: *mut std::ffi::c_void) -> i32;
+        }
+
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
+        let (ready, receiver) = std::sync::mpsc::channel();
+        // Keep text-services windows off the thread that must leave the fixture desktop.
+        let join = std::thread::spawn(move || unsafe {
+            let thread_id = GetCurrentThreadId();
+            let original = GetThreadDesktop(thread_id);
+            assert!(!original.is_null());
+            assert_ne!(SetThreadDesktop(desktop as *mut _), 0);
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                200,
+                100,
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            ready.send((hwnd.0 as usize as u64, thread_id)).unwrap();
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                DispatchMessageW(&message);
+            }
+            DestroyWindow(parent).unwrap();
+            assert_ne!(SetThreadDesktop(original), 0);
+        });
+        let (window_id, thread_id) = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        Self {
+            window_id,
+            thread_id,
+            join: Some(join),
+        }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.window_id
+    }
+}
+
+impl Drop for VisibleTabTarget {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 #[test]
 fn tab_strip_hidden_when_row_too_short_for_reserve() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
+    let target_top = VisibleTabTarget::new();
+    let target_bottom = VisibleTabTarget::new();
     let monitor = MonitorInfo {
         monitor_path: None,
         id: 1,
@@ -39250,12 +39346,12 @@ fn tab_strip_hidden_when_row_too_short_for_reserve() {
         ws.set_row_layout(&[0.95, 0.05]);
         ws.set_tab_strip_reserve_px(38);
 
-        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window(target_top.id(), Some(400)).unwrap();
         ws.insert_window_in_column(2, 0).unwrap();
         ws.toggle_focused_column_tabbed_mode();
 
         ws.focus_row(1);
-        ws.insert_window(3, Some(400)).unwrap();
+        ws.insert_window(target_bottom.id(), Some(400)).unwrap();
         ws.insert_window_in_column(4, 0).unwrap();
         ws.toggle_focused_column_tabbed_mode();
     }
@@ -39276,6 +39372,7 @@ fn tab_strip_hidden_when_row_too_short_for_reserve() {
 #[test]
 fn tab_strip_fractional_scale_stays_inside_row() {
     let _desktop = display_change_regression::FixtureDesktop::enter();
+    let target = VisibleTabTarget::new();
     for (scale, strip_height, gap) in [
         (1.25, 27, 10),
         (1.25, 30, 10),
@@ -39310,7 +39407,7 @@ fn tab_strip_fractional_scale_stays_inside_row() {
         {
             let ws = state.focused_workspace_mut().unwrap();
             ws.focus_row(1);
-            ws.insert_window(1, Some(400)).unwrap();
+            ws.insert_window(target.id(), Some(400)).unwrap();
             ws.insert_window_in_column(2, 0).unwrap();
             ws.toggle_focused_column_tabbed_mode();
             ws.set_active_tab(0, 0).unwrap();
@@ -39322,7 +39419,10 @@ fn tab_strip_fractional_scale_stays_inside_row() {
         let ws = state.focused_workspace().unwrap();
         let row_rect = ws.row_rects(viewport)[1];
         let placements = ws.compute_placements(viewport);
-        let active = placements.iter().find(|p| p.window_id == 1).unwrap();
+        let active = placements
+            .iter()
+            .find(|p| p.window_id == target.id())
+            .unwrap();
         let (_x, strip_y, _w, strip_h) = state.tab_strip_overlays[&(1, 0, 1, 0)]
             .tab_screen_rect(0)
             .unwrap();

@@ -556,12 +556,10 @@ impl AppState {
             return;
         }
 
-        // Re-pin the tab strip to the top of the z-order on every drag
-        // mouse-move. The dragged window is being raised to `HWND_TOP`
-        // by the OS continuously during a drag, which pushes our strip
-        // behind it between repaints. `raise()` is a cheap z-order-only
-        // SetWindowPos — no re-render — so calling it per mouse-move
-        // doesn't add visible overhead.
+        // Re-stack each tab strip directly above its target column on every
+        // drag mouse-move. The OS raises the dragged window between repaints,
+        // which can push a strip behind its target. `raise()` is a cheap
+        // z-order-only check (no re-render) and skips already-settled strips.
         for strip in self.tab_strip_overlays.values() {
             strip.raise();
         }

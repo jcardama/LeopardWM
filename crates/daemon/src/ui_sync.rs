@@ -541,6 +541,7 @@ impl AppState {
             tabs: Vec<TabLabel>,
             active_idx: usize,
             scale: f64,
+            target_hwnd: u64,
         }
         let mut desired: std::collections::HashMap<(isize, usize, usize, usize), StripShow> =
             std::collections::HashMap::new();
@@ -637,6 +638,7 @@ impl AppState {
                             tabs,
                             active_idx,
                             scale,
+                            target_hwnd: visible_hwnd,
                         },
                     );
                 }
@@ -680,6 +682,7 @@ impl AppState {
                 col_idx,
                 show.scale,
                 close_action,
+                show.target_hwnd,
             );
         }
     }

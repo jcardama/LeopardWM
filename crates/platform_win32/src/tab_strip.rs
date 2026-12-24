@@ -145,6 +145,8 @@ struct TabStripState {
     strip_screen_y: i32,
     /// Whether the strip is currently shown. Hit-tests fail when hidden.
     visible: bool,
+    /// Target window HWND (active visible tab) this strip stacks above.
+    target_hwnd: u64,
     /// Tab hit rects (window-relative, in pixels). Parallel to `tabs`.
     hit_rects: Vec<RECT>,
     colors: TabStripColors,
@@ -273,6 +275,7 @@ fn default_tab_strip_state() -> TabStripState {
         strip_screen_x: 0,
         strip_screen_y: 0,
         visible: false,
+        target_hwnd: 0,
         hit_rects: Vec::new(),
         colors: TabStripColors::default(),
         target_monitor: 0,
@@ -322,6 +325,77 @@ fn owner_strip_isize(hwnd: HWND, reg: &StripRegistry) -> isize {
     } else {
         reg.tooltip_owners.get(&h).copied().unwrap_or(0)
     }
+}
+
+/// Non-blocking kernel-only check for whether a strip's target window is alive,
+/// visible, and not minimized. Checks `GWL_STYLE & WS_VISIBLE` rather than
+/// `IsWindowVisible` so child fixtures under a hidden parent stay visible.
+fn is_target_live_and_visible(target: HWND) -> bool {
+    !target.is_invalid()
+        && unsafe {
+            IsWindow(Some(target)).as_bool()
+                && (GetWindowLongW(target, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0)
+                && !IsIconic(target).as_bool()
+        }
+}
+
+fn hide_strip_hwnd(hwnd: HWND) {
+    let was_visible = registry()
+        .states
+        .get_mut(&(hwnd.0 as isize))
+        .is_some_and(|state| std::mem::replace(&mut state.visible, false));
+    if !was_visible && unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 } {
+        return;
+    }
+    crate::window_ops::record_show_window_async("tab_strip::hide", hwnd);
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    }
+}
+
+fn hide_strip_hwnd_if_target(hwnd: HWND, expected_target_hwnd: u64) {
+    let was_visible = {
+        let mut reg = registry();
+        let Some(state) = reg.states.get_mut(&(hwnd.0 as isize)) else {
+            return;
+        };
+        if state.target_hwnd != expected_target_hwnd {
+            return;
+        }
+        std::mem::replace(&mut state.visible, false)
+    };
+    if !was_visible && unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 } {
+        return;
+    }
+    crate::window_ops::record_show_window_async("tab_strip::hide", hwnd);
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    }
+}
+
+fn stack_or_hide_current_target(hwnd: HWND, stack_site: &'static str) {
+    let (visible, target_hwnd) = {
+        let reg = registry();
+        reg.states
+            .get(&(hwnd.0 as isize))
+            .map(|s| (s.visible, s.target_hwnd))
+            .unwrap_or((false, 0))
+    };
+    if !visible {
+        return;
+    }
+    let target = HWND(target_hwnd as *mut c_void);
+    if !is_target_live_and_visible(target) {
+        hide_strip_hwnd_if_target(hwnd, target_hwnd);
+        return;
+    }
+    crate::border::stack_overlay_above_target(
+        hwnd,
+        target,
+        crate::border::is_border_overlay,
+        "tab_strip::demote_topmost",
+        stack_site,
+    );
 }
 
 /// A drop-point hit against the visible tab strip. Used by the drag
@@ -507,6 +581,7 @@ impl TabStripOverlay {
         target_column_idx: usize,
         scale_factor: f64,
         close_action: TabCloseAction,
+        target_hwnd: u64,
     ) {
         if tabs.is_empty() {
             self.hide();
@@ -532,10 +607,11 @@ impl TabStripOverlay {
             target_column_idx,
             scale_factor,
             close_action,
+            target_hwnd,
         );
     }
 
-    /// Show the tab strip at an already-final overlay rectangle.
+    /// Show the tab strip at an already-final overlay rectangle, stacked above `target_hwnd`.
     #[allow(clippy::too_many_arguments)]
     pub fn show_overlay_rect(
         &self,
@@ -549,8 +625,10 @@ impl TabStripOverlay {
         target_column_idx: usize,
         scale_factor: f64,
         close_action: TabCloseAction,
+        target_hwnd: u64,
     ) {
-        if tabs.is_empty() {
+        let target = HWND(target_hwnd as *mut c_void);
+        if tabs.is_empty() || !is_target_live_and_visible(target) {
             self.hide();
             return;
         }
@@ -657,6 +735,7 @@ impl TabStripOverlay {
             state.strip_screen_x = strip_x;
             state.strip_screen_y = strip_y;
             state.visible = true;
+            state.target_hwnd = target_hwnd;
             state.hit_rects = hit_rects;
             state.close_hit_rects = close_hit_rects;
             state.colors = colors;
@@ -673,7 +752,7 @@ impl TabStripOverlay {
         drop(reg);
 
         if reuse_render {
-            self.reposition(strip_x, strip_y);
+            self.reposition(strip_x, strip_y, target);
             return;
         }
 
@@ -686,92 +765,92 @@ impl TabStripOverlay {
         }
 
         render_strip_now(self.hwnd, strip_x, strip_y, strip_w, strip_h);
-        if !prev_visible {
-            crate::window_ops::record_show_window_async("tab_strip::show", self.hwnd);
-            unsafe {
-                let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
+        if !prev_visible && is_target_live_and_visible(target) {
+            let still_visible = registry()
+                .states
+                .get(&(self.hwnd.0 as isize))
+                .is_some_and(|s| s.visible);
+            if still_visible {
+                crate::window_ops::record_show_window_async("tab_strip::show", self.hwnd);
+                unsafe {
+                    let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
+                }
             }
         }
     }
 
-    fn reposition(&self, x: i32, y: i32) {
+    fn reposition(&self, x: i32, y: i32, target: HWND) {
+        if !is_target_live_and_visible(target) {
+            hide_strip_hwnd(self.hwnd);
+            return;
+        }
         let mut rect = RECT::default();
         let needs_move = self.last_move.get() != Some((x, y))
             || unsafe { GetWindowRect(self.hwnd, &mut rect).is_err() }
             || (rect.left, rect.top) != (x, y);
-        let needs_raise = !crate::focus::is_first_in_z_order_band(self.hwnd);
-        if !needs_move && !needs_raise {
-            return;
-        }
-        let mut flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        if !needs_move {
-            flags |= SWP_NOMOVE;
-        }
-        if !needs_raise {
-            flags |= SWP_NOZORDER;
-        }
-        crate::window_ops::record_set_window_pos("tab_strip::reposition", self.hwnd, flags);
-        let submitted = unsafe {
-            SetWindowPos(
-                self.hwnd,
-                needs_raise.then_some(HWND_TOP),
-                x,
-                y,
-                0,
-                0,
-                flags,
-            )
-            .is_ok()
+        let plan = crate::border::plan_overlay_stack_above_target(
+            self.hwnd,
+            target,
+            crate::border::is_border_overlay,
+        );
+        let site_for = |insert_after: Option<HWND>| {
+            if insert_after == Some(HWND_NOTOPMOST) {
+                "tab_strip::demote_topmost"
+            } else {
+                "tab_strip::reposition"
+            }
         };
-        if needs_move {
-            self.last_move.set(submitted.then_some((x, y)));
+        let apply_move_and_z = |insert_after: Option<HWND>| {
+            let mut flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            if !needs_move {
+                flags |= SWP_NOMOVE;
+            }
+            if insert_after.is_none() {
+                flags |= SWP_NOZORDER;
+            }
+            crate::window_ops::record_set_window_pos(site_for(insert_after), self.hwnd, flags);
+            let submitted =
+                unsafe { SetWindowPos(self.hwnd, insert_after, x, y, 0, 0, flags).is_ok() };
+            if needs_move {
+                self.last_move.set(submitted.then_some((x, y)));
+            }
+        };
+        match plan {
+            crate::border::OverlayStackPlan::Keep if !needs_move => {}
+            crate::border::OverlayStackPlan::Keep => apply_move_and_z(None),
+            crate::border::OverlayStackPlan::Set(z) => apply_move_and_z(Some(z)),
+            crate::border::OverlayStackPlan::Pair(first, second) => {
+                let first_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                crate::window_ops::record_set_window_pos(
+                    site_for(Some(first)),
+                    self.hwnd,
+                    first_flags,
+                );
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, Some(first), 0, 0, 0, 0, first_flags);
+                }
+                apply_move_and_z(Some(second));
+            }
         }
     }
 
     /// Hide the tab strip overlay.
     pub fn hide(&self) {
-        let was_visible = registry()
-            .states
-            .get_mut(&(self.hwnd.0 as isize))
-            .is_some_and(|state| std::mem::replace(&mut state.visible, false));
-        if !was_visible
-            && unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 }
-        {
-            return;
-        }
-        crate::window_ops::record_show_window_async("tab_strip::hide", self.hwnd);
-        unsafe {
-            let _ = ShowWindowAsync(self.hwnd, SW_HIDE);
-        }
+        hide_strip_hwnd(self.hwnd);
     }
 
-    /// Re-pin the strip to the top of the z-order without re-rendering.
+    /// Re-stack the strip directly above its target window without re-rendering.
     ///
-    /// `show()` already pins on every paint, but during an OS-driven drag
-    /// the dragged window gets continuously raised to `HWND_TOP` between
-    /// our repaints, pushing the strip behind it. The drag handler calls
-    /// this on every mouse move so the strip stays visible without
-    /// triggering a (much more expensive) full re-render per move.
+    /// `show()` already stacks on every paint, but during an OS-driven drag
+    /// the dragged window gets continuously raised between our repaints,
+    /// pushing the strip behind it. The drag handler calls this on every
+    /// mouse move so the strip stays above its target (and below any window
+    /// in front of that target) without triggering a full re-render.
     ///
     /// No-op when the strip isn't currently visible — we don't want to
     /// resurrect a hidden strip during e.g. a drag over a Vertical column.
     pub fn raise(&self) {
-        let visible = {
-            let reg = registry();
-            reg.states
-                .get(&(self.hwnd.0 as isize))
-                .map(|s| s.visible)
-                .unwrap_or(false)
-        };
-        // The drag owner can raise its window before our queued request lands.
-        if !visible {
-            return;
-        }
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        crate::window_ops::record_set_window_pos("tab_strip::raise", self.hwnd, flags);
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
-        }
+        stack_or_hide_current_target(self.hwnd, "tab_strip::raise");
     }
 
     /// Resolve a tab's screen-coord rect (top-left x, y + width, height).
@@ -1134,6 +1213,12 @@ pub(crate) fn aa_fill_line_stroke(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_POST_PAINT_STACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Snapshot state before rendering, whether called by daemon updates or the
 /// UI thread's timer and hover handlers.
 fn render_strip_now(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
@@ -1170,6 +1255,15 @@ fn render_strip_now(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         content.close_min,
         content.title_min,
     );
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_POST_PAINT_STACK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+    // Re-read visibility and target after painting so a concurrent switch to
+    // another tab isn't hidden or restacked using the pre-paint snapshot.
+    // Visibility is handled by show_overlay_rect; timer and hover repaints
+    // must not resurrect a strip after an asynchronous hide.
+    stack_or_hide_current_target(hwnd, "tab_strip::pin_on_paint");
     let mut reg = registry();
     if let Some(s) = reg.states.get_mut(&(hwnd.0 as isize)) {
         // Overlapping paints cannot certify which bitmap won the race.
@@ -1532,16 +1626,6 @@ fn render_strip_inner(
         ReleaseDC(None, hdc_screen);
         let _ = DeleteObject(hbitmap.into());
 
-        // Pin the strip to the top of the z-order on every paint.
-        // Without this, OS-driven SetWindowPos calls during a drag
-        // (the dragged window gets raised to HWND_TOP) push the
-        // strip behind the active window, making it appear to vanish
-        // mid-drag and only re-appear on the next focus change.
-        // Visibility is handled by show_overlay_rect; timer and hover
-        // repaints must not resurrect a strip after an asynchronous hide.
-        let pin_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        crate::window_ops::record_set_window_pos("tab_strip::pin_on_paint", hwnd, pin_flags);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, pin_flags);
         rendered.is_ok()
     }
 }
@@ -2950,7 +3034,7 @@ mod tests {
         }]
     }
 
-    fn show_fixture_strip(strip: &TabStripOverlay, (x, y): (i32, i32)) {
+    fn show_fixture_strip(strip: &TabStripOverlay, target: u64, (x, y): (i32, i32)) {
         strip.show_overlay_rect(
             Rect::new(x, y, 80, 30),
             fixture_tabs(),
@@ -2962,6 +3046,7 @@ mod tests {
             0,
             1.0,
             TabCloseAction::CloseWindow,
+            target,
         );
     }
 
@@ -2978,6 +3063,122 @@ mod tests {
         state.rendered_content = Some(state.content());
     }
 
+    fn pump_strip_messages(hwnd: HWND) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn native_visible_pumped(hwnd: HWND) -> bool {
+        pump_strip_messages(hwnd);
+        native_visible(hwnd)
+    }
+
+    fn strip_visible_state(hwnd: HWND) -> bool {
+        registry()
+            .states
+            .get(&(hwnd.0 as isize))
+            .is_some_and(|s| s.visible)
+    }
+
+    fn set_z_order(hwnd: HWND, insert_after: HWND) {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+    }
+
+    fn is_above(upper: HWND, lower: HWND) -> bool {
+        let mut cursor = lower;
+        for _ in 0..512 {
+            let Some(prev) = crate::border::window_above(cursor) else {
+                return false;
+            };
+            if prev == upper {
+                return true;
+            }
+            cursor = prev;
+        }
+        false
+    }
+
+    fn swp_count() -> u64 {
+        crate::window_ops::snapshot()
+            .sites
+            .iter()
+            .filter(|site| site.api == "SetWindowPos")
+            .map(|site| site.counters.total_all_xproc())
+            .sum()
+    }
+
+    struct TopLevelFixture(HWND);
+
+    impl TopLevelFixture {
+        fn new_visible() -> Self {
+            Self(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    windows::core::w!("STATIC"),
+                    None,
+                    WS_POPUP | WS_VISIBLE,
+                    -20000,
+                    -20000,
+                    80,
+                    30,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        }
+    }
+
+    impl Drop for TopLevelFixture {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    struct TopLevelStripFixture {
+        _window: TopLevelFixture,
+        strip: std::mem::ManuallyDrop<TabStripOverlay>,
+    }
+
+    impl TopLevelStripFixture {
+        fn new() -> Self {
+            let window = TopLevelFixture::new_visible();
+            let hwnd = window.0;
+            registry()
+                .states
+                .insert(hwnd.0 as isize, default_tab_strip_state());
+            Self {
+                _window: window,
+                strip: fixture_strip(hwnd),
+            }
+        }
+    }
+
+    impl Drop for TopLevelStripFixture {
+        fn drop(&mut self) {
+            registry().states.remove(&(self.strip.hwnd.0 as isize));
+        }
+    }
+
     #[test]
     fn strip_return_move_wins_over_queued_move_away() {
         const A: (i32, i32) = (20, 30);
@@ -2985,20 +3186,24 @@ mod tests {
             || {
                 let parent = HiddenParent::new();
                 let fixture = StripFixture::new(&parent);
+                let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
                 let hwnd = fixture.0.hwnd;
                 seed_fixture_render(hwnd);
-                show_fixture_strip(&fixture.0, A);
+                show_fixture_strip(&fixture.0, target.0 as u64, A);
                 assert_eq!(native_origin(hwnd), A);
-                ((fixture, parent), hwnd.0 as usize)
+                (
+                    (fixture, target, parent),
+                    (hwnd.0 as usize, target.0 as u64),
+                )
             },
-            |id| {
+            |(id, target)| {
                 let strip = fixture_strip(HWND(id as *mut c_void));
-                show_fixture_strip(&strip, A);
-                show_fixture_strip(&strip, (70, 90));
+                show_fixture_strip(&strip, target, A);
+                show_fixture_strip(&strip, target, (70, 90));
                 assert_eq!(native_origin(strip.hwnd), A, "owner must still be paused");
-                show_fixture_strip(&strip, A);
+                show_fixture_strip(&strip, target, A);
             },
-            |(fixture, _parent)| assert_eq!(native_origin(fixture.0.hwnd), A),
+            |(fixture, _target, _parent)| assert_eq!(native_origin(fixture.0.hwnd), A),
         );
     }
 
@@ -3008,21 +3213,25 @@ mod tests {
             || {
                 let parent = HiddenParent::new();
                 let fixture = StripFixture::new(&parent);
+                let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
                 let hwnd = fixture.0.hwnd;
                 unsafe {
                     crate::window_ops::record_show_window("tab_strip_test::hide", hwnd);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 assert!(!native_visible(hwnd));
-                ((fixture, parent), hwnd.0 as usize)
+                (
+                    (fixture, target, parent),
+                    (hwnd.0 as usize, target.0 as u64),
+                )
             },
-            |id| {
+            |(id, target)| {
                 let strip = fixture_strip(HWND(id as *mut c_void));
-                show_fixture_strip(&strip, (20, 30));
+                show_fixture_strip(&strip, target, (20, 30));
                 assert!(!native_visible(strip.hwnd), "show must still be queued");
                 strip.hide();
             },
-            |(fixture, _parent)| assert!(!native_visible(fixture.0.hwnd)),
+            |(fixture, _target, _parent)| assert!(!native_visible(fixture.0.hwnd)),
         );
     }
 
@@ -3030,13 +3239,15 @@ mod tests {
     fn settled_strip_repairs_native_displacement_and_z_order_only_when_needed() {
         let parent = HiddenParent::new();
         let fixture = StripFixture::new(&parent);
-        let sibling = StripFixture::new(&parent);
+        let front = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
         let strip = &fixture.0;
         let hwnd = strip.hwnd;
-        let sibling_hwnd = sibling.0.hwnd;
         seed_fixture_render(hwnd);
-        let show = || show_fixture_strip(strip, (20, 30));
+        let show = || show_fixture_strip(strip, target.0 as u64, (20, 30));
         let origin = || native_origin(hwnd);
+        set_z_order(target, HWND_TOP);
+        set_z_order(front, HWND_TOP);
         show();
         assert_eq!(origin(), (20, 30));
 
@@ -3052,19 +3263,14 @@ mod tests {
         }
 
         let raise_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        crate::window_ops::record_set_window_pos("test::raise_sibling", sibling_hwnd, raise_flags);
-        unsafe { SetWindowPos(sibling_hwnd, Some(HWND_TOP), 0, 0, 0, 0, raise_flags).unwrap() };
-        assert_eq!(
-            unsafe { GetWindow(hwnd, GW_HWNDPREV) }.unwrap(),
-            sibling_hwnd
-        );
+        crate::window_ops::record_set_window_pos("test::raise_target", target, raise_flags);
+        unsafe { SetWindowPos(target, Some(front), 0, 0, 0, 0, raise_flags).unwrap() };
+        assert_eq!(unsafe { GetWindow(hwnd, GW_HWNDPREV) }.unwrap(), target);
 
         let _ops = crate::window_ops::isolate_current_thread();
         show();
-        assert_eq!(
-            unsafe { GetWindow(sibling_hwnd, GW_HWNDPREV) }.ok(),
-            Some(hwnd)
-        );
+        assert_eq!(unsafe { GetWindow(target, GW_HWNDPREV) }.ok(), Some(hwnd));
+        assert_eq!(unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok(), Some(front));
         assert_eq!(origin(), (20, 30));
         let repaired = crate::window_ops::snapshot().self_ops;
         assert_eq!(repaired.move_resize, 0);
@@ -3075,41 +3281,637 @@ mod tests {
     }
 
     #[test]
-    fn drag_raise_reorders_an_overlapping_sibling_and_resubmits_when_already_first() {
+    fn drag_raise_restacks_above_target_below_front_and_skips_when_settled() {
         let parent = HiddenParent::new();
-        let target = StripFixture::new(&parent);
-        let sibling = StripFixture::new(&parent);
+        let fixture = StripFixture::new(&parent);
+        let front = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let bg = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let strip = &fixture.0;
         {
             let mut reg = registry();
-            for hwnd in [target.0.hwnd, sibling.0.hwnd] {
-                reg.states.get_mut(&(hwnd.0 as isize)).unwrap().visible = true;
-            }
+            let state = reg.states.get_mut(&(strip.hwnd.0 as isize)).unwrap();
+            state.visible = true;
+            state.target_hwnd = target.0 as u64;
         }
-        unsafe {
-            SetWindowPos(
-                sibling.0.hwnd,
-                Some(HWND_TOP),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            unsafe { GetWindow(target.0.hwnd, GW_HWNDPREV) }.unwrap(),
-            sibling.0.hwnd
-        );
+        set_z_order(bg, HWND_TOP);
+        set_z_order(target, HWND_TOP);
+        set_z_order(front, HWND_TOP);
+        set_z_order(strip.hwnd, HWND_BOTTOM);
+        assert!(is_above(front, target));
+        assert!(is_above(target, bg));
+        assert!(is_above(bg, strip.hwnd));
 
         let _ops = crate::window_ops::isolate_current_thread();
-        target.0.raise();
-        assert_eq!(
-            unsafe { GetWindow(sibling.0.hwnd, GW_HWNDPREV) }.unwrap(),
-            target.0.hwnd
+        strip.raise();
+        assert_eq!(crate::border::window_above(target), Some(strip.hwnd));
+        assert_eq!(crate::border::window_above(strip.hwnd), Some(front));
+        assert!(is_above(strip.hwnd, bg));
+        assert_eq!(crate::window_ops::snapshot().self_ops.z_order, 1);
+
+        strip.raise();
+        assert_eq!(crate::window_ops::snapshot().self_ops.z_order, 1);
+    }
+
+    #[test]
+    fn front_window_stays_above_strip_across_refresh_reposition_raise_and_paint() {
+        let parent = HiddenParent::new();
+        let fixture = StripFixture::new(&parent);
+        let front = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let bg = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let strip = &fixture.0;
+        let hwnd = strip.hwnd;
+
+        let reset_stack = || {
+            set_z_order(bg, HWND_TOP);
+            set_z_order(target, HWND_TOP);
+            set_z_order(front, HWND_TOP);
+            set_z_order(hwnd, HWND_BOTTOM);
+            assert!(is_above(front, target) && is_above(target, bg) && is_above(bg, hwnd));
+        };
+        let assert_stacked = |label: &str| {
+            assert_eq!(
+                crate::border::window_above(target),
+                Some(hwnd),
+                "{label}: strip must sit directly above target"
+            );
+            assert_eq!(
+                crate::border::window_above(hwnd),
+                Some(front),
+                "{label}: front window must stay above strip"
+            );
+            assert!(
+                is_above(hwnd, bg),
+                "{label}: strip must stay above background window"
+            );
+        };
+
+        // show_overlay_rect (reuse path, no move)
+        seed_fixture_render(hwnd);
+        reset_stack();
+        show_fixture_strip(strip, target.0 as u64, native_origin(hwnd));
+        assert_stacked("show_overlay_rect reuse");
+
+        // show_overlay_rect -> reposition (move + stack)
+        reset_stack();
+        show_fixture_strip(strip, target.0 as u64, (45, 55));
+        assert_eq!(native_origin(hwnd), (45, 55));
+        assert_stacked("reposition");
+
+        // raise
+        reset_stack();
+        strip.raise();
+        assert_stacked("raise");
+
+        // render_strip_now (paint path)
+        reset_stack();
+        render_strip_now(hwnd, 45, 55, 80, 30);
+        assert_stacked("render_strip_now");
+    }
+
+    #[test]
+    fn post_paint_stacking_uses_current_target_after_replacement() {
+        let parent = HiddenParent::new();
+        let fixture = StripFixture::new(&parent);
+        let target_a = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let front_a = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let target_b = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let front_b = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let strip = &fixture.0;
+        let hwnd = strip.hwnd;
+
+        let setup_for_paint = |hide_a: bool| {
+            unsafe {
+                let _ = ShowWindow(target_a, SW_SHOWNA);
+                let _ = ShowWindow(target_b, SW_SHOWNA);
+            }
+            pump_strip_messages(target_a);
+            pump_strip_messages(target_b);
+            set_z_order(target_a, HWND_TOP);
+            set_z_order(front_a, HWND_TOP);
+            set_z_order(target_b, HWND_TOP);
+            set_z_order(front_b, HWND_TOP);
+            set_z_order(hwnd, HWND_BOTTOM);
+            show_fixture_strip(strip, target_a.0 as u64, (20, 30));
+            assert!(strip_visible_state(hwnd));
+            assert!(native_visible_pumped(hwnd));
+            set_z_order(hwnd, HWND_BOTTOM);
+
+            BEFORE_POST_PAINT_STACK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    if hide_a {
+                        unsafe {
+                            let _ = ShowWindow(target_a, SW_HIDE);
+                        }
+                        pump_strip_messages(target_a);
+                    }
+                    let mut reg = registry();
+                    let state = reg.states.get_mut(&(hwnd.0 as isize)).unwrap();
+                    state.visible = true;
+                    state.target_hwnd = target_b.0 as u64;
+                }));
+            });
+            render_strip_now(hwnd, 20, 30, 80, 30);
+            assert!(
+                BEFORE_POST_PAINT_STACK.with(|cell| cell.borrow().is_none()),
+                "post-paint hook must have executed"
+            );
+        };
+
+        // Case (a): target A hidden while target B is live — B must stay visible and stacked.
+        setup_for_paint(true);
+        assert!(
+            strip_visible_state(hwnd),
+            "stale hidden target A must not clear visible for live target B"
         );
-        target.0.raise();
-        assert_eq!(crate::window_ops::snapshot().self_ops.z_order, 2);
+        assert!(
+            native_visible_pumped(hwnd),
+            "stale hidden target A must not hide live target B"
+        );
+        assert_eq!(
+            crate::border::window_above(target_b),
+            Some(hwnd),
+            "strip must stack directly above live target B"
+        );
+        assert_eq!(crate::border::window_above(hwnd), Some(front_b));
+
+        // Case (b): target A still live while target B is live — must stack above B, not A.
+        setup_for_paint(false);
+        assert!(strip_visible_state(hwnd));
+        assert!(native_visible_pumped(hwnd));
+        assert_eq!(
+            crate::border::window_above(target_b),
+            Some(hwnd),
+            "strip must stack directly above replacement target B, not A"
+        );
+        assert_eq!(crate::border::window_above(hwnd), Some(front_b));
+        assert_ne!(crate::border::window_above(target_a), Some(hwnd));
+
+        // Direct guard check: conditional hide refuses to hide after target switches to B.
+        let _ops = crate::window_ops::isolate_current_thread();
+        hide_strip_hwnd_if_target(hwnd, target_a.0 as u64);
+        assert_eq!(crate::window_ops::snapshot().self_ops.show_hide, 0);
+        assert!(strip_visible_state(hwnd));
+        assert!(native_visible_pumped(hwnd));
+    }
+
+    #[test]
+    fn strip_and_border_converge_and_settle_with_zero_swp_calls() {
+        let parent = HiddenParent::new();
+        let fixture = StripFixture::new(&parent);
+        let front = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let border = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let _registered = crate::border::tests::RegisteredBorderOverlay::new(border);
+        let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let strip = &fixture.0;
+        let strip_hwnd = strip.hwnd;
+
+        seed_fixture_render(strip_hwnd);
+        show_fixture_strip(strip, target.0 as u64, native_origin(strip_hwnd));
+        let stack_border = || {
+            crate::border::stack_overlay_above_target(
+                border,
+                target,
+                |_| false,
+                "border::demote_topmost",
+                "border::stack_z_order",
+            );
+        };
+        let assert_converged_and_settled = |label: &str| {
+            assert_eq!(
+                crate::border::window_above(target),
+                Some(border),
+                "{label}: border must sit directly above target"
+            );
+            assert_eq!(
+                crate::border::window_above(border),
+                Some(strip_hwnd),
+                "{label}: strip must sit directly above border"
+            );
+            assert_eq!(
+                crate::border::window_above(strip_hwnd),
+                Some(front),
+                "{label}: front must stay above strip"
+            );
+            let _ops = crate::window_ops::isolate_current_thread();
+            show_fixture_strip(strip, target.0 as u64, native_origin(strip_hwnd));
+            strip.raise();
+            stack_border();
+            assert_eq!(
+                swp_count(),
+                0,
+                "{label}: settled pair must issue 0 SWP calls"
+            );
+        };
+
+        // Initial order: front -> strip -> border -> target
+        set_z_order(target, HWND_TOP);
+        set_z_order(border, HWND_TOP);
+        set_z_order(strip_hwnd, HWND_TOP);
+        set_z_order(front, HWND_TOP);
+        assert_converged_and_settled("strip above border");
+
+        // Initial order: front -> border -> strip -> target
+        set_z_order(target, HWND_TOP);
+        set_z_order(strip_hwnd, HWND_TOP);
+        set_z_order(border, HWND_TOP);
+        set_z_order(front, HWND_TOP);
+        strip.raise();
+        stack_border();
+        assert_converged_and_settled("border above strip");
+
+        // Hidden border remaining above target in the same band
+        unsafe {
+            let _ = ShowWindow(border, SW_HIDE);
+        }
+        assert!(!native_visible(border));
+        let _ops = crate::window_ops::isolate_current_thread();
+        show_fixture_strip(strip, target.0 as u64, native_origin(strip_hwnd));
+        strip.raise();
+        assert_eq!(crate::border::window_above(target), Some(border));
+        assert_eq!(crate::border::window_above(border), Some(strip_hwnd));
+        assert_eq!(
+            swp_count(),
+            0,
+            "hidden border must still settle with 0 SWP calls"
+        );
+    }
+
+    static TOP_LEVEL_ZORDER_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn strip_promotes_for_topmost_target_and_demotes_below_topmost_shell() {
+        let _guard = TOP_LEVEL_ZORDER_TEST
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let strip_fixture = TopLevelStripFixture::new();
+        let strip = &strip_fixture.strip;
+        let topmost_target = TopLevelFixture::new_visible();
+        let topmost_shell = TopLevelFixture::new_visible();
+        let ordinary_target = TopLevelFixture::new_visible();
+
+        set_z_order(topmost_target.0, HWND_TOPMOST);
+        set_z_order(topmost_shell.0, HWND_TOPMOST);
+        assert!(crate::border::window_is_topmost(topmost_target.0));
+        assert!(crate::border::window_is_topmost(topmost_shell.0));
+        assert!(!crate::border::window_is_topmost(ordinary_target.0));
+        assert!(!crate::border::window_is_topmost(strip.hwnd));
+
+        seed_fixture_render(strip.hwnd);
+        show_fixture_strip(strip, topmost_target.0 .0 as u64, (-20000, -20000));
+        assert!(
+            crate::border::window_is_topmost(strip.hwnd),
+            "topmost target must promote strip to topmost"
+        );
+        assert!(is_above(strip.hwnd, topmost_target.0));
+        assert!(is_above(topmost_shell.0, strip.hwnd));
+
+        let _ops = crate::window_ops::isolate_current_thread();
+        show_fixture_strip(strip, ordinary_target.0 .0 as u64, (-20000, -20000));
+        assert!(
+            !crate::border::window_is_topmost(strip.hwnd),
+            "switching to ordinary target must demote strip"
+        );
+        assert!(
+            is_above(topmost_shell.0, strip.hwnd),
+            "demoted strip must stay below topmost shell"
+        );
+        assert!(is_above(strip.hwnd, ordinary_target.0));
+        assert!(crate::window_ops::snapshot()
+            .sites
+            .iter()
+            .any(|site| site.site == "tab_strip::demote_topmost"
+                && site.counters.total_all_xproc() >= 1));
+    }
+
+    fn is_own_cic_loader(hwnd: HWND) -> bool {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != std::process::id() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "CicLoaderWndClass"
+    }
+
+    fn wait_for_own_cic_loader_below(top_normal: HWND) {
+        // Windows CTF lazily creates a hidden same-process CicLoaderWndClass window at the top
+        // of the normal band on first top-level window creation, then moves it to the bottom.
+        // Wait briefly during setup so it cannot interpose or trigger a GW_HWNDPREV/SetWindowPos
+        // race while stacking the test fixtures.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < deadline {
+            let mut above = false;
+            let mut cur = top_normal;
+            for _ in 0..512 {
+                let Some(prev) = crate::border::window_above(cur) else {
+                    break;
+                };
+                if is_own_cic_loader(prev) {
+                    above = true;
+                    break;
+                }
+                cur = prev;
+            }
+            if !above {
+                let mut cur = top_normal;
+                for _ in 0..512 {
+                    let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+                        break;
+                    };
+                    if next.is_invalid() {
+                        break;
+                    }
+                    if is_own_cic_loader(next) {
+                        return;
+                    }
+                    cur = next;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            attributes: *const c_void,
+        ) -> *mut c_void;
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    #[test]
+    fn strip_and_border_stack_above_top_of_normal_band_target_below_topmost_shell() {
+        const DESKTOP_ACCESS: u32 = 0x1000_0000;
+        static NEXT_DESKTOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        struct DesktopGuard {
+            original: *mut c_void,
+            desktop: *mut c_void,
+        }
+
+        impl Drop for DesktopGuard {
+            fn drop(&mut self) {
+                // Msctf's CicLoaderWndClass thread may momentarily still hold a handle to the
+                // private desktop, so teardown is best-effort rather than asserting CloseDesktop.
+                unsafe {
+                    let _ = SetThreadDesktop(self.original);
+                    let _ = CloseDesktop(self.desktop);
+                }
+            }
+        }
+
+        let _guard = TOP_LEVEL_ZORDER_TEST
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let desktop_name = format!(
+            "LeopardWM-tab-strip-zorder-{}-{}",
+            std::process::id(),
+            NEXT_DESKTOP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let name: Vec<u16> = desktop_name.encode_utf16().chain(Some(0)).collect();
+
+        std::thread::spawn(move || {
+            let original = unsafe {
+                GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId())
+            };
+            let desktop = unsafe {
+                CreateDesktopW(
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    DESKTOP_ACCESS,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!desktop.is_null(), "CreateDesktopW failed");
+            if unsafe { SetThreadDesktop(desktop) } == 0 {
+                let err = unsafe { windows::Win32::Foundation::GetLastError() };
+                unsafe {
+                    let _ = CloseDesktop(desktop);
+                }
+                panic!("SetThreadDesktop failed: {err:?}");
+            }
+            let _desktop = DesktopGuard { original, desktop };
+
+            // Destroy every fixture window on this thread before leaving/closing the desktop.
+            {
+                let strip_fixture = TopLevelStripFixture::new();
+                let strip = &strip_fixture.strip;
+                let border = TopLevelFixture::new_visible();
+                let _registered = crate::border::tests::RegisteredBorderOverlay::new(border.0);
+                let topmost_shell = TopLevelFixture::new_visible();
+                let target = TopLevelFixture::new_visible();
+                let background = TopLevelFixture::new_visible();
+
+                set_z_order(background.0, HWND_TOP);
+                set_z_order(target.0, HWND_TOPMOST);
+                set_z_order(target.0, HWND_NOTOPMOST);
+                wait_for_own_cic_loader_below(target.0);
+                set_z_order(topmost_shell.0, HWND_TOPMOST);
+                set_z_order(border.0, HWND_BOTTOM);
+                set_z_order(strip.hwnd, HWND_BOTTOM);
+                assert!(crate::border::window_is_topmost(topmost_shell.0));
+                assert!(!crate::border::window_is_topmost(target.0));
+                assert!(!crate::border::window_is_topmost(border.0));
+                assert!(!crate::border::window_is_topmost(strip.hwnd));
+                assert!(is_above(topmost_shell.0, target.0));
+                assert!(is_above(target.0, background.0));
+                assert!(is_above(background.0, border.0));
+                assert!(is_above(background.0, strip.hwnd));
+
+                let stack_border = || {
+                    crate::border::stack_overlay_above_target(
+                        border.0,
+                        target.0,
+                        |_| false,
+                        "border::demote_topmost",
+                        "border::stack_z_order",
+                    );
+                };
+
+                seed_fixture_render(strip.hwnd);
+                let _ops = crate::window_ops::isolate_current_thread();
+                stack_border();
+                show_fixture_strip(strip, target.0 .0 as u64, (-20000, -20000));
+                assert!(is_above(topmost_shell.0, strip.hwnd));
+                assert!(is_above(strip.hwnd, border.0));
+                assert!(is_above(border.0, target.0));
+                assert!(is_above(target.0, background.0));
+                assert!(!crate::border::window_is_topmost(border.0));
+                assert!(!crate::border::window_is_topmost(strip.hwnd));
+
+                let before_settled = swp_count();
+                show_fixture_strip(strip, target.0 .0 as u64, (-20000, -20000));
+                strip.raise();
+                stack_border();
+                assert_eq!(
+                    swp_count(),
+                    before_settled,
+                    "settled top-of-normal-band pair must issue 0 SWP calls"
+                );
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn strip_hides_without_raising_for_invalid_hidden_or_minimized_target() {
+        let parent = HiddenParent::new();
+        let fixture = StripFixture::new(&parent);
+        let target_a = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let target_b = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let front_b = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+        let min_target = TopLevelFixture::new_visible();
+        unsafe {
+            let _ = ShowWindow(min_target.0, SW_MINIMIZE);
+            assert!(IsIconic(min_target.0).as_bool());
+        }
+        let strip = &fixture.0;
+        let hwnd = strip.hwnd;
+
+        let arm = || {
+            unsafe {
+                let _ = ShowWindow(target_a, SW_SHOWNA);
+            }
+            pump_strip_messages(target_a);
+            show_fixture_strip(strip, target_a.0 as u64, (20, 30));
+            assert!(strip_visible_state(hwnd));
+            assert!(native_visible_pumped(hwnd));
+        };
+
+        let check_bad_target = |label: &str, bad: u64, hide_target_a: bool| {
+            // show_overlay_rect
+            arm();
+            if hide_target_a {
+                unsafe {
+                    let _ = ShowWindow(target_a, SW_HIDE);
+                }
+                pump_strip_messages(target_a);
+            }
+            {
+                let _ops = crate::window_ops::isolate_current_thread();
+                show_fixture_strip(strip, bad, (20, 30));
+                assert_eq!(swp_count(), 0, "{label} show_overlay_rect must not raise");
+            }
+            assert!(!strip_visible_state(hwnd), "{label} show_overlay_rect");
+            assert!(!native_visible_pumped(hwnd), "{label} show_overlay_rect");
+
+            // raise
+            arm();
+            registry()
+                .states
+                .get_mut(&(hwnd.0 as isize))
+                .unwrap()
+                .target_hwnd = bad;
+            if hide_target_a {
+                unsafe {
+                    let _ = ShowWindow(target_a, SW_HIDE);
+                }
+                pump_strip_messages(target_a);
+            }
+            {
+                let _ops = crate::window_ops::isolate_current_thread();
+                strip.raise();
+                assert_eq!(swp_count(), 0, "{label} raise must not raise");
+            }
+            assert!(!strip_visible_state(hwnd), "{label} raise");
+            assert!(!native_visible_pumped(hwnd), "{label} raise");
+
+            // render_strip_now (paint)
+            arm();
+            registry()
+                .states
+                .get_mut(&(hwnd.0 as isize))
+                .unwrap()
+                .target_hwnd = bad;
+            if hide_target_a {
+                unsafe {
+                    let _ = ShowWindow(target_a, SW_HIDE);
+                }
+                pump_strip_messages(target_a);
+            }
+            {
+                let _ops = crate::window_ops::isolate_current_thread();
+                render_strip_now(hwnd, 20, 30, 80, 30);
+                assert_eq!(swp_count(), 0, "{label} paint must not raise");
+            }
+            assert!(!strip_visible_state(hwnd), "{label} paint");
+            assert!(!native_visible_pumped(hwnd), "{label} paint");
+        };
+
+        check_bad_target("invalid(0)", 0, false);
+        check_bad_target("hidden", target_a.0 as u64, true);
+        check_bad_target("minimized", min_target.0 .0 as u64, false);
+
+        // Switching to a live visible target shows and stacks above it below front_b.
+        set_z_order(target_b, HWND_TOP);
+        set_z_order(front_b, HWND_TOP);
+        set_z_order(hwnd, HWND_BOTTOM);
+        show_fixture_strip(strip, target_b.0 as u64, (20, 30));
+        assert!(strip_visible_state(hwnd));
+        assert!(native_visible_pumped(hwnd));
+        assert_eq!(crate::border::window_above(target_b), Some(hwnd));
+        assert_eq!(crate::border::window_above(hwnd), Some(front_b));
+    }
+
+    #[test]
+    fn hung_target_owner_does_not_block_show_reposition_or_raise() {
+        with_paused_owner(
+            || {
+                let parent = HiddenParent::new();
+                let fixture = StripFixture::new(&parent);
+                let front = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+                let target = fixture_window(WS_CHILD | WS_VISIBLE, Some(parent.0));
+                let hwnd = fixture.0.hwnd;
+                set_z_order(target, HWND_TOP);
+                set_z_order(front, HWND_TOP);
+                set_z_order(hwnd, HWND_BOTTOM);
+                seed_fixture_render(hwnd);
+                (
+                    (fixture, front, target, parent),
+                    (hwnd.0 as usize, target.0 as u64, front.0 as usize),
+                )
+            },
+            |(strip_id, target, front_id)| {
+                let strip = fixture_strip(HWND(strip_id as *mut c_void));
+                let target_hwnd = HWND(target as *mut c_void);
+                let front = HWND(front_id as *mut c_void);
+
+                // Reuse / reposition path
+                show_fixture_strip(&strip, target, (35, 45));
+                // Raise path
+                strip.raise();
+                // Non-reuse paint path
+                registry()
+                    .states
+                    .get_mut(&(strip.hwnd.0 as isize))
+                    .unwrap()
+                    .rendered_content = None;
+                show_fixture_strip(&strip, target, (35, 45));
+
+                assert_eq!(
+                    crate::border::window_above(target_hwnd),
+                    Some(front),
+                    "owner must still be paused while all calls return"
+                );
+            },
+            |(fixture, front, target, _parent)| {
+                assert_eq!(crate::border::window_above(*target), Some(fixture.0.hwnd));
+                assert_eq!(crate::border::window_above(fixture.0.hwnd), Some(*front));
+            },
+        );
     }
 
     #[test]

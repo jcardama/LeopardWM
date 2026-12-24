@@ -5,9 +5,9 @@
 //! distance field to produce smooth edges without GDI+ or Direct2D.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{mpsc, LazyLock, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
@@ -56,24 +56,49 @@ pub(crate) fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     v.max(lo).min(hi)
 }
 
-/// Z-order plan for stacking the overlay immediately above its target.
+/// Z-order plan for stacking an overlay immediately above its target.
 ///
-/// `insert_after` is passed to `SetWindowPos` as `hWndInsertAfter`. `None` keeps
-/// the current z-order (`SWP_NOZORDER`). `Some(HWND_TOP)` is a sentinel, not an
-/// invalid window: it is distinct from `None`.
+/// Never uses `HWND_TOP`, which can return success from a background process
+/// without moving the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OverlayStackPlan {
-    /// Demote with `HWND_NOTOPMOST` before applying `insert_after`.
-    demote: bool,
-    insert_after: Option<HWND>,
+pub(crate) enum OverlayStackPlan {
+    Keep,
+    Set(HWND),
+    Pair(HWND, HWND),
 }
 
-fn window_is_topmost(hwnd: HWND) -> bool {
+static ACTIVE_BORDER_HWNDS: LazyLock<Mutex<HashSet<isize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn register_border_overlay(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        ACTIVE_BORDER_HWNDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(hwnd.0 as isize);
+    }
+}
+
+fn unregister_border_overlay(hwnd: HWND) {
+    ACTIVE_BORDER_HWNDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(hwnd.0 as isize));
+}
+
+pub(crate) fn is_border_overlay(hwnd: HWND) -> bool {
+    ACTIVE_BORDER_HWNDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(hwnd.0 as isize))
+}
+
+pub(crate) fn window_is_topmost(hwnd: HWND) -> bool {
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     ex_style & WS_EX_TOPMOST.0 != 0
 }
 
-fn window_above(hwnd: HWND) -> Option<HWND> {
+pub(crate) fn window_above(hwnd: HWND) -> Option<HWND> {
     unsafe {
         match GetWindow(hwnd, GW_HWNDPREV) {
             Ok(prev) if !prev.is_invalid() => Some(prev),
@@ -102,31 +127,92 @@ fn overlay_needs_render(w: i32, h: i32, width: u32, position: BorderPosition) ->
 /// Decide how to stack `overlay` immediately above `target`.
 ///
 /// Inserting after a topmost predecessor of a non-topmost target would promote
-/// the overlay into the topmost band (and a later `HWND_TOP` would then raise it
-/// over the taskbar). `HWND_TOP` is not `HWND_TOPMOST`, but it still raises a
-/// window already in the topmost band to the top of that band.
-fn plan_overlay_stack(
+/// the overlay into the topmost band. When a non-topmost target is first in the
+/// normal band, `HWND_TOP` can return success from a background process without
+/// moving the window; `HWND_TOPMOST` followed by `HWND_NOTOPMOST` (or
+/// `HWND_NOTOPMOST` alone when already topmost) moves the overlay to the top of
+/// the normal band and leaves it non-topmost.
+pub(crate) fn plan_overlay_stack(
     overlay: HWND,
     overlay_is_topmost: bool,
     target_is_topmost: bool,
     predecessor: Option<HWND>,
     predecessor_is_topmost: bool,
 ) -> OverlayStackPlan {
-    let demote = overlay_is_topmost && !target_is_topmost;
     if predecessor == Some(overlay) {
-        return OverlayStackPlan {
-            demote,
-            insert_after: None,
+        return if overlay_is_topmost && !target_is_topmost {
+            OverlayStackPlan::Set(HWND_NOTOPMOST)
+        } else {
+            OverlayStackPlan::Keep
         };
     }
-    let insert_after = match predecessor {
-        Some(prev) if predecessor_is_topmost == target_is_topmost => Some(prev),
-        _ if target_is_topmost => Some(HWND_TOPMOST),
-        _ => Some(HWND_TOP),
-    };
-    OverlayStackPlan {
-        demote,
-        insert_after,
+    match predecessor {
+        Some(prev) if predecessor_is_topmost == target_is_topmost => {
+            if overlay_is_topmost && !target_is_topmost {
+                OverlayStackPlan::Pair(HWND_NOTOPMOST, prev)
+            } else {
+                OverlayStackPlan::Set(prev)
+            }
+        }
+        _ if target_is_topmost => OverlayStackPlan::Set(HWND_TOPMOST),
+        _ if overlay_is_topmost => OverlayStackPlan::Set(HWND_NOTOPMOST),
+        _ => OverlayStackPlan::Pair(HWND_TOPMOST, HWND_NOTOPMOST),
+    }
+}
+
+/// Plan how to stack `overlay` above `target`, stepping once over a same-band
+/// predecessor for which `step_over` returns `true` (used by tab strips to sit
+/// above the focus border: `other -> tab strip -> border -> target`).
+pub(crate) fn plan_overlay_stack_above_target(
+    overlay: HWND,
+    target: HWND,
+    step_over: impl Fn(HWND) -> bool,
+) -> OverlayStackPlan {
+    let target_is_topmost = window_is_topmost(target);
+    let mut predecessor = window_above(target);
+    let mut predecessor_is_topmost = predecessor.is_some_and(window_is_topmost);
+    if let Some(prev) = predecessor {
+        if prev != overlay && predecessor_is_topmost == target_is_topmost && step_over(prev) {
+            predecessor = window_above(prev);
+            predecessor_is_topmost = predecessor.is_some_and(window_is_topmost);
+        }
+    }
+    plan_overlay_stack(
+        overlay,
+        window_is_topmost(overlay),
+        target_is_topmost,
+        predecessor,
+        predecessor_is_topmost,
+    )
+}
+
+pub(crate) fn stack_overlay_above_target(
+    overlay: HWND,
+    target: HWND,
+    step_over: impl Fn(HWND) -> bool,
+    demote_site: &'static str,
+    stack_site: &'static str,
+) {
+    let plan = plan_overlay_stack_above_target(overlay, target, step_over);
+    unsafe {
+        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let apply = |insert_after: HWND| {
+            let site = if insert_after == HWND_NOTOPMOST {
+                demote_site
+            } else {
+                stack_site
+            };
+            crate::window_ops::record_set_window_pos(site, overlay, z_flags);
+            let _ = SetWindowPos(overlay, Some(insert_after), 0, 0, 0, 0, z_flags);
+        };
+        match plan {
+            OverlayStackPlan::Keep => {}
+            OverlayStackPlan::Set(z) => apply(z),
+            OverlayStackPlan::Pair(first, second) => {
+                apply(first);
+                apply(second);
+            }
+        }
     }
 }
 
@@ -226,8 +312,10 @@ impl BorderFrame {
             }
         };
 
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        register_border_overlay(hwnd);
         Ok(Self {
-            hwnd: HWND(hwnd_raw as *mut c_void),
+            hwnd,
             visible: Cell::new(false),
             last_move: Cell::new(None),
             _thread: Some(thread),
@@ -374,33 +462,14 @@ impl BorderFrame {
             self.hide();
             return;
         }
-        let predecessor = window_above(target);
-        let plan = plan_overlay_stack(
+        stack_overlay_above_target(
             self.hwnd,
-            window_is_topmost(self.hwnd),
-            window_is_topmost(target),
-            predecessor,
-            predecessor.is_some_and(window_is_topmost),
+            target,
+            |_| false,
+            "border::demote_topmost",
+            "border::stack_z_order",
         );
         unsafe {
-            if plan.demote {
-                let demote_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                crate::window_ops::record_set_window_pos(
-                    "border::demote_topmost",
-                    self.hwnd,
-                    demote_flags,
-                );
-                let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, demote_flags);
-            }
-            if let Some(insert_after) = plan.insert_after {
-                let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                crate::window_ops::record_set_window_pos(
-                    "border::stack_z_order",
-                    self.hwnd,
-                    z_flags,
-                );
-                let _ = SetWindowPos(self.hwnd, Some(insert_after), 0, 0, 0, 0, z_flags);
-            }
             if !self.visible.replace(true) {
                 crate::window_ops::record_show_window_async("border::show", self.hwnd);
                 let _ = ShowWindowAsync(self.hwnd, SW_SHOWNA);
@@ -611,6 +680,7 @@ impl BorderFrame {
 
 impl Drop for BorderFrame {
     fn drop(&mut self) {
+        unregister_border_overlay(self.hwnd);
         crate::window_ops::record_post_message("border::drop_quit", self.hwnd);
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_QUIT, WPARAM(0), LPARAM(0));
@@ -654,6 +724,27 @@ pub(crate) mod tests {
         frame: std::mem::ManuallyDrop<BorderFrame>,
     }
 
+    impl Drop for BorderFixture {
+        fn drop(&mut self) {
+            unregister_border_overlay(self.frame.hwnd);
+        }
+    }
+
+    pub(crate) struct RegisteredBorderOverlay(HWND);
+
+    impl RegisteredBorderOverlay {
+        pub(crate) fn new(hwnd: HWND) -> Self {
+            register_border_overlay(hwnd);
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for RegisteredBorderOverlay {
+        fn drop(&mut self) {
+            unregister_border_overlay(self.0);
+        }
+    }
+
     impl BorderFixture {
         fn new() -> Self {
             let create = |style, parent| unsafe {
@@ -678,6 +769,7 @@ pub(crate) mod tests {
             let parent = HiddenParent(create(WS_POPUP, None));
             let overlay = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
             let target = create(WS_CHILD | WS_VISIBLE, Some(parent.0));
+            register_border_overlay(overlay);
             Self {
                 _parent: parent,
                 target,
@@ -743,6 +835,23 @@ pub(crate) mod tests {
         let frame = &fixture.frame;
         let overlay = frame.hwnd;
         let target = fixture.target;
+        let front = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                10,
+                10,
+                Some(fixture._parent.0),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
         unsafe {
             SetWindowPos(
                 target,
@@ -754,12 +863,24 @@ pub(crate) mod tests {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
             .unwrap();
+            SetWindowPos(
+                front,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
         }
         assert_ne!(window_above(target), Some(overlay));
+        assert_eq!(window_above(target), Some(front));
 
         let _filter = crate::window_ops::isolate_current_thread();
         frame.stack_above_target(target);
         assert_eq!(window_above(target), Some(overlay));
+        assert_eq!(window_above(overlay), Some(front));
         frame.stack_above_target(target);
         assert_eq!(window_above(target), Some(overlay));
         frame.hide();
@@ -771,6 +892,7 @@ pub(crate) mod tests {
             "an adjacent hidden border must still be shown"
         );
         assert_eq!(window_above(target), Some(overlay));
+        assert_eq!(window_above(overlay), Some(front));
         let snapshot = crate::window_ops::snapshot();
         for (api, site_prefix) in [
             ("SetWindowPos", "border::"),
@@ -917,39 +1039,27 @@ pub(crate) mod tests {
     #[test]
     fn self_predecessor_does_not_raise() {
         let overlay = hwnd(0x100);
-        let plan = plan_overlay_stack(overlay, false, false, Some(overlay), false);
         assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: false,
-                insert_after: None,
-            }
+            plan_overlay_stack(overlay, false, false, Some(overlay), false),
+            OverlayStackPlan::Keep
         );
     }
 
     #[test]
     fn self_predecessor_topmost_does_not_raise() {
         let overlay = hwnd(0x100);
-        let plan = plan_overlay_stack(overlay, true, true, Some(overlay), true);
         assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: false,
-                insert_after: None,
-            }
+            plan_overlay_stack(overlay, true, true, Some(overlay), true),
+            OverlayStackPlan::Keep
         );
     }
 
     #[test]
     fn leftover_topmost_self_predecessor_demotes_without_raise() {
         let overlay = hwnd(0x100);
-        let plan = plan_overlay_stack(overlay, true, false, Some(overlay), true);
         assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: true,
-                insert_after: None,
-            }
+            plan_overlay_stack(overlay, true, false, Some(overlay), true),
+            OverlayStackPlan::Set(HWND_NOTOPMOST)
         );
     }
 
@@ -957,13 +1067,19 @@ pub(crate) mod tests {
     fn ordinary_target_inserts_after_window_above_it() {
         let overlay = hwnd(0x100);
         let above = hwnd(0x200);
-        let plan = plan_overlay_stack(overlay, false, false, Some(above), false);
         assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: false,
-                insert_after: Some(above),
-            }
+            plan_overlay_stack(overlay, false, false, Some(above), false),
+            OverlayStackPlan::Set(above)
+        );
+    }
+
+    #[test]
+    fn topmost_overlay_on_ordinary_target_demotes_before_predecessor() {
+        let overlay = hwnd(0x100);
+        let above = hwnd(0x200);
+        assert_eq!(
+            plan_overlay_stack(overlay, true, false, Some(above), false),
+            OverlayStackPlan::Pair(HWND_NOTOPMOST, above)
         );
     }
 
@@ -972,15 +1088,10 @@ pub(crate) mod tests {
         let overlay = hwnd(0x100);
         let shell = hwnd(0x400);
         let plan = plan_overlay_stack(overlay, false, false, Some(shell), true);
-        assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: false,
-                insert_after: Some(HWND_TOP),
-            }
-        );
-        assert_ne!(plan.insert_after, Some(shell));
-        assert_ne!(plan.insert_after, Some(HWND_TOPMOST));
+        assert_eq!(plan, OverlayStackPlan::Pair(HWND_TOPMOST, HWND_NOTOPMOST));
+        assert_ne!(plan, OverlayStackPlan::Set(HWND_TOP));
+        assert_ne!(plan, OverlayStackPlan::Set(shell));
+        assert_ne!(plan, OverlayStackPlan::Set(HWND_TOPMOST));
     }
 
     #[test]
@@ -988,15 +1099,10 @@ pub(crate) mod tests {
         let overlay = hwnd(0x100);
         let shell = hwnd(0x400);
         let plan = plan_overlay_stack(overlay, true, false, Some(shell), true);
-        assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: true,
-                insert_after: Some(HWND_TOP),
-            }
-        );
-        assert_ne!(plan.insert_after, Some(shell));
-        assert_ne!(plan.insert_after, Some(HWND_TOPMOST));
+        assert_eq!(plan, OverlayStackPlan::Set(HWND_NOTOPMOST));
+        assert_ne!(plan, OverlayStackPlan::Set(HWND_TOP));
+        assert_ne!(plan, OverlayStackPlan::Set(shell));
+        assert_ne!(plan, OverlayStackPlan::Set(HWND_TOPMOST));
     }
 
     #[test]
@@ -1004,36 +1110,33 @@ pub(crate) mod tests {
         let overlay = hwnd(0x100);
         let above = hwnd(0x300);
         let plan = plan_overlay_stack(overlay, false, true, Some(above), true);
-        assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: false,
-                insert_after: Some(above),
-            }
-        );
-        assert_ne!(plan.insert_after, Some(HWND_TOPMOST));
+        assert_eq!(plan, OverlayStackPlan::Set(above));
+        assert_ne!(plan, OverlayStackPlan::Set(HWND_TOPMOST));
     }
 
     #[test]
     fn topmost_target_at_top_of_zorder_uses_topmost_sentinel() {
         let overlay = hwnd(0x100);
-        let plan = plan_overlay_stack(overlay, false, true, None, false);
         assert_eq!(
-            plan,
-            OverlayStackPlan {
-                demote: false,
-                insert_after: Some(HWND_TOPMOST),
-            }
+            plan_overlay_stack(overlay, false, true, None, false),
+            OverlayStackPlan::Set(HWND_TOPMOST)
         );
     }
 
     #[test]
-    fn hwnd_top_is_distinct_from_no_zorder_change() {
+    fn ordinary_target_at_top_of_band_never_uses_hwnd_top() {
         let overlay = hwnd(0x100);
-        let keep = plan_overlay_stack(overlay, false, false, Some(overlay), false);
-        let top_of_band = plan_overlay_stack(overlay, false, false, None, false);
-        assert_eq!(keep.insert_after, None);
-        assert_eq!(top_of_band.insert_after, Some(HWND_TOP));
-        assert_ne!(keep.insert_after, top_of_band.insert_after);
+        assert_eq!(
+            plan_overlay_stack(overlay, false, false, None, false),
+            OverlayStackPlan::Pair(HWND_TOPMOST, HWND_NOTOPMOST)
+        );
+        assert_eq!(
+            plan_overlay_stack(overlay, true, false, None, false),
+            OverlayStackPlan::Set(HWND_NOTOPMOST)
+        );
+        assert_eq!(
+            plan_overlay_stack(overlay, false, false, Some(overlay), false),
+            OverlayStackPlan::Keep
+        );
     }
 }
