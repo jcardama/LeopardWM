@@ -14,6 +14,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **The focus border is now drawn faster when focus moves to a window of a different size.**
 - **Tab strips now stay visible above background full-screen windows.** Each tab strip now sits just above its column instead of always jumping to the front, so a floating window in front of a column now also covers its tabs.
 - **A frozen app no longer stalls LeopardWM when you switch workspaces, move a window to another workspace, open a window in the background, or exit fullscreen on an inactive workspace.** Other windows and commands keep working, and the frozen window catches up when it responds.
 - **When a tiled drag changes from a merge preview to a reorder, the highlight and focus border now slide from the preview instead of jumping.**

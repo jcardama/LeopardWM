@@ -238,6 +238,89 @@ static BORDER_STATE: Mutex<BorderState> = Mutex::new(BorderState {
     cached_corner_radius: -1.0,
 });
 
+fn fill_border_pixels(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    width: u32,
+    position: BorderPosition,
+    color_bgr: u32,
+    base_radius: f32,
+) {
+    let bw = width as f32;
+    let cb = ((color_bgr >> 16) & 0xFF) as u8;
+    let cg = ((color_bgr >> 8) & 0xFF) as u8;
+    let cr = (color_bgr & 0xFF) as u8;
+
+    let (outer_r, inner_r) = match position {
+        BorderPosition::Outside => {
+            // Rect was shrunk by 1px, so visual radius is base - 1.
+            let visual_r = (base_radius - 1.0).max(0.0);
+            let outer = visual_r + bw;
+            let inner = visual_r;
+            (outer, inner)
+        }
+        BorderPosition::Inside => {
+            let outer = base_radius;
+            let inner = (base_radius - bw).max(0.0);
+            (outer, inner)
+        }
+    };
+
+    let wf = w as f32;
+    let hf = h as f32;
+    // Only iterate over pixels near the border edges (optimization).
+    // The band must be wide enough to capture corner rounding where the
+    // inner SDF curves away, extending border pixels further inward.
+    let margin = 1.5f32;
+    let band = bw + inner_r + margin;
+    let left_end = (0..w).take_while(|&px| px as f32 + 0.5 < band).count() as i32;
+    let right_start = w
+        - (0..w)
+            .rev()
+            .take_while(|&px| px as f32 + 0.5 > wf - band)
+            .count() as i32;
+
+    let mut draw_pixel = |py: i32, px: i32, pyf: f32| {
+        let pxf = px as f32 + 0.5;
+        let sdf_outer = rounded_rect_sdf(pxf, pyf, 0.0, 0.0, wf, hf, outer_r);
+        let sdf_inner = rounded_rect_sdf(pxf, pyf, bw, bw, wf - 2.0 * bw, hf - 2.0 * bw, inner_r);
+
+        // Anti-aliased alpha: smooth transition at both edges
+        let alpha_outer = clamp(0.5 - sdf_outer, 0.0, 1.0);
+        let alpha_inner = clamp(sdf_inner + 0.5, 0.0, 1.0);
+        let alpha = alpha_outer * alpha_inner;
+
+        if alpha > 0.0 {
+            let a = (alpha * 255.0) as u8;
+            // Premultiplied alpha (required by UpdateLayeredWindow + AC_SRC_ALPHA)
+            let pr = (cr as u32 * a as u32 / 255) as u8;
+            let pg = (cg as u32 * a as u32 / 255) as u8;
+            let pb = (cb as u32 * a as u32 / 255) as u8;
+            // BGRA pixel (little-endian: B, G, R, A)
+            pixels[(py * w + px) as usize] =
+                (a as u32) << 24 | (pr as u32) << 16 | (pg as u32) << 8 | pb as u32;
+        }
+    };
+
+    for py in 0..h {
+        let pyf = py as f32 + 0.5;
+        let in_vert_band = pyf < band || pyf > hf - band;
+        if in_vert_band || right_start <= left_end {
+            for px in 0..w {
+                draw_pixel(py, px, pyf);
+            }
+        } else {
+            for px in 0..left_end {
+                draw_pixel(py, px, pyf);
+            }
+            for px in right_start..w {
+                draw_pixel(py, px, pyf);
+            }
+        }
+    }
+}
+
 /// Manages a transparent overlay window that draws a colored border frame
 /// around the focused window with anti-aliased rounded corners.
 pub struct BorderFrame {
@@ -540,8 +623,6 @@ impl BorderFrame {
         width: u32,
         position: BorderPosition,
     ) {
-        let bw = width as f32;
-
         let (color_bgr, base_radius) = {
             let mut state = BORDER_STATE.lock().unwrap();
             state.cached_w = w;
@@ -552,28 +633,6 @@ impl BorderFrame {
             state.cached_corner_radius = state.corner_radius;
             (state.color_bgr, state.corner_radius)
         };
-
-        let cb = ((color_bgr >> 16) & 0xFF) as u8;
-        let cg = ((color_bgr >> 8) & 0xFF) as u8;
-        let cr = (color_bgr & 0xFF) as u8;
-
-        let (outer_r, inner_r) = match position {
-            BorderPosition::Outside => {
-                // Rect was shrunk by 1px, so visual radius is base - 1.
-                let visual_r = (base_radius - 1.0).max(0.0);
-                let outer = visual_r + bw;
-                let inner = visual_r;
-                (outer, inner)
-            }
-            BorderPosition::Inside => {
-                let outer = base_radius;
-                let inner = (base_radius - bw).max(0.0);
-                (outer, inner)
-            }
-        };
-
-        let wf = w as f32;
-        let hf = h as f32;
 
         unsafe {
             // Create a 32-bit top-down DIB section for per-pixel alpha
@@ -597,51 +656,7 @@ impl BorderFrame {
             };
 
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-
-            // Only iterate over pixels near the border edges (optimization).
-            // The band must be wide enough to capture corner rounding where the
-            // inner SDF curves away, extending border pixels further inward.
-            let margin = 1.5f32;
-            let band = bw + inner_r + margin;
-
-            for py in 0..h {
-                let pyf = py as f32 + 0.5;
-                let in_top_band = pyf < band;
-                let in_bottom_band = pyf > hf - band;
-                let in_vert_band = in_top_band || in_bottom_band;
-
-                for px in 0..w {
-                    let pxf = px as f32 + 0.5;
-
-                    if !in_vert_band {
-                        let in_left_band = pxf < band;
-                        let in_right_band = pxf > wf - band;
-                        if !in_left_band && !in_right_band {
-                            continue;
-                        }
-                    }
-
-                    let sdf_outer = rounded_rect_sdf(pxf, pyf, 0.0, 0.0, wf, hf, outer_r);
-                    let sdf_inner =
-                        rounded_rect_sdf(pxf, pyf, bw, bw, wf - 2.0 * bw, hf - 2.0 * bw, inner_r);
-
-                    // Anti-aliased alpha: smooth transition at both edges
-                    let alpha_outer = clamp(0.5 - sdf_outer, 0.0, 1.0);
-                    let alpha_inner = clamp(sdf_inner + 0.5, 0.0, 1.0);
-                    let alpha = alpha_outer * alpha_inner;
-
-                    if alpha > 0.0 {
-                        let a = (alpha * 255.0) as u8;
-                        // Premultiplied alpha (required by UpdateLayeredWindow + AC_SRC_ALPHA)
-                        let pr = (cr as u32 * a as u32 / 255) as u8;
-                        let pg = (cg as u32 * a as u32 / 255) as u8;
-                        let pb = (cb as u32 * a as u32 / 255) as u8;
-                        // BGRA pixel (little-endian: B, G, R, A)
-                        pixels[(py * w + px) as usize] =
-                            (a as u32) << 24 | (pr as u32) << 16 | (pg as u32) << 8 | pb as u32;
-                    }
-                }
-            }
+            fill_border_pixels(pixels, w, h, width, position, color_bgr, base_radius);
 
             let hdc_screen = GetDC(None);
             let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
@@ -1138,5 +1153,105 @@ pub(crate) mod tests {
             plan_overlay_stack(overlay, false, false, Some(overlay), false),
             OverlayStackPlan::Keep
         );
+    }
+
+    fn fill_border_pixels_full_scan(
+        pixels: &mut [u32],
+        w: i32,
+        h: i32,
+        width: u32,
+        position: BorderPosition,
+        color_bgr: u32,
+        base_radius: f32,
+    ) {
+        let bw = width as f32;
+        let cb = ((color_bgr >> 16) & 0xFF) as u8;
+        let cg = ((color_bgr >> 8) & 0xFF) as u8;
+        let cr = (color_bgr & 0xFF) as u8;
+        let (outer_r, inner_r) = match position {
+            BorderPosition::Outside => {
+                let visual_r = (base_radius - 1.0).max(0.0);
+                (visual_r + bw, visual_r)
+            }
+            BorderPosition::Inside => (base_radius, (base_radius - bw).max(0.0)),
+        };
+        let wf = w as f32;
+        let hf = h as f32;
+        let band = bw + inner_r + 1.5f32;
+        for py in 0..h {
+            let pyf = py as f32 + 0.5;
+            let in_vert_band = pyf < band || pyf > hf - band;
+            for px in 0..w {
+                let pxf = px as f32 + 0.5;
+                if !in_vert_band && pxf >= band && pxf <= wf - band {
+                    continue;
+                }
+                let sdf_outer = rounded_rect_sdf(pxf, pyf, 0.0, 0.0, wf, hf, outer_r);
+                let sdf_inner =
+                    rounded_rect_sdf(pxf, pyf, bw, bw, wf - 2.0 * bw, hf - 2.0 * bw, inner_r);
+                let alpha = clamp(0.5 - sdf_outer, 0.0, 1.0) * clamp(sdf_inner + 0.5, 0.0, 1.0);
+                if alpha > 0.0 {
+                    let a = (alpha * 255.0) as u8;
+                    let pr = (cr as u32 * a as u32 / 255) as u8;
+                    let pg = (cg as u32 * a as u32 / 255) as u8;
+                    let pb = (cb as u32 * a as u32 / 255) as u8;
+                    pixels[(py * w + px) as usize] =
+                        (a as u32) << 24 | (pr as u32) << 16 | (pg as u32) << 8 | pb as u32;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn band_pixel_fill_matches_full_scan_bit_for_bit() {
+        let sizes = [
+            (1, 1),
+            (1, 17),
+            (17, 1),
+            (2, 2),
+            (3, 5),
+            (7, 7),
+            (10, 11),
+            (15, 16),
+            (20, 21),
+            (23, 24),
+            (24, 24),
+            (25, 25),
+            (32, 33),
+            (120, 80),
+            (401, 301),
+        ];
+        let widths = [0, 1, 2, 4, 12];
+        let radii = [0.0f32, 4.0, 8.0, 20.0, 100.0];
+        let positions = [BorderPosition::Outside, BorderPosition::Inside];
+        let colors = [0x00F48542, 0x001256AB];
+
+        for color in colors {
+            for (w, h) in sizes {
+                for width in widths {
+                    for radius in radii {
+                        for position in positions {
+                            let len = (w * h) as usize;
+                            let mut expected = vec![0u32; len];
+                            let mut actual = vec![0u32; len];
+                            fill_border_pixels_full_scan(
+                                &mut expected,
+                                w,
+                                h,
+                                width,
+                                position,
+                                color,
+                                radius,
+                            );
+                            fill_border_pixels(&mut actual, w, h, width, position, color, radius);
+                            assert_eq!(
+                                actual, expected,
+                                "mismatch for color={color:#08x} size=({w},{h}) width={width} radius={radius} position={position:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
