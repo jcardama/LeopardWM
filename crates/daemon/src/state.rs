@@ -65,6 +65,7 @@ pub(crate) struct DragState {
     /// Column width of the dragged window at drag start, used to preserve
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,
+    pub(crate) source_manual_width: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

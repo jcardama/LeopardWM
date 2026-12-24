@@ -41,6 +41,89 @@ mod tests {
     }
 
     #[test]
+    fn auto_width_recalculates_after_column_roundtrip_with_same_membership() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, None).unwrap();
+        ws.insert_window(2, None).unwrap();
+        let widths = Some([1.0, 0.5, 1.0 / 3.0]);
+        ws.auto_size_columns(1200, widths);
+        let mut column = ws.remove_column(0).unwrap();
+        column.set_width(300);
+        ws.insert_column_at(column, 0);
+        ws.auto_size_columns(1200, widths);
+        assert_eq!(ws.columns()[0].width(), 600);
+    }
+    #[test]
+    fn resize_snap_height_only_preserves_automatic_width() {
+        let viewport = Rect::new(0, 0, 1200, 800);
+        for (width, auto, expected_width, manual) in [
+            (600, true, 600, false),
+            (900, true, 900, true),
+            (600, false, 600, true),
+        ] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.insert_window(1, None).unwrap();
+            ws.insert_window_in_column(2, 0).unwrap();
+            ws.insert_window(3, None).unwrap();
+            ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0]));
+            let before = ws.column(0).unwrap().height_weights().to_vec();
+            ws.resize_snap_with_auto_width(
+                1,
+                width,
+                600,
+                &[0.5, 0.75],
+                &[0.5, 0.75],
+                viewport,
+                auto,
+            );
+            assert_ne!(ws.column(0).unwrap().height_weights(), before);
+            assert_eq!(ws.columns()[0].width(), expected_width);
+            assert_eq!(ws.manual_width_for_window(1), manual);
+        }
+    }
+    #[test]
+    fn full_width_height_only_snap_does_not_select_narrower_width_preset() {
+        let viewport = Rect::new(0, 0, 1200, 800);
+        for manual in [false, true] {
+            let mut ws = Workspace::with_gaps(0, 0);
+            ws.insert_window(1, None).unwrap();
+            ws.insert_window_in_column(2, 0).unwrap();
+            ws.auto_size_columns(1200, Some([1.0, 0.5, 1.0 / 3.0]));
+            ws.set_manual_width_for_window(1, manual);
+            let before = ws.column(0).unwrap().height_weights().to_vec();
+            let preview = ws
+                .preview_resize_snap_with_auto_width(
+                    1,
+                    1200,
+                    600,
+                    &[1.0 / 3.0, 2.0 / 3.0],
+                    &[0.5, 0.75],
+                    viewport,
+                    true,
+                )
+                .unwrap();
+            ws.resize_snap_with_auto_width(
+                1,
+                1200,
+                600,
+                &[1.0 / 3.0, 2.0 / 3.0],
+                &[0.5, 0.75],
+                viewport,
+                true,
+            );
+            assert_ne!(ws.column(0).unwrap().height_weights(), before);
+            assert_eq!(ws.column(0).unwrap().width(), 1200);
+            assert_eq!(ws.manual_width_for_window(1), manual);
+            let actual = ws
+                .compute_placements(viewport)
+                .into_iter()
+                .find(|p| p.window_id == 1)
+                .unwrap()
+                .rect;
+            assert_eq!(preview, actual);
+        }
+    }
+    #[test]
     fn auto_width_uses_custom_fractions_and_centers_single_column() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.set_center_columns(CenterColumns::Single);

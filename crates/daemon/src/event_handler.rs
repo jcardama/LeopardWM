@@ -1845,7 +1845,13 @@ impl AppState {
             .workspaces
             .values()
             .flatten()
-            .any(|workspace| workspace.manual_width_for_window(hwnd));
+            .any(|workspace| workspace.manual_width_for_window(hwnd))
+            || self.drag_state.as_ref().is_some_and(|drag| {
+                drag.hwnd == hwnd
+                    && drag.is_tiled
+                    && drag.removed_from_source
+                    && drag.source_manual_width
+            });
         let matching_drag = self.drag_state.as_ref().filter(|d| d.hwnd == hwnd);
         let drag_source = matching_drag.map(|d| (d.source_monitor, d.source_workspace_idx));
         let detached_width = matching_drag
@@ -3521,6 +3527,11 @@ impl AppState {
                 None,
             )
         };
+        let source_manual_width = self
+            .workspaces
+            .get(&source_monitor)
+            .and_then(|v| v.get(source_ws_idx))
+            .is_some_and(|ws| ws.manual_width_for_window(hwnd));
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
@@ -3543,6 +3554,7 @@ impl AppState {
             source_maximized_column: None,
             source_left_neighbor: None,
             source_column_width,
+            source_manual_width,
         });
         if !self.paused && self.find_window_workspace(hwnd).is_some() {
             if let Some(capture) = start_capture {
@@ -4713,13 +4725,14 @@ impl AppState {
                 if free_resize {
                     ws.preview_resize_free(hwnd, visible_rect.width, visible_rect.height, work_area)
                 } else {
-                    ws.preview_resize_snap(
+                    ws.preview_resize_snap_with_auto_width(
                         hwnd,
                         visible_rect.width,
                         visible_rect.height,
                         &width_presets,
                         &height_presets,
                         work_area,
+                        self.config.layout.auto_column_width,
                     )
                 }
             });
@@ -4812,13 +4825,14 @@ impl AppState {
                         leopardwm_core_layout::Rect::new(0, 0, viewport_width, viewport_height),
                     );
                 } else {
-                    ws.resize_snap(
+                    ws.resize_snap_with_auto_width(
                         hwnd,
                         visible_rect.width,
                         visible_rect.height,
                         &width_presets,
                         &height_presets,
                         leopardwm_core_layout::Rect::new(0, 0, viewport_width, viewport_height),
+                        self.config.layout.auto_column_width,
                     );
                 }
 
@@ -5435,6 +5449,7 @@ mod failed_drop_lookup_tests {
             source_fallback_tab: None,
             source_maximized_column: None,
             source_left_neighbor: None,
+            source_manual_width: false,
         });
         state
     }

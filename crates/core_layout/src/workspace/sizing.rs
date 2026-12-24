@@ -975,16 +975,42 @@ impl Workspace {
         height_presets: &[f64],
         viewport: Rect,
     ) {
+        self.resize_snap_with_auto_width(
+            window_id,
+            width,
+            height,
+            width_presets,
+            height_presets,
+            viewport,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_snap_with_auto_width(
+        &mut self,
+        window_id: WindowId,
+        width: i32,
+        height: i32,
+        width_presets: &[f64],
+        height_presets: &[f64],
+        viewport: Rect,
+        auto_column_width: bool,
+    ) {
         let Some((row_idx, col_idx, win_idx)) = self.find_window_location_rc(window_id) else {
             return;
         };
-        self.snap_column_width_to_preset_in_row(
-            row_idx,
-            col_idx,
-            width,
-            width_presets,
-            viewport.width,
-        );
+        if !auto_column_width
+            || self.effective_column_width(&self.rows[row_idx].columns[col_idx]) != width
+        {
+            self.snap_column_width_to_preset_in_row(
+                row_idx,
+                col_idx,
+                width,
+                width_presets,
+                viewport.width,
+            );
+        }
         if self.rows[row_idx].columns[col_idx].len() > 1 {
             self.snap_window_height_to_preset_in_row(
                 row_idx,
@@ -1007,15 +1033,38 @@ impl Workspace {
         height_presets: &[f64],
         viewport: Rect,
     ) -> Option<Rect> {
-        self.find_window_location_rc(window_id)?;
-        let mut preview = self.clone();
-        preview.resize_snap(
+        self.preview_resize_snap_with_auto_width(
             window_id,
             current_width,
             current_height,
             width_presets,
             height_presets,
             viewport,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_resize_snap_with_auto_width(
+        &self,
+        window_id: WindowId,
+        current_width: i32,
+        current_height: i32,
+        width_presets: &[f64],
+        height_presets: &[f64],
+        viewport: Rect,
+        auto_column_width: bool,
+    ) -> Option<Rect> {
+        self.find_window_location_rc(window_id)?;
+        let mut preview = self.clone();
+        preview.resize_snap_with_auto_width(
+            window_id,
+            current_width,
+            current_height,
+            width_presets,
+            height_presets,
+            viewport,
+            auto_column_width,
         );
         preview.ensure_focused_visible_animated(viewport.width);
         preview.stop_animation();

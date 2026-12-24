@@ -149,6 +149,7 @@ impl AppState {
                 }
                 .is_ok();
                 if inserted {
+                    restore_standalone_width_policy(ws, drag.hwnd, drag.source_manual_width);
                     if let Some((state, width)) = &drag.source_maximized_column {
                         ws.row_mut(row)
                             .unwrap()
@@ -925,6 +926,10 @@ impl AppState {
                     if is_new_column {
                         let source_col_width =
                             self.drag_state.as_ref().and_then(|d| d.source_column_width);
+                        let source_manual_width = self
+                            .drag_state
+                            .as_ref()
+                            .is_some_and(|drag| drag.source_manual_width);
                         let row_col_count = ws
                             .rows()
                             .get(target_row)
@@ -944,6 +949,11 @@ impl AppState {
                                 target_col,
                             );
                         }
+                        restore_standalone_width_policy(
+                            ws,
+                            DRAG_PLACEHOLDER_HWND,
+                            source_manual_width,
+                        );
                     } else {
                         insert_preview_in_column(ws, target_row, target_col, window_slot);
                     }
@@ -1262,12 +1272,16 @@ impl AppState {
             .and_then(|v| v.get_mut(tgt_idx))?;
         let target_is_tabbed_final = {
             let source_col_width = self.drag_state.as_ref().and_then(|d| d.source_column_width);
+            let source_manual_width = self
+                .drag_state
+                .as_ref()
+                .is_some_and(|drag| drag.source_manual_width);
             let row_col_count = ws
                 .rows()
                 .get(target_row)
                 .map(|r| r.column_count())
                 .unwrap_or(0);
-            if is_new_column {
+            let target_is_tabbed = if is_new_column {
                 if row_col_count == 0 {
                     let _ = ws.insert_window_in_row_no_focus(
                         DRAG_PLACEHOLDER_HWND,
@@ -1300,7 +1314,9 @@ impl AppState {
                     );
                 }
                 it
-            }
+            };
+            restore_standalone_width_policy(ws, DRAG_PLACEHOLDER_HWND, source_manual_width);
+            target_is_tabbed
         };
         Some(target_is_tabbed_final)
     }
@@ -1672,6 +1688,7 @@ impl AppState {
                     let _ = workspace.insert_window_in_row(hwnd, target_row_idx, source_col_width);
                 }
             }
+            restore_standalone_width_policy(workspace, hwnd, drag.source_manual_width);
             if already_removed && target_monitor == source_monitor && tgt_mut_idx == src_ws_idx {
                 restore_returned_source_weights(workspace, drag, hwnd, &live_peers, &peer_weights);
             }
@@ -1862,6 +1879,7 @@ impl AppState {
                         let _ = ws.insert_window_in_row(hwnd, ph_row, source_col_width);
                     }
                 }
+                restore_standalone_width_policy(ws, hwnd, drag.source_manual_width);
                 if drag.removed_from_source
                     && target_monitor == source_monitor
                     && tgt_idx == src_ws_idx
@@ -2430,4 +2448,18 @@ fn compute_window_slot(col_rect: &Rect, n_slots: usize, screen_y: i32) -> usize 
     }
     let slot = (relative_y / zone_height) as usize;
     slot.min(n_slots - 1)
+}
+
+// Existing stack columns keep their own width policy; standalone replacements
+// inherit the policy captured before detaching the dragged window.
+fn restore_standalone_width_policy(ws: &mut Workspace, hwnd: u64, manual: bool) {
+    if ws
+        .find_window_location_rc(hwnd)
+        .is_some_and(|(row, col, _)| {
+            ws.column_for_row(row, col)
+                .is_some_and(|column| column.len() == 1)
+        })
+    {
+        ws.set_manual_width_for_window(hwnd, manual);
+    }
 }

@@ -2047,6 +2047,7 @@ mod tests {
             source_maximized_column: None,
             source_left_neighbor: None,
             source_column_width: None,
+            source_manual_width: false,
         });
         dragging.start_workspace_switch_transition(
             std::collections::HashMap::from([(500, boundary_rect)]),

@@ -597,6 +597,7 @@ fn drag_preview_keeps_temporarily_detached_window_in_source_workspace() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
     state.publish_workspace_state_if_changed();
     assert!(records(&state).iter().any(|r| matches!(r, R::Window { monitor_device_name, hwnd: 10, row_index: Some(1), .. } if monitor_device_name == "DISPLAY1")));

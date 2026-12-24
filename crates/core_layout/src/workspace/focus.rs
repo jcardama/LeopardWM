@@ -66,10 +66,12 @@ impl Workspace {
         let row = &mut self.rows[target_row];
         if row.columns.is_empty() {
             row.columns.push(new_column);
+            row.auto_width_signature = None;
             row.focused_column = 0;
         } else {
             let insert_pos = (row.focused_column + 1).min(row.columns.len());
             row.columns.insert(insert_pos, new_column);
+            row.auto_width_signature = None;
             row.focused_column = insert_pos;
         }
         row.focused_window_in_column = 0;
@@ -387,6 +389,7 @@ impl Workspace {
 
                     if column.is_empty() {
                         row.columns.remove(col_idx);
+                        row.auto_width_signature = None;
                         if row.columns.is_empty() {
                             row.focused_column = 0;
                             row.focused_window_in_column = 0;
@@ -714,6 +717,7 @@ impl Workspace {
         self.pending_min_size_clears.insert(window_id);
         if self.rows[source_row].columns[source_col].is_empty() {
             self.rows[source_row].columns.remove(source_col);
+            self.rows[source_row].auto_width_signature = None;
             if self.rows[source_row].focused_column > source_col {
                 self.rows[source_row].focused_column -= 1;
             }
@@ -730,6 +734,7 @@ impl Workspace {
 
         let insert_idx = target_col.min(self.rows[target_row].columns.len());
         self.rows[target_row].columns.insert(insert_idx, new_col);
+        self.rows[target_row].auto_width_signature = None;
         self.rows[target_row].focused_column = insert_idx;
         self.rows[target_row].focused_window_in_column = 0;
         self.focused_row = target_row;

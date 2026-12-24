@@ -118,6 +118,7 @@ fn in_membership_drag(hwnd: u64) -> DragState {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     }
 }
 

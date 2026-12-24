@@ -4314,6 +4314,7 @@ fn seed_drag_session(state: &mut AppState, hwnd: u64) {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
     if let Some(ws) = state
         .workspaces
@@ -4359,6 +4360,7 @@ fn safe_band_drag_fixture() -> AppState {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
     state
 }
@@ -4629,6 +4631,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_same_monitor_reor
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -4703,6 +4706,7 @@ fn test_body_preview_shift_restores_multi_window_source_without_reorder() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -4783,6 +4787,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -4902,6 +4907,71 @@ fn assert_drag_to_other_workspace_repairs_source_scroll(
     );
 }
 
+#[test]
+fn detached_manual_drag_restores_policy_on_cancel_and_standalone_drop() {
+    for cancel in [true, false] {
+        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        state.paused = true;
+        state.reduce_motion = true;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(0, Some(420)).unwrap();
+        ws.set_manual_width_for_window(0, true);
+        seed_drag_session(&mut state, 0);
+        {
+            let drag = state.drag_state.as_mut().unwrap();
+            drag.source_column_width = Some(420);
+            drag.source_manual_width = true;
+        }
+        state.toggle_drag_drop(0);
+        let drag = state.drag_state.take().unwrap();
+        assert!(drag.removed_from_source);
+        state.clear_drag_placeholder();
+        if cancel {
+            assert!(state.restore_drag_source(&drag));
+        } else {
+            state.workspaces.get_mut(&2).unwrap()[0]
+                .insert_window(DRAG_PLACEHOLDER_HWND, Some(300))
+                .unwrap();
+            state.finalize_drag_merge(0, &drag, 2, &Rect::new(0, 0, 420, 400));
+        }
+        let ws = &state.workspaces[&if cancel { 1 } else { 2 }][0];
+        assert!(ws.manual_width_for_window(0));
+        let (_, col, _) = ws.find_window_location_rc(0).unwrap();
+        assert_eq!(ws.column(col).unwrap().width(), 420);
+    }
+}
+
+#[test]
+fn detached_manual_drag_keeps_destination_stack_policy() {
+    for destination_manual in [false, true] {
+        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        state.paused = true;
+        state.reduce_motion = true;
+        let source = state.focused_workspace_mut().unwrap();
+        source.insert_window(0, Some(420)).unwrap();
+        source.set_manual_width_for_window(0, true);
+        let dest = &mut state.workspaces.get_mut(&2).unwrap()[0];
+        dest.insert_window(200, Some(600)).unwrap();
+        dest.set_manual_width_for_window(200, destination_manual);
+        seed_drag_session(&mut state, 0);
+        {
+            let drag = state.drag_state.as_mut().unwrap();
+            drag.source_column_width = Some(420);
+            drag.source_manual_width = true;
+        }
+        state.toggle_drag_drop(0);
+        let drag = state.drag_state.take().unwrap();
+        state.clear_drag_placeholder();
+        state.workspaces.get_mut(&2).unwrap()[0]
+            .insert_window_in_column(DRAG_PLACEHOLDER_HWND, 0)
+            .unwrap();
+        state.finalize_drag_merge(0, &drag, 2, &Rect::new(0, 0, 420, 400));
+        let dest = &state.workspaces[&2][0];
+        assert_eq!(dest.manual_width_for_window(0), destination_manual);
+        assert_eq!(dest.manual_width_for_window(200), destination_manual);
+        assert_eq!(dest.column(0).unwrap().width(), 600);
+    }
+}
 #[test]
 fn maximized_column_drag_restores_width_at_destination() {
     for (target_monitor, target_idx, target_row) in [(1, 0, 1), (1, 1, 0), (2, 0, 0)] {
@@ -5039,6 +5109,7 @@ fn test_body_to_safe_band_then_shift_restores_multi_window_source() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5168,6 +5239,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5289,6 +5361,7 @@ fn test_body_preview_shift_restores_same_column_reordered_slot() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let source_layout = state.snapshot_layout();
@@ -5450,6 +5523,7 @@ fn test_safe_band_drop_follows_surviving_target_column_after_peer_lifecycle_shif
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5528,6 +5602,7 @@ fn test_safe_band_drop_snaps_back_when_target_identity_vanishes_entirely() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -5594,6 +5669,7 @@ fn test_shift_restore_follows_surviving_source_column_after_peer_lifecycle_shift
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     // Body-preview onto the target column (below its safe band) so the
@@ -5688,6 +5764,7 @@ fn test_shift_restore_creates_new_column_when_no_source_peer_survives() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
 
     let target_rect = *state.snapshot_layout().get(&200).unwrap();
@@ -6426,6 +6503,7 @@ fn floating_drag_end_does_not_reclaim_stashed_window() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
     });
     state.handle_window_event(WindowEvent::MoveSizeEnd(hwnd));
     state.reconcile_monitors(vec![primary, returning, destination]);
@@ -6772,6 +6850,7 @@ fn tiled_preview_regression_state(multi: bool) -> AppState {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(420),
+        source_manual_width: false,
     });
     state
 }
@@ -17116,6 +17195,7 @@ fn test_stashed_user_moves_survive_disconnect_and_restart() {
                             source_maximized_column: None,
                             source_left_neighbor: None,
                             source_column_width: Some(500),
+                            source_manual_width: false,
                         };
                         let rect = Rect::new(3840, 0, 500, 500);
                         if mode == "float_drop" {
@@ -22184,6 +22264,7 @@ fn test_floating_placement_and_special_states_preserve_stored_geometry() {
                     source_maximized_column: None,
                     source_left_neighbor: None,
                     source_column_width: None,
+                    source_manual_width: false,
                 });
             }
             "transition" => state.start_layout_transition_with_duration(
@@ -31914,6 +31995,7 @@ fn test_drag_restore_rejoins_second_row_original_slot() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(500),
+        source_manual_width: false,
     };
     assert!(state.restore_drag_source(&drag));
     let ws = state.focused_workspace().unwrap();
@@ -31982,6 +32064,7 @@ fn test_drag_window_to_empty_row_creates_column() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        source_manual_width: false,
     });
 
     // Move cursor to row 1 (y = 700)
@@ -32035,6 +32118,7 @@ fn test_drag_window_merge_into_existing_column_in_target_row() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -32095,6 +32179,7 @@ fn test_drag_window_to_new_column_in_target_row_with_existing_columns() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -32161,6 +32246,7 @@ fn test_shift_drag_column_to_another_row_on_same_monitor() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(400),
+        source_manual_width: false,
     });
 
     let target = *state.snapshot_layout().get(&200).unwrap();
@@ -32230,6 +32316,7 @@ fn test_drag_window_to_new_row_preserves_column_width() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(550),
+        source_manual_width: false,
     });
 
     // Move cursor to empty row 1 (y = 700)
@@ -32694,6 +32781,10 @@ fn test_tiled_sticky_preserves_column_width_across_switch() {
         .unwrap()
         .focus_window(100)
         .unwrap();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_manual_width_for_window(100, true);
     state.toggle_sticky();
 
     state.ensure_workspace_exists(mon, 1);
@@ -32709,8 +32800,75 @@ fn test_tiled_sticky_preserves_column_width_across_switch() {
         Some(500),
         "tiled sticky kept its column width, not the default"
     );
+    assert!(dest.manual_width_for_window(100));
 }
 
+#[test]
+fn sticky_rehome_keeps_manual_width_after_auto_geometry() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.reduce_motion = true;
+    let mon = state.focused_monitor;
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(0, Some(500)).unwrap();
+    ws.set_manual_width_for_window(0, true);
+    ws.focus_window(0).unwrap();
+    state.toggle_sticky();
+    state.ensure_workspace_exists(mon, 1);
+    state.active_workspace.insert(mon, 1);
+    state.rehome_sticky_windows();
+    state.prepare_layout_geometry();
+    let dest = &state.workspaces[&mon][1];
+    assert!(dest.manual_width_for_window(0));
+    assert_eq!(dest.column(0).unwrap().width(), 500);
+}
+
+#[test]
+fn automatic_sticky_roundtrip_recalculates_column_widths() {
+    let mut config = test_config();
+    config.layout.auto_column_width = true;
+    config.layout.auto_column_widths = [1.0, 0.5, 1.0 / 3.0];
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    state.reduce_motion = true;
+    let mon = state.focused_monitor;
+    let width = state.viewport_width_for(mon);
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(0, None).unwrap();
+    ws.insert_window(100, None).unwrap();
+    ws.focus_window(0).unwrap();
+    state.toggle_sticky();
+    state.prepare_layout_geometry();
+    assert_eq!(
+        state.workspaces[&mon][0].column(0).unwrap().width(),
+        width / 2
+    );
+    let dest = state.ensure_workspace_exists(mon, 1).unwrap();
+    dest.insert_window(200, None).unwrap();
+    dest.insert_window(300, None).unwrap();
+    state.active_workspace.insert(mon, 1);
+    state.rehome_sticky_windows();
+    state.prepare_layout_geometry();
+    let dest = &state.workspaces[&mon][1];
+    let (_, col, _) = dest.find_window_location_rc(0).unwrap();
+    assert_eq!(
+        dest.column(col).unwrap().width(),
+        (width as f64 / 3.0).round() as i32
+    );
+    assert!(!dest.manual_width_for_window(0));
+    state.active_workspace.insert(mon, 0);
+    state.rehome_sticky_windows();
+    state.prepare_layout_geometry();
+    let source = &state.workspaces[&mon][0];
+    let (_, col, _) = source.find_window_location_rc(0).unwrap();
+    assert_eq!(source.column(col).unwrap().width(), width / 2);
+    assert!(!source.manual_width_for_window(0));
+}
 #[test]
 fn test_sticky_toggle_sets_floating_pinned() {
     let mut state = AppState::new_with_config(test_config(), test_monitors());
@@ -36309,6 +36467,7 @@ fn test_cross_monitor_drag_uses_cursor_target_row_not_window_center() {
         source_maximized_column: None,
         source_left_neighbor: None,
         source_column_width: Some(600),
+        source_manual_width: false,
     };
 
     // Window rect center y = 100 + 900/2 = 550 (row 1 on 1040p work_area), but cursor target_row is 0
