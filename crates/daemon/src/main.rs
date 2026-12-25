@@ -4152,6 +4152,20 @@ async fn handle_focus_follows_mouse(
     if state.config.behavior.focus_follows_mouse
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
+        // Leave unmanaged transient Windows system popups/flyouts (e.g. "Open
+        // with", Start/Search, Quick Settings, tray/calendar flyouts) alone:
+        // they run in separate system processes with no GW_OWNER link and
+        // auto-dismiss as soon as focus-follows-mouse foregrounds another window.
+        #[cfg(not(test))]
+        let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
+        #[cfg(not(test))]
+        if let Some(fg) = foreground_hwnd {
+            if state.find_window_workspace(fg).is_none()
+                && leopardwm_platform_win32::is_transient_system_popup(fg)
+            {
+                return;
+            }
+        }
         match request.target {
             events::FocusFollowsMouseTarget::Window(window_id, hover_id) => {
                 // Last gate before forcing foreground: the debounce may have elapsed
@@ -4170,7 +4184,7 @@ async fn handle_focus_follows_mouse(
                 // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
                 // never blocks hovering sibling windows of the same app.
                 #[cfg(not(test))]
-                if let Some(fg) = leopardwm_platform_win32::get_foreground_window() {
+                if let Some(fg) = foreground_hwnd {
                     if state.find_window_workspace(fg).is_none()
                         && leopardwm_platform_win32::is_popup_of(fg, window_id)
                     {
