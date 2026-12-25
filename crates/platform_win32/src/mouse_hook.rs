@@ -410,6 +410,11 @@ unsafe extern "system" fn mouse_ll_hook_proc(
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
+    // Keep hover focus from stealing foreground from a modifier-dragged window.
+    if crate::user_press::is_any_modifier_drag_active() {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
+
     let mouse_struct = &*(lparam.0 as *const MSLLHOOKSTRUCT);
     let point = mouse_struct.pt;
 

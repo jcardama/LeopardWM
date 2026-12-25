@@ -18,7 +18,8 @@ use leopardwm_platform_win32::{
     enumerate_monitors, note_unmanaged_hover, retry_hover_after_admission, retry_rejected_hover,
 };
 use leopardwm_platform_win32::{
-    find_monitor_for_rect, get_process_executable, is_shift_key_pressed, MonitorInfo, WindowEvent,
+    find_monitor_for_rect, get_process_executable, is_shift_key_pressed, ModifierDragDrop,
+    MonitorInfo, WindowEvent,
 };
 use tracing::{debug, info, warn};
 
@@ -630,6 +631,7 @@ impl AppState {
             | WindowEvent::DragDropToggled(hwnd)
             | WindowEvent::MoveSizeStart(hwnd, _)
             | WindowEvent::MoveSizeEnd(hwnd)
+            | WindowEvent::ModifierDragEnd(hwnd, _)
             | WindowEvent::TitleChanged(hwnd)
             | WindowEvent::MaximizedAdmissionRestored {
                 window_id: hwnd, ..
@@ -653,6 +655,7 @@ impl AppState {
             | WindowEvent::DragDropToggled(id)
             | WindowEvent::MoveSizeStart(id, _)
             | WindowEvent::MoveSizeEnd(id)
+            | WindowEvent::ModifierDragEnd(id, _)
             | WindowEvent::TitleChanged(id)
             | WindowEvent::MaximizedAdmissionRestored { window_id: id, .. } => Some(*id),
             WindowEvent::DisplayChange
@@ -713,6 +716,10 @@ impl AppState {
             }
             WindowEvent::MoveSizeStart(hwnd, capture) => self.on_move_size_start(hwnd, capture),
             WindowEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
+            WindowEvent::ModifierDragEnd(hwnd, Some(drop)) => {
+                self.finish_window_drag(hwnd, Some(drop));
+            }
+            WindowEvent::ModifierDragEnd(hwnd, None) => self.cancel_modifier_drag(hwnd),
             WindowEvent::MovedOrResized(hwnd) => {
                 self.invalidate_topmost_foreground(hwnd);
                 self.on_window_moved_or_resized(hwnd, false)
@@ -3493,8 +3500,23 @@ impl AppState {
 
         // Distinguish resize (border drag) from move (title bar drag).
         // Only create drag state for moves — resizes should not trigger
-        // the drag-and-drop overlay.
-        if leopardwm_platform_win32::is_cursor_on_resize_border(hwnd) {
+        // the drag-and-drop overlay. Modifier-drags (e.g. Win+LMB) are always
+        // moves even if initiated near a window edge, classified from the flag
+        // captured at input time (not live hook state, which may have ended).
+        let cursor_on_resize_border = {
+            #[cfg(test)]
+            {
+                self.injected_cursor_on_resize_border
+                    .get(&hwnd)
+                    .copied()
+                    .unwrap_or_else(|| leopardwm_platform_win32::is_cursor_on_resize_border(hwnd))
+            }
+            #[cfg(not(test))]
+            {
+                leopardwm_platform_win32::is_cursor_on_resize_border(hwnd)
+            }
+        };
+        if !start_capture.is_some_and(|c| c.modifier_drag) && cursor_on_resize_border {
             debug!("Detected resize (not move) for window {}, tracking", hwnd);
             self.resize_hwnd = Some(hwnd);
             return;
@@ -3590,7 +3612,30 @@ impl AppState {
         leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, true);
     }
 
+    fn cancel_modifier_drag(&mut self, hwnd: u64) {
+        leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+        if self
+            .drag_state
+            .as_ref()
+            .is_none_or(|drag| drag.hwnd != hwnd)
+        {
+            return;
+        }
+        leopardwm_platform_win32::disarm_drag_float();
+        let drag = self.drag_state.take().unwrap();
+        self.pending_drag_hint = Some(DragHintAction::Hide);
+        self.last_placed_layout_rects.remove(&hwnd);
+        self.clear_drag_placeholder();
+        if self.restore_removed_drag_source(&drag).is_ok() {
+            self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
+        }
+    }
+
     fn on_move_size_end(&mut self, hwnd: u64) {
+        self.finish_window_drag(hwnd, None);
+    }
+
+    fn finish_window_drag(&mut self, hwnd: u64, drop: Option<ModifierDragDrop>) {
         debug!("User finished dragging/resizing window {}", hwnd);
 
         // The dragged/resized window has physically drifted from its
@@ -3629,6 +3674,25 @@ impl AppState {
             return;
         }
 
+        if let Some(drop) = drop {
+            if !self.paused {
+                if let Some(drag) = &self.drag_state {
+                    if !drag.is_tiled && drag.drop_toggled {
+                        let monitors: Vec<_> = self.monitors.values().cloned().collect();
+                        let monitor = find_monitor_for_rect(&monitors, &drop.rect)
+                            .map_or(drag.source_monitor, |monitor| monitor.id);
+                        self.update_drag_hint_at(
+                            hwnd,
+                            drop.cursor.0,
+                            drop.cursor.1,
+                            monitor,
+                            drop.shift_held,
+                        );
+                    }
+                }
+            }
+        }
+
         leopardwm_platform_win32::disarm_drag_float();
         let drag = self.drag_state.clone();
         self.pending_drag_hint = Some(DragHintAction::Hide);
@@ -3638,9 +3702,17 @@ impl AppState {
             return;
         };
 
+        let cursor = || {
+            drop.map(|drop| drop.cursor)
+                .or_else(leopardwm_platform_win32::get_cursor_pos)
+        };
+        let visible_rect = || {
+            drop.map(|drop| drop.rect)
+                .or_else(|| leopardwm_platform_win32::get_window_visible_rect(hwnd))
+        };
         if !drag.is_tiled {
             self.drag_state.take();
-            let visible_rect = leopardwm_platform_win32::get_window_visible_rect(hwnd);
+            let visible_rect = visible_rect();
             if !self.paused
                 && drag.drop_toggled
                 && visible_rect.is_some_and(|rect| {
@@ -3682,13 +3754,9 @@ impl AppState {
             self.drag_state.take();
         }
         if !self.paused && drag.drop_toggled {
-            if let Some(rect) = leopardwm_platform_win32::get_window_visible_rect(hwnd) {
+            if let Some(rect) = visible_rect() {
                 if drag.start_visible_rect.is_some_and(|start| start != rect) {
-                    match self.finalize_float_drag(
-                        &drag,
-                        rect,
-                        leopardwm_platform_win32::get_cursor_pos(),
-                    ) {
+                    match self.finalize_float_drag(&drag, rect, cursor()) {
                         Ok(true) => {
                             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
                             return;
@@ -3710,7 +3778,10 @@ impl AppState {
             return;
         }
 
-        let Some(win_info) = self.lookup_window_info(hwnd) else {
+        let Some(rect) = drop
+            .map(|drop| drop.rect)
+            .or_else(|| self.lookup_window_info(hwnd).map(|info| info.rect))
+        else {
             self.drag_state.take();
             self.clear_drag_placeholder();
             let _ = self.restore_removed_drag_source(&drag);
@@ -3719,23 +3790,25 @@ impl AppState {
             return;
         };
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
-        let target_monitor = find_monitor_for_rect(&monitors, &win_info.rect)
+        let target_monitor = find_monitor_for_rect(&monitors, &rect)
             .map(|m| m.id)
             .unwrap_or(drag.source_monitor);
 
-        let shift_held = is_shift_key_pressed();
-        let cursor = crate::drag::drag_cursor_position(&win_info.rect);
-        let preview_monitor = find_monitor_for_rect(&monitors, &win_info.rect)
+        let shift_held = drop.map_or_else(is_shift_key_pressed, |drop| drop.shift_held);
+        let cursor = drop
+            .map(|drop| drop.cursor)
+            .unwrap_or_else(|| crate::drag::drag_cursor_position(&rect));
+        let preview_monitor = find_monitor_for_rect(&monitors, &rect)
             .map(|m| m.id)
             .unwrap_or(self.focused_monitor);
         self.finish_tiled_drop_at(
             hwnd,
             target_monitor,
             preview_monitor,
-            &win_info.rect,
+            &rect,
             cursor,
             shift_held,
-            leopardwm_platform_win32::get_window_visible_rect(hwnd),
+            visible_rect(),
         );
         // Restore minimize/maximize transitions after placement; the temporary
         // DWM disable suppresses only the drop-to-layout slide.
@@ -3852,7 +3925,7 @@ impl AppState {
             target_monitor,
             rect,
             shift_held,
-            refresh.then_some(cursor),
+            Some(cursor),
         );
     }
 
@@ -5945,6 +6018,108 @@ mod failed_drop_lookup_tests {
                 assert_eq!(ws.columns()[1].windows(), &[target.id(), dragged.id()]);
             }
         }
+    }
+
+    #[test]
+    fn modifier_drop_uses_release_shift_and_cursor_row() {
+        let dragged = TestWindow::new();
+        let first = TestWindow::new();
+        let last = TestWindow::new();
+        let target = TestWindow::new();
+        let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .set_row_layout(&[0.5, 0.5]);
+        // The confirmed window is on the top row, but Shift and the cursor at
+        // button-up request reordering of its whole column into the bottom row.
+        state.handle_window_event(WindowEvent::ModifierDragEnd(
+            dragged.id(),
+            Some(ModifierDragDrop {
+                rect: Rect::new(40, 40, 300, 200),
+                cursor: (160, 850),
+                shift_held: true,
+            }),
+        ));
+        let ws = state.focused_workspace().unwrap();
+        let (row, column, _) = ws.find_window_location_rc(dragged.id()).unwrap();
+        assert_eq!(row, 1);
+        assert_eq!(
+            ws.column_for_row(row, column).unwrap().windows(),
+            &[first.id(), dragged.id(), last.id()]
+        );
+        assert!(ws
+            .columns_for_row(0)
+            .iter()
+            .any(|column| column.contains(target.id())));
+    }
+
+    #[test]
+    fn unconfirmed_modifier_drop_restores_source_without_taking_the_preview() {
+        let dragged = TestWindow::new();
+        let first = TestWindow::new();
+        let last = TestWindow::new();
+        let target = TestWindow::new();
+        let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        state.handle_window_event(WindowEvent::ModifierDragEnd(dragged.id(), None));
+        let ws = state.focused_workspace().unwrap();
+        assert!(state.drag_state.is_none());
+        assert_eq!(
+            ws.columns()[0].windows(),
+            &[first.id(), dragged.id(), last.id()]
+        );
+        assert_eq!(ws.columns()[1].windows(), &[target.id()]);
+        assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+
+    #[test]
+    fn modifier_click_without_drag_preserves_uneven_stack_heights() {
+        let top = TestWindow::new();
+        let bottom = TestWindow::new();
+        let other = TestWindow::new();
+        let monitor = MonitorInfo {
+            monitor_path: None,
+            id: 1,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: 1.0,
+        };
+        let mut state = AppState::new_with_config(config::Config::default(), vec![monitor]);
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        {
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window(top.id(), Some(800)).unwrap();
+            ws.columns_mut()[0].add_window(bottom.id());
+            ws.columns_mut()[0].set_height_weight(0, 0.7);
+            ws.insert_window(other.id(), Some(800)).unwrap();
+        }
+        let expected_weights = state.focused_workspace().unwrap().columns()[0]
+            .height_weights()
+            .to_vec();
+        assert!((expected_weights[0] - 0.7).abs() < 1e-6);
+
+        state.on_move_size_start(
+            top.id(),
+            Some(leopardwm_platform_win32::MoveStartCapture {
+                rect: Rect::new(0, 0, 400, 600),
+                generation: 1,
+                modifier_drag: true,
+            }),
+        );
+        state.handle_window_event(WindowEvent::ModifierDragEnd(top.id(), None));
+
+        let ws = state.focused_workspace().unwrap();
+        assert!(state.drag_state.is_none());
+        assert_eq!(ws.columns()[0].windows(), &[top.id(), bottom.id()]);
+        assert_eq!(
+            ws.columns()[0].height_weights(),
+            expected_weights.as_slice()
+        );
     }
 
     #[test]
