@@ -557,12 +557,8 @@ impl AppState {
         #[cfg(not(test))]
         {
             match outcome {
-                leopardwm_platform_win32::PositionOutcome::Positioned => {
-                    if scratchpad_identity_matches(wid, expected_token) {
-                        let _ = leopardwm_platform_win32::set_foreground_window(wid);
-                    }
-                }
-                leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked => {
+                leopardwm_platform_win32::PositionOutcome::Positioned
+                | leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked => {
                     let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(
                         wid,
                         expected_token,
@@ -716,7 +712,7 @@ impl AppState {
         }
         self.previous_focused_hwnd = Some(wid);
         let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
-        crate::ui_sync::restore_minimized_for_focus_respecting_marked_owner(wid, expected_token);
+        crate::ui_sync::restore_minimized_for_focus_with_identity(wid, expected_token);
         Some(wid)
     }
 }

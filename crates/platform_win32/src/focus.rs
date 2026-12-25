@@ -235,12 +235,58 @@ pub(crate) fn is_first_in_z_order_band(hwnd: windows::Win32::Foundation::HWND) -
         .is_none_or(|above| is_topmost(above) && !is_topmost(hwnd))
 }
 
+/// Maximum time to wait for a foreground or target thread to answer `WM_NULL`
+/// before skipping `AttachThreadInput` and blocking focus calls. Provides
+/// headroom over an ~80 ms busy app (including Windows timer jitter) while
+/// keeping workspace switches past a frozen app bounded.
+pub(crate) const FOCUS_OWNER_PROBE_TIMEOUT_MS: u32 = 150;
+
+pub(crate) fn window_thread_answers(
+    hwnd: windows::Win32::Foundation::HWND,
+    thread_id: u32,
+    current_thread: u32,
+) -> bool {
+    thread_id == current_thread
+        || crate::placement::placement_owner_answers(hwnd, FOCUS_OWNER_PROBE_TIMEOUT_MS)
+}
+
+/// Return `fg`'s thread id when it is safe to attach to for a foreground
+/// transition, or `0` if `fg` is null, belongs to `current_thread`, has no
+/// thread, or fails the responsiveness probe. Reuses the already-probed result
+/// when `fg` shares `target_thread` so the same thread is never probed twice.
+pub(crate) fn foreground_thread_to_attach(
+    fg: windows::Win32::Foundation::HWND,
+    target_thread: u32,
+    current_thread: u32,
+) -> u32 {
+    if fg.0.is_null() {
+        return 0;
+    }
+    let fg_thread = unsafe { GetWindowThreadProcessId(fg, None) };
+    if fg_thread == 0 || fg_thread == current_thread {
+        return 0;
+    }
+    if fg_thread == target_thread || window_thread_answers(fg, fg_thread, current_thread) {
+        fg_thread
+    } else {
+        0
+    }
+}
+
 /// Set the foreground window using Win32 SetForegroundWindow.
 ///
 /// Uses AttachThreadInput trick to reliably set foreground even when
-/// the calling process is not the foreground process.
+/// the calling process is not the foreground process, while skipping
+/// unresponsive target or foreground threads so a frozen app cannot stall
+/// the caller.
 pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
-    let window_id = hwnd;
+    set_foreground_window_checked(hwnd, None)
+}
+
+fn set_foreground_window_checked(
+    window_id: WindowId,
+    expected_identity: Option<crate::window_identity::WindowIdentity>,
+) -> Result<bool, Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
 
     unsafe {
@@ -249,15 +295,12 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
         }
 
         let was_minimized = IsIconic(hwnd).as_bool();
-        if was_minimized {
-            crate::window_ops::record_show_window("focus::restore_minimized", hwnd);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            if IsIconic(hwnd).as_bool() {
-                return Err(Win32Error::SetPositionFailed(format!(
-                    "Failed to restore minimized window {} before setting foreground",
-                    window_id
-                )));
-            }
+        if expected_identity.is_none()
+            && !was_minimized
+            && GetForegroundWindow() == hwnd
+            && is_first_in_z_order_band(hwnd)
+        {
+            return Ok(true);
         }
 
         let target_thread = GetWindowThreadProcessId(hwnd, None);
@@ -268,31 +311,50 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
             )));
         }
         let current_thread = GetCurrentThreadId();
+        let target_answers = window_thread_answers(hwnd, target_thread, current_thread);
+        if let Some(identity) = expected_identity {
+            if !crate::window_identity::window_identity_matches(hwnd, identity) {
+                return Ok(false);
+            }
+            if !was_minimized && GetForegroundWindow() == hwnd && is_first_in_z_order_band(hwnd) {
+                return Ok(true);
+            }
+        }
+
+        if was_minimized {
+            if !target_answers {
+                return Ok(false);
+            }
+            crate::window_ops::record_show_window("focus::restore_minimized", hwnd);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                return Err(Win32Error::SetPositionFailed(format!(
+                    "Failed to restore minimized window {} before setting foreground",
+                    window_id
+                )));
+            }
+        }
+
         let mut diagnostics: Vec<String> = Vec::new();
 
-        // Attach our input queue to BOTH the foreground and target threads so
+        // Attach our input queue to responsive foreground and target threads so
         // Windows permits the foreground change, including from an active holder
         // such as a borderless fullscreen game. Low-level keyboard hook delivery
         // does not grant the "last input event" foreground right that RegisterHotKey
         // provides; without the foreground attachment the window can scroll into
         // place but remain behind the foreground app.
-        let foreground_thread = {
-            let fg = GetForegroundWindow();
-            // Fullscreen callers also use this path to raise an obscured foreground window.
-            if !was_minimized && fg == hwnd && is_first_in_z_order_band(hwnd) {
-                return Ok(true);
-            }
-            if fg.0.is_null()
-                || (crate::placement::is_marked_placement_owner(fg.0 as usize as u64)
-                    && !crate::placement::placement_owner_answers(fg, 50))
-            {
-                0
-            } else {
-                GetWindowThreadProcessId(fg, None)
-            }
+        let target_to_attach = if target_answers { target_thread } else { 0 };
+        let fg = GetForegroundWindow();
+        let foreground_thread = if !target_answers
+            && !fg.0.is_null()
+            && GetWindowThreadProcessId(fg, None) == target_thread
+        {
+            0
+        } else {
+            foreground_thread_to_attach(fg, target_to_attach, current_thread)
         };
         let mut attached: Vec<u32> = Vec::new();
-        for candidate in [foreground_thread, target_thread] {
+        for candidate in [foreground_thread, target_to_attach] {
             if candidate != 0 && candidate != current_thread && !attached.contains(&candidate) {
                 if windows::Win32::System::Threading::AttachThreadInput(
                     current_thread,
@@ -314,7 +376,7 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
         crate::window_ops::record_set_foreground_window("focus::set_foreground", hwnd);
         let mut foreground_set = SetForegroundWindow(hwnd).as_bool();
 
-        if !foreground_set {
+        if !foreground_set && target_answers {
             crate::window_ops::record_bring_window_to_top("focus::bring_to_top_fallback", hwnd);
             match BringWindowToTop(hwnd) {
                 Ok(()) => {
@@ -370,10 +432,13 @@ pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
     }
 }
 
-/// Set the foreground window only when `window_id` still matches
-/// `expected_token` and its owner thread answers a 50 ms responsiveness probe.
-/// Returns `Ok(false)` without restoring, attaching input queues, or raising
-/// when the identity changed or the owner appears hung.
+/// Set the foreground window when `window_id` still matches `expected_token`,
+/// probing the owner thread's responsiveness first. When the identity changed,
+/// returns `Ok(false)` without touching the window. When the owner appears
+/// hung, skips `ShowWindow(SW_RESTORE)` (returning `Ok(false)` if minimized),
+/// skips attaching to the owner thread, and skips the `BringWindowToTop`
+/// fallback, while still attempting `SetForegroundWindow` on a non-minimized
+/// window.
 pub fn set_foreground_window_if_responsive(
     window_id: WindowId,
     expected_token: Option<u64>,
@@ -388,13 +453,7 @@ pub fn set_foreground_window_if_responsive(
     if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
         return Ok(false);
     }
-    if !crate::placement::placement_owner_answers(hwnd, 50) {
-        return Ok(false);
-    }
-    if !crate::window_identity::window_identity_matches(hwnd, identity) {
-        return Ok(false);
-    }
-    set_foreground_window(window_id)
+    set_foreground_window_checked(window_id, Some(identity))
 }
 
 const RAISE_WINDOW_FLAGS: SET_WINDOW_POS_FLAGS =
@@ -746,6 +805,221 @@ mod tests {
         let result = set_foreground_window(0);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), Win32Error::WindowNotFound(0)));
+    }
+
+    #[test]
+    fn window_thread_answers_skips_probe_for_current_thread() {
+        let _ops = crate::window_ops::isolate_current_thread();
+        let probes_before = crate::window_ops::snapshot()
+            .sites
+            .iter()
+            .filter(|s| s.site == "placement::owner_answers_probe")
+            .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+            .sum::<u64>();
+        let current = unsafe { GetCurrentThreadId() };
+        assert!(window_thread_answers(
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            current,
+            current,
+        ));
+        let probes_after = crate::window_ops::snapshot()
+            .sites
+            .iter()
+            .filter(|s| s.site == "placement::owner_answers_probe")
+            .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+            .sum::<u64>();
+        assert_eq!(probes_after, probes_before);
+    }
+
+    // Behavior: foreground_thread_to_attach returns 0 for an unmarked frozen
+    // foreground window without waiting for its pump, returns the thread id
+    // for an ~80 ms busy window, and reuses target_thread without probing twice.
+    // Regression: fails on 781cb408, which returned fg_thread non-zero for
+    // unmarked windows without probing.
+    #[test]
+    fn foreground_thread_to_attach_guards_frozen_and_allows_slow_and_same_thread() {
+        let _ops = crate::window_ops::isolate_current_thread();
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        use windows::core::w;
+        use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetPropW,
+            PeekMessageW, PostThreadMessageW, SetPropW, SetWindowLongPtrW, GWLP_WNDPROC, MSG,
+            PM_REMOVE, WM_NULL, WM_QUIT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        struct Control {
+            null_probes: AtomicUsize,
+            null_delay_ms: AtomicU64,
+            pause: AtomicBool,
+            paused: AtomicBool,
+            quit: AtomicBool,
+        }
+
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_NULL {
+                let ptr = GetPropW(hwnd, w!("LeopardWMFgAttachControl")).0;
+                if !ptr.is_null() {
+                    let control = &*(ptr as *const Control);
+                    control.null_probes.fetch_add(1, Ordering::SeqCst);
+                    let delay = control.null_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+
+        struct Owner {
+            hwnd: HWND,
+            thread_id: u32,
+            control: Arc<Control>,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Owner {
+            fn spawn(null_delay_ms: u64, pause: bool) -> Self {
+                let control = Arc::new(Control {
+                    null_probes: AtomicUsize::new(0),
+                    null_delay_ms: AtomicU64::new(null_delay_ms),
+                    pause: AtomicBool::new(pause),
+                    paused: AtomicBool::new(false),
+                    quit: AtomicBool::new(false),
+                });
+                let tc = Arc::clone(&control);
+                let (tx, rx) = mpsc::channel();
+                let join = std::thread::spawn(move || unsafe {
+                    let hwnd = CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("STATIC"),
+                        w!("foreground_thread_to_attach fixture"),
+                        WS_OVERLAPPEDWINDOW,
+                        40,
+                        40,
+                        200,
+                        150,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    SetPropW(
+                        hwnd,
+                        w!("LeopardWMFgAttachControl"),
+                        Some(HANDLE(Arc::as_ptr(&tc) as *mut _)),
+                    )
+                    .unwrap();
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as *const () as isize);
+                    tx.send((hwnd.0 as usize, GetCurrentThreadId())).unwrap();
+                    let mut msg = MSG::default();
+                    loop {
+                        if tc.quit.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if tc.pause.load(Ordering::SeqCst) {
+                            tc.paused.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        tc.paused.store(false, Ordering::SeqCst);
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == WM_QUIT {
+                                tc.quit.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            DispatchMessageW(&msg);
+                            if tc.pause.load(Ordering::SeqCst) || tc.quit.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = DestroyWindow(hwnd);
+                });
+                let (raw, thread_id) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                if pause {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !control.paused.load(Ordering::SeqCst) {
+                        assert!(Instant::now() < deadline, "fixture pump did not pause");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Self {
+                    hwnd: HWND(raw as *mut _),
+                    thread_id,
+                    control,
+                    join: Some(join),
+                }
+            }
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.control.quit.store(true, Ordering::SeqCst);
+                self.control.pause.store(false, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                if let Some(join) = self.join.take() {
+                    join.join().unwrap();
+                }
+            }
+        }
+
+        let probe_count = || {
+            crate::window_ops::snapshot()
+                .sites
+                .iter()
+                .filter(|s| s.site == "placement::owner_answers_probe")
+                .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+                .sum::<u64>()
+        };
+        let current = unsafe { GetCurrentThreadId() };
+
+        // 1. Unmarked frozen foreground window -> probed, returns 0, pump stays paused.
+        {
+            let frozen = Owner::spawn(0, true);
+            assert!(!crate::placement::is_marked_placement_owner(
+                frozen.hwnd.0 as usize as u64
+            ));
+            let before = probe_count();
+            let started = Instant::now();
+            let attach = foreground_thread_to_attach(frozen.hwnd, current.wrapping_add(1), current);
+            assert_eq!(attach, 0);
+            assert!(started.elapsed() < Duration::from_millis(750));
+            assert!(probe_count() > before);
+            assert!(frozen.control.paused.load(Ordering::SeqCst));
+        }
+
+        // 2. ~80 ms slow-but-responsive window -> probed, returns its thread id.
+        {
+            let slow = Owner::spawn(80, false);
+            let before = probe_count();
+            let attach = foreground_thread_to_attach(slow.hwnd, current.wrapping_add(1), current);
+            assert_eq!(attach, slow.thread_id);
+            assert!(probe_count() > before && slow.control.null_probes.load(Ordering::SeqCst) == 1);
+        }
+
+        // 3. fg_thread == target_thread -> returns target_thread without probing again.
+        {
+            let same = Owner::spawn(0, true);
+            let before = probe_count();
+            let attach = foreground_thread_to_attach(same.hwnd, same.thread_id, current);
+            assert_eq!(attach, same.thread_id);
+            assert_eq!(probe_count(), before);
+            assert_eq!(same.control.null_probes.load(Ordering::SeqCst), 0);
+            assert!(same.control.paused.load(Ordering::SeqCst));
+        }
     }
 
     #[test]

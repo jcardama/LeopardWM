@@ -40,13 +40,17 @@ fn assert_private_desktop() {
     assert!(!name.is_empty() && !name.eq_ignore_ascii_case("Default"));
 }
 
-fn owner_probe_count() -> u64 {
+fn op_count(site: &str) -> u64 {
     platform::window_ops::snapshot()
         .sites
         .iter()
-        .filter(|s| s.site == "placement::owner_answers_probe")
+        .filter(|s| s.site == site)
         .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
         .sum()
+}
+
+fn owner_probe_count() -> u64 {
+    op_count("placement::owner_answers_probe")
 }
 
 fn run_orderly_quit_recovery(state: AppState) {
@@ -279,8 +283,8 @@ fn minimize_and_wait(window_id: u64) {
 }
 
 #[test]
-fn workspace_switch_sync_foreground_probes_marked_only_and_checks_lifetime() {
-    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::workspace_switch_sync_foreground_probes_marked_only_and_checks_lifetime") {
+fn workspace_switch_sync_foreground_probes_marked_targets() {
+    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::workspace_switch_sync_foreground_probes_marked_targets") {
         return;
     }
     let _desktop = FixtureDesktop::enter();
@@ -368,40 +372,12 @@ fn workspace_switch_sync_foreground_probes_marked_only_and_checks_lifetime() {
             "marked slow responsive minimized target should restore after answering probe"
         );
     }
-
-    // Marked mismatched token: rejected before probing or restoring.
-    {
-        let replaced = TopLevelOwner::spawn(Rect::new(80, 80, 260, 180), 5, true, false);
-        let stale_token = replaced.token;
-        assert!(platform::mark_placement_owner_if_unresponsive(
-            replaced.window_id,
-            Some(stale_token)
-        )
-        .unwrap());
-        replaced.resume();
-        let live_token = platform::stamp_managed_lifetime_token(replaced.window_id).unwrap();
-        assert_ne!(live_token, stale_token);
-        minimize_and_wait(replaced.window_id);
-        replaced.control.null_probes.store(0, Ordering::SeqCst);
-        let probes_before = owner_probe_count();
-        let _state = switch_to_workspace_with_target(replaced.window_id, stale_token, false);
-        let probes_after = owner_probe_count();
-        assert_eq!(
-            probes_after, probes_before,
-            "mismatched-token marked target must be skipped before probing"
-        );
-        assert_eq!(replaced.control.null_probes.load(Ordering::SeqCst), 0);
-        assert!(
-            unsafe { IsIconic(HWND(replaced.window_id as usize as *mut _)).as_bool() },
-            "mismatched-token marked target must not be restored"
-        );
-    }
 }
 
 // Separate process because two SW_RESTORE foreground attempts leave CloseDesktop busy.
 #[test]
-fn workspace_switch_sync_foreground_unmarked_restores_without_probe() {
-    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::workspace_switch_sync_foreground_unmarked_restores_without_probe") {
+fn workspace_switch_sync_foreground_unmarked_probes_and_restores() {
+    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::workspace_switch_sync_foreground_unmarked_probes_and_restores") {
         return;
     }
     let _desktop = FixtureDesktop::enter();
@@ -414,15 +390,191 @@ fn workspace_switch_sync_foreground_unmarked_restores_without_probe() {
     let probes_before = owner_probe_count();
     let _state = switch_to_workspace_with_target(unmarked.window_id, unmarked.token, false);
     let probes_after = owner_probe_count();
-    assert_eq!(
-        probes_after, probes_before,
-        "unmarked target must not be probed by sync_foreground_window_inner"
+    assert!(
+        probes_after > probes_before && unmarked.control.null_probes.load(Ordering::SeqCst) >= 1,
+        "unmarked target must be probed before focus calls"
     );
-    assert_eq!(unmarked.control.null_probes.load(Ordering::SeqCst), 0);
     assert!(
         !unsafe { IsIconic(HWND(unmarked.window_id as usize as *mut _)).as_bool() },
-        "unmarked slow responsive minimized target should restore via set_foreground_window"
+        "unmarked slow responsive minimized target should restore after answering probe"
     );
+}
+
+// Behavior: an animated workspace switch (reduce_motion = false) with nothing
+// marked beforehand does not block on an unmarked frozen target, still
+// attempts SetForegroundWindow for a non-minimized unresponsive target while
+// skipping target-queue attachment, BringWindowToTop, and SW_RESTORE, and
+// still restores an ~80 ms busy unmarked minimized window within the probe
+// timeout.
+// Regression: fails on 781cb408 because sync_foreground_window only probed
+// already-marked placement owners, blocking until the 1200 ms failsafe.
+#[test]
+fn animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_restores() {
+    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_restores") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    // Unmarked frozen non-minimized target on workspace 2.
+    {
+        let frozen = TopLevelOwner::spawn(Rect::new(80, 80, 260, 180), 0, true, true);
+        assert!(!platform::is_marked_placement_owner(frozen.window_id));
+        let mut state = placement_state(&[]);
+        state.reduce_motion = false;
+        state.ensure_workspace_exists(1, 1);
+        state.workspaces.get_mut(&1).unwrap()[1]
+            .insert_window(frozen.window_id, Some(320))
+            .unwrap();
+        state
+            .injected_window_info
+            .insert(frozen.window_id, make_test_window_info(frozen.window_id));
+        state
+            .managed_lifetime_tokens
+            .insert(frozen.window_id, frozen.token);
+
+        let probes_before = owner_probe_count();
+        let sfw_before = op_count("focus::set_foreground");
+        let bwt_before = op_count("focus::bring_to_top_fallback");
+        let restore_before = op_count("focus::restore_minimized");
+        let (done, fired, failsafe) = frozen.spawn_failsafe_release(Duration::from_millis(1200));
+        let started = Instant::now();
+        let res = state.handle_command(IpcCommand::SwitchWorkspace { index: 2 });
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        failsafe.join().unwrap();
+
+        assert!(matches!(res, IpcResponse::Ok));
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "animated switch to unmarked frozen target blocked until failsafe ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "animated switch to unmarked frozen target took too long: {elapsed:?}"
+        );
+        assert!(
+            frozen.control.pump_paused.load(Ordering::SeqCst),
+            "unmarked frozen target owner was released before switch returned"
+        );
+        assert!(
+            owner_probe_count() > probes_before,
+            "unmarked frozen target must be probed before focus"
+        );
+        assert_eq!(
+            op_count("focus::set_foreground"),
+            sfw_before + 1,
+            "SetForegroundWindow should still be attempted for a non-minimized unresponsive target"
+        );
+        assert_eq!(
+            op_count("focus::bring_to_top_fallback"),
+            bwt_before,
+            "BringWindowToTop must be skipped for an unresponsive target"
+        );
+        assert_eq!(
+            op_count("focus::restore_minimized"),
+            restore_before,
+            "SW_RESTORE must be skipped for an unresponsive target"
+        );
+        assert_eq!(state.previous_focused_hwnd, Some(frozen.window_id));
+    }
+
+    // Slow-but-responsive unmarked minimized target (~80 ms WM_NULL delay) on workspace 2.
+    {
+        let slow = TopLevelOwner::spawn(Rect::new(100, 100, 260, 180), 80, false, true);
+        assert!(!platform::is_marked_placement_owner(slow.window_id));
+        minimize_and_wait(slow.window_id);
+        slow.control.null_probes.store(0, Ordering::SeqCst);
+
+        let mut state = placement_state(&[]);
+        state.reduce_motion = false;
+        state.ensure_workspace_exists(1, 1);
+        state.workspaces.get_mut(&1).unwrap()[1]
+            .insert_window(slow.window_id, Some(320))
+            .unwrap();
+        state
+            .injected_window_info
+            .insert(slow.window_id, make_test_window_info(slow.window_id));
+        state
+            .managed_lifetime_tokens
+            .insert(slow.window_id, slow.token);
+
+        let probes_before = owner_probe_count();
+        let res = state.handle_command(IpcCommand::SwitchWorkspace { index: 2 });
+        assert!(matches!(res, IpcResponse::Ok));
+        assert!(
+            owner_probe_count() > probes_before
+                && slow.control.null_probes.load(Ordering::SeqCst) >= 1,
+            "slow responsive target must be probed"
+        );
+        assert!(
+            !platform::is_marked_placement_owner(slow.window_id),
+            "80 ms busy app must not be marked unresponsive"
+        );
+        assert!(
+            !unsafe { IsIconic(HWND(slow.window_id as usize as *mut _)).as_bool() },
+            "80 ms busy unmarked minimized target must still restore on animated switch"
+        );
+    }
+}
+
+// Separate process because multiple foreground attempts in one desktop leave CloseDesktop busy.
+#[test]
+fn animated_workspace_switch_to_busy_target_attempts_foreground_without_fallback() {
+    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::animated_workspace_switch_to_busy_target_attempts_foreground_without_fallback") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let busy = TopLevelOwner::spawn(Rect::new(90, 90, 260, 180), 250, false, true);
+    assert!(!platform::is_marked_placement_owner(busy.window_id));
+    let mut state = placement_state(&[]);
+    state.reduce_motion = false;
+    state.ensure_workspace_exists(1, 1);
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(busy.window_id, Some(320))
+        .unwrap();
+    state
+        .injected_window_info
+        .insert(busy.window_id, make_test_window_info(busy.window_id));
+    state
+        .managed_lifetime_tokens
+        .insert(busy.window_id, busy.token);
+
+    let probes_before = owner_probe_count();
+    let sfw_before = op_count("focus::set_foreground");
+    let bwt_before = op_count("focus::bring_to_top_fallback");
+    let restore_before = op_count("focus::restore_minimized");
+    let started = Instant::now();
+    let res = state.handle_command(IpcCommand::SwitchWorkspace { index: 2 });
+    let elapsed = started.elapsed();
+
+    assert!(matches!(res, IpcResponse::Ok));
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "animated switch to 250 ms busy target took too long: {elapsed:?}"
+    );
+    assert!(
+        owner_probe_count() > probes_before,
+        "250 ms busy target must be probed before focus"
+    );
+    assert_eq!(
+        op_count("focus::set_foreground"),
+        sfw_before + 1,
+        "SetForegroundWindow should still be attempted for a 250 ms busy non-minimized target"
+    );
+    assert_eq!(
+        op_count("focus::bring_to_top_fallback"),
+        bwt_before,
+        "BringWindowToTop must be skipped when the target missed the 150 ms probe"
+    );
+    assert_eq!(
+        op_count("focus::restore_minimized"),
+        restore_before,
+        "SW_RESTORE must be skipped for a non-minimized target"
+    );
+    assert_eq!(state.previous_focused_hwnd, Some(busy.window_id));
 }
 
 #[test]
@@ -499,6 +651,34 @@ fn workspace_switch_shown_minimized_marked_scratchpad_uses_responsive_restore() 
                 && slow.control.null_probes.load(Ordering::SeqCst) >= 1
         );
         assert!(!unsafe { IsIconic(HWND(slow.window_id as usize as *mut _)).as_bool() });
+    }
+
+    // Marked mismatched-token scratchpad: rejected before probing or restoring.
+    {
+        let replaced = TopLevelOwner::spawn(Rect::new(80, 80, 260, 180), 5, true, false);
+        let stale_token = replaced.token;
+        assert!(platform::mark_placement_owner_if_unresponsive(
+            replaced.window_id,
+            Some(stale_token)
+        )
+        .unwrap());
+        replaced.resume();
+        let live_token = platform::stamp_managed_lifetime_token(replaced.window_id).unwrap();
+        assert_ne!(live_token, stale_token);
+        minimize_and_wait(replaced.window_id);
+        replaced.control.null_probes.store(0, Ordering::SeqCst);
+        let probes_before = owner_probe_count();
+        switch_with_scratchpad(replaced.window_id, stale_token);
+        assert_eq!(
+            owner_probe_count(),
+            probes_before,
+            "mismatched-token marked scratchpad must be skipped before probing"
+        );
+        assert_eq!(replaced.control.null_probes.load(Ordering::SeqCst), 0);
+        assert!(
+            unsafe { IsIconic(HWND(replaced.window_id as usize as *mut _)).as_bool() },
+            "mismatched-token marked scratchpad must not be restored"
+        );
     }
 }
 

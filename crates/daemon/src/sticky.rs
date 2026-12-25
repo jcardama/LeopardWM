@@ -321,7 +321,7 @@ impl AppState {
             return false;
         }
         self.show_border(wid);
-        self.focus_window_respecting_marked_owner(wid, false, None);
+        self.focus_window_or_release_foreground(wid, false, None);
         true
     }
 

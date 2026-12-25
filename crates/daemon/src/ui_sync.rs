@@ -26,14 +26,7 @@ pub(crate) fn restore_minimized_for_focus(wid: u64) {
     }
 }
 
-pub(crate) fn restore_minimized_for_focus_respecting_marked_owner(
-    wid: u64,
-    expected_token: Option<u64>,
-) {
-    if !leopardwm_platform_win32::is_marked_placement_owner(wid) {
-        restore_minimized_for_focus(wid);
-        return;
-    }
+pub(crate) fn restore_minimized_for_focus_with_identity(wid: u64, expected_token: Option<u64>) {
     #[cfg(test)]
     if std::env::var_os("LEOPARDWM_TEST_PLACEMENT_CHILD").is_none() || !is_same_process_hwnd(wid) {
         let _ = expected_token;
@@ -728,17 +721,17 @@ impl AppState {
         self.sync_foreground_window_inner(Some(wid));
     }
 
-    pub(crate) fn focus_window_respecting_marked_owner(
+    pub(crate) fn focus_window_or_release_foreground(
         &mut self,
         hwnd: u64,
-        force_responsive_check: bool,
+        check_identity: bool,
         target_cloaked: Option<bool>,
     ) {
         #[cfg(test)]
         if std::env::var_os("LEOPARDWM_TEST_PLACEMENT_CHILD").is_none()
             || !is_same_process_hwnd(hwnd)
         {
-            let _ = (force_responsive_check, target_cloaked);
+            let _ = (check_identity, target_cloaked);
             return;
         }
         let marked = leopardwm_platform_win32::is_marked_placement_owner(hwnd);
@@ -752,15 +745,17 @@ impl AppState {
             }
             return;
         }
-        if force_responsive_check || marked {
+        let is_shown_scratchpad = self
+            .scratchpad
+            .is_some_and(|pad| pad.shown && pad.window_id == hwnd);
+        let result = if check_identity || is_shown_scratchpad {
             let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
-            let result =
-                leopardwm_platform_win32::set_foreground_window_if_responsive(hwnd, expected_token);
-            if marked && matches!(result, Ok(false)) {
-                self.release_parked_foreground();
-            }
+            leopardwm_platform_win32::set_foreground_window_if_responsive(hwnd, expected_token)
         } else {
-            let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+            leopardwm_platform_win32::set_foreground_window(hwnd)
+        };
+        if matches!(result, Ok(false)) {
+            self.release_parked_foreground();
         }
     }
 
@@ -782,7 +777,7 @@ impl AppState {
             // state still updates so Alt+Tab / next-Focused-event correctly
             // resync once the cloak lifts.
             let target_cloaked = leopardwm_platform_win32::is_placement_cloaked(hwnd);
-            self.focus_window_respecting_marked_owner(
+            self.focus_window_or_release_foreground(
                 hwnd,
                 responsive_only_target == Some(hwnd),
                 Some(target_cloaked),

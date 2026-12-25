@@ -259,17 +259,25 @@ impl FocusPlaceholder {
 }
 
 fn transfer_foreground(expected_hwnd: HWND, hwnd: HWND) -> Result<bool, Win32Error> {
+    if unsafe { GetForegroundWindow() } != expected_hwnd {
+        return Ok(false);
+    }
     let current_thread = unsafe { GetCurrentThreadId() };
     let mut attached = Vec::new();
-    let threads =
+    let [expected_thread, target_thread] =
         [expected_hwnd, hwnd].map(|window| unsafe { GetWindowThreadProcessId(window, None) });
-    if threads.contains(&0) {
+    if expected_thread == 0 || target_thread == 0 {
         return Err(Win32Error::SetPositionFailed(
             "Window disappeared during foreground handoff".into(),
         ));
     }
-    for thread_id in threads {
-        if thread_id == current_thread || attached.contains(&thread_id) {
+    if !crate::focus::window_thread_answers(hwnd, target_thread, current_thread) {
+        return Ok(false);
+    }
+    let expected_attach =
+        crate::focus::foreground_thread_to_attach(expected_hwnd, target_thread, current_thread);
+    for thread_id in [expected_attach, target_thread] {
+        if thread_id == 0 || thread_id == current_thread || attached.contains(&thread_id) {
             continue;
         }
         if !unsafe { AttachThreadInput(current_thread, thread_id, true) }.as_bool() {
