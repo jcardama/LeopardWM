@@ -3017,4 +3017,39 @@ mod tests {
         let parsed: Config = toml::from_str("[overview]\nall_monitors = true\n").unwrap();
         assert!(parsed.overview.all_monitors);
     }
+
+    #[test]
+    fn test_apply_config_closes_overview_when_all_monitors_changes() {
+        let mut state = AppState::new_with_config(
+            Config::default(),
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            }],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        state.show_overview();
+        assert!(state.overview_open);
+
+        // Reload with unchanged all_monitors leaves Overview open.
+        let same = Config::default();
+        state.apply_config(same);
+        assert!(state.overview_open);
+
+        // Reload toggling all_monitors closes Overview so the overlay group
+        // and keyboard input session cannot get out of sync.
+        let mut toggled = Config::default();
+        toggled.overview.all_monitors = true;
+        state.apply_config(toggled);
+        assert!(!state.overview_open);
+    }
 }

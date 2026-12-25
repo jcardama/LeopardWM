@@ -188,6 +188,9 @@ impl AppState {
         // Reload can change ghost-animation settings or monitor assumptions;
         // abort the in-flight transition before applying the new config.
         self.abort_active_ghost_transition();
+        if self.overview_open && self.config.overview.all_monitors != config.overview.all_monitors {
+            self.hide_overview();
+        }
         let old_border_on = self.config.appearance.active_border;
         let previous_fixed_size_windows = self.config.behavior.fixed_size_windows;
         if self.config.layout.offscreen_mode != config.layout.offscreen_mode {
