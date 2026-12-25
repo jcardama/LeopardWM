@@ -1826,7 +1826,32 @@ impl AppState {
     pub(crate) fn managed_window_ids_for_orderly_quit(
         &self,
     ) -> (Vec<(u64, Option<u64>)>, Vec<u64>) {
-        self.partition_managed_window_admissions(&self.all_managed_window_ids())
+        use std::collections::HashSet;
+
+        let mut ids = self.all_managed_window_ids();
+        let mut seen: HashSet<u64> = ids.iter().copied().collect();
+        if let Some(pad) = self.scratchpad {
+            if seen.insert(pad.window_id) {
+                ids.push(pad.window_id);
+            }
+        }
+        if let Some(drag) = &self.drag_state {
+            if drag.is_tiled && seen.insert(drag.hwnd) {
+                ids.push(drag.hwnd);
+            }
+        }
+        let mut stash_keys: Vec<_> = self.stashed_monitor_layouts.keys().collect();
+        stash_keys.sort();
+        for key in stash_keys {
+            for workspace in &self.stashed_monitor_layouts[key].workspaces {
+                for wid in workspace.all_window_ids() {
+                    if self.managed_lifetime_tokens.contains_key(&wid) && seen.insert(wid) {
+                        ids.push(wid);
+                    }
+                }
+            }
+        }
+        self.partition_managed_window_admissions(&ids)
     }
 
     pub(crate) fn invalidate_display_change_constraints(&mut self, needs_full: bool) {

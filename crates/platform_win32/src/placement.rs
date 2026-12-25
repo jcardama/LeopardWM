@@ -314,12 +314,19 @@ fn mark_placement_parked(window_id: WindowId) {
 /// Unmarked parks roll back on physical failure; visible maximized recovery
 /// never infers ownership from raw coordinates.
 pub fn park_window_for_placement(window_id: WindowId) -> Result<(), Win32Error> {
+    park_window_for_placement_with_identity(window_id, None)
+}
+
+fn park_window_for_placement_with_identity(
+    window_id: WindowId,
+    identity: Option<WindowIdentity>,
+) -> Result<(), Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
     mark_placement_parked(window_id);
     apply_cloak_state(window_id);
     let sentinel = crate::MOVE_OFFSCREEN_SENTINEL_COORD;
     let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-    if seal_marked_position(hwnd, window_id, sentinel, sentinel, flags) {
+    if seal_marked_position_with_identity(hwnd, window_id, sentinel, sentinel, flags, identity) {
         return Ok(());
     }
     let pre_park_rect = crate::get_window_chrome_rect(window_id);
@@ -449,7 +456,7 @@ pub fn park_windows_for_placement(windows: &[(WindowId, Option<u64>)]) {
         if prepare_batch_placement_owner(window_id, hwnd, identity, &mut owner_answers).is_none() {
             continue;
         }
-        let _ = park_window_for_placement(window_id);
+        let _ = park_window_for_placement_with_identity(window_id, Some(identity));
     }
 }
 
@@ -9218,5 +9225,242 @@ pub(crate) mod tests {
         );
         assert!(!result.landings[0].measurement_deferred);
         assert_eq!(window.rect(), target);
+    }
+
+    #[test]
+    fn park_windows_for_placement_carries_captured_lifetime_to_prevent_moving_replacement() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+        use windows::core::w;
+        use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetPropW,
+            PeekMessageW, PostThreadMessageW, SetPropW, SetWindowLongPtrW, GWLP_WNDPROC, MSG,
+            PM_REMOVE, WM_NULL, WM_QUIT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetThreadDesktop(thread: u32) -> *mut std::ffi::c_void;
+            fn SetThreadDesktop(desktop: *mut std::ffi::c_void) -> i32;
+        }
+
+        struct Control {
+            null_probes: AtomicUsize,
+            null_delay_ms: AtomicU64,
+            pause_pump: AtomicBool,
+            pump_paused: AtomicBool,
+            quit: AtomicBool,
+        }
+
+        unsafe extern "system" fn proc_fn(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_NULL {
+                let ptr = GetPropW(hwnd, w!("LeopardWMParkLifetimeControl")).0;
+                if !ptr.is_null() {
+                    let control = &*(ptr as *const Control);
+                    control.null_probes.fetch_add(1, Ordering::SeqCst);
+                    let delay = control.null_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+
+        struct Owner {
+            id: WindowId,
+            token: u64,
+            thread_id: u32,
+            control: Arc<Control>,
+            join: Option<thread::JoinHandle<()>>,
+        }
+
+        impl Owner {
+            fn spawn(rect: Rect, null_delay_ms: u64, paused: bool) -> Self {
+                let control = Arc::new(Control {
+                    null_probes: AtomicUsize::new(0),
+                    null_delay_ms: AtomicU64::new(null_delay_ms),
+                    pause_pump: AtomicBool::new(paused),
+                    pump_paused: AtomicBool::new(false),
+                    quit: AtomicBool::new(false),
+                });
+                let thread_control = Arc::clone(&control);
+                let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let join = thread::spawn(move || unsafe {
+                    if desktop != 0 {
+                        let _ = SetThreadDesktop(desktop as *mut _);
+                    }
+                    let hwnd = CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("STATIC"),
+                        w!("park lifetime regression fixture"),
+                        WS_POPUP,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    SetPropW(
+                        hwnd,
+                        w!("LeopardWMParkLifetimeControl"),
+                        Some(HANDLE(Arc::as_ptr(&thread_control) as *mut _)),
+                    )
+                    .unwrap();
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_fn as *const () as isize);
+                    ready_tx
+                        .send((hwnd.0 as usize as WindowId, GetCurrentThreadId()))
+                        .unwrap();
+                    let mut message = MSG::default();
+                    loop {
+                        if thread_control.quit.load(Ordering::SeqCst) {
+                            let _ = DestroyWindow(hwnd);
+                            return;
+                        }
+                        if thread_control.pause_pump.load(Ordering::SeqCst) {
+                            thread_control.pump_paused.store(true, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        thread_control.pump_paused.store(false, Ordering::SeqCst);
+                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            if message.message == WM_QUIT {
+                                let _ = DestroyWindow(hwnd);
+                                return;
+                            }
+                            DispatchMessageW(&message);
+                            if thread_control.pause_pump.load(Ordering::SeqCst)
+                                || thread_control.quit.load(Ordering::SeqCst)
+                            {
+                                break;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                });
+                let (id, thread_id) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let token = crate::window_identity::stamp_managed_lifetime_token(id).unwrap();
+                if paused {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !control.pump_paused.load(Ordering::SeqCst) {
+                        assert!(Instant::now() < deadline, "owner pump did not pause");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Self {
+                    id,
+                    token,
+                    thread_id,
+                    control,
+                    join: Some(join),
+                }
+            }
+
+            fn resume(&self) {
+                self.control.pause_pump.store(false, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while self.control.pump_paused.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "owner pump did not resume");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                mover::forget(self.id);
+                let _ = crate::window_identity::clear_window_lifetime_token(self.id);
+                self.control.quit.store(true, Ordering::SeqCst);
+                self.control.pause_pump.store(false, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                if let Some(join) = self.join.take() {
+                    join.join().unwrap();
+                }
+            }
+        }
+
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let frozen_origin = Rect::new(110, 90, 220, 160);
+        let slow_origin = Rect::new(360, 90, 220, 160);
+        let frozen = Owner::spawn(frozen_origin, 0, true);
+        let slow = Owner::spawn(slow_origin, 5, false);
+        let _frozen_cleanup = ClearPlacementOnDrop(frozen.id);
+        let _slow_cleanup = ClearPlacementOnDrop(slow.id);
+        let _frozen_membership = CloakMembershipGuard::claim(frozen.id);
+        let _slow_membership = CloakMembershipGuard::claim(slow.id);
+
+        park_windows_for_placement(&[(frozen.id, Some(frozen.token)), (slow.id, Some(slow.token))]);
+
+        assert!(
+            mover::is_marked(frozen.id),
+            "unresponsive owner must be marked by park_windows_for_placement"
+        );
+        assert!(
+            frozen.control.pump_paused.load(Ordering::SeqCst),
+            "frozen owner was released before park_windows_for_placement returned"
+        );
+        assert_eq!(
+            crate::get_window_chrome_rect(frozen.id),
+            Some(frozen_origin),
+            "frozen owner must remain at its original rect while deferred"
+        );
+        assert!(
+            !mover::is_marked(slow.id),
+            "slow responsive control must not be marked"
+        );
+        assert!(
+            slow.control.null_probes.load(Ordering::SeqCst) >= 1,
+            "slow responsive control must be probed by park_windows_for_placement"
+        );
+        assert!(
+            crate::get_window_chrome_rect(slow.id)
+                .is_some_and(|r| crate::is_move_offscreen_sentinel_rect(&r)),
+            "slow responsive control must park synchronously at the sentinel"
+        );
+
+        // Simulate handle replacement before the mover drains the deferred park.
+        let new_token = crate::window_identity::stamp_managed_lifetime_token(frozen.id).unwrap();
+        assert_ne!(new_token, frozen.token);
+
+        frozen.resume();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pending_async_position(frozen.id) {
+            assert!(
+                Instant::now() < deadline,
+                "mover did not finish processing identity-mismatched deferred park"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            crate::get_window_chrome_rect(frozen.id),
+            Some(frozen_origin),
+            "mover moved a replaced handle on deferred park_windows_for_placement"
+        );
     }
 }

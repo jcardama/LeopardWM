@@ -253,7 +253,7 @@ Settings gesture menus:
 `focus_prev`. Hold `[hotkeys].scroll_modifier` (Ctrl+Alt by default) while using
 the mouse wheel to run them. Set `[hotkeys] scroll_modifier = "none"` to turn
 modifier-wheel navigation off, or clear the scroll modifier in Settings. An
-empty or unrecognized config value falls back to Ctrl+Alt. This does not disable
+empty or unrecognized config value falls back to Ctrl+Alt. It accepts general modifiers (`Ctrl`, `Alt`, `Shift`, `Win`), not side-specific keys such as `LAlt` or `RCtrl`. This does not disable
 other wheel gestures or swipes. For small window moves instead, set:
 
 ```toml
@@ -415,7 +415,7 @@ To edit or add a catalog, see [Translating LeopardWM](CONTRIBUTING.md#translatin
 
 **Fit unfocused columns** — set `fit_unfocused = true` under `[layout]` to shrink a partially visible, unfocused column to the visible part of the viewport instead of letting it overflow onto a neighboring monitor. The column gets its normal width back when focused, so a 100% column is full-screen again. Columns narrower than 100 px after clipping, and columns fully off-screen, are left alone. Fitting is also skipped when an app's minimum width for the column is wider than the visible part. Default `false`. Config-only; works best with `centering_mode = "just_in_view"`. Set `focus_follows_mouse_skip_shrunk = true` under `[behavior]` to ignore hover focus on a column while it is shrunk (click it to focus and restore its width); a skipped window is not re-checked if it later scrolls to full width until the pointer leaves and returns.
 
-**Single column full width** — set `single_column_full_width = true` under `[layout]` to fill each row when it has one active tiled column. Its saved width returns when another active column opens; manually resizing it pauses filling until an active column opens or closes. Minimized-only columns and floating windows do not count. Default `false`; config-only.
+**Single column full width** — set `single_column_full_width = true` under `[layout]` to fill each row when it has one active tiled column. Its saved width returns when another active column opens; manually resizing it pauses filling until an active column opens or closes. Restarting LeopardWM also ends the manual resize pause. Minimized-only columns and floating windows do not count. Default `false`; config-only.
 
 **Per-monitor default width** — `default_width_preset` picks the width new columns open at. Set `secondary_default_width_preset` (1-based index into `width_presets`) under `[layout]` to use a different preset on every monitor that is not the primary one, for example `width_presets = [0.5, 1.0]` with `default_width_preset = 1` and `secondary_default_width_preset = 2` for half width on the primary monitor and full width elsewhere. Unset (default) keeps the same preset everywhere. Applies to newly opened columns; existing columns keep their width.
 

@@ -715,7 +715,8 @@ impl AppState {
             let _ = ws.focus_window(wid);
         }
         self.previous_focused_hwnd = Some(wid);
-        crate::ui_sync::restore_minimized_for_focus(wid);
+        let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+        crate::ui_sync::restore_minimized_for_focus_respecting_marked_owner(wid, expected_token);
         Some(wid)
     }
 }

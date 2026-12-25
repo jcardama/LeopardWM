@@ -2,24 +2,47 @@ use crate::state::*;
 use leopardwm_platform_win32::get_process_executable;
 use tracing::{debug, info};
 
+#[cfg(test)]
+pub(crate) fn is_same_process_hwnd(wid: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
+    thread != 0 && pid == std::process::id()
+}
+
 pub(crate) fn restore_minimized_for_focus(wid: u64) {
     #[cfg(test)]
-    {
+    if !is_same_process_hwnd(wid) {
         // Model-only tests use placeholder IDs that can resolve to real HWNDs.
         // Fixture windows are owned by this test process; user windows are not.
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-
-        let mut pid = 0;
-        let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
-        if thread == 0 || pid != std::process::id() {
-            return;
-        }
+        return;
     }
     if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
         && !leopardwm_platform_win32::is_placement_cloaked(wid)
     {
         let _ = leopardwm_platform_win32::set_foreground_window(wid);
+    }
+}
+
+pub(crate) fn restore_minimized_for_focus_respecting_marked_owner(
+    wid: u64,
+    expected_token: Option<u64>,
+) {
+    if !leopardwm_platform_win32::is_marked_placement_owner(wid) {
+        restore_minimized_for_focus(wid);
+        return;
+    }
+    #[cfg(test)]
+    if std::env::var_os("LEOPARDWM_TEST_PLACEMENT_CHILD").is_none() || !is_same_process_hwnd(wid) {
+        let _ = expected_token;
+        return;
+    }
+    if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+        && !leopardwm_platform_win32::is_placement_cloaked(wid)
+    {
+        let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(wid, expected_token);
     }
 }
 
@@ -705,6 +728,42 @@ impl AppState {
         self.sync_foreground_window_inner(Some(wid));
     }
 
+    pub(crate) fn focus_window_respecting_marked_owner(
+        &mut self,
+        hwnd: u64,
+        force_responsive_check: bool,
+        target_cloaked: Option<bool>,
+    ) {
+        #[cfg(test)]
+        if std::env::var_os("LEOPARDWM_TEST_PLACEMENT_CHILD").is_none()
+            || !is_same_process_hwnd(hwnd)
+        {
+            let _ = (force_responsive_check, target_cloaked);
+            return;
+        }
+        let marked = leopardwm_platform_win32::is_marked_placement_owner(hwnd);
+        if target_cloaked == Some(true)
+            || (target_cloaked.is_none()
+                && marked
+                && leopardwm_platform_win32::is_placement_cloaked(hwnd))
+        {
+            if marked {
+                self.release_parked_foreground();
+            }
+            return;
+        }
+        if force_responsive_check || marked {
+            let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
+            let result =
+                leopardwm_platform_win32::set_foreground_window_if_responsive(hwnd, expected_token);
+            if marked && matches!(result, Ok(false)) {
+                self.release_parked_foreground();
+            }
+        } else {
+            let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+        }
+    }
+
     fn sync_foreground_window_inner(&mut self, responsive_only_target: Option<u64>) {
         let focused_hwnd = self.focused_floating_window().or_else(|| {
             self.focused_workspace()
@@ -723,27 +782,11 @@ impl AppState {
             // state still updates so Alt+Tab / next-Focused-event correctly
             // resync once the cloak lifts.
             let target_cloaked = leopardwm_platform_win32::is_placement_cloaked(hwnd);
-
-            // Set foreground window — track it regardless of OS result since
-            // this is our intended focus. The call can fail if the window
-            // vanished between layout and here, which is a transient condition.
-            // Skipped under #[cfg(test)] so placeholder hwnds (100, 200, …)
-            // can't collide with a real running HWND and lag the user's mouse
-            // via AttachThreadInput.
-            #[cfg(not(test))]
-            if !target_cloaked {
-                if responsive_only_target == Some(hwnd) {
-                    let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
-                    let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(
-                        hwnd,
-                        expected_token,
-                    );
-                } else {
-                    let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
-                }
-            }
-            #[cfg(test)]
-            let _ = (target_cloaked, responsive_only_target); // silence unused warning under cfg(test)
+            self.focus_window_respecting_marked_owner(
+                hwnd,
+                responsive_only_target == Some(hwnd),
+                Some(target_cloaked),
+            );
             self.previous_focused_hwnd = Some(hwnd);
             self.update_tab_strip();
             let monitor = self.focused_monitor as i64;
