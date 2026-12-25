@@ -3098,16 +3098,21 @@ fn spawn_periodic_ticker(event_tx: &mpsc::Sender<DaemonEvent>) {
     });
 }
 
-async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
-    let mut state = ctx.state.lock().await;
+fn run_periodic_checks(state: &mut AppState) -> bool {
     if state.topmost_recheck {
         state.reconcile_floating_topmost(true);
     }
+    state.retry_pending_unresponsive_focus();
     let focus_changed = state.check_tracked_focus_liveness();
     let moves_checked = state.recheck_deferred_window_moves();
     let scratchpad_rechecked = state.recheck_hidden_scratchpad_park();
     let inactive_rechecked = state.recheck_inactive_workspace_parks();
-    if !focus_changed && !moves_checked && !scratchpad_rechecked && !inactive_rechecked {
+    focus_changed || moves_checked || scratchpad_rechecked || inactive_rechecked
+}
+
+async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
+    let mut state = ctx.state.lock().await;
+    if !run_periodic_checks(&mut state) {
         return;
     }
     if state.overview_open {

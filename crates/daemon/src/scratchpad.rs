@@ -554,18 +554,27 @@ impl AppState {
         // stale for a frame right after uncloak+move). Pre-setting the
         // focus would make that handler dedupe-skip and the border would
         // track the stale rect — the "no border on first summon" bug.
+        if matches!(
+            outcome,
+            leopardwm_platform_win32::PositionOutcome::DeferredUnresponsive
+        ) {
+            self.record_foreground_outcome(
+                wid,
+                leopardwm_platform_win32::ForegroundRequestOutcome::TargetUnresponsive,
+                true,
+            );
+        }
         #[cfg(not(test))]
-        {
-            match outcome {
-                leopardwm_platform_win32::PositionOutcome::Positioned
-                | leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked => {
-                    let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(
-                        wid,
-                        expected_token,
-                    );
-                }
-                leopardwm_platform_win32::PositionOutcome::DeferredUnresponsive
-                | leopardwm_platform_win32::PositionOutcome::SkippedIdentity => {}
+        if matches!(
+            outcome,
+            leopardwm_platform_win32::PositionOutcome::Positioned
+                | leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked
+        ) {
+            if let Ok(fg) = leopardwm_platform_win32::set_foreground_window_if_responsive_detailed(
+                wid,
+                expected_token,
+            ) {
+                self.record_foreground_outcome(wid, fg, true);
             }
         }
         #[cfg(test)]

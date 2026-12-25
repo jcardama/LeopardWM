@@ -401,13 +401,13 @@ fn workspace_switch_sync_foreground_unmarked_probes_and_restores() {
 }
 
 // Behavior: an animated workspace switch (reduce_motion = false) with nothing
-// marked beforehand does not block on an unmarked frozen target, still
-// attempts SetForegroundWindow for a non-minimized unresponsive target while
-// skipping target-queue attachment, BringWindowToTop, and SW_RESTORE, and
-// still restores an ~80 ms busy unmarked minimized window within the probe
-// timeout.
-// Regression: fails on 781cb408 because sync_foreground_window only probed
-// already-marked placement owners, blocking until the 1200 ms failsafe.
+// marked beforehand does not block on an unmarked frozen target, sends no
+// SetForegroundWindow, BringWindowToTop, or SW_RESTORE while it does not
+// answer, records pending_unresponsive_focus, retries once via the periodic
+// check when it wakes while still wanted, and still restores an ~80 ms busy
+// unmarked minimized window within the probe timeout.
+// Regression: c5fa1a65 still called SetForegroundWindow on an unresponsive
+// target, allowing Windows to emit a late activation after focus moved away.
 #[test]
 fn animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_restores() {
     if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_restores") {
@@ -463,8 +463,8 @@ fn animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_r
         );
         assert_eq!(
             op_count("focus::set_foreground"),
-            sfw_before + 1,
-            "SetForegroundWindow should still be attempted for a non-minimized unresponsive target"
+            sfw_before,
+            "SetForegroundWindow must not be sent to an unresponsive target"
         );
         assert_eq!(
             op_count("focus::bring_to_top_fallback"),
@@ -477,6 +477,15 @@ fn animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_r
             "SW_RESTORE must be skipped for an unresponsive target"
         );
         assert_eq!(state.previous_focused_hwnd, Some(frozen.window_id));
+        assert_eq!(
+            state.pending_unresponsive_focus,
+            Some(crate::state::PendingUnresponsiveFocus {
+                window_id: frozen.window_id,
+                token: Some(frozen.token),
+                scratchpad_summon: false,
+                observed_foreground: None,
+            })
+        );
     }
 
     // Slow-but-responsive unmarked minimized target (~80 ms WM_NULL delay) on workspace 2.
@@ -561,8 +570,8 @@ fn animated_workspace_switch_to_busy_target_attempts_foreground_without_fallback
     );
     assert_eq!(
         op_count("focus::set_foreground"),
-        sfw_before + 1,
-        "SetForegroundWindow should still be attempted for a 250 ms busy non-minimized target"
+        sfw_before,
+        "SetForegroundWindow must not be sent while the 250 ms busy target missed the 150 ms probe"
     );
     assert_eq!(
         op_count("focus::bring_to_top_fallback"),
@@ -575,6 +584,30 @@ fn animated_workspace_switch_to_busy_target_attempts_foreground_without_fallback
         "SW_RESTORE must be skipped for a non-minimized target"
     );
     assert_eq!(state.previous_focused_hwnd, Some(busy.window_id));
+    assert_eq!(
+        state.pending_unresponsive_focus,
+        Some(crate::state::PendingUnresponsiveFocus {
+            window_id: busy.window_id,
+            token: Some(busy.token),
+            scratchpad_summon: false,
+            observed_foreground: None,
+        })
+    );
+
+    // Once the busy target finishes its in-flight probe and answers again,
+    // the periodic check sends one focus request and clears the pending entry.
+    busy.control.null_delay_ms.store(0, Ordering::SeqCst);
+    assert!(wait_for_fixture(
+        || platform::window_answers_within(busy.window_id, 5),
+        Duration::from_secs(2),
+    ));
+    let _ = crate::run_periodic_checks(&mut state);
+    assert_eq!(
+        op_count("focus::set_foreground"),
+        sfw_before + 1,
+        "periodic check should send one focus request once the busy target answers"
+    );
+    assert_eq!(state.pending_unresponsive_focus, None);
 }
 
 #[test]

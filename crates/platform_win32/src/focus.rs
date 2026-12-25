@@ -273,20 +273,47 @@ pub(crate) fn foreground_thread_to_attach(
     }
 }
 
-/// Set the foreground window using Win32 SetForegroundWindow.
-///
-/// Uses AttachThreadInput trick to reliably set foreground even when
-/// the calling process is not the foreground process, while skipping
-/// unresponsive target or foreground threads so a frozen app cannot stall
-/// the caller.
+/// Outcome of a foreground activation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundRequestOutcome {
+    Focused,
+    TargetUnresponsive,
+    NotFocused,
+}
+
+/// Non-blocking responsiveness check for a window's owner thread.
+pub fn window_answers_within(window_id: WindowId, timeout_ms: u32) -> bool {
+    let Ok(hwnd) = window_id_to_hwnd(window_id) else {
+        return false;
+    };
+    let thread_id = unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        GetWindowThreadProcessId(hwnd, None)
+    };
+    thread_id != 0
+        && (thread_id == unsafe { GetCurrentThreadId() }
+            || crate::placement::placement_owner_answers(hwnd, timeout_ms))
+}
+
+/// Set the foreground window, skipping unresponsive targets and foreground
+/// threads so a frozen app cannot stall the caller.
 pub fn set_foreground_window(hwnd: WindowId) -> Result<bool, Win32Error> {
+    set_foreground_window_detailed(hwnd).map(|o| o == ForegroundRequestOutcome::Focused)
+}
+
+/// Like [`set_foreground_window`], distinguishing an unresponsive target.
+pub fn set_foreground_window_detailed(
+    hwnd: WindowId,
+) -> Result<ForegroundRequestOutcome, Win32Error> {
     set_foreground_window_checked(hwnd, None)
 }
 
 fn set_foreground_window_checked(
     window_id: WindowId,
     expected_identity: Option<crate::window_identity::WindowIdentity>,
-) -> Result<bool, Win32Error> {
+) -> Result<ForegroundRequestOutcome, Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
 
     unsafe {
@@ -300,7 +327,7 @@ fn set_foreground_window_checked(
             && GetForegroundWindow() == hwnd
             && is_first_in_z_order_band(hwnd)
         {
-            return Ok(true);
+            return Ok(ForegroundRequestOutcome::Focused);
         }
 
         let target_thread = GetWindowThreadProcessId(hwnd, None);
@@ -314,17 +341,18 @@ fn set_foreground_window_checked(
         let target_answers = window_thread_answers(hwnd, target_thread, current_thread);
         if let Some(identity) = expected_identity {
             if !crate::window_identity::window_identity_matches(hwnd, identity) {
-                return Ok(false);
+                return Ok(ForegroundRequestOutcome::NotFocused);
             }
             if !was_minimized && GetForegroundWindow() == hwnd && is_first_in_z_order_band(hwnd) {
-                return Ok(true);
+                return Ok(ForegroundRequestOutcome::Focused);
             }
         }
 
+        if !target_answers {
+            return Ok(ForegroundRequestOutcome::TargetUnresponsive);
+        }
+
         if was_minimized {
-            if !target_answers {
-                return Ok(false);
-            }
             crate::window_ops::record_show_window("focus::restore_minimized", hwnd);
             let _ = ShowWindow(hwnd, SW_RESTORE);
             if IsIconic(hwnd).as_bool() {
@@ -343,18 +371,10 @@ fn set_foreground_window_checked(
         // does not grant the "last input event" foreground right that RegisterHotKey
         // provides; without the foreground attachment the window can scroll into
         // place but remain behind the foreground app.
-        let target_to_attach = if target_answers { target_thread } else { 0 };
         let fg = GetForegroundWindow();
-        let foreground_thread = if !target_answers
-            && !fg.0.is_null()
-            && GetWindowThreadProcessId(fg, None) == target_thread
-        {
-            0
-        } else {
-            foreground_thread_to_attach(fg, target_to_attach, current_thread)
-        };
+        let foreground_thread = foreground_thread_to_attach(fg, target_thread, current_thread);
         let mut attached: Vec<u32> = Vec::new();
-        for candidate in [foreground_thread, target_to_attach] {
+        for candidate in [foreground_thread, target_thread] {
             if candidate != 0 && candidate != current_thread && !attached.contains(&candidate) {
                 if windows::Win32::System::Threading::AttachThreadInput(
                     current_thread,
@@ -376,7 +396,7 @@ fn set_foreground_window_checked(
         crate::window_ops::record_set_foreground_window("focus::set_foreground", hwnd);
         let mut foreground_set = SetForegroundWindow(hwnd).as_bool();
 
-        if !foreground_set && target_answers {
+        if !foreground_set {
             crate::window_ops::record_bring_window_to_top("focus::bring_to_top_fallback", hwnd);
             match BringWindowToTop(hwnd) {
                 Ok(()) => {
@@ -416,12 +436,12 @@ fn set_foreground_window_checked(
                     diagnostics.join("; ")
                 );
             }
-            return Ok(true);
+            return Ok(ForegroundRequestOutcome::Focused);
         }
 
         if diagnostics.is_empty() {
             // No explicit API error, but Windows denied foreground change.
-            return Ok(false);
+            return Ok(ForegroundRequestOutcome::NotFocused);
         }
 
         Err(Win32Error::SetPositionFailed(format!(
@@ -432,26 +452,30 @@ fn set_foreground_window_checked(
     }
 }
 
-/// Set the foreground window when `window_id` still matches `expected_token`,
-/// probing the owner thread's responsiveness first. When the identity changed,
-/// returns `Ok(false)` without touching the window. When the owner appears
-/// hung, skips `ShowWindow(SW_RESTORE)` (returning `Ok(false)` if minimized),
-/// skips attaching to the owner thread, and skips the `BringWindowToTop`
-/// fallback, while still attempting `SetForegroundWindow` on a non-minimized
-/// window.
+/// Set foreground when `window_id` still matches `expected_token`, returning
+/// `Ok(false)` without touching an unresponsive or mismatched target.
 pub fn set_foreground_window_if_responsive(
     window_id: WindowId,
     expected_token: Option<u64>,
 ) -> Result<bool, Win32Error> {
+    set_foreground_window_if_responsive_detailed(window_id, expected_token)
+        .map(|o| o == ForegroundRequestOutcome::Focused)
+}
+
+/// Like [`set_foreground_window_if_responsive`], distinguishing an unresponsive target.
+pub fn set_foreground_window_if_responsive_detailed(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<ForegroundRequestOutcome, Win32Error> {
     let hwnd = window_id_to_hwnd(window_id)?;
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return Err(Win32Error::WindowNotFound(window_id));
     }
     let Some(identity) = crate::window_identity::capture_window_identity(hwnd) else {
-        return Ok(false);
+        return Ok(ForegroundRequestOutcome::NotFocused);
     };
     if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
-        return Ok(false);
+        return Ok(ForegroundRequestOutcome::NotFocused);
     }
     set_foreground_window_checked(window_id, Some(identity))
 }

@@ -1097,16 +1097,21 @@ impl AppState {
 
     /// Re-assert the fullscreen window `fs_wid` as the focused and foreground
     /// window, after something tried to put another window in front of it (a new
-    /// window opening, or a window self-activating behind it). The Win32 raise is
-    /// always attempted (the visual fix); internal focus and the IPC broadcast
-    /// follow only if the window is still in a workspace. The border stays hidden:
-    /// monocle fullscreen has no focus ring, matching `focus_in_fullscreen`.
+    /// window opening, or a window self-activating behind it). Responsive targets
+    /// are raised; unresponsive ones are deferred until they answer again.
+    /// Internal focus and the IPC broadcast follow only if the window is still
+    /// in a workspace. The border stays hidden: monocle fullscreen has no focus
+    /// ring, matching `focus_in_fullscreen`.
     fn reassert_fullscreen_focus(&mut self, fs_wid: u64) {
-        if let Err(e) = leopardwm_platform_win32::set_foreground_window(fs_wid) {
-            debug!(
-                "Could not raise fullscreen window {} to the top: {:?}",
-                fs_wid, e
-            );
+        match leopardwm_platform_win32::set_foreground_window_detailed(fs_wid) {
+            Ok(outcome) => self.record_foreground_outcome(fs_wid, outcome, false),
+            Err(e) => {
+                self.pending_unresponsive_focus = None;
+                debug!(
+                    "Could not raise fullscreen window {} to the top: {:?}",
+                    fs_wid, e
+                );
+            }
         }
         if let Some((mid, widx)) = self.find_window_workspace(fs_wid) {
             let refocused = self
@@ -2317,8 +2322,12 @@ impl AppState {
         self.move_origins.remove(&hwnd);
         self.focused_monitor = to_mid;
         self.previous_focused_hwnd = Some(hwnd);
-        if let Err(e) = leopardwm_platform_win32::set_foreground_window(hwnd) {
-            debug!("Could not foreground pulled window {}: {:?}", hwnd, e);
+        match leopardwm_platform_win32::set_foreground_window_detailed(hwnd) {
+            Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, false),
+            Err(e) => {
+                self.pending_unresponsive_focus = None;
+                debug!("Could not foreground pulled window {}: {:?}", hwnd, e);
+            }
         }
         self.start_layout_transition(snapshot);
         if let Err(e) = self.apply_layout() {
@@ -2616,6 +2625,7 @@ impl AppState {
 
     /// Reconcile tab strips directly: an active transition defers apply_layout.
     pub(crate) fn clear_logical_focus_for_empty_selection(&mut self) {
+        self.pending_unresponsive_focus = None;
         self.release_parked_foreground_for_empty_selection();
         self.previous_focused_hwnd = None;
         self.hide_border();
@@ -2767,6 +2777,63 @@ impl AppState {
         self.recently_restored_managed_windows.contains_key(&hwnd)
     }
 
+    pub(crate) fn retry_pending_unresponsive_focus(&mut self) -> bool {
+        if self
+            .pending_unresponsive_focus
+            .is_some_and(|p| leopardwm_platform_win32::is_placement_cloaked(p.window_id))
+        {
+            return false;
+        }
+        self.retry_pending_unresponsive_focus_with(
+            leopardwm_platform_win32::get_foreground_window,
+            |hwnd| leopardwm_platform_win32::window_answers_within(hwnd, 5),
+            |state, hwnd| state.focus_window_or_release_foreground(hwnd, true, Some(false)),
+        )
+    }
+
+    pub(crate) fn retry_pending_unresponsive_focus_with(
+        &mut self,
+        current_foreground: impl FnOnce() -> Option<u64>,
+        answers: impl FnOnce(u64) -> bool,
+        focus: impl FnOnce(&mut Self, u64),
+    ) -> bool {
+        let Some(pending) = self.pending_unresponsive_focus else {
+            return false;
+        };
+        let still_wanted = if pending.scratchpad_summon {
+            self.scratchpad
+                .is_some_and(|pad| pad.shown && pad.window_id == pending.window_id)
+        } else {
+            self.previous_focused_hwnd == Some(pending.window_id)
+                && self.find_window_workspace(pending.window_id)
+                    == Some((
+                        self.focused_monitor,
+                        self.active_workspace_idx(self.focused_monitor),
+                    ))
+        };
+        let lifetime_ok = self
+            .managed_lifetime_tokens
+            .get(&pending.window_id)
+            .copied()
+            == pending.token
+            && !self.lifetime_replaced_since(pending.window_id, pending.token);
+        if !still_wanted || !lifetime_ok {
+            self.pending_unresponsive_focus = None;
+            return false;
+        }
+        let fg = current_foreground();
+        if fg == Some(pending.window_id) || fg != pending.observed_foreground {
+            self.pending_unresponsive_focus = None;
+            return false;
+        }
+        if !answers(pending.window_id) {
+            return false;
+        }
+        self.pending_unresponsive_focus = None;
+        focus(self, pending.window_id);
+        true
+    }
+
     fn on_window_focused(&mut self, hwnd: u64, event_time_ms: u32) {
         let skip_reveal = self
             .left_insert_focus_reveal_guards
@@ -2783,6 +2850,7 @@ impl AppState {
         // feedback loops where sync_foreground_window triggers another
         // EVENT_SYSTEM_FOREGROUND for the same window.
         if self.previous_focused_hwnd == Some(hwnd) {
+            self.pending_unresponsive_focus = None;
             return;
         }
 
@@ -3030,6 +3098,7 @@ impl AppState {
             // Track the OS-foreground window — including floating windows —
             // so that ToggleFloating can reliably detect and unfloat the
             // currently focused floating window.
+            self.pending_unresponsive_focus = None;
             self.previous_focused_hwnd = Some(hwnd);
             self.last_focus_change_at = Some(now);
             self.broadcast_focused_window_if_changed(monitor_id as i64, Some(hwnd));
@@ -3039,6 +3108,9 @@ impl AppState {
     }
 
     fn on_unmanaged_window_focused(&mut self, hwnd: u64) {
+        if self.focus_placeholder.as_ref().map(|p| p.window_id()) != Some(hwnd) {
+            self.pending_unresponsive_focus = None;
+        }
         if matches!(
             self.temporary_ignore_gate(hwnd),
             crate::temporary_ignore::IgnoreGate::Block
@@ -5102,7 +5174,14 @@ impl AppState {
                     // with real running windows and lag the user's mouse / steal
                     // focus via AttachThreadInput.
                     #[cfg(not(test))]
-                    let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+                    match leopardwm_platform_win32::set_foreground_window_detailed(hwnd) {
+                        Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, false),
+                        Err(_) => self.pending_unresponsive_focus = None,
+                    }
+                    #[cfg(test)]
+                    {
+                        self.pending_unresponsive_focus = None;
+                    }
                     debug!(
                         "Focus-follows-mouse: focused floating window {} on monitor {}",
                         hwnd, monitor_id
@@ -6117,5 +6196,369 @@ mod failed_drop_lookup_tests {
         assert_eq!(ws.columns()[1].windows(), &[target.id()]);
         assert!(!ws.contains_window(0));
         assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+}
+
+#[cfg(test)]
+mod pending_unresponsive_focus_tests {
+    use super::*;
+    use crate::state::PendingUnresponsiveFocus;
+    use leopardwm_ipc::{IpcCommand, IpcResponse};
+
+    const WS1_WINDOW: u64 = 101;
+    const WS9_FROZEN: u64 = 902;
+
+    fn make_state() -> AppState {
+        let mut config = config::Config::default();
+        config.behavior.focus_new_windows = false;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".into(),
+                scale_factor: 1.0,
+            }],
+        );
+        state.reduce_motion = true;
+        state.ensure_workspace_exists(1, 8);
+        for (ws_idx, hwnd, width) in [(0, WS1_WINDOW, 900), (8, WS9_FROZEN, 1200)] {
+            state.workspaces.get_mut(&1).unwrap()[ws_idx]
+                .insert_window(hwnd, Some(width))
+                .unwrap();
+            state.injected_window_info.insert(
+                hwnd,
+                leopardwm_platform_win32::WindowInfo {
+                    hwnd,
+                    title: format!("win-{hwnd}"),
+                    class_name: "FixtureClass".into(),
+                    process_id: std::process::id(),
+                    rect: Rect::new(0, 0, width, 900),
+                    visible: true,
+                },
+            );
+            state.injected_live_hwnds.insert(hwnd);
+            state.record_managed_lifetime(hwnd, None);
+        }
+        state.last_prune_at = Some(std::time::Instant::now());
+        state
+    }
+
+    fn set_pending(state: &mut AppState, window_id: u64, scratchpad_summon: bool) {
+        set_pending_with_fg(state, window_id, scratchpad_summon, Some(WS1_WINDOW));
+    }
+
+    fn set_pending_with_fg(
+        state: &mut AppState,
+        window_id: u64,
+        scratchpad_summon: bool,
+        observed_foreground: Option<u64>,
+    ) {
+        state.pending_unresponsive_focus = Some(PendingUnresponsiveFocus {
+            window_id,
+            token: state.managed_lifetime_tokens.get(&window_id).copied(),
+            scratchpad_summon,
+            observed_foreground,
+        });
+    }
+
+    // Behavior: a still-wanted pending unresponsive focus retries once when the
+    // owner answers and clears the pending entry; while it still does not
+    // answer, the entry stays pending with zero focus requests.
+    // Regression: failing to clear or retry leaves focus stranded or loops.
+    #[test]
+    fn retry_waits_while_unresponsive_then_focuses_once_when_wanted() {
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.previous_focused_hwnd, Some(WS9_FROZEN));
+        set_pending(&mut state, WS9_FROZEN, false);
+
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| false,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+        assert!(state.pending_unresponsive_focus.is_some());
+
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![WS9_FROZEN]);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Second retry is a no-op.
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![WS9_FROZEN]);
+    }
+
+    // Behavior: if OS foreground drifted without a Focused event (or moved to
+    // the pending window itself), retry clears without stealing focus; matching
+    // placeholder foreground still retries; a cloaked target keeps its entry.
+    // Regression: retrying after silent foreground drift steals focus from
+    // Start/Search/Taskbar/dialogs that emitted no managed Focused event.
+    #[test]
+    fn foreground_drift_clears_without_stealing_and_cloaked_keeps_pending() {
+        let setup = |observed_fg| {
+            let mut state = make_state();
+            assert!(matches!(
+                state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+                IpcResponse::Ok
+            ));
+            set_pending_with_fg(&mut state, WS9_FROZEN, false, observed_fg);
+            state
+        };
+
+        for (observed, current) in [
+            (Some(WS1_WINDOW), Some(555)),
+            (Some(WS1_WINDOW), None),
+            (None, Some(555)),
+            (Some(WS1_WINDOW), Some(WS9_FROZEN)),
+        ] {
+            let mut state = setup(observed);
+            let mut focused = Vec::new();
+            assert!(!state.retry_pending_unresponsive_focus_with(
+                || current,
+                |_| true,
+                |_, id| focused.push(id),
+            ));
+            assert!(
+                focused.is_empty(),
+                "observed={observed:?}, current={current:?}"
+            );
+            assert_eq!(state.pending_unresponsive_focus, None);
+        }
+
+        // Unchanged placeholder foreground still retries.
+        let placeholder_fg = Some(888);
+        let mut state = setup(placeholder_fg);
+        let mut focused = Vec::new();
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || placeholder_fg,
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![WS9_FROZEN]);
+
+        // Cloaked target keeps pending_unresponsive_focus without focusing.
+        let mut state = setup(Some(WS1_WINDOW));
+        leopardwm_platform_win32::mark_ghost_cloaked(WS9_FROZEN);
+        let retried = state.retry_pending_unresponsive_focus();
+        leopardwm_platform_win32::unmark_ghost_cloaked(WS9_FROZEN);
+        assert!(!retried);
+        assert_eq!(
+            state.pending_unresponsive_focus.map(|p| p.window_id),
+            Some(WS9_FROZEN)
+        );
+    }
+
+    // Behavior: moving focus away by command, another window, or an unmanaged
+    // window clears pending_unresponsive_focus so waking never pulls back;
+    // handing off to our own focus placeholder preserves it.
+    // Regression: leaving the pending target across focus changes would steal
+    // focus back when the frozen window later wakes.
+    #[test]
+    fn moving_focus_away_clears_pending_but_placeholder_handoff_preserves_it() {
+        // Command moves to workspace 1.
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+        assert_eq!(state.active_workspace_idx(1), 0);
+
+        // Unmanaged window focus clears pending_unresponsive_focus.
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        state.injected_window_info.insert(
+            555,
+            leopardwm_platform_win32::WindowInfo {
+                hwnd: 555,
+                title: "unmanaged".into(),
+                class_name: "OtherClass".into(),
+                process_id: std::process::id(),
+                rect: Rect::new(0, 0, 400, 300),
+                visible: true,
+            },
+        );
+        state.on_unmanaged_window_focused(555);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Focus placeholder handoff preserves pending_unresponsive_focus.
+        let mut state = make_state();
+        let placeholder = leopardwm_platform_win32::focus_placeholder::FocusPlaceholder::new()
+            .expect("create focus placeholder");
+        let placeholder_id = placeholder.window_id();
+        state.focus_placeholder = Some(placeholder);
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        state.on_unmanaged_window_focused(placeholder_id);
+        assert_eq!(
+            state.pending_unresponsive_focus.map(|p| p.window_id),
+            Some(WS9_FROZEN)
+        );
+    }
+
+    // Behavior: destroying a window (take_managed_lifetime_token) or replacing
+    // its live lifetime token clears pending_unresponsive_focus without
+    // focusing the replacement.
+    // Regression: ignoring token mismatch would focus a recycled handle.
+    #[test]
+    fn destroyed_or_replaced_window_clears_pending_without_focusing() {
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        let _ = state.take_managed_lifetime_token(WS9_FROZEN);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        let old_token = state.injected_managed_tokens[&WS9_FROZEN];
+        state
+            .injected_managed_tokens
+            .insert(WS9_FROZEN, old_token + 1);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        assert!(focused.is_empty());
+    }
+
+    // Behavior: a busy summoned scratchpad keeps pending_unresponsive_focus
+    // while previous_focused_hwnd remains on the old window; when it answers
+    // while still shown it gets one focus request and clears; if the user
+    // moved focus away first, the pending entry is cleared with no request.
+    // Regression: checking previous_focused_hwnd for scratchpad summons would
+    // drop the retry immediately.
+    #[test]
+    fn busy_scratchpad_pending_focus_retries_while_shown_and_clears_on_focus_away() {
+        let scratchpad_id = 777;
+        let setup = || {
+            let mut state = make_state();
+            state.workspaces.get_mut(&1).unwrap()[0]
+                .add_floating(scratchpad_id, Rect::new(100, 100, 600, 400))
+                .unwrap();
+            state.injected_window_info.insert(
+                scratchpad_id,
+                leopardwm_platform_win32::WindowInfo {
+                    hwnd: scratchpad_id,
+                    title: "scratchpad".into(),
+                    class_name: "FixtureClass".into(),
+                    process_id: std::process::id(),
+                    rect: Rect::new(100, 100, 600, 400),
+                    visible: true,
+                },
+            );
+            state.injected_live_hwnds.insert(scratchpad_id);
+            state.record_managed_lifetime(scratchpad_id, None);
+            state.scratchpad = Some(crate::state::ScratchpadState {
+                window_id: scratchpad_id,
+                shown: true,
+                saved_rect: Some(Rect::new(100, 100, 600, 400)),
+                frame_insets: None,
+                origin_row: 0,
+                origin_column: 0,
+                origin_sibling: None,
+            });
+            state.previous_focused_hwnd = Some(WS1_WINDOW);
+            set_pending(&mut state, scratchpad_id, true);
+            state
+        };
+
+        // Still shown when it answers -> retries once and clears.
+        let mut state = setup();
+        let mut focused = Vec::new();
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![scratchpad_id]);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // User moves focus away before it answers -> cleared, no request.
+        let mut state = setup();
+        state.handle_window_event(WindowEvent::Focused(WS9_FROZEN, 1_000));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+
+        // Clicking back to the already-tracked window clears the pending summon.
+        let mut state = setup();
+        state.handle_window_event(WindowEvent::Focused(WS1_WINDOW, 1_000));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+
+        // Non-scratchpad TargetUnresponsive recorded directly captures injected foreground.
+        let mut state = make_state();
+        state.injected_foreground_hwnd = Some(Some(WS1_WINDOW));
+        state.record_foreground_outcome(
+            WS9_FROZEN,
+            leopardwm_platform_win32::ForegroundRequestOutcome::TargetUnresponsive,
+            false,
+        );
+        assert_eq!(
+            state.pending_unresponsive_focus,
+            Some(PendingUnresponsiveFocus {
+                window_id: WS9_FROZEN,
+                token: state.managed_lifetime_tokens.get(&WS9_FROZEN).copied(),
+                scratchpad_summon: false,
+                observed_foreground: Some(WS1_WINDOW),
+            })
+        );
     }
 }

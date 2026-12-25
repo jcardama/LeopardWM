@@ -750,13 +750,43 @@ impl AppState {
             .is_some_and(|pad| pad.shown && pad.window_id == hwnd);
         let result = if check_identity || is_shown_scratchpad {
             let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
-            leopardwm_platform_win32::set_foreground_window_if_responsive(hwnd, expected_token)
+            leopardwm_platform_win32::set_foreground_window_if_responsive_detailed(
+                hwnd,
+                expected_token,
+            )
         } else {
-            leopardwm_platform_win32::set_foreground_window(hwnd)
+            leopardwm_platform_win32::set_foreground_window_detailed(hwnd)
         };
-        if matches!(result, Ok(false)) {
-            self.release_parked_foreground();
+        if let Ok(outcome) = result {
+            if outcome != leopardwm_platform_win32::ForegroundRequestOutcome::Focused {
+                self.release_parked_foreground();
+            }
+            let summon = is_shown_scratchpad && self.previous_focused_hwnd != Some(hwnd);
+            self.record_foreground_outcome(hwnd, outcome, summon);
         }
+    }
+
+    pub(crate) fn record_foreground_outcome(
+        &mut self,
+        hwnd: u64,
+        outcome: leopardwm_platform_win32::ForegroundRequestOutcome,
+        scratchpad_summon: bool,
+    ) {
+        self.pending_unresponsive_focus = match outcome {
+            leopardwm_platform_win32::ForegroundRequestOutcome::TargetUnresponsive => {
+                #[cfg(test)]
+                let observed_foreground = self.injected_foreground_hwnd.flatten();
+                #[cfg(not(test))]
+                let observed_foreground = leopardwm_platform_win32::get_foreground_window();
+                Some(PendingUnresponsiveFocus {
+                    window_id: hwnd,
+                    token: self.managed_lifetime_tokens.get(&hwnd).copied(),
+                    scratchpad_summon,
+                    observed_foreground,
+                })
+            }
+            _ => None,
+        };
     }
 
     fn sync_foreground_window_inner(&mut self, responsive_only_target: Option<u64>) {
@@ -764,6 +794,8 @@ impl AppState {
             self.focused_workspace()
                 .and_then(|ws| ws.focused_visible_window())
         });
+        self.pending_unresponsive_focus
+            .take_if(|p| focused_hwnd != Some(p.window_id));
         #[cfg(test)]
         self.foreground_sync_targets.push(focused_hwnd);
 

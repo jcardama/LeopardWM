@@ -19,6 +19,14 @@ pub(crate) struct LeftInsertFocusRevealGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingUnresponsiveFocus {
+    pub(crate) window_id: u64,
+    pub(crate) token: Option<u64>,
+    pub(crate) scratchpad_summon: bool,
+    pub(crate) observed_foreground: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DragPreviewMode {
     None,
     Body,
@@ -500,6 +508,8 @@ pub(crate) struct AppState {
     /// Suppresses delayed focus notifications for the exact window left by a
     /// successful workspace switch whose destination has no visible focus.
     pub(crate) pending_workspace_switch_focus: Option<PendingWorkspaceSwitchFocus>,
+    /// Single deferred focus target skipped while its owner did not answer.
+    pub(crate) pending_unresponsive_focus: Option<PendingUnresponsiveFocus>,
     /// Suppresses an attributable replacement activation after the focused
     /// monitor's selected workspace becomes genuinely empty. Distinct from
     /// `pending_workspace_switch_focus`.
@@ -1170,6 +1180,7 @@ impl AppState {
             previous_focused_hwnd: None,
             focus_follows_mouse_generation: 0,
             pending_workspace_switch_focus: None,
+            pending_unresponsive_focus: None,
             pending_last_window_departure: None,
             recently_restored_managed_windows: HashMap::new(),
             last_broadcast_focused: None,
