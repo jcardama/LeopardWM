@@ -239,18 +239,23 @@ pub fn is_frameless_fixed_size_window(hwnd: WindowId) -> bool {
     style != 0 && is_frameless_fixed_size_style(style)
 }
 
-/// Whether `hwnd` is a frameless window covering its whole monitor, i.e. a
-/// borderless-fullscreen app (usually a game).
+/// Whether `hwnd` is a captionless window covering its whole monitor, i.e. a
+/// borderless-fullscreen app (such as a browser in F11 fullscreen or a game).
 ///
 /// Admission leaves these unmanaged when `ignore_fullscreen_windows` is set,
 /// and modifier-drag must not grab them either: dragging a fullscreen app by a
 /// held modifier would move it out of fullscreen and strand it mid-screen.
 ///
-/// A frameless window sized to the *work area* (taskbar still visible) does not
-/// match, because the monitor rect includes the taskbar band. Maximized windows
-/// keep `WS_CAPTION` and fail the frameless test first.
+/// A captionless window sized to the *work area* (taskbar still visible) does
+/// not match, because the monitor rect includes the taskbar band. Maximized
+/// windows are already skipped by `IsZoomed` in the caller and normally keep
+/// `WS_CAPTION`.
 pub fn is_borderless_fullscreen_window(hwnd: WindowId) -> bool {
-    if hwnd == 0 || !is_frameless_popup(hwnd) {
+    if hwnd == 0 {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(HWND(hwnd as *mut c_void), GWL_STYLE) as u32 };
+    if !is_captionless_style(style) {
         return false;
     }
     let Some(rect) = get_window_visible_rect(hwnd) else {
@@ -272,6 +277,10 @@ pub fn is_borderless_fullscreen_window(hwnd: WindowId) -> bool {
         mon.bottom - mon.top,
     );
     rect_matches_monitor_bounds(rect, monitor_rect)
+}
+
+fn is_captionless_style(style: u32) -> bool {
+    style != 0 && (style & WS_CAPTION.0) != WS_CAPTION.0
 }
 
 /// True when `rect` matches `monitor_rect` on all four edges within
@@ -729,6 +738,24 @@ mod tests {
     #[test]
     fn is_borderless_fullscreen_window_rejects_zero_hwnd() {
         assert!(!is_borderless_fullscreen_window(0));
+    }
+
+    #[test]
+    fn is_captionless_style_allows_f11_fullscreen_with_minimize_box() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME};
+        // Failed style query (0) must not match.
+        assert!(!is_captionless_style(0));
+        // Borderless fullscreen game or F11 browser can keep WS_MINIMIZEBOX.
+        assert!(is_captionless_style(WS_POPUP.0));
+        assert!(is_captionless_style(WS_POPUP.0 | WS_MINIMIZEBOX.0));
+        assert!(is_captionless_style(
+            WS_POPUP.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0
+        ));
+        // Framed windows with WS_CAPTION do not match.
+        assert!(!is_captionless_style(WS_CAPTION.0));
+        assert!(!is_captionless_style(
+            WS_CAPTION.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0
+        ));
     }
 
     #[test]

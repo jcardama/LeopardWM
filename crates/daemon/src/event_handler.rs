@@ -3925,7 +3925,7 @@ impl AppState {
             target_monitor,
             rect,
             shift_held,
-            refresh.then_some(cursor),
+            Some(cursor),
         );
     }
 
@@ -6071,6 +6071,55 @@ mod failed_drop_lookup_tests {
         );
         assert_eq!(ws.columns()[1].windows(), &[target.id()]);
         assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+
+    #[test]
+    fn modifier_click_without_drag_preserves_uneven_stack_heights() {
+        let top = TestWindow::new();
+        let bottom = TestWindow::new();
+        let other = TestWindow::new();
+        let monitor = MonitorInfo {
+            monitor_path: None,
+            id: 1,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: 1.0,
+        };
+        let mut state = AppState::new_with_config(config::Config::default(), vec![monitor]);
+        state.reduce_motion = true;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        {
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window(top.id(), Some(800)).unwrap();
+            ws.columns_mut()[0].add_window(bottom.id());
+            ws.columns_mut()[0].set_height_weight(0, 0.7);
+            ws.insert_window(other.id(), Some(800)).unwrap();
+        }
+        let expected_weights = state.focused_workspace().unwrap().columns()[0]
+            .height_weights()
+            .to_vec();
+        assert!((expected_weights[0] - 0.7).abs() < 1e-6);
+
+        state.on_move_size_start(
+            top.id(),
+            Some(leopardwm_platform_win32::MoveStartCapture {
+                rect: Rect::new(0, 0, 400, 600),
+                generation: 1,
+                modifier_drag: true,
+            }),
+        );
+        state.handle_window_event(WindowEvent::ModifierDragEnd(top.id(), None));
+
+        let ws = state.focused_workspace().unwrap();
+        assert!(state.drag_state.is_none());
+        assert_eq!(ws.columns()[0].windows(), &[top.id(), bottom.id()]);
+        assert_eq!(
+            ws.columns()[0].height_weights(),
+            expected_weights.as_slice()
+        );
     }
 
     #[test]
