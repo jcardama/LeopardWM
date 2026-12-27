@@ -25,6 +25,7 @@ All notable changes to LeopardWM will be documented in this file.
 - **The watchdog now starts and supervises the daemon even when its log folder or a log file is redirected or cannot be opened.** Redirected paths are still refused, working log files keep recording, and daemon stderr is discarded only when its error log cannot be opened.
 - **Windows in a stacked column no longer keep taking more height from neighboring windows on every layout pass.** (#212)
 - **The active window in a tabbed column now stays visible in very short rows.** When a row is too short for the strip and a matching active tab, the strip hides and returns once the row is tall enough. At fractional display scaling, the strip also stays inside its row.
+- **Focus follows mouse no longer closes Windows popups such as Open with, Start, Search and Quick Settings** when the pointer moves over another window or an empty monitor. Thanks to @bberka for the report and the fix. (#270, #271)
 
 ## 0.4.6
 

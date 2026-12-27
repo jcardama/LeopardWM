@@ -428,26 +428,12 @@ pub fn is_popup_of(fg: WindowId, target: WindowId) -> bool {
     }
 }
 
-/// Whether a window class or process executable identifies a transient Windows
-/// system popup/flyout that auto-dismisses on focus loss (such as "Open with",
-/// Start/Search, Quick Settings, notification/tray flyouts, emoji/clipboard
-/// pickers, or credential prompts).
-///
-/// Desktop (`Progman`/`WorkerW`) and taskbar (`Shell_TrayWnd`,
-/// `Shell_SecondaryTrayWnd`) windows are intentionally excluded so moving the
-/// cursor from the desktop or taskbar back onto a managed window still focuses
-/// that window.
-fn is_transient_system_popup_identity(
-    class_name: Option<&str>,
-    process_exe: Option<&str>,
-) -> bool {
+/// Whether a class or executable identifies a Windows popup that dismisses on focus loss.
+fn is_transient_system_popup_identity(class_name: Option<&str>, process_exe: Option<&str>) -> bool {
     const POPUP_CLASSES: &[&str] = &[
-        "Windows.UI.Core.CoreWindow",
         "XamlExplorerHostIslandWindow",
         "TopLevelWindowForOverflowXamlIsland",
-        "Shell_InputSwitchTopLevelWindow",
         "NotifyIconOverflowWindow",
-        "#32768", // Standard Win32 popup menu
     ];
     if let Some(class) = class_name {
         if POPUP_CLASSES.contains(&class) {
@@ -461,11 +447,8 @@ fn is_transient_system_popup_identity(
         "searchhost.exe",
         "searchapp.exe",
         "searchui.exe",
-        "pickerhost.exe",
         "shellhost.exe",
         "textinputhost.exe",
-        "credentialuibroker.exe",
-        "systemsettingsbroker.exe",
     ];
     process_exe.is_some_and(|exe| {
         POPUP_EXES
@@ -474,15 +457,7 @@ fn is_transient_system_popup_identity(
     })
 }
 
-/// Whether `fg` is an on-screen transient Windows system popup/flyout running
-/// in a separate system process (e.g. "Open with" / default-app picker,
-/// Start/Search, Quick Settings, tray/calendar flyouts, emoji/clipboard
-/// picker).
-///
-/// These windows auto-dismiss as soon as another window takes foreground focus
-/// and have no `GW_OWNER` link to the hovered managed window, so
-/// focus-follows-mouse must leave foreground focus alone while one is visible
-/// and uncloaked.
+/// Whether `fg` is a visible, uncloaked Windows popup that dismisses on focus loss.
 pub fn is_transient_system_popup(fg: WindowId) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
     if fg == 0 || !is_window_effectively_visible(fg) {
@@ -491,8 +466,8 @@ pub fn is_transient_system_popup(fg: WindowId) -> bool {
     let hwnd = HWND(fg as *mut c_void);
     let mut class_buf = [0u16; 256];
     let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-    let class_name = (class_len > 0)
-        .then(|| String::from_utf16_lossy(&class_buf[..class_len as usize]));
+    let class_name =
+        (class_len > 0).then(|| String::from_utf16_lossy(&class_buf[..class_len as usize]));
     if is_transient_system_popup_identity(class_name.as_deref(), None) {
         return true;
     }
@@ -999,15 +974,74 @@ mod tests {
     }
 
     #[test]
+    fn transient_system_popup_requires_visible_uncloaked_window() {
+        use windows::core::{w, BOOL};
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, ShowWindow,
+            UnregisterClassW, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+
+        unsafe extern "system" fn window_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let class_name = w!("NotifyIconOverflowWindow");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class_name,
+                None,
+                WS_POPUP,
+                -10000,
+                -10000,
+                120,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = hwnd.0 as WindowId;
+            let hidden = is_transient_system_popup(id);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let shown = is_transient_system_popup(id);
+            let cloak = BOOL::from(true);
+            let cloak_result = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(13),
+                &cloak as *const _ as _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let cloaked = is_transient_system_popup(id);
+            DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(class_name, None).unwrap();
+            cloak_result.unwrap();
+            assert!(!hidden);
+            assert!(shown);
+            assert!(!cloaked);
+        }
+    }
+
+    #[test]
     fn transient_system_popup_identity_matches_shell_popups_and_excludes_desktop_and_taskbar() {
         // "Open with" / default-app picker and shell flyouts (case-insensitive exe)
         assert!(is_transient_system_popup_identity(
             Some("WinUIDesktopWin32WindowClass"),
             Some("OpenWith.exe"),
-        ));
-        assert!(is_transient_system_popup_identity(
-            Some("Windows.UI.Core.CoreWindow"),
-            None,
         ));
         assert!(is_transient_system_popup_identity(
             Some("XamlExplorerHostIslandWindow"),
@@ -1018,24 +1052,18 @@ mod tests {
             None,
         ));
         assert!(is_transient_system_popup_identity(
-            Some("Shell_InputSwitchTopLevelWindow"),
-            None,
-        ));
-        assert!(is_transient_system_popup_identity(
             Some("NotifyIconOverflowWindow"),
             None,
         ));
-        assert!(is_transient_system_popup_identity(Some("#32768"), None));
         for exe in [
             "OpenWith.exe",
             "ShellExperienceHost.exe",
             "StartMenuExperienceHost.exe",
             "SearchHost.exe",
-            "PickerHost.exe",
+            "SearchApp.exe",
+            "SearchUI.exe",
             "ShellHost.exe",
             "TextInputHost.exe",
-            "CredentialUIBroker.exe",
-            "SystemSettingsBroker.exe",
         ] {
             assert!(
                 is_transient_system_popup_identity(Some("SomeHostClass"), Some(exe)),
@@ -1060,6 +1088,20 @@ mod tests {
             Some("Chrome_WidgetWin_1"),
             Some("chrome.exe"),
         ));
+        assert!(!is_transient_system_popup_identity(
+            Some("Windows.UI.Core.CoreWindow"),
+            Some("SystemSettings.exe"),
+        ));
+        for exe in [
+            "PickerHost.exe",
+            "CredentialUIBroker.exe",
+            "SystemSettingsBroker.exe",
+        ] {
+            assert!(
+                !is_transient_system_popup_identity(Some("SomeHostClass"), Some(exe)),
+                "{exe}"
+            );
+        }
         assert!(!is_transient_system_popup_identity(None, None));
         assert!(!is_transient_system_popup(0));
     }

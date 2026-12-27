@@ -4184,13 +4184,11 @@ async fn handle_focus_follows_mouse(
     if state.config.behavior.focus_follows_mouse
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
-        // Leave unmanaged transient Windows system popups/flyouts (e.g. "Open
-        // with", Start/Search, Quick Settings, tray/calendar flyouts) alone:
-        // they run in separate system processes with no GW_OWNER link and
-        // auto-dismiss as soon as focus-follows-mouse foregrounds another window.
         #[cfg(not(test))]
         let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
-        #[cfg(not(test))]
+        #[cfg(test)]
+        let foreground_hwnd = None;
+        // System popups can dismiss on focus loss without an owner link.
         if let Some(fg) = foreground_hwnd {
             if state.find_window_workspace(fg).is_none()
                 && leopardwm_platform_win32::is_transient_system_popup(fg)
@@ -4215,7 +4213,6 @@ async fn handle_focus_follows_mouse(
                 // Skip when the foreground window is managed by LeopardWM so a managed
                 // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
                 // never blocks hovering sibling windows of the same app.
-                #[cfg(not(test))]
                 if let Some(fg) = foreground_hwnd {
                     if state.find_window_workspace(fg).is_none()
                         && leopardwm_platform_win32::is_popup_of(fg, window_id)
@@ -4238,10 +4235,6 @@ async fn handle_focus_follows_mouse(
                 if !leopardwm_platform_win32::cursor_is_over_monitor_desktop(monitor_id) {
                     return;
                 }
-                #[cfg(not(test))]
-                let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
-                #[cfg(test)]
-                let foreground_hwnd = None;
                 if state.apply_focus_follows_mouse_monitor(monitor_id, foreground_hwnd) {
                     if let Some(ref mgr) = ctx.tray_manager {
                         let wc = state.all_managed_window_ids().len();
