@@ -1,5 +1,7 @@
 #[path = "display_change_regression/frozen_focus_and_quit.rs"]
 mod frozen_focus_and_quit;
+#[path = "display_change_regression/frozen_ordinary_pass.rs"]
+mod frozen_ordinary_pass;
 #[path = "display_change_regression/inactive_workspace_park_recheck.rs"]
 mod inactive_workspace_park_recheck;
 #[path = "display_change_regression/inactive_workspace_parking.rs"]

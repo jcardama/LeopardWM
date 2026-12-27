@@ -362,7 +362,7 @@ fn park_window_for_placement_with_identity(
     if let Some(snapshot) = pre_park_submission {
         // Retire only full-rect (`size: Some`) exit-slide submissions that had
         // already drained to a distinct origin before parking. Keep `SWP_NOSIZE`
-        // bleed moves, `wait_for_owner` display deferrals, same-origin resizes,
+        // bleed moves, `wait_for_owner` deferrals, same-origin resizes,
         // and any undrained submissions intact for deferred landing rechecks and
         // the 10 s expiry path.
         if !snapshot.wait_for_owner
@@ -953,7 +953,7 @@ pub fn apply_placements(
         cache.frame_prepared = false;
     }
     let mut retry_state = LandingRetryState::default();
-    let owner_deferrals = probe_placement_owners(placements, false, cache.is_none());
+    let owner_deferrals = probe_placement_owners(placements, cache.is_none());
     let no_inert = HashSet::new();
     apply_placements_inner(
         placements,
@@ -981,7 +981,7 @@ pub fn apply_animation_placements(
     }
     cache.frame_prepared = false;
     let mut retry_state = LandingRetryState::default();
-    let owner_deferrals = probe_placement_owners(placements, false, false);
+    let owner_deferrals = probe_placement_owners(placements, false);
     let mut cache_opt = Some(cache);
     apply_placements_inner(
         placements,
@@ -1002,7 +1002,7 @@ pub fn apply_display_change_placements(
     post_animation_landing: bool,
 ) -> Result<(ApplyPlacementsResult, HashSet<WindowId>), Win32Error> {
     let mut retry_state = LandingRetryState::default();
-    let owner_deferrals = probe_placement_owners(placements, true, true);
+    let owner_deferrals = probe_placement_owners(placements, true);
     let no_inert = HashSet::new();
     apply_placements_inner(
         placements,
@@ -2101,7 +2101,7 @@ pub fn wait_for_animation_positions(
     if should_cancel() {
         return;
     }
-    let owner_deferrals = probe_placement_owners(placements, false, false);
+    let owner_deferrals = probe_placement_owners(placements, false);
     loop {
         if should_cancel() || Instant::now() >= deadline {
             return;
@@ -2221,11 +2221,13 @@ fn cached_placement_owner_answer(hwnd: HWND) -> bool {
     answered
 }
 
-fn probe_placement_owners(
-    placements: &[WindowPlacement],
-    display_change: bool,
-    probe_marked: bool,
-) -> OwnerDeferrals {
+fn clear_owner_wait(submission: &mut AsyncPositionSubmission, now: std::time::Instant) {
+    submission.wait_for_owner = false;
+    submission.first_submitted = now;
+    submission.last_submitted = now;
+}
+
+fn probe_placement_owners(placements: &[WindowPlacement], probe_owners: bool) -> OwnerDeferrals {
     let marked: HashSet<_> = lock_async_positions()
         .as_ref()
         .map(|submissions| {
@@ -2247,7 +2249,7 @@ fn probe_placement_owners(
     let omitted = marked
         .iter()
         .copied()
-        .filter(|window_id| probe_marked && !placed.contains(window_id));
+        .filter(|window_id| probe_owners && !placed.contains(window_id));
     for window_id in placements
         .iter()
         .map(|placement| placement.window_id)
@@ -2257,13 +2259,10 @@ fn probe_placement_owners(
             continue;
         }
         let was_marked = marked.contains(&window_id);
-        if !display_change && !was_marked {
-            continue;
-        }
         if was_marked {
             deferrals.pending.insert(window_id);
         }
-        if !probe_marked {
+        if !probe_owners {
             continue;
         }
         let Ok(hwnd) = window_id_to_hwnd(window_id) else {
@@ -2292,13 +2291,20 @@ fn probe_placement_owners(
                     .as_mut()
                     .and_then(|submissions| submissions.get_mut(&window_id))
                 {
-                    submission.wait_for_owner = false;
-                    submission.first_submitted = std::time::Instant::now();
+                    clear_owner_wait(submission, std::time::Instant::now());
                 }
             }
         } else {
             deferrals.pending.insert(window_id);
             deferrals.wait_for_owner.insert(window_id);
+            // Set wait_for_owner now so pending_async_entries won't probe the same
+            // pre-existing animation record a second time in this pass.
+            if let Some(submission) = lock_async_positions()
+                .as_mut()
+                .and_then(|submissions| submissions.get_mut(&window_id))
+            {
+                submission.wait_for_owner = true;
+            }
             if answered == Some(false) {
                 deferrals.unresponsive.insert(window_id);
             }
@@ -2738,13 +2744,34 @@ pub fn pending_async_position(window_id: WindowId) -> bool {
         return false;
     };
     let hwnd = window_id_to_hwnd(window_id).ok();
+    let now = std::time::Instant::now();
+    if !mover::is_marked(window_id)
+        && snapshot.wait_for_owner
+        && now.saturating_duration_since(snapshot.last_submitted) >= RESPONSIVE_OWNER_DRAIN_WAIT
+    {
+        let answered = hwnd.is_some_and(|hwnd| placement_owner_answers(hwnd, 5));
+        let mut guard = lock_async_positions();
+        let Some(submissions) = guard.as_mut() else {
+            return false;
+        };
+        let Some(current) = submissions.get_mut(&window_id) else {
+            return false;
+        };
+        if *current != snapshot {
+            return true;
+        }
+        if answered {
+            clear_owner_wait(current, std::time::Instant::now());
+        }
+        return true;
+    }
     let current = hwnd.and_then(observed_async_position);
     let state = if mover::is_marked(window_id) {
         AsyncPositionState::ProbeExpired {
             never_applied: true,
         }
     } else {
-        async_position_state_with_owner_probe(snapshot, current, std::time::Instant::now(), hwnd)
+        async_position_state_with_owner_probe(snapshot, current, now, hwnd)
     };
     let mut guard = lock_async_positions();
     let Some(submissions) = guard.as_mut() else {
@@ -2984,7 +3011,7 @@ struct AsyncPositionSubmission {
     size: Option<(i32, i32)>,
     first_submitted: std::time::Instant,
     last_submitted: std::time::Instant,
-    // Display-change deferrals must not expire into a synchronous call while the owner is hung.
+    // Owner-wait deferrals must not expire into a synchronous call while the owner is hung.
     wait_for_owner: bool,
     origin: Option<(i32, i32)>,
     synchronous: bool,
@@ -6225,7 +6252,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn run_in_placement_test_process(
+    pub(super) fn run_in_placement_test_process(
         test_name: &str,
         configure: impl FnOnce(&mut std::process::Command),
     ) -> bool {
@@ -6825,7 +6852,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let deferrals = probe_placement_owners(&[], false, true);
+        let deferrals = probe_placement_owners(&[], true);
         assert!(deferrals.unresponsive.is_empty());
         assert!(deferrals.wait_for_owner.is_empty());
         assert!(!lock_async_positions().as_ref().unwrap()[&window.id].wait_for_owner);
@@ -9220,8 +9247,8 @@ pub(crate) mod tests {
         assert_eq!(
             site_calls(&after, "placement::owner_answers_probe")
                 - site_calls(&before, "placement::owner_answers_probe"),
-            0,
-            "retired drained exit must not re-probe the owner with SendMessageTimeoutW"
+            1,
+            "retired drained exit must not cause a second owner probe beyond the pass's own"
         );
         assert!(!result.landings[0].measurement_deferred);
         assert_eq!(window.rect(), target);
@@ -9462,5 +9489,207 @@ pub(crate) mod tests {
             Some(frozen_origin),
             "mover moved a replaced handle on deferred park_windows_for_placement"
         );
+    }
+
+    // An unanswered probe on a pre-existing animation record must set wait_for_owner
+    // immediately so pending_async_entries does not re-probe and mark a slow owner.
+    #[test]
+    fn probe_sets_wait_for_owner_on_existing_async_record() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+        use std::time::Duration;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PostThreadMessageW, MSG,
+            WM_QUIT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        let paused = Arc::new(AtomicBool::new(true));
+        let quit = Arc::new(AtomicBool::new(false));
+        let paused_t = Arc::clone(&paused);
+        let quit_t = Arc::clone(&quit);
+        let (tx, rx) = mpsc::channel();
+        let join = thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("slow async record fixture"),
+                WS_POPUP,
+                48,
+                48,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            tx.send((
+                hwnd.0 as usize as u64,
+                windows::Win32::System::Threading::GetCurrentThreadId(),
+            ))
+            .unwrap();
+            while paused_t.load(Ordering::SeqCst) && !quit_t.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut msg = MSG::default();
+            while !quit_t.load(Ordering::SeqCst) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let (frozen_id, frozen_tid) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _frozen_cleanup = ClearPlacementOnDrop(frozen_id);
+        let frozen_hwnd = window_id_to_hwnd(frozen_id).unwrap();
+        let frozen_entry = DeferEntry {
+            hwnd: frozen_hwnd,
+            window_id: frozen_id,
+            x: 300,
+            y: 100,
+            w: 160,
+            h: 120,
+            flags: SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
+            ..fresh_inset_entry(frozen_id, 0)
+        };
+        record_async_position(&frozen_entry, Some((48, 48)));
+        {
+            let mut guard = lock_async_positions();
+            let submission = guard.as_mut().unwrap().get_mut(&frozen_id).unwrap();
+            let stale = std::time::Instant::now()
+                - (RESPONSIVE_OWNER_DRAIN_WAIT + std::time::Duration::from_millis(100));
+            submission.first_submitted = stale;
+            submission.last_submitted = stale;
+        }
+        let placement = offscreen_placement(
+            frozen_id,
+            Rect::new(300, 100, 160, 120),
+            Visibility::Visible,
+        );
+        let deferrals = probe_placement_owners(&[placement], true);
+        assert!(deferrals.wait_for_owner.contains(&frozen_id));
+        assert!(deferrals.unresponsive.contains(&frozen_id));
+        assert!(lock_async_positions().as_ref().unwrap()[&frozen_id].wait_for_owner);
+
+        // Resume owner so pending_async_entries would answer true if it re-probed.
+        paused.store(false, Ordering::SeqCst);
+        let owner_thread = unsafe { GetWindowThreadProcessId(frozen_hwnd, None) };
+        if let Some(answers) = PLACEMENT_OWNER_ANSWERS
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex)
+            .as_mut()
+        {
+            answers.remove(&owner_thread);
+        }
+        assert!(placement_owner_answers(frozen_hwnd, 50));
+        let async_deferrals = pending_async_entries(std::slice::from_ref(&frozen_entry), true);
+        assert!(async_deferrals.pending.contains(&frozen_id));
+        assert!(async_deferrals.probe_expired.is_empty());
+        assert!(!mover::is_marked(frozen_id));
+
+        quit.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = PostThreadMessageW(frozen_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        join.join().unwrap();
+    }
+
+    // Clearing wait_for_owner after an owner answers must reset both first_submitted
+    // and last_submitted so the queued move gets a full drain wait before probing again.
+    #[test]
+    fn owner_wait_clear_resets_both_timestamps() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let window = HiddenPopup::new(48, 48, 160, 120);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let entry = DeferEntry {
+            hwnd: window.hwnd,
+            window_id: window.id,
+            x: 300,
+            y: 100,
+            w: 160,
+            h: 120,
+            flags: SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
+            ..fresh_inset_entry(window.id, 0)
+        };
+        record_async_position(&entry, Some((48, 48)));
+        {
+            let mut guard = lock_async_positions();
+            let submission = guard.as_mut().unwrap().get_mut(&window.id).unwrap();
+            let stale = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            submission.wait_for_owner = true;
+            submission.first_submitted = stale;
+            submission.last_submitted = stale;
+        }
+        let placement = offscreen_placement(
+            window.id,
+            Rect::new(300, 100, 160, 120),
+            Visibility::Visible,
+        );
+        let deferrals = probe_placement_owners(&[placement], true);
+        assert!(deferrals.unresponsive.is_empty());
+        let cleared = lock_async_positions().as_ref().unwrap()[&window.id];
+        assert!(!cleared.wait_for_owner);
+        assert!(cleared.first_submitted.elapsed() < RESPONSIVE_OWNER_DRAIN_WAIT);
+        assert!(cleared.last_submitted.elapsed() < RESPONSIVE_OWNER_DRAIN_WAIT);
+
+        // Immediately checking pending_async_position must stay pending, not expire and mark.
+        assert!(pending_async_position(window.id));
+        assert!(!mover::is_marked(window.id));
+    }
+
+    // pending_async_position must resolve wait_for_owner once RESPONSIVE_OWNER_DRAIN_WAIT
+    // has elapsed, returning true on the resolving call and classifying on the next call.
+    #[test]
+    fn pending_async_position_resolves_owner_wait_after_drain_wait() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let window = HiddenPopup::new(48, 48, 160, 120);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let entry = DeferEntry {
+            hwnd: window.hwnd,
+            window_id: window.id,
+            x: 48,
+            y: 48,
+            w: 160,
+            h: 120,
+            flags: SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
+            ..fresh_inset_entry(window.id, 0)
+        };
+        record_async_position(&entry, Some((48, 48)));
+        {
+            let mut guard = lock_async_positions();
+            let submission = guard.as_mut().unwrap().get_mut(&window.id).unwrap();
+            submission.wait_for_owner = true;
+            // Fresh wait_for_owner must not resolve before RESPONSIVE_OWNER_DRAIN_WAIT.
+            submission.first_submitted = std::time::Instant::now();
+            submission.last_submitted = std::time::Instant::now();
+        }
+        assert!(pending_async_position(window.id));
+        assert!(lock_async_positions().as_ref().unwrap()[&window.id].wait_for_owner);
+
+        {
+            let mut guard = lock_async_positions();
+            let submission = guard.as_mut().unwrap().get_mut(&window.id).unwrap();
+            let stale = std::time::Instant::now()
+                - (RESPONSIVE_OWNER_DRAIN_WAIT + std::time::Duration::from_millis(50));
+            submission.first_submitted = stale;
+            submission.last_submitted = stale;
+        }
+        // Resolving call probes, clears wait_for_owner, resets timestamps, and returns true.
+        assert!(pending_async_position(window.id));
+        let cleared = lock_async_positions().as_ref().unwrap()[&window.id];
+        assert!(!cleared.wait_for_owner);
+        assert!(cleared.first_submitted.elapsed() < RESPONSIVE_OWNER_DRAIN_WAIT);
+        assert!(cleared.last_submitted.elapsed() < RESPONSIVE_OWNER_DRAIN_WAIT);
+
+        // Next call classifies normally (position already matches target -> drained).
+        assert!(!pending_async_position(window.id));
+        assert!(!mover::is_marked(window.id));
     }
 }
