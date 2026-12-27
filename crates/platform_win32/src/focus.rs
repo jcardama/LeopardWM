@@ -3,8 +3,12 @@
 use crate::types::Win32Error;
 use crate::window_id_to_hwnd;
 use leopardwm_core_layout::{Rect, WindowId};
-use windows::Win32::Foundation::RECT;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_MOUSE, LASTINPUTINFO, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow,
@@ -33,17 +37,17 @@ pub fn current_event_time_ms() -> u32 {
 /// not distinguish physical from injected input. Returns `None` if the API fails.
 pub fn ms_since_last_user_input() -> Option<u32> {
     use windows::Win32::System::SystemInformation::GetTickCount;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    unsafe {
-        let mut lii = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if !GetLastInputInfo(&mut lii).as_bool() {
-            return None;
-        }
-        Some(GetTickCount().wrapping_sub(lii.dwTime))
-    }
+    last_input_time_ms().map(|dw_time| unsafe { GetTickCount() }.wrapping_sub(dw_time))
+}
+
+pub(crate) fn last_input_time_ms() -> Option<u32> {
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut lii) }
+        .as_bool()
+        .then_some(lii.dwTime)
 }
 
 pub(crate) fn cursor_warp_center_for_rect(rect: Rect) -> Option<(i32, i32)> {
@@ -250,26 +254,97 @@ pub(crate) fn window_thread_answers(
         || crate::placement::placement_owner_answers(hwnd, FOCUS_OWNER_PROBE_TIMEOUT_MS)
 }
 
-/// Return `fg`'s thread id when it is safe to attach to for a foreground
-/// transition, or `0` if `fg` is null, belongs to `current_thread`, has no
-/// thread, or fails the responsiveness probe. Reuses the already-probed result
-/// when `fg` shares `target_thread` so the same thread is never probed twice.
-pub(crate) fn foreground_thread_to_attach(
+/// Result of probing the current foreground window before `AttachThreadInput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForegroundAttach {
+    None,
+    Thread(u32),
+    Unresponsive,
+}
+
+impl ForegroundAttach {
+    pub(crate) fn thread_id(self) -> u32 {
+        match self {
+            Self::Thread(id) => id,
+            Self::None | Self::Unresponsive => 0,
+        }
+    }
+
+    pub(crate) fn needs_unlock_input(self) -> bool {
+        self == Self::Unresponsive
+    }
+
+    /// On an unanswered foreground window, send one empty tagged mouse input
+    /// with the prior non-zero tick, rechecking foreground and `target_ok`
+    /// before and after. Returns `None` if cancelled; otherwise `Some(sent)`.
+    pub(crate) fn try_unlock(
+        self,
+        expected_fg: HWND,
+        target_ok: impl Fn() -> bool,
+    ) -> Option<bool> {
+        if !self.needs_unlock_input() {
+            return Some(false);
+        }
+        let unchanged = || unsafe { GetForegroundWindow() } == expected_fg && target_ok();
+        if !unchanged() {
+            return None;
+        }
+        let sent = build_unlock_input(last_input_time_ms()).is_some_and(|input| unsafe {
+            SendInput(
+                std::slice::from_ref(&input),
+                std::mem::size_of::<INPUT>() as i32,
+            ) == 1
+        });
+        unchanged().then_some(sent)
+    }
+}
+
+fn build_unlock_input(prior_time: Option<u32>) -> Option<INPUT> {
+    // Zero asks SendInput to stamp the current tick, resetting idle attribution.
+    let time = prior_time.filter(|&t| t != 0)?;
+    Some(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSE_EVENT_FLAGS(0),
+                time,
+                dwExtraInfo: crate::user_press::SELF_INJECTED_INPUT_TAG,
+                ..Default::default()
+            },
+        },
+    })
+}
+
+fn final_refusal_outcome(
+    fg_attach: ForegroundAttach,
+    original_fg: HWND,
+    final_fg: HWND,
+) -> Option<ForegroundRequestOutcome> {
+    (fg_attach.needs_unlock_input() && !original_fg.0.is_null() && final_fg == original_fg)
+        .then_some(ForegroundRequestOutcome::RefusedWithUnresponsiveForeground(
+            original_fg.0 as WindowId,
+        ))
+}
+
+/// Distinguish an unanswered foreground thread from null, current, or shared
+/// threads. Reuses the already-probed result when `fg` shares `target_thread`
+/// so the same thread is never probed twice.
+pub(crate) fn probe_foreground_attach(
     fg: windows::Win32::Foundation::HWND,
     target_thread: u32,
     current_thread: u32,
-) -> u32 {
+) -> ForegroundAttach {
     if fg.0.is_null() {
-        return 0;
+        return ForegroundAttach::None;
     }
     let fg_thread = unsafe { GetWindowThreadProcessId(fg, None) };
     if fg_thread == 0 || fg_thread == current_thread {
-        return 0;
+        return ForegroundAttach::None;
     }
     if fg_thread == target_thread || window_thread_answers(fg, fg_thread, current_thread) {
-        fg_thread
+        ForegroundAttach::Thread(fg_thread)
     } else {
-        0
+        ForegroundAttach::Unresponsive
     }
 }
 
@@ -278,6 +353,7 @@ pub(crate) fn foreground_thread_to_attach(
 pub enum ForegroundRequestOutcome {
     Focused,
     TargetUnresponsive,
+    RefusedWithUnresponsiveForeground(WindowId),
     NotFocused,
 }
 
@@ -372,9 +448,9 @@ fn set_foreground_window_checked(
         // provides; without the foreground attachment the window can scroll into
         // place but remain behind the foreground app.
         let fg = GetForegroundWindow();
-        let foreground_thread = foreground_thread_to_attach(fg, target_thread, current_thread);
+        let fg_attach = probe_foreground_attach(fg, target_thread, current_thread);
         let mut attached: Vec<u32> = Vec::new();
-        for candidate in [foreground_thread, target_thread] {
+        for candidate in [fg_attach.thread_id(), target_thread] {
             if candidate != 0 && candidate != current_thread && !attached.contains(&candidate) {
                 if windows::Win32::System::Threading::AttachThreadInput(
                     current_thread,
@@ -392,6 +468,16 @@ fn set_foreground_window_checked(
                 }
             }
         }
+
+        let Some(unlock_sent) = fg_attach.try_unlock(fg, || {
+            expected_identity
+                .is_none_or(|id| crate::window_identity::window_identity_matches(hwnd, id))
+        }) else {
+            for thread in &attached {
+                let _ = AttachThreadInput(current_thread, *thread, false);
+            }
+            return Ok(ForegroundRequestOutcome::NotFocused);
+        };
 
         crate::window_ops::record_set_foreground_window("focus::set_foreground", hwnd);
         let mut foreground_set = SetForegroundWindow(hwnd).as_bool();
@@ -439,8 +525,29 @@ fn set_foreground_window_checked(
             return Ok(ForegroundRequestOutcome::Focused);
         }
 
+        if fg_attach.needs_unlock_input() {
+            let final_fg = GetForegroundWindow();
+            let outcome = final_refusal_outcome(fg_attach, fg, final_fg)
+                .unwrap_or(ForegroundRequestOutcome::NotFocused);
+            tracing::warn!(
+                target = window_id,
+                original_fg = (!fg.0.is_null()).then_some(fg.0 as WindowId),
+                final_fg = (!final_fg.0.is_null()).then_some(final_fg.0 as WindowId),
+                unlock_sent,
+                attached = attached.len(),
+                diagnostics = %diagnostics.join("; "),
+                "Foreground change refused against unresponsive foreground"
+            );
+            return Ok(outcome);
+        }
+
         if diagnostics.is_empty() {
-            // No explicit API error, but Windows denied foreground change.
+            tracing::warn!(
+                target = window_id,
+                original_fg = (!fg.0.is_null()).then_some(fg.0 as WindowId),
+                ?fg_attach,
+                "Foreground change refused"
+            );
             return Ok(ForegroundRequestOutcome::NotFocused);
         }
 
@@ -855,13 +962,12 @@ mod tests {
         assert_eq!(probes_after, probes_before);
     }
 
-    // Behavior: foreground_thread_to_attach returns 0 for an unmarked frozen
-    // foreground window without waiting for its pump, returns the thread id
-    // for an ~80 ms busy window, and reuses target_thread without probing twice.
-    // Regression: fails on 781cb408, which returned fg_thread non-zero for
-    // unmarked windows without probing.
+    // Behavior: probe_foreground_attach distinguishes None, Unresponsive
+    // (without waiting for a frozen pump), and Thread(tid) for slow/shared owners.
+    // Regression: fails when unanswered foreground probes collapse to 0 alongside
+    // null, current, or shared-thread cases.
     #[test]
-    fn foreground_thread_to_attach_guards_frozen_and_allows_slow_and_same_thread() {
+    fn probe_foreground_attach_distinguishes_none_frozen_and_responsive() {
         let _ops = crate::window_ops::isolate_current_thread();
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{mpsc, Arc};
@@ -925,7 +1031,7 @@ mod tests {
                     let hwnd = CreateWindowExW(
                         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                         w!("STATIC"),
-                        w!("foreground_thread_to_attach fixture"),
+                        w!("probe_foreground_attach fixture"),
                         WS_OVERLAPPEDWINDOW,
                         40,
                         40,
@@ -1010,7 +1116,13 @@ mod tests {
         };
         let current = unsafe { GetCurrentThreadId() };
 
-        // 1. Unmarked frozen foreground window -> probed, returns 0, pump stays paused.
+        // 0. Null foreground and current thread report ForegroundAttach::None.
+        assert_eq!(
+            probe_foreground_attach(HWND(std::ptr::null_mut()), current.wrapping_add(1), current),
+            ForegroundAttach::None
+        );
+
+        // 1. Unmarked frozen foreground window -> probed, Unresponsive, pump stays paused.
         {
             let frozen = Owner::spawn(0, true);
             assert!(!crate::placement::is_marked_placement_owner(
@@ -1018,32 +1130,91 @@ mod tests {
             ));
             let before = probe_count();
             let started = Instant::now();
-            let attach = foreground_thread_to_attach(frozen.hwnd, current.wrapping_add(1), current);
-            assert_eq!(attach, 0);
+            let attach = probe_foreground_attach(frozen.hwnd, current.wrapping_add(1), current);
+            assert_eq!(attach, ForegroundAttach::Unresponsive);
+            assert_eq!(attach.thread_id(), 0);
             assert!(started.elapsed() < Duration::from_millis(750));
             assert!(probe_count() > before);
             assert!(frozen.control.paused.load(Ordering::SeqCst));
         }
 
-        // 2. ~80 ms slow-but-responsive window -> probed, returns its thread id.
+        // 2. ~80 ms slow-but-responsive window -> probed, returns Thread(tid).
         {
             let slow = Owner::spawn(80, false);
             let before = probe_count();
-            let attach = foreground_thread_to_attach(slow.hwnd, current.wrapping_add(1), current);
-            assert_eq!(attach, slow.thread_id);
+            let attach = probe_foreground_attach(slow.hwnd, current.wrapping_add(1), current);
+            assert_eq!(attach, ForegroundAttach::Thread(slow.thread_id));
             assert!(probe_count() > before && slow.control.null_probes.load(Ordering::SeqCst) == 1);
         }
 
-        // 3. fg_thread == target_thread -> returns target_thread without probing again.
+        // 3. fg_thread == target_thread -> returns Thread(target_thread) without probing again.
         {
             let same = Owner::spawn(0, true);
             let before = probe_count();
-            let attach = foreground_thread_to_attach(same.hwnd, same.thread_id, current);
-            assert_eq!(attach, same.thread_id);
+            let attach = probe_foreground_attach(same.hwnd, same.thread_id, current);
+            assert_eq!(attach, ForegroundAttach::Thread(same.thread_id));
             assert_eq!(probe_count(), before);
             assert_eq!(same.control.null_probes.load(Ordering::SeqCst), 0);
             assert!(same.control.paused.load(Ordering::SeqCst));
         }
+    }
+
+    // Behavior: only Unresponsive needs unlock input; empty mouse input keeps
+    // prior non-zero input time, tags SELF_INJECTED_INPUT_TAG with zero flags,
+    // cancels when target_ok is false, and preserves the original blocker only
+    // while foreground stays unchanged on refusal.
+    #[test]
+    fn unlock_input_attribution_cancellation_and_refusal_outcome() {
+        let blocker = HWND(0x1010 as *mut _);
+        let other = HWND(0x2020 as *mut _);
+
+        assert!(!ForegroundAttach::None.needs_unlock_input());
+        assert!(!ForegroundAttach::Thread(7).needs_unlock_input());
+        assert!(ForegroundAttach::Unresponsive.needs_unlock_input());
+
+        assert!(build_unlock_input(None).is_none());
+        assert!(build_unlock_input(Some(0)).is_none());
+        let built = build_unlock_input(Some(12345)).expect("non-zero timestamp builds input");
+        assert_eq!(built.r#type, INPUT_MOUSE);
+        let mi = unsafe { built.Anonymous.mi };
+        assert_eq!(
+            (
+                mi.dx,
+                mi.dy,
+                mi.mouseData,
+                mi.dwFlags,
+                mi.time,
+                mi.dwExtraInfo
+            ),
+            (
+                0,
+                0,
+                0,
+                MOUSE_EVENT_FLAGS(0),
+                12345,
+                crate::user_press::SELF_INJECTED_INPUT_TAG
+            )
+        );
+
+        assert_eq!(
+            ForegroundAttach::Unresponsive.try_unlock(unsafe { GetForegroundWindow() }, || false),
+            None
+        );
+
+        assert_eq!(
+            final_refusal_outcome(ForegroundAttach::Unresponsive, blocker, blocker),
+            Some(ForegroundRequestOutcome::RefusedWithUnresponsiveForeground(
+                blocker.0 as WindowId
+            ))
+        );
+        assert_eq!(
+            final_refusal_outcome(ForegroundAttach::Unresponsive, blocker, other),
+            None
+        );
+        assert_eq!(
+            final_refusal_outcome(ForegroundAttach::Thread(7), blocker, blocker),
+            None
+        );
     }
 
     #[test]

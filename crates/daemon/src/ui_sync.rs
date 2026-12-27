@@ -757,12 +757,29 @@ impl AppState {
         } else {
             leopardwm_platform_win32::set_foreground_window_detailed(hwnd)
         };
-        if let Ok(outcome) = result {
-            if outcome != leopardwm_platform_win32::ForegroundRequestOutcome::Focused {
-                self.release_parked_foreground();
+        use leopardwm_platform_win32::ForegroundRequestOutcome as Fg;
+        let summon = is_shown_scratchpad && self.previous_focused_hwnd != Some(hwnd);
+        if matches!(result, Ok(Fg::TargetUnresponsive | Fg::NotFocused)) {
+            self.release_parked_foreground();
+        }
+        self.record_foreground_result(hwnd, result, summon);
+    }
+
+    pub(crate) fn record_foreground_result(
+        &mut self,
+        hwnd: u64,
+        result: Result<
+            leopardwm_platform_win32::ForegroundRequestOutcome,
+            leopardwm_platform_win32::Win32Error,
+        >,
+        scratchpad_summon: bool,
+    ) {
+        match result {
+            Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, scratchpad_summon),
+            Err(error) => {
+                self.pending_unresponsive_focus = None;
+                tracing::warn!("Could not focus window {hwnd}: {error:?}");
             }
-            let summon = is_shown_scratchpad && self.previous_focused_hwnd != Some(hwnd);
-            self.record_foreground_outcome(hwnd, outcome, summon);
         }
     }
 
@@ -772,21 +789,28 @@ impl AppState {
         outcome: leopardwm_platform_win32::ForegroundRequestOutcome,
         scratchpad_summon: bool,
     ) {
-        self.pending_unresponsive_focus = match outcome {
-            leopardwm_platform_win32::ForegroundRequestOutcome::TargetUnresponsive => {
+        use leopardwm_platform_win32::ForegroundRequestOutcome as Fg;
+        let (observed_foreground, probe_hwnd) = match outcome {
+            Fg::TargetUnresponsive => {
                 #[cfg(test)]
-                let observed_foreground = self.injected_foreground_hwnd.flatten();
+                let fg = self.injected_foreground_hwnd.flatten();
                 #[cfg(not(test))]
-                let observed_foreground = leopardwm_platform_win32::get_foreground_window();
-                Some(PendingUnresponsiveFocus {
-                    window_id: hwnd,
-                    token: self.managed_lifetime_tokens.get(&hwnd).copied(),
-                    scratchpad_summon,
-                    observed_foreground,
-                })
+                let fg = leopardwm_platform_win32::get_foreground_window();
+                (fg, hwnd)
             }
-            _ => None,
+            Fg::RefusedWithUnresponsiveForeground(blocker) => (Some(blocker), blocker),
+            _ => {
+                self.pending_unresponsive_focus = None;
+                return;
+            }
         };
+        self.pending_unresponsive_focus = Some(PendingUnresponsiveFocus {
+            window_id: hwnd,
+            token: self.managed_lifetime_tokens.get(&hwnd).copied(),
+            scratchpad_summon,
+            observed_foreground,
+            probe_hwnd,
+        });
     }
 
     fn sync_foreground_window_inner(&mut self, responsive_only_target: Option<u64>) {

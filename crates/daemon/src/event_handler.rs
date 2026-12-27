@@ -2611,10 +2611,7 @@ impl AppState {
                     "Released foreground window {} to the focus placeholder",
                     hwnd
                 ),
-                Ok(false) => warn!(
-                    "Windows refused foreground handoff for window {} to the focus placeholder",
-                    hwnd
-                ),
+                Ok(false) => {}
                 Err(error) => warn!(
                     "Could not release foreground window {} to the focus placeholder: {:?}",
                     hwnd, error
@@ -2793,7 +2790,7 @@ impl AppState {
 
     pub(crate) fn retry_pending_unresponsive_focus_with(
         &mut self,
-        current_foreground: impl FnOnce() -> Option<u64>,
+        mut current_foreground: impl FnMut() -> Option<u64>,
         answers: impl FnOnce(u64) -> bool,
         focus: impl FnOnce(&mut Self, u64),
     ) -> bool {
@@ -2821,12 +2818,16 @@ impl AppState {
             self.pending_unresponsive_focus = None;
             return false;
         }
-        let fg = current_foreground();
-        if fg == Some(pending.window_id) || fg != pending.observed_foreground {
+        let fg_ok = |fg| fg != Some(pending.window_id) && fg == pending.observed_foreground;
+        if !fg_ok(current_foreground()) {
             self.pending_unresponsive_focus = None;
             return false;
         }
-        if !answers(pending.window_id) {
+        if !answers(pending.probe_hwnd) {
+            return false;
+        }
+        if !fg_ok(current_foreground()) {
+            self.pending_unresponsive_focus = None;
             return false;
         }
         self.pending_unresponsive_focus = None;
@@ -5176,7 +5177,13 @@ impl AppState {
                     #[cfg(not(test))]
                     match leopardwm_platform_win32::set_foreground_window_detailed(hwnd) {
                         Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, false),
-                        Err(_) => self.pending_unresponsive_focus = None,
+                        Err(e) => {
+                            self.pending_unresponsive_focus = None;
+                            debug!(
+                                "Focus-follows-mouse: could not foreground floating window {}: {:?}",
+                                hwnd, e
+                            );
+                        }
                     }
                     #[cfg(test)]
                     {
@@ -6262,6 +6269,7 @@ mod pending_unresponsive_focus_tests {
             token: state.managed_lifetime_tokens.get(&window_id).copied(),
             scratchpad_summon,
             observed_foreground,
+            probe_hwnd: window_id,
         });
     }
 
@@ -6558,7 +6566,102 @@ mod pending_unresponsive_focus_tests {
                 token: state.managed_lifetime_tokens.get(&WS9_FROZEN).copied(),
                 scratchpad_summon: false,
                 observed_foreground: Some(WS1_WINDOW),
+                probe_hwnd: WS9_FROZEN,
             })
         );
+    }
+
+    // Behavior: refusal against an unresponsive old foreground blocker stores
+    // that blocker HWND as both observed_foreground and probe_hwnd, waits while
+    // the blocker stays silent (never probing the responsive target instead),
+    // retries the target once when the blocker answers, and clears without
+    // retrying if foreground drifts or focus moves away.
+    // Regression: fails if refusal drops the error, probes the responsive target
+    // instead of the silent blocker, or pulls back after foreground drift.
+    #[test]
+    fn refused_with_unresponsive_foreground_retries_on_blocker_wake_only() {
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        state.injected_foreground_hwnd = Some(Some(WS1_WINDOW));
+        state.record_foreground_outcome(
+            WS9_FROZEN,
+            leopardwm_platform_win32::ForegroundRequestOutcome::RefusedWithUnresponsiveForeground(
+                WS1_WINDOW,
+            ),
+            false,
+        );
+        assert_eq!(
+            state.pending_unresponsive_focus,
+            Some(PendingUnresponsiveFocus {
+                window_id: WS9_FROZEN,
+                token: state.managed_lifetime_tokens.get(&WS9_FROZEN).copied(),
+                scratchpad_summon: false,
+                observed_foreground: Some(WS1_WINDOW),
+                probe_hwnd: WS1_WINDOW,
+            })
+        );
+
+        let mut probed = Vec::new();
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |id| {
+                probed.push(id);
+                false
+            },
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(probed, vec![WS1_WINDOW]);
+        assert!(focused.is_empty());
+
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |id| {
+                probed.push(id);
+                id == WS1_WINDOW
+            },
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(probed, vec![WS1_WINDOW, WS1_WINDOW]);
+        assert_eq!(focused, vec![WS9_FROZEN]);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Foreground drift during the blocker probe cancels without retrying.
+        state.record_foreground_outcome(
+            WS9_FROZEN,
+            leopardwm_platform_win32::ForegroundRequestOutcome::RefusedWithUnresponsiveForeground(
+                WS1_WINDOW,
+            ),
+            false,
+        );
+        let mut fg_reads = 0;
+        let mut probed = Vec::new();
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || {
+                fg_reads += 1;
+                Some(if fg_reads == 1 { WS1_WINDOW } else { 555 })
+            },
+            |id| {
+                probed.push(id);
+                true
+            },
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(probed, vec![WS1_WINDOW]);
+        assert!(focused.is_empty());
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Shared result seam clears older pending on Err (used by ui_sync and scratchpad).
+        set_pending(&mut state, WS9_FROZEN, false);
+        state.record_foreground_result(
+            WS9_FROZEN,
+            Err(leopardwm_platform_win32::Win32Error::WindowNotFound(0)),
+            false,
+        );
+        assert_eq!(state.pending_unresponsive_focus, None);
     }
 }

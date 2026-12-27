@@ -484,6 +484,7 @@ fn animated_workspace_switch_to_unmarked_frozen_target_does_not_block_and_slow_r
                 token: Some(frozen.token),
                 scratchpad_summon: false,
                 observed_foreground: None,
+                probe_hwnd: frozen.window_id,
             })
         );
     }
@@ -591,6 +592,7 @@ fn animated_workspace_switch_to_busy_target_attempts_foreground_without_fallback
             token: Some(busy.token),
             scratchpad_summon: false,
             observed_foreground: None,
+            probe_hwnd: busy.window_id,
         })
     );
 

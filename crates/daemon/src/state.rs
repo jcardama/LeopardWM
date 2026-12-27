@@ -24,6 +24,7 @@ pub(crate) struct PendingUnresponsiveFocus {
     pub(crate) token: Option<u64>,
     pub(crate) scratchpad_summon: bool,
     pub(crate) observed_foreground: Option<u64>,
+    pub(crate) probe_hwnd: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

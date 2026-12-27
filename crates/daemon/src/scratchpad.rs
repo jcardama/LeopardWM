@@ -570,12 +570,11 @@ impl AppState {
             leopardwm_platform_win32::PositionOutcome::Positioned
                 | leopardwm_platform_win32::PositionOutcome::DeferredAlreadyMarked
         ) {
-            if let Ok(fg) = leopardwm_platform_win32::set_foreground_window_if_responsive_detailed(
+            let result = leopardwm_platform_win32::set_foreground_window_if_responsive_detailed(
                 wid,
                 expected_token,
-            ) {
-                self.record_foreground_outcome(wid, fg, true);
-            }
+            );
+            self.record_foreground_result(wid, result, true);
         }
         #[cfg(test)]
         let _ = outcome;

@@ -275,8 +275,8 @@ fn transfer_foreground(expected_hwnd: HWND, hwnd: HWND) -> Result<bool, Win32Err
         return Ok(false);
     }
     let expected_attach =
-        crate::focus::foreground_thread_to_attach(expected_hwnd, target_thread, current_thread);
-    for thread_id in [expected_attach, target_thread] {
+        crate::focus::probe_foreground_attach(expected_hwnd, target_thread, current_thread);
+    for thread_id in [expected_attach.thread_id(), target_thread] {
         if thread_id == 0 || thread_id == current_thread || attached.contains(&thread_id) {
             continue;
         }
@@ -289,14 +289,30 @@ fn transfer_foreground(expected_hwnd: HWND, hwnd: HWND) -> Result<bool, Win32Err
         attached.push(thread_id);
     }
 
-    let foreground = unsafe { GetForegroundWindow() };
-    let foreground_set = if foreground == expected_hwnd {
+    let Some(unlock_sent) = expected_attach.try_unlock(expected_hwnd, || true) else {
+        detach_input_threads(current_thread, &attached);
+        return Ok(false);
+    };
+    let foreground_set = if unsafe { GetForegroundWindow() } == expected_hwnd {
         crate::window_ops::record_set_foreground_window("focus_placeholder::set_foreground", hwnd);
         unsafe { SetForegroundWindow(hwnd).as_bool() }
     } else {
-        false
+        detach_input_threads(current_thread, &attached);
+        return Ok(false);
     };
     detach_input_threads(current_thread, &attached);
+    if !foreground_set {
+        let final_fg = unsafe { GetForegroundWindow() };
+        tracing::warn!(
+            target = hwnd.0 as WindowId,
+            original_fg = expected_hwnd.0 as WindowId,
+            final_fg = (!final_fg.0.is_null()).then_some(final_fg.0 as WindowId),
+            ?expected_attach,
+            unlock_sent,
+            attached = attached.len(),
+            "Focus placeholder foreground handoff refused"
+        );
+    }
     Ok(foreground_set)
 }
 
