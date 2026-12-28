@@ -18,7 +18,7 @@ authors = ["jcardama <jcardama@hey.com>"]
 
 [workspace.dependencies]
 # Win32 bindings
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_System_IO",
