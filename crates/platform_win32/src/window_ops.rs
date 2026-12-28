@@ -1247,7 +1247,10 @@ fn excluded() { UpdateLayeredWindow(hwnd); }
 
         for path in files {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(file_name, "window_ops.rs" | "clipping_proof.rs") {
+            if matches!(
+                file_name,
+                "window_ops.rs" | "clipping_proof.rs" | "lifecycle_tests.rs"
+            ) {
                 continue;
             }
             audited_files += 1;

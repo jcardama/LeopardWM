@@ -159,14 +159,19 @@ impl AppState {
         if self.overview_open
             && leopardwm_platform_win32::overview::is_input_session_current(generation)
         {
-            let Some((target_monitor, _)) = self.find_window_workspace(wid) else {
-                if let Some(overlay) = &self.overview_overlay {
-                    overlay.cancel_window_move(generation);
-                }
-                // Refresh each overlay from its own monitor after the card
-                // disappears, including when a monitor loses its last card.
-                self.refresh_overview_model();
-                return response;
+            let target_monitor = if self.config.overview.all_monitors {
+                let Some((monitor, _)) = self.find_window_workspace(wid) else {
+                    if let Some(overlay) = &self.overview_overlay {
+                        overlay.cancel_window_move(generation);
+                    }
+                    // Refresh each overlay from its own monitor after the card
+                    // disappears, including when a monitor loses its last card.
+                    self.refresh_overview_model();
+                    return response;
+                };
+                monitor
+            } else {
+                self.focused_monitor
             };
             match self.build_overview_model_for_monitor(target_monitor, Some(wid)) {
                 Some((_, model)) => {
@@ -3061,11 +3066,92 @@ mod tests {
         state.apply_config(same);
         assert!(state.overview_open);
 
-        // Reload toggling all_monitors closes Overview so the overlay group
-        // and keyboard input session cannot get out of sync.
-        let mut toggled = Config::default();
-        toggled.overview.all_monitors = true;
-        state.apply_config(toggled);
+        // Reload toggling all_monitors off -> on closes Overview.
+        let mut enabled = Config::default();
+        enabled.overview.all_monitors = true;
+        state.apply_config(enabled.clone());
         assert!(!state.overview_open);
+
+        // Reopen with all_monitors = true: unchanged reload stays open,
+        // toggling back on -> off closes Overview.
+        state.show_overview();
+        assert!(state.overview_open);
+        state.apply_config(enabled);
+        assert!(state.overview_open);
+        state.apply_config(Config::default());
+        assert!(!state.overview_open);
+    }
+
+    #[test]
+    fn test_all_monitors_secondary_previews_use_secondary_work_area_for_auto_and_full_width() {
+        let mut config = Config::default();
+        config.overview.all_monitors = true;
+        config.layout.auto_column_width = true;
+        config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+        config.layout.single_column_full_width = false;
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.outer_gap_top = 0;
+        config.layout.outer_gap_bottom = 0;
+        let mut state = AppState::new_with_config(
+            config.clone(),
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                    work_area: Rect::new(0, 0, 1920, 1040),
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(1920, 0, 1080, 1920),
+                    work_area: Rect::new(1920, 0, 1080, 1880),
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        let secondary_ws = state.ensure_workspace_exists(2, 0).unwrap();
+        secondary_ws.set_outer_gaps(0, 0, 0, 0);
+        secondary_ws.set_gap(0);
+        secondary_ws.insert_window(201, None).unwrap();
+        secondary_ws.auto_size_columns(1080, Some(config.layout.auto_column_widths));
+
+        let entries = state.build_overview_models_for_all_monitors();
+        let (_, rect, model) = entries.iter().find(|(m, _, _)| *m == 2).unwrap();
+        assert_eq!(*rect, Rect::new(1920, 0, 1080, 1880));
+        let card = &model.rows[0].cards[0];
+        let auto_aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        let expected_auto = (1080.0 * 0.6) / 1880.0;
+        assert!(
+            (auto_aspect - expected_auto).abs() < 0.05,
+            "auto_column_width secondary aspect {auto_aspect:.3} != {expected_auto:.3}"
+        );
+
+        // Enabling single_column_full_width overrides the lone column width
+        // to the secondary monitor's full work area width, not the primary's.
+        let mut full_config = config;
+        full_config.layout.single_column_full_width = true;
+        state.apply_config(full_config);
+        let entries = state.build_overview_models_for_all_monitors();
+        let (_, _, model) = entries.iter().find(|(m, _, _)| *m == 2).unwrap();
+        let card = &model.rows[0].cards[0];
+        let full_aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        let expected_full = 1080.0 / 1880.0;
+        assert!(
+            (full_aspect - expected_full).abs() < 0.05,
+            "single_column_full_width secondary aspect {full_aspect:.3} != {expected_full:.3}"
+        );
     }
 }
