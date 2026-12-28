@@ -39837,3 +39837,394 @@ fn tab_strip_fractional_scale_stays_inside_row() {
         }
     }
 }
+
+fn auto_fill_test_state(
+    auto: bool,
+    fill: bool,
+    paused: bool,
+) -> (config::Config, Vec<MonitorInfo>, AppState) {
+    let mut config = test_config();
+    config.layout.auto_column_width = auto;
+    config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+    config.layout.single_column_full_width = fill;
+    config.layout.gap = 0;
+    config.layout.outer_gap_left = 0;
+    config.layout.outer_gap_right = 0;
+    let mut monitors = test_monitors();
+    monitors[0].work_area.width = 1200;
+    let mut state = AppState::new_with_config(config.clone(), monitors.clone());
+    state.paused = paused;
+    state.reduce_motion = true;
+    state.injected_apply_placements_behavior =
+        Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    (config, monitors, state)
+}
+
+fn col_width_pair(state: &AppState) -> (i32, i32) {
+    let ws = state.focused_workspace().unwrap();
+    (
+        ws.columns()[0].width(),
+        ws.effective_column_width(0, &ws.columns()[0], 1200),
+    )
+}
+
+#[test]
+fn auto_and_fill_four_way_resize_equalize_reload_and_restart() {
+    for (auto, fill, init, after_eq_lone, after_flip_fill, after_flip_auto) in [
+        (
+            false,
+            false,
+            (400, 400),
+            (1200, 1200),
+            (400, 1200),
+            (400, 1200),
+        ),
+        (
+            false,
+            true,
+            (400, 1200),
+            (1200, 1200),
+            (400, 400),
+            (720, 720),
+        ),
+        (
+            true,
+            false,
+            (720, 720),
+            (720, 720),
+            (720, 1200),
+            (720, 1200),
+        ),
+        (true, true, (400, 1200), (480, 1200), (720, 720), (720, 720)),
+    ] {
+        let label = format!("auto={auto} fill={fill}");
+        let (config, monitors, mut state) = auto_fill_test_state(auto, fill, true);
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(100, Some(400))
+            .unwrap();
+        state.prepare_layout_geometry();
+        assert_eq!(col_width_pair(&state), init, "{label} init");
+
+        // Hand resize alone sets manual_width and pauses fill only when enabled.
+        assert_eq!(
+            state.handle_command(IpcCommand::SetColumnWidth { fraction: 0.4 }),
+            IpcResponse::Ok
+        );
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(col_width_pair(&state), (480, 480), "{label} resize alone");
+        assert!(ws.manual_width_for_window(100), "{label}");
+        assert_eq!(ws.single_column_is_manual(0, 0), fill, "{label}");
+
+        // Restart drops transient fill pause while keeping saved manual width.
+        let json = state.build_state_json().unwrap();
+        let snapshot: StateSnapshot = serde_json::from_str(&json).unwrap();
+        let mut restored = AppState::new_with_config(config, monitors);
+        restored.paused = true;
+        restored.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
+        restored.prepare_layout_geometry();
+        let ws = restored.focused_workspace().unwrap();
+        let lone_after_restore = (480, if fill { 1200 } else { 480 });
+        assert_eq!(
+            col_width_pair(&restored),
+            lone_after_restore,
+            "{label} restart"
+        );
+        assert!(ws.manual_width_for_window(100), "{label} restart");
+        assert!(!ws.single_column_is_manual(0, 0), "{label} restart");
+
+        // Equalize alone resets auto policies and keeps v0.4.7 fill pause when auto is off.
+        assert_eq!(
+            state.handle_command(IpcCommand::EqualizeColumnWidths),
+            IpcResponse::Ok
+        );
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(
+            col_width_pair(&state),
+            after_eq_lone,
+            "{label} equalize lone"
+        );
+        assert_eq!(
+            ws.manual_width_for_window(100),
+            !auto,
+            "{label} equalize lone"
+        );
+        assert_eq!(
+            ws.single_column_is_manual(0, 0),
+            !auto && fill,
+            "{label} equalize lone"
+        );
+
+        // Hand resize multi survives lone fill and freezes when another column opens; Equalize splits evenly.
+        let (_, _, mut multi) = auto_fill_test_state(auto, fill, true);
+        let ws = multi.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(400)).unwrap();
+        ws.insert_window(200, Some(400)).unwrap();
+        ws.focus_window(100).unwrap();
+        multi.prepare_layout_geometry();
+        assert_eq!(
+            multi.handle_command(IpcCommand::SetColumnWidth { fraction: 0.4 }),
+            IpcResponse::Ok
+        );
+        multi
+            .focused_workspace_mut()
+            .unwrap()
+            .remove_window(200)
+            .unwrap();
+        multi.prepare_layout_geometry();
+        let ws = multi.focused_workspace().unwrap();
+        assert_eq!(
+            col_width_pair(&multi),
+            lone_after_restore,
+            "{label} multi->lone"
+        );
+        assert!(ws.manual_width_for_window(100), "{label} multi->lone");
+        assert!(!ws.single_column_is_manual(0, 0), "{label} multi->lone");
+        multi
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(300, Some(350))
+            .unwrap();
+        multi.prepare_layout_geometry();
+        let ws = multi.focused_workspace().unwrap();
+        assert_eq!(
+            (ws.columns()[0].width(), ws.columns()[1].width()),
+            (480, 350),
+            "{label} multi reopened"
+        );
+        assert_eq!(
+            multi.handle_command(IpcCommand::EqualizeColumnWidths),
+            IpcResponse::Ok
+        );
+        let ws = multi.focused_workspace().unwrap();
+        assert_eq!(
+            (ws.columns()[0].width(), ws.columns()[1].width()),
+            (600, 600),
+            "{label} equalize multi"
+        );
+        if auto {
+            assert!(!ws.manual_width_for_window(100), "{label} equalize multi");
+        }
+
+        // Config reloads flip fill, then auto, starting from a fresh lone column.
+        let (mut reload_cfg, _, mut reload_state) = auto_fill_test_state(auto, fill, true);
+        reload_state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(100, Some(400))
+            .unwrap();
+        reload_state.prepare_layout_geometry();
+        reload_cfg.layout.single_column_full_width = !fill;
+        reload_state.apply_config(reload_cfg.clone());
+        reload_state.prepare_layout_geometry();
+        assert_eq!(
+            col_width_pair(&reload_state),
+            after_flip_fill,
+            "{label} flip fill"
+        );
+        reload_cfg.layout.auto_column_width = !auto;
+        reload_state.apply_config(reload_cfg);
+        reload_state.prepare_layout_geometry();
+        assert_eq!(
+            col_width_pair(&reload_state),
+            after_flip_auto,
+            "{label} flip auto"
+        );
+    }
+}
+
+#[test]
+fn auto_and_fill_drag_preview_cancel_drop_and_stack() {
+    // Preview next to lone auto column preserves stored width on cancel and auto-sizes on drop.
+    for drop in [false, true] {
+        let (_, _, mut state) = auto_fill_test_state(true, true, false);
+        for id in [100, 200] {
+            state
+                .injected_window_info
+                .insert(id, make_test_window_info(id));
+        }
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window(200, Some(400)).unwrap();
+        ws.focus_row(1);
+        ws.insert_window(100, Some(300)).unwrap();
+        state.prepare_layout_geometry();
+        let target = state.snapshot_layout()[&200];
+        let x = target.x + target.width + 100;
+        let y = target.y + target.height / 2;
+        state.handle_window_event(WindowEvent::MoveSizeStart(100, None));
+        state.update_drag_hint_at(100, x, y, 1, false);
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(ws.columns_for_row(0).len(), 2);
+        assert_eq!(
+            ws.find_window_location_rc(DRAG_PLACEHOLDER_HWND).unwrap().0,
+            0
+        );
+        assert_eq!(ws.columns_for_row(0)[0].width(), 400);
+        assert_eq!(
+            ws.effective_column_width(0, &ws.columns_for_row(0)[0], 1200),
+            400
+        );
+        if drop {
+            let drag = state.drag_state.take().unwrap();
+            state.finalize_drag_merge(100, &drag, 1, &Rect::new(x, y, 300, 300), None);
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(ws.columns_for_row(0).len(), 2);
+            assert_eq!(ws.columns_for_row(0)[0].width(), 600);
+            assert_eq!(ws.columns_for_row(0)[1].width(), 600);
+        } else {
+            state.cancel_drag_for_workspace_switch();
+            let ws = state.focused_workspace().unwrap();
+            assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+            assert_eq!(ws.columns_for_row(0)[0].width(), 400);
+            assert_eq!(
+                ws.effective_column_width(0, &ws.columns_for_row(0)[0], 1200),
+                1200
+            );
+        }
+    }
+
+    // Dropping a manual window into a lone auto stack keeps the stack's auto policy and fill.
+    let (_, _, mut state) = auto_fill_test_state(true, true, false);
+    for id in [100, 200] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_row_layout(&[0.5, 0.5]);
+    ws.insert_window(200, Some(400)).unwrap();
+    ws.focus_row(1);
+    ws.insert_window(100, Some(300)).unwrap();
+    ws.set_manual_width_for_window(100, true);
+    state.prepare_layout_geometry();
+    state.handle_window_event(WindowEvent::MoveSizeStart(100, None));
+    assert!(state.drag_state.as_ref().unwrap().source_manual_width);
+    let drag = state.drag_state.take().unwrap();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .insert_window_in_row_column_at(DRAG_PLACEHOLDER_HWND, 0, 0, 1)
+        .unwrap();
+    state.finalize_drag_merge(100, &drag, 1, &Rect::new(600, 100, 300, 300), None);
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.columns_for_row(0).len(), 1);
+    assert_eq!(ws.columns_for_row(0)[0].width(), 400);
+    assert!(!ws.manual_width_for_window(200));
+    assert!(!ws.manual_width_for_window(100));
+    assert_eq!(
+        ws.effective_column_width(0, &ws.columns_for_row(0)[0], 1200),
+        1200
+    );
+}
+
+#[test]
+fn auto_and_fill_sticky_roundtrip_preserves_policy_and_fill() {
+    let (_, _, mut state) = auto_fill_test_state(true, true, true);
+    let mon = state.focused_monitor;
+    let ws0 = state.focused_workspace_mut().unwrap();
+    ws0.insert_window(10, Some(400)).unwrap();
+    ws0.focus_window(10).unwrap();
+    state.toggle_sticky();
+    state.prepare_layout_geometry();
+    assert_eq!(col_width_pair(&state), (400, 1200));
+
+    let ws1 = state.ensure_workspace_exists(mon, 1).unwrap();
+    ws1.insert_window(30, Some(400)).unwrap();
+    assert!(matches!(
+        state.switch_workspace_on_monitor(mon, 2, None, false, None),
+        IpcResponse::Ok
+    ));
+    let ws1 = &state.workspaces[&mon][1];
+    assert_eq!(ws1.columns()[0].width(), 600);
+    assert_eq!(ws1.columns()[1].width(), 600);
+    assert!(!ws1.manual_width_for_window(10));
+
+    assert!(matches!(
+        state.switch_workspace_on_monitor(mon, 1, None, false, None),
+        IpcResponse::Ok
+    ));
+    assert_eq!(col_width_pair(&state), (600, 1200));
+    assert!(!state.workspaces[&mon][0].manual_width_for_window(10));
+
+    state.prepare_workspace_geometry(mon, 1);
+    let ws1 = &state.workspaces[&mon][1];
+    assert_eq!(ws1.columns()[0].width(), 600);
+    assert_eq!(ws1.effective_column_width(0, &ws1.columns()[0], 1200), 1200);
+}
+
+#[test]
+fn auto_width_disabled_transitions_do_not_prepare_geometry() {
+    for (kind, reduce_motion) in [
+        ("default", false),
+        ("default", true),
+        ("no_ghosts", false),
+        ("no_ghosts", true),
+        ("with_duration", false),
+    ] {
+        let mut config = test_config();
+        config.layout.auto_column_width = false;
+        config.behavior.swap_chain_ghost_animation = false;
+        let mut state = AppState::new_with_config(config, test_monitors());
+        state.paused = true;
+        state.reduce_motion = reduce_motion;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(100, Some(400)).unwrap();
+        ws.set_window_min_width(100, 600);
+        ws.insert_window_in_column(200, 0).unwrap();
+        let before = state.snapshot_layout();
+        match kind {
+            "default" => {
+                state.start_layout_transition(before);
+            }
+            "no_ghosts" => {
+                state.start_layout_transition_without_ghosts(before);
+            }
+            _ => {
+                state.start_layout_transition_with_duration(before, 100);
+            }
+        }
+        let ws = state.focused_workspace_mut().unwrap();
+        assert_eq!(
+            ws.effective_column_width(0, &ws.columns()[0], 1920),
+            600,
+            "{kind} reduce_motion={reduce_motion}: pending min-size clear must not drain"
+        );
+        assert!(
+            ws.commit_pending_min_size_clears(),
+            "{kind} reduce_motion={reduce_motion}: pending clear must remain queued"
+        );
+        assert_eq!(
+            ws.effective_column_width(0, &ws.columns()[0], 1920),
+            400,
+            "{kind} reduce_motion={reduce_motion}: draining pending clear drops min width"
+        );
+    }
+}
+
+#[test]
+fn auto_and_fill_explicit_switch_prepares_incoming_geometry_for_motion_modes() {
+    for reduce_motion in [false, true] {
+        let mut state = auto_width_destination_test_state();
+        state.config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+        state.config.layout.single_column_full_width = true;
+        state.reduce_motion = reduce_motion;
+        let viewport = state.layout_viewport(1);
+        state.workspaces.get_mut(&1).unwrap()[1].set_single_column_full_width(true);
+        assert!(matches!(
+            state.switch_workspace_on_monitor(1, 2, None, false, None),
+            IpcResponse::Ok
+        ));
+        let ws = &state.workspaces[&1][1];
+        assert_eq!(ws.columns()[0].width(), 400);
+        let target = ws.compute_placements_animated(viewport)[0].rect;
+        assert_eq!(target.width, ws.visible_width(viewport.width));
+        if reduce_motion {
+            assert!(state.layout_transition.is_none());
+        } else {
+            let start = state.layout_transition.as_ref().unwrap().start_rects[&0];
+            assert_eq!((start.x, start.width), (target.x, target.width));
+        }
+    }
+}

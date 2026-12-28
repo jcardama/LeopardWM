@@ -5331,6 +5331,29 @@ mod auto_width_switch_tests {
         state.follow_workspace_without_stealing_focus(1, 1, None);
         crate::tests::assert_auto_width_incoming_geometry(&state);
     }
+
+    #[test]
+    fn auto_and_fill_focus_follow_switch_prepares_incoming_geometry_for_motion_modes() {
+        for reduce_motion in [false, true] {
+            let mut state = crate::tests::auto_width_destination_test_state();
+            state.config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+            state.config.layout.single_column_full_width = true;
+            state.reduce_motion = reduce_motion;
+            let viewport = state.layout_viewport(1);
+            state.workspaces.get_mut(&1).unwrap()[1].set_single_column_full_width(true);
+            state.follow_workspace_without_stealing_focus(1, 1, None);
+            let ws = &state.workspaces[&1][1];
+            assert_eq!(ws.columns()[0].width(), 400);
+            let target = ws.compute_placements_animated(viewport)[0].rect;
+            assert_eq!(target.width, ws.visible_width(viewport.width));
+            if reduce_motion {
+                assert!(state.layout_transition.is_none());
+            } else {
+                let start = state.layout_transition.as_ref().unwrap().start_rects[&0];
+                assert_eq!((start.x, start.width), (target.x, target.width));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
