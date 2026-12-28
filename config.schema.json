@@ -913,6 +913,11 @@
     "OverviewConfig": {
       "additionalProperties": false,
       "properties": {
+        "all_monitors": {
+          "default": false,
+          "description": "Show the overview on every connected monitor simultaneously instead of\nonly the focused monitor.",
+          "type": "boolean"
+        },
         "background_opacity": {
           "description": "Background tint opacity (0–255); omitted preserves the mode's default.",
           "maximum": 255,
@@ -1692,6 +1697,7 @@
         }
       ],
       "default": {
+        "all_monitors": false,
         "render": "live"
       },
       "description": "Overview-mode configuration."

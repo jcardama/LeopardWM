@@ -13,8 +13,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{mpsc, LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, MutexGuard};
 
 use leopardwm_core_layout::{Easing, Rect};
 use windows::core::BOOL;
@@ -37,8 +37,12 @@ use crate::Win32Error;
 pub enum OverviewEvent {
     /// Activate (focus + switch to) the given window.
     ActivateWindow(u64),
-    /// Switch to the given workspace index (0-based).
-    SwitchWorkspace(usize),
+    /// Switch to the given workspace index (0-based), optionally on a
+    /// specific monitor when showing the overview across all monitors.
+    SwitchWorkspace {
+        monitor_id: Option<crate::MonitorId>,
+        workspace_index: usize,
+    },
     /// Close the given window; the overview stays open.
     CloseWindow(u64),
     /// Move the window one workspace. `generation` is the input session and
@@ -155,6 +159,33 @@ impl OverviewInputSession {
         self.hwnd.store(hwnd, Ordering::SeqCst);
     }
 
+    /// Point the session at `hwnd` unless it already targets it. Returns
+    /// `true` when a new generation was started; the previous owner's pending
+    /// move reply is then invalid, so callers cancel that overlay's input.
+    fn acquire_if_changed(&self, hwnd: isize) -> bool {
+        if self.target().is_some_and(|target| target.hwnd == hwnd) {
+            return false;
+        }
+        self.acquire(hwnd);
+        true
+    }
+
+    /// Transfer input from `expected` to `next_hwnd` only if `expected` still
+    /// owns the session. Returns `Some(new_generation)` when the transfer
+    /// happened, or `None` if the session was released (Overview closed) or
+    /// already moved to another overlay (user picked another monitor).
+    fn transfer_if_unchanged(
+        &self,
+        expected: OverviewInputTarget,
+        next_hwnd: isize,
+    ) -> Option<u32> {
+        if self.target() != Some(expected) {
+            return None;
+        }
+        self.acquire(next_hwnd);
+        self.target().map(|target| target.generation)
+    }
+
     fn release(&self) {
         self.hwnd.store(0, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -201,8 +232,41 @@ pub fn is_input_session_current(generation: u32) -> bool {
 
 fn release_input() {
     INPUT_SESSION.release();
-    state().cancel_pending_input();
+    let states: Vec<Arc<Mutex<OverviewState>>> = OVERLAY_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for shared in states {
+        shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel_pending_input();
+    }
     crate::keyboard_hook::clear_overview_press_ownership();
+}
+
+/// Cancel pending keyboard moves on every overlay except `keep`. Used when
+/// input switches to a different overlay: the new generation invalidates the
+/// previous owner's in-flight move reply, and leaving `pending_move` set would
+/// keep its arrows and Enter queued indefinitely if focus returned to it.
+fn cancel_pending_input_except(keep: isize) {
+    let states: Vec<(isize, Arc<Mutex<OverviewState>>)> = OVERLAY_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(&raw, shared)| (raw, Arc::clone(shared)))
+        .collect();
+    for (raw, shared) in states {
+        if raw == keep {
+            continue;
+        }
+        shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel_pending_input();
+    }
 }
 
 /// WPARAM holds the key in its low 16 bits and a mapped hotkey's binding
@@ -435,6 +499,7 @@ const WM_OVERVIEW_START_ANIM: u32 = WM_USER + 6;
 const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
 const WM_OVERVIEW_REPLAY_INPUT: u32 = WM_USER + 8;
 const WM_OVERVIEW_SNAPSHOT_READY: u32 = WM_USER + 9;
+const WM_OVERVIEW_CREATE_WINDOW: u32 = WM_USER + 10;
 
 const ANIM_TIMER_ID: usize = 1;
 
@@ -598,9 +663,9 @@ fn inactive_row_opacity(k: f32) -> u8 {
     (k.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// State shared between the daemon (caller) and the overlay's WndProc.
-/// Single-instance: the daemon owns at most one `OverviewOverlay`.
+/// Per-window state shared between the daemon (caller) and an overlay's WndProc.
 struct OverviewState {
+    monitor_id: Option<crate::MonitorId>,
     model: OverviewModel,
     visible: bool,
     cycle: u64,
@@ -616,7 +681,6 @@ struct OverviewState {
     deferred_keys: VecDeque<InputKey>,
     mouse_tracking_armed: bool,
     backdrop: BackdropMode,
-    event_tx: Option<mpsc::Sender<OverviewEvent>>,
     /// Live DWM thumbnails composited over card bodies, keyed by source
     /// window id. RAII: dropping an entry unregisters its thumbnail.
     /// Cleared on hide and overlay drop; re-diffed on every model push.
@@ -728,67 +792,180 @@ struct ChromeStep {
     bits: isize,
 }
 
-// Always acquire before STATE; show must release it before cross-thread Win32 calls.
+// Always acquire before any per-window OverviewState lock; show must release it before cross-thread Win32 calls.
 static OPEN_CLOSE_GATE: Mutex<()> = Mutex::new(());
 
-static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
-    Mutex::new(OverviewState {
-        model: OverviewModel::default(),
-        visible: false,
-        cycle: 0,
-        snapshot_repaint_pending: None,
-        alpha_render_generation: 0,
-        alpha_snapshot_generation: 0,
-        accent_render_generation: 0,
-        window_rect: Rect::new(0, 0, 0, 0),
-        hovered: None,
-        selected: None,
-        input_generation: None,
-        pending_move: false,
-        deferred_keys: VecDeque::new(),
-        mouse_tracking_armed: false,
-        backdrop: BackdropMode::AlphaDim,
-        event_tx: None,
-        thumbnails: HashMap::new(),
-        anim: None,
-        chrome_steps: Vec::new(),
-        chrome_full: None,
-        pending_hover_cache: None,
-        chrome_last_step: None,
-        hover_cache: None,
-        needs_full_render: true,
-        mask_hwnd: 0,
-        mask_pushed: (Rect::new(0, 0, 0, 0), Vec::new()),
-    })
-});
+/// Per-HWND state registry for all active overview windows (one in single-monitor
+/// mode, one per monitor when `all_monitors = true`).
+static OVERLAY_STATES: LazyLock<Mutex<HashMap<isize, Arc<Mutex<OverviewState>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn state() -> MutexGuard<'static, OverviewState> {
-    STATE.lock().unwrap_or_else(|p| p.into_inner())
+/// Shared event channel back to the daemon for all overview windows.
+static EVENT_TX: LazyLock<Mutex<Option<mpsc::Sender<OverviewEvent>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+enum CreateWindowRequest {
+    Waiting(mpsc::Sender<Result<(), Win32Error>>),
+    Ready(isize),
+}
+
+// The wakeup carries only a request ID. A created HWND stays owned by the
+// UI thread until the caller removes its Ready entry under the same lock.
+static CREATE_WINDOW_REQUESTS: LazyLock<Mutex<HashMap<u64, CreateWindowRequest>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn publish_created_window(
+    requests: &mut HashMap<u64, CreateWindowRequest>,
+    request_id: u64,
+    result: Result<isize, Win32Error>,
+) -> Option<isize> {
+    let Some(CreateWindowRequest::Waiting(reply)) = requests.remove(&request_id) else {
+        return result.ok();
+    };
+    match result {
+        Ok(hwnd) if reply.send(Ok(())).is_ok() => {
+            requests.insert(request_id, CreateWindowRequest::Ready(hwnd));
+            None
+        }
+        Ok(hwnd) => Some(hwnd),
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            None
+        }
+    }
+}
+
+static NEXT_CREATE_WINDOW_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// How long the caller waits for the UI thread to create one extra overlay
+/// window before abandoning the request.
+const CREATE_WINDOW_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Monotonic show cycle shared across the overview overlay group.
+static OVERVIEW_CYCLE: AtomicU64 = AtomicU64::new(0);
+
+/// Highest cycle for which a close (user or daemon) has started.
+/// A cycle is open iff `OVERVIEW_CYCLE == cycle && CLOSED_CYCLE < cycle`.
+static CLOSED_CYCLE: AtomicU64 = AtomicU64::new(0);
+
+fn is_cycle_open(cycle: u64) -> bool {
+    cycle != 0
+        && OVERVIEW_CYCLE.load(Ordering::SeqCst) == cycle
+        && CLOSED_CYCLE.load(Ordering::SeqCst) < cycle
+}
+
+fn mark_cycle_closing(cycle: u64) {
+    CLOSED_CYCLE.fetch_max(cycle, Ordering::SeqCst);
+}
+
+impl OverviewState {
+    fn new_for_window(backdrop: BackdropMode, mask_hwnd: isize) -> Self {
+        Self {
+            monitor_id: None,
+            model: OverviewModel::default(),
+            visible: false,
+            cycle: 0,
+            snapshot_repaint_pending: None,
+            alpha_render_generation: 0,
+            alpha_snapshot_generation: 0,
+            accent_render_generation: 0,
+            window_rect: Rect::new(0, 0, 0, 0),
+            hovered: None,
+            selected: None,
+            input_generation: None,
+            pending_move: false,
+            deferred_keys: VecDeque::new(),
+            mouse_tracking_armed: false,
+            backdrop,
+            thumbnails: HashMap::new(),
+            anim: None,
+            chrome_steps: Vec::new(),
+            chrome_full: None,
+            pending_hover_cache: None,
+            chrome_last_step: None,
+            hover_cache: None,
+            needs_full_render: true,
+            mask_hwnd,
+            mask_pushed: (Rect::new(0, 0, 0, 0), Vec::new()),
+        }
+    }
+}
+
+fn register_overlay_state(hwnd: HWND, shared: Arc<Mutex<OverviewState>>) {
+    OVERLAY_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(hwnd.0 as isize, shared);
+}
+
+fn state_arc(hwnd: HWND) -> Option<Arc<Mutex<OverviewState>>> {
+    OVERLAY_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(hwnd.0 as isize))
+        .cloned()
+}
+
+/// Destroy one overview overlay window and its mask that was created but
+/// never handed to a caller (abandoned extra-window request). Safe to call
+/// on the UI thread that owns the window.
+unsafe fn destroy_overview_window(raw: isize) {
+    let Some(shared) = OVERLAY_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&raw)
+    else {
+        return;
+    };
+    let mask = {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut s.mask_hwnd)
+    };
+    if mask != 0 {
+        let _ = DestroyWindow(HWND(mask as *mut c_void));
+    }
+    let _ = DestroyWindow(HWND(raw as *mut c_void));
+    // Dropping `shared` after the windows are gone unregisters its thumbnails.
+    drop(shared);
+}
+
+fn is_overview_hwnd(hwnd: isize) -> bool {
+    hwnd != 0
+        && OVERLAY_STATES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&hwnd)
+}
+
+fn all_overlay_hwnds() -> Vec<HWND> {
+    OVERLAY_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .keys()
+        .map(|&raw| HWND(raw as *mut c_void))
+        .collect()
 }
 
 fn send_event(event: OverviewEvent) {
-    let tx = state().event_tx.clone();
+    let tx = EVENT_TX.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if let Some(tx) = tx {
         let _ = tx.send(event);
     }
 }
 
 pub(crate) fn snapshot_completed() {
-    post_snapshot_repaint(true);
+    for hwnd in all_overlay_hwnds() {
+        if let Some(shared) = state_arc(hwnd) {
+            post_snapshot_repaint(hwnd, &shared, true);
+        }
+    }
 }
 
-fn post_snapshot_repaint(snapshot_only: bool) {
-    let Some(target) = INPUT_SESSION.target() else {
-        return;
-    };
-    let mut s = state();
-    if INPUT_SESSION.target() != Some(target) {
-        return;
-    }
+fn post_snapshot_repaint(hwnd: HWND, shared: &Mutex<OverviewState>, snapshot_only: bool) {
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
     let Some(cycle) = s.queue_snapshot_repaint(snapshot_only) else {
         return;
     };
-    let hwnd = HWND(target.hwnd as *mut c_void);
     crate::window_ops::record_post_message("overview::snapshot_ready", hwnd);
     if unsafe {
         PostMessageW(
@@ -1066,9 +1243,12 @@ fn corner_caps(
 /// painted and shown only when the map is settled (visible, no anim)
 /// with live thumbnails to round off. Cross-thread-safe
 /// (`UpdateLayeredWindow` + `SetWindowPos`, like the border overlay).
-fn sync_mask() {
+fn sync_mask(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
     let (mask, rect, caps) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         if s.mask_hwnd == 0 {
             return;
         }
@@ -1089,15 +1269,15 @@ fn sync_mask() {
         s.mask_pushed = (s.window_rect, caps.clone());
         (s.mask_hwnd, s.window_rect, caps)
     };
-    let hwnd = HWND(mask as *mut c_void);
+    let mask_hwnd = HWND(mask as *mut c_void);
     if caps.is_empty() {
-        crate::window_ops::record_show_window("overview::mask_hide", hwnd);
+        crate::window_ops::record_show_window("overview::mask_hide", mask_hwnd);
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(mask_hwnd, SW_HIDE);
         }
         return;
     }
-    unsafe { update_mask_window(hwnd, rect, &caps) };
+    unsafe { update_mask_window(mask_hwnd, rect, &caps) };
 }
 
 /// Paint the cap layer into a transparent DIB sized to the caps'
@@ -1244,10 +1424,68 @@ fn ring_cov(px: i32, py: i32, card: &Rect, radius: f32, stroke: f32) -> f32 {
     clamp(0.5 - sdf_outer, 0.0, 1.0) * clamp(sdf_inner + 0.5, 0.0, 1.0)
 }
 
+/// Create a single `LeopardWMOverview` window + its companion mask window on the
+/// overview UI thread, and register its per-window [`OverviewState`] in
+/// [`OVERLAY_STATES`].
+unsafe fn create_overview_window(class_name: &[u16]) -> Result<HWND, Win32Error> {
+    // Interactive: no WS_EX_TRANSPARENT, no WS_EX_NOACTIVATE —
+    // the overlay needs clicks AND keyboard focus.
+    // WS_EX_TOOLWINDOW keeps it out of Alt+Tab / taskbar.
+    // Created non-layered so the accent blur composes the
+    // backdrop; the layered bit is added only for the
+    // no-accent fallback below.
+    let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    let h = CreateWindowExW(
+        ex_style,
+        windows::core::PCWSTR(class_name.as_ptr()),
+        None,
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        None,
+        None,
+        None,
+        None,
+    )
+    .map_err(|e| Win32Error::HookInstallFailed(format!("OverviewOverlay: {}", e)))?;
+
+    let mode = enable_backdrop_blur(h);
+    if mode == BackdropMode::AlphaDim {
+        crate::window_ops::record_set_window_long_ptr(
+            "overview::init_alpha_dim_exstyle",
+            h,
+            GWL_EXSTYLE,
+        );
+        SetWindowLongPtrW(
+            h,
+            GWL_EXSTYLE,
+            (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as isize,
+        );
+    }
+    // Create the mask BEFORE registering state: window creation can
+    // dispatch same-thread sent messages.
+    let mask = create_mask_window(h);
+    register_overlay_state(
+        h,
+        Arc::new(Mutex::new(OverviewState::new_for_window(mode, mask))),
+    );
+    Ok(h)
+}
+
 /// Overview overlay handle. Created lazily by the daemon on first show.
+/// Owns a single background UI thread that hosts one overlay window in
+/// single-monitor mode or one per monitor when `all_monitors` is enabled.
 pub struct OverviewOverlay {
     hwnd: HWND,
-    /// UI thread id for the PostThreadMessageW fallback in Drop.
+    /// Additional overlay HWNDs created on demand on the same UI thread
+    /// for multi-monitor overview.
+    extra_hwnds: Mutex<Vec<HWND>>,
+    /// Current assignment from `monitor_id` -> overlay `HWND` (populated
+    /// by [`Self::show_all`], cleared by [`Self::show`]).
+    monitor_hwnds: Mutex<HashMap<crate::MonitorId, HWND>>,
+    /// UI thread id for PostThreadMessageW (window creation & Drop fallback).
     thread_id: u32,
     _thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1276,67 +1514,64 @@ impl OverviewOverlay {
                     };
                     RegisterClassW(&wc);
 
-                    // Interactive: no WS_EX_TRANSPARENT, no WS_EX_NOACTIVATE —
-                    // the overlay needs clicks AND keyboard focus.
-                    // WS_EX_TOOLWINDOW keeps it out of Alt+Tab / taskbar.
-                    // Created non-layered so the accent blur composes the
-                    // backdrop; the layered bit is added only for the
-                    // no-accent fallback below.
-                    let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-
-                    match CreateWindowExW(
-                        ex_style,
-                        windows::core::PCWSTR(class_name.as_ptr()),
-                        None,
-                        WS_POPUP,
-                        0,
-                        0,
-                        1,
-                        1,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ) {
+                    match create_overview_window(&class_name) {
                         Ok(h) => {
-                            let mode = enable_backdrop_blur(h);
-                            if mode == BackdropMode::AlphaDim {
-                                crate::window_ops::record_set_window_long_ptr(
-                                    "overview::init_alpha_dim_exstyle",
-                                    h,
-                                    GWL_EXSTYLE,
-                                );
-                                SetWindowLongPtrW(
-                                    h,
-                                    GWL_EXSTYLE,
-                                    (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as isize,
-                                );
-                            }
-                            // Create the mask BEFORE taking the lock:
-                            // window creation can dispatch same-thread
-                            // sent messages whose handlers lock state.
-                            let mask = create_mask_window(h);
-                            {
-                                let mut s = state();
-                                s.backdrop = mode;
-                                s.mask_hwnd = mask;
-                                s.mask_pushed = (Rect::new(0, 0, 0, 0), Vec::new());
-                            }
                             let _ = tx.send(Ok((h.0 as isize, thread_id)));
                             let mut msg = MSG::default();
                             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                                 if msg.message == WM_QUIT_OVERVIEW_THREAD {
                                     break;
                                 }
+                                if msg.message == WM_OVERVIEW_CREATE_WINDOW {
+                                    let request_id = msg.lParam.0 as u64;
+                                    let pending = CREATE_WINDOW_REQUESTS
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(&request_id)
+                                        .is_some_and(|request| {
+                                            matches!(request, CreateWindowRequest::Waiting(_))
+                                        });
+                                    if pending {
+                                        let result = create_overview_window(&class_name)
+                                            .map(|new_h| new_h.0 as isize);
+                                        let unclaimed = publish_created_window(
+                                            &mut CREATE_WINDOW_REQUESTS
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()),
+                                            request_id,
+                                            result,
+                                        );
+                                        if let Some(raw) = unclaimed {
+                                            destroy_overview_window(raw);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let _ = DispatchMessageW(&msg);
                             }
-                            // DestroyWindow(h) also destroys the owned
-                            // mask window; clear the stale handle first.
-                            let mask = std::mem::take(&mut state().mask_hwnd);
-                            if mask != 0 {
-                                let _ = DestroyWindow(HWND(mask as *mut c_void));
+                            // Fail any request posted just before the quit so
+                            // its sender never waits out the full timeout.
+                            CREATE_WINDOW_REQUESTS
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clear();
+                            // Tear down every window created on this thread and
+                            // clear the registry before unregistering the classes.
+                            let entries: Vec<(isize, Arc<Mutex<OverviewState>>)> = OVERLAY_STATES
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .drain()
+                                .collect();
+                            for (raw_hwnd, shared) in entries {
+                                let mask = {
+                                    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                    std::mem::take(&mut s.mask_hwnd)
+                                };
+                                if mask != 0 {
+                                    let _ = DestroyWindow(HWND(mask as *mut c_void));
+                                }
+                                let _ = DestroyWindow(HWND(raw_hwnd as *mut c_void));
                             }
-                            let _ = DestroyWindow(h);
                             let _ =
                                 UnregisterClassW(windows::core::PCWSTR(class_name.as_ptr()), None);
                             let _ = UnregisterClassW(
@@ -1345,10 +1580,7 @@ impl OverviewOverlay {
                             );
                         }
                         Err(e) => {
-                            let _ = tx.send(Err(Win32Error::HookInstallFailed(format!(
-                                "OverviewOverlay: {}",
-                                e
-                            ))));
+                            let _ = tx.send(Err(e));
                         }
                     }
                 })
@@ -1366,191 +1598,298 @@ impl OverviewOverlay {
                 }
             };
 
-            state().event_tx = Some(event_tx);
+            *EVENT_TX.lock().unwrap_or_else(|p| p.into_inner()) = Some(event_tx);
             Ok(Self {
                 hwnd: HWND(hwnd_raw as *mut c_void),
+                extra_hwnds: Mutex::new(Vec::new()),
+                monitor_hwnds: Mutex::new(HashMap::new()),
                 thread_id,
                 _thread: Some(thread),
             })
         }
     }
 
-    /// Show the overlay sized/positioned to `monitor_rect`, displaying
-    /// `model`. Takes the foreground so the keyboard works immediately.
-    ///
-    /// When `model.anim_ms > 0` and any row will carry live thumbnails,
-    /// the open is animated: the chrome fades in over pre-rendered alpha
-    /// steps while every row's thumbnails glide from their windows'
-    /// would-be on-screen rects to their card bodies, inactive rows
-    /// fading in on top of the glide (see [`AnimPhase`]). The step
-    /// pre-render happens here, BEFORE the window shows and the clock
-    /// starts, so its cost never eats into the glide.
-    pub fn show(&self, monitor_rect: Rect, model: OverviewModel) {
-        // Apply the tint before showing the overlay, without changing its established mode.
-        if state().backdrop == BackdropMode::Acrylic {
-            let applied = unsafe {
-                set_backdrop_accent(
-                    self.hwnd,
-                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                    model.background_opacity,
+    fn all_hwnds(&self) -> Vec<HWND> {
+        let extras = self.extra_hwnds.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(1 + extras.len());
+        out.push(self.hwnd);
+        out.extend(extras.iter().copied());
+        out
+    }
+
+    fn ensure_window_count(&self, needed: usize) -> Vec<HWND> {
+        let mut extras = self.extra_hwnds.lock().unwrap_or_else(|p| p.into_inner());
+        while 1 + extras.len() < needed {
+            let request_id = NEXT_CREATE_WINDOW_REQUEST.fetch_add(1, Ordering::SeqCst);
+            let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Win32Error>>();
+            CREATE_WINDOW_REQUESTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(request_id, CreateWindowRequest::Waiting(reply_tx));
+            let posted = unsafe {
+                PostThreadMessageW(
+                    self.thread_id,
+                    WM_OVERVIEW_CREATE_WINDOW,
+                    WPARAM(0),
+                    LPARAM(request_id as isize),
                 )
             };
-            if !applied {
-                tracing::warn!("Could not apply overview acrylic tint");
+            if let Err(e) = posted {
+                CREATE_WINDOW_REQUESTS
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&request_id);
+                tracing::warn!("Failed to request extra overview window: {e}");
+                break;
+            }
+            let reply = reply_rx.recv_timeout(CREATE_WINDOW_REPLY_TIMEOUT);
+            let claim = CREATE_WINDOW_REQUESTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&request_id);
+            // A reply may arrive just after recv_timeout expires. Claim a
+            // published HWND anyway, or cancel the still-waiting request.
+            if let Some(CreateWindowRequest::Ready(raw)) = claim {
+                extras.push(HWND(raw as *mut c_void));
+                continue;
+            }
+            match reply {
+                Ok(Err(e)) => {
+                    tracing::warn!("Failed to create extra overview window: {e}");
+                    break;
+                }
+                Ok(Ok(())) | Err(_) => {
+                    tracing::warn!(
+                        "Overview UI thread did not answer extra window request in time"
+                    );
+                    break;
+                }
             }
         }
-        let animate = {
-            let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
-            let mut s = state();
-            s.cycle = s.cycle.wrapping_add(1);
-            s.selected = selection_from_model(&model);
-            s.cancel_pending_input();
-            // Only live DWM thumbnails can glide (the chrome is static):
-            // without any — AlphaDim fallback, placeholder/snapshot mode,
-            // compact-only rows — the overlay just appears. The anim row
-            // (kept at full opacity) is the active row.
-            let anim_row = if s.backdrop == BackdropMode::AlphaDim
-                || !model
-                    .rows
-                    .iter()
-                    .any(|r| r.cards.iter().any(card_can_glide))
-            {
-                None
+        let mut out = Vec::with_capacity(1 + extras.len());
+        out.push(self.hwnd);
+        out.extend(extras.iter().copied());
+        out
+    }
+
+    /// Show the overlay sized/positioned to `monitor_rect`, displaying
+    /// `model`. Takes the foreground so the keyboard works immediately.
+    pub fn show(&self, monitor_rect: Rect, model: OverviewModel) {
+        self.monitor_hwnds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        for extra in self
+            .extra_hwnds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+        {
+            hide_single_window(extra);
+        }
+        let cycle = OVERVIEW_CYCLE
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        show_single_window(self.hwnd, None, monitor_rect, model, cycle, true, false);
+    }
+
+    /// Show one overview overlay per entry in `entries` (`(monitor_id,
+    /// work_area, model)`). The entry matching `focused_monitor` (or the
+    /// first entry if it has no windows) takes the foreground and keyboard
+    /// input; all other overlays appear without stealing activation.
+    pub fn show_all(
+        &self,
+        entries: Vec<(crate::MonitorId, Rect, OverviewModel)>,
+        focused_monitor: crate::MonitorId,
+    ) {
+        if entries.is_empty() {
+            self.hide();
+            return;
+        }
+        let hwnds = self.ensure_window_count(entries.len());
+        let cycle = OVERVIEW_CYCLE
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+
+        let focused_idx = entries
+            .iter()
+            .position(|(m, _, _)| *m == focused_monitor)
+            .unwrap_or(0);
+
+        let mut assigned = HashMap::with_capacity(entries.len());
+        let mut plan: Vec<(HWND, crate::MonitorId, Rect, OverviewModel, bool)> =
+            Vec::with_capacity(entries.len());
+        for (idx, (monitor_id, rect, model)) in entries.into_iter().enumerate() {
+            let Some(&hwnd) = hwnds.get(idx) else {
+                break;
+            };
+            assigned.insert(monitor_id, hwnd);
+            plan.push((hwnd, monitor_id, rect, model, idx == focused_idx));
+        }
+        for &unused in hwnds.iter().skip(plan.len()) {
+            hide_single_window(unused);
+        }
+        *self.monitor_hwnds.lock().unwrap_or_else(|p| p.into_inner()) = assigned;
+
+        let mut focused_item = None;
+        for item in plan {
+            if item.4 {
+                focused_item = Some(item);
             } else {
-                Some(model.rows.iter().position(|r| r.is_active).unwrap_or(0))
-            };
-            s.anim = match anim_row {
-                Some(row) if model.anim_ms > 0 => {
-                    let gliders = model
-                        .rows
-                        .iter()
-                        .flat_map(|r| r.cards.iter())
-                        .filter(|c| card_can_glide(c))
-                        .count();
-                    tracing::debug!(
-                        "overview zoom start: Opening, {}ms, row {}, {} gliding thumbnails",
-                        model.anim_ms,
-                        row,
-                        gliders
-                    );
-                    Some(AnimState {
-                        phase: AnimPhase::Opening,
-                        started: std::time::Instant::now(),
-                        duration_ms: model.anim_ms,
-                        easing: model.easing,
-                        row,
-                        ticks: 0,
-                        notify: false,
-                    })
-                }
-                _ => {
-                    tracing::debug!(
-                        "overview open: no zoom (anim_ms={}, animatable active row: {})",
-                        model.anim_ms,
-                        anim_row.is_some()
-                    );
-                    None
-                }
-            };
-            s.model = model;
-            s.window_rect = monitor_rect;
-            s.hovered = None;
-            s.visible = true;
-            INPUT_SESSION.acquire(self.hwnd.0 as isize);
-            s.input_generation = INPUT_SESSION.target().map(|target| target.generation);
-            s.anim.is_some()
-        };
-        // Register thumbnails BEFORE the window shows so the very first
-        // composited frame already has every gliding card at its
-        // from_rect (k=0, inactive rows at opacity 0) instead of flashing
-        // the settled layout.
-        sync_thumbnails(self.hwnd);
-        // Pre-render the staged chrome-fade frames, also BEFORE the
-        // window shows: the first WM_PAINT then blits the faintest step
-        // instead of full-strength chrome, and the first timer tick
-        // restarts the animation clock so this one-time cost (ONE
-        // full-monitor SDF render, ~40-50ms at 5120x1440 in debug, plus
-        // a few ms of parallel faded copies) is hidden from the glide.
-        if animate {
-            build_chrome_steps(monitor_rect.width, monitor_rect.height);
-        }
-        crate::window_ops::record_set_window_pos("overview::show", self.hwnd, SWP_SHOWWINDOW);
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                monitor_rect.x,
-                monitor_rect.y,
-                monitor_rect.width,
-                monitor_rect.height,
-                SWP_SHOWWINDOW,
-            );
-        }
-        render_overlay(self.hwnd);
-        // Foreground (with the platform helper's focus-stealing fallbacks)
-        // so Esc/arrows land in the overlay without an extra click.
-        let _ = crate::set_foreground_window(self.hwnd.0 as u64);
-        // Re-assert HWND_TOPMOST after the foreground dance: the
-        // AttachThreadInput/BringWindowToTop fallbacks can reshuffle z and
-        // leave the overlay under the app windows while the open glide
-        // runs (map visible behind the real windows).
-        let topmost_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        crate::window_ops::record_set_window_pos(
-            "overview::show_reassert_topmost",
-            self.hwnd,
-            topmost_flags,
-        );
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, topmost_flags);
-        }
-        if animate {
-            crate::window_ops::record_post_message("overview::show_start_anim", self.hwnd);
-            unsafe {
-                let _ = PostMessageW(
-                    Some(self.hwnd),
-                    WM_OVERVIEW_START_ANIM,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+                show_single_window(item.0, Some(item.1), item.2, item.3, cycle, false, false);
             }
         }
-        // Non-animated open is already settled: show the corner caps now
-        // (no-op while an open glide runs — the settle tick shows them).
-        sync_mask();
+        if let Some((hwnd, monitor_id, rect, model, _)) = focused_item {
+            show_single_window(hwnd, Some(monitor_id), rect, model, cycle, true, false);
+        }
     }
 
     pub fn selected_window_id(&self) -> Option<u64> {
-        selected_window_id(&state())
+        let hwnd = INPUT_SESSION
+            .target()
+            .map(|t| HWND(t.hwnd as *mut c_void))
+            .filter(|h| state_arc(*h).is_some())
+            .unwrap_or(self.hwnd);
+        state_arc(hwnd).and_then(|shared| {
+            selected_window_id(&shared.lock().unwrap_or_else(|p| p.into_inner()))
+        })
+    }
+
+    pub fn selected_window_id_for(&self, monitor_id: crate::MonitorId) -> Option<u64> {
+        let hwnd = self
+            .monitor_hwnds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&monitor_id)
+            .copied()?;
+        state_arc(hwnd).and_then(|shared| {
+            selected_window_id(&shared.lock().unwrap_or_else(|p| p.into_inner()))
+        })
     }
 
     /// Replace the displayed model in place (overlay stays visible).
     /// Strict no-op while the window is hidden or a close animation is
     /// in flight (see [`apply_model_update`]).
     pub fn update_model(&self, model: OverviewModel) {
-        if !apply_model_update(&mut state(), model) {
+        update_single_model(self.hwnd, model);
+    }
+
+    /// Refresh each monitor's overlay model in place, hiding any monitor
+    /// overlay whose monitor is no longer present in `entries`.
+    pub fn update_models(&self, entries: Vec<(crate::MonitorId, Rect, OverviewModel)>) {
+        let cycle = OVERVIEW_CYCLE.load(Ordering::SeqCst);
+        if !is_cycle_open(cycle) {
             return;
         }
-        sync_thumbnails(self.hwnd);
-        render_overlay(self.hwnd);
-        sync_mask();
+        let initial_input_target = INPUT_SESSION.target();
+        let present: Vec<crate::MonitorId> = entries.iter().map(|(m, _, _)| *m).collect();
+        let mut payloads: HashMap<crate::MonitorId, (Rect, OverviewModel)> = entries
+            .into_iter()
+            .map(|(m, rect, model)| (m, (rect, model)))
+            .collect();
+        let mut map = self.monitor_hwnds.lock().unwrap_or_else(|p| p.into_inner());
+        let plan = plan_overlay_update(&map, &present);
+        let active_hidden = initial_input_target
+            .is_some_and(|target| plan.hide.iter().any(|&hwnd| hwnd.0 as isize == target.hwnd));
+        for &hwnd in &plan.hide {
+            if !retire_overlay_for_refresh(hwnd, cycle) {
+                if !is_cycle_open(cycle) {
+                    return;
+                }
+                continue;
+            }
+            map.retain(|_, &mut mapped| mapped != hwnd);
+        }
+        for &(hwnd, monitor_id) in &plan.update {
+            if !is_cycle_open(cycle) {
+                return;
+            }
+            if let Some((_, model)) = payloads.remove(&monitor_id) {
+                update_single_model_for_cycle(hwnd, model, cycle);
+            }
+        }
+        if !plan.create.is_empty() {
+            if !is_cycle_open(cycle) {
+                return;
+            }
+            let hwnds = self.ensure_window_count(map.len() + plan.create.len());
+            if !is_cycle_open(cycle) {
+                return;
+            }
+            let assigned: Vec<HWND> = map.values().copied().collect();
+            let mut free = hwnds.into_iter().filter(|hwnd| !assigned.contains(hwnd));
+            for monitor_id in plan.create {
+                if !is_cycle_open(cycle) {
+                    return;
+                }
+                let Some(hwnd) = free.next() else {
+                    break;
+                };
+                let Some((rect, model)) = payloads.remove(&monitor_id) else {
+                    break;
+                };
+                if !show_single_window(hwnd, Some(monitor_id), rect, model, cycle, false, true) {
+                    return;
+                }
+                map.insert(monitor_id, hwnd);
+            }
+        }
+        let remaining: Vec<HWND> = map.values().copied().collect();
+        drop(map);
+        if active_hidden {
+            if let (Some(from), Some(&hwnd)) = (initial_input_target, remaining.first()) {
+                // The overlay owning keyboard input disappeared (its monitor went
+                // empty). Hand input and foreground focus to a remaining overlay
+                // only if the cycle is still open and the user did not already
+                // pick another monitor.
+                transfer_overlay_input_if_unchanged(from, hwnd, cycle);
+            }
+        }
+    }
+
+    pub fn cancel_window_move(&self, generation: u32) {
+        let Some(target) = INPUT_SESSION
+            .target()
+            .filter(|t| t.generation == generation)
+        else {
+            return;
+        };
+        if let Some(shared) = state_arc(HWND(target.hwnd as *mut c_void)) {
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_window_move(generation);
+        }
     }
 
     pub fn complete_window_move(&self, model: OverviewModel, wid: u64, generation: u32) {
-        if !is_input_session_current(generation) {
+        let Some(target) = INPUT_SESSION
+            .target()
+            .filter(|target| target.generation == generation)
+        else {
             return;
-        }
-        let Some(repaint) = state().complete_window_move(model, wid, generation) else {
+        };
+        let hwnd = HWND(target.hwnd as *mut c_void);
+        let Some(shared) = state_arc(hwnd) else {
+            return;
+        };
+        let Some(repaint) = shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .complete_window_move(model, wid, generation)
+        else {
             return;
         };
         if repaint {
-            sync_thumbnails(self.hwnd);
-            render_overlay(self.hwnd);
-            sync_mask();
+            sync_thumbnails(hwnd);
+            render_overlay(hwnd);
+            sync_mask(hwnd);
         }
-        crate::window_ops::record_post_message("overview::replay_input", self.hwnd);
+        crate::window_ops::record_post_message("overview::replay_input", hwnd);
         unsafe {
             if let Err(error) = PostMessageW(
-                Some(self.hwnd),
+                Some(hwnd),
                 WM_OVERVIEW_REPLAY_INPUT,
                 WPARAM(0),
                 LPARAM(generation as isize),
@@ -1565,99 +1904,490 @@ impl OverviewOverlay {
     /// `Dismissed` bookkeeping (which clears `overview_open`) hasn't run
     /// yet. The daemon skips model refreshes in this state.
     pub fn is_closing(&self) -> bool {
-        is_closing_state(&state())
+        let hwnds = self.all_hwnds();
+        let mut any_open_settled = false;
+        for hwnd in hwnds {
+            if let Some(shared) = state_arc(hwnd) {
+                let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                if matches!(s.anim, Some(a) if a.phase == AnimPhase::Closing) {
+                    return true;
+                }
+                if !is_closing_state(&s) {
+                    any_open_settled = true;
+                }
+            }
+        }
+        !any_open_settled
     }
 
-    /// Whether the overlay is on screen, including while it zooms out.
+    /// Whether any overlay window is on screen, including while it zooms out.
     pub fn is_visible_or_closing(&self) -> bool {
-        is_visible_or_closing_state(&state())
+        self.all_hwnds().into_iter().any(|hwnd| {
+            state_arc(hwnd).is_some_and(|shared| {
+                is_visible_or_closing_state(&shared.lock().unwrap_or_else(|p| p.into_inner()))
+            })
+        })
     }
 
     pub fn is_current_cycle(&self, cycle: u64) -> bool {
-        state().is_current_cycle(cycle)
+        OVERVIEW_CYCLE.load(Ordering::SeqCst) == cycle
     }
 
-    /// Hide the overlay. Marks state hidden BEFORE the OS hide so the
-    /// resulting WM_KILLFOCUS doesn't emit a spurious `Dismissed`.
-    /// `SW_HIDE` runs BEFORE the thumbnail teardown: unregistering first
-    /// makes DWM recomposite the still-visible window with the bare map
-    /// chrome (the close-flash). Also frees the pre-rendered chrome-fade
-    /// step DIBs (~28MB each at 5120x1440).
+    /// Hide every overlay window instantly.
     pub fn hide(&self) {
-        release_input();
+        let hwnds = self.all_hwnds();
         {
-            let mut s = state();
-            s.visible = false;
-            s.anim = None;
+            let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+            mark_cycle_closing(OVERVIEW_CYCLE.load(Ordering::SeqCst));
+            release_input();
+            for &hwnd in &hwnds {
+                if let Some(shared) = state_arc(hwnd) {
+                    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    s.visible = false;
+                    s.anim = None;
+                }
+            }
         }
-        self.finish_instant_hide();
-    }
-
-    fn finish_instant_hide(&self) {
-        sync_mask();
-        crate::window_ops::record_show_window("overview::hide", self.hwnd);
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            // Drop any queued repaint so a later composition can't
-            // flash the stale map frame (cross-thread-safe, like
-            // InvalidateRect).
-            let _ = ValidateRect(Some(self.hwnd), None);
+        for hwnd in hwnds {
+            finish_hide_single_window(hwnd);
         }
-        drop_all_thumbnails();
-        free_chrome_steps();
-        drop_hover_cache();
-        drop_pending_hover_cache();
     }
 
     /// Request a non-blocking animated close toward `target_workspace`
-    /// (`None` selects the active row). Its live thumbnails stay opaque;
-    /// other rows and chrome fade out while thumbnails return to their
-    /// would-be window rects. The daemon may focus/switch underneath the glide.
-    ///
-    /// Hides immediately when there is nothing to animate
-    /// (`anim_ms == 0` or no live thumbnails); no-op if already closing.
+    /// (`None` selects each monitor's active row).
     pub fn hide_animated(&self, target_workspace: Option<usize>) {
-        self.close_with_handoff(target_workspace, |_| {});
+        self.hide_animated_for(None, target_workspace);
     }
 
-    /// Keep Windows from activating the previous window when Overview hides
-    /// before the selection has scrolled on screen. Never take foreground
-    /// back from a window the user has switched to in the meantime.
+    /// Request a non-blocking animated close across all visible overlays.
+    /// When `target_monitor` is `Some(m)`, only that monitor's overlay zooms
+    /// toward `target_workspace` while other monitors zoom toward their own
+    /// active workspace.
+    pub fn hide_animated_for(
+        &self,
+        target_monitor: Option<crate::MonitorId>,
+        target_workspace: Option<usize>,
+    ) {
+        self.close_with_handoff(target_monitor, target_workspace, |_, _| {});
+    }
+
     pub fn hide_for_reveal(
         &self,
+        monitor: crate::MonitorId,
         workspace: usize,
         placeholder: &crate::focus_placeholder::FocusPlaceholder,
     ) {
-        self.close_with_handoff(Some(workspace), |rect| {
-            if let Err(error) = placeholder.release_foreground(self.hwnd.0 as u64, rect) {
+        self.close_with_handoff(Some(monitor), Some(workspace), |hwnd, rect| {
+            if let Err(error) = placeholder.release_foreground(hwnd.0 as u64, rect) {
                 tracing::warn!("Overview foreground handoff failed: {error}");
             }
         });
     }
 
-    fn close_with_handoff(&self, target_workspace: Option<usize>, handoff: impl FnOnce(Rect)) {
-        release_input();
-        match begin_daemon_close(&STATE, target_workspace, handoff) {
-            CloseStart::Started => {
-                // Rebuild faded copies from the full frame retained at open-settle.
-                // Ticks skip step blits until the copies exist, avoiding a timer race.
-                rebuild_faded_chrome_steps();
-                // The glide is starting: the caps' card corners are about
-                // to move out from under them.
-                sync_mask();
-                crate::window_ops::record_post_message("overview::hide_start_anim", self.hwnd);
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(self.hwnd),
-                        WM_OVERVIEW_START_ANIM,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+    fn close_with_handoff(
+        &self,
+        target_monitor: Option<crate::MonitorId>,
+        target_workspace: Option<usize>,
+        handoff: impl FnOnce(HWND, Rect),
+    ) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let hwnds = self.all_hwnds();
+        let (foreground_rect, closes) = {
+            let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+            mark_cycle_closing(OVERVIEW_CYCLE.load(Ordering::SeqCst));
+            release_input();
+            let mut foreground_rect = None;
+            let mut closes = Vec::new();
+            for hwnd in hwnds {
+                let Some(shared) = state_arc(hwnd) else {
+                    continue;
+                };
+                let ws_target = close_target_workspace(
+                    &shared.lock().unwrap_or_else(|p| p.into_inner()),
+                    target_monitor,
+                    target_workspace,
+                );
+                let start = begin_daemon_close(&shared, ws_target, |rect| {
+                    if hwnd == foreground {
+                        foreground_rect = Some(rect);
+                    }
+                });
+                closes.push((hwnd, start));
             }
-            CloseStart::AlreadyClosing => {}
-            CloseStart::NotAnimatable => self.finish_instant_hide(),
+            (foreground_rect, closes)
+        };
+        // Commit every close before the focus handoff can re-enter WM_KILLFOCUS.
+        if let Some(rect) = foreground_rect {
+            handoff(foreground, rect);
         }
+        for (hwnd, start) in closes {
+            finish_daemon_close(hwnd, start);
+        }
+    }
+}
+
+/// Workspace a close animation should zoom toward for one overlay.
+///
+/// `target_monitor = None` closes every overlay toward `target_workspace`
+/// (its own active row when `None`). With `Some(m)` only that monitor's
+/// overlay gets the workspace; every other overlay just zooms toward its own
+/// active row. In single-overlay mode (`show` assigns no monitor id, so
+/// `monitor_id` is `None`) the lone overlay is the one the action came from
+/// and keeps `target_workspace`.
+fn close_target_workspace(
+    state: &OverviewState,
+    target_monitor: Option<crate::MonitorId>,
+    target_workspace: Option<usize>,
+) -> Option<usize> {
+    match target_monitor {
+        None => target_workspace,
+        Some(monitor) => match state.monitor_id {
+            Some(own) if own != monitor => None,
+            _ => target_workspace,
+        },
+    }
+}
+
+/// How an overlay-group refresh should change the monitor -> HWND set.
+struct OverlayUpdatePlan {
+    /// Overlays for monitors that are no longer present.
+    hide: Vec<HWND>,
+    /// Existing overlays whose monitor is still present.
+    update: Vec<(HWND, crate::MonitorId)>,
+    /// Monitors present now that have no overlay yet (e.g. a monitor that
+    /// was empty when the overview opened and just received its first window).
+    create: Vec<crate::MonitorId>,
+}
+
+fn plan_overlay_update(
+    mapped: &HashMap<crate::MonitorId, HWND>,
+    present: &[crate::MonitorId],
+) -> OverlayUpdatePlan {
+    let present_set: HashSet<crate::MonitorId> = present.iter().copied().collect();
+    let mut hide = Vec::new();
+    let mut update = Vec::new();
+    for (&monitor_id, &hwnd) in mapped {
+        if present_set.contains(&monitor_id) {
+            update.push((hwnd, monitor_id));
+        } else {
+            hide.push(hwnd);
+        }
+    }
+    let create = present
+        .iter()
+        .copied()
+        .filter(|monitor_id| !mapped.contains_key(monitor_id))
+        .collect();
+    OverlayUpdatePlan {
+        hide,
+        update,
+        create,
+    }
+}
+
+/// Point keyboard input at `hwnd` only if `cycle` is still open and input
+/// still belongs to `from`. Prevents a refresh from taking focus back after
+/// the user closes Overview or picks another monitor.
+fn transfer_overlay_input_if_unchanged(
+    from: OverviewInputTarget,
+    hwnd: HWND,
+    cycle: u64,
+) -> bool {
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
+    let transferred = {
+        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        if !is_cycle_open(cycle) {
+            return false;
+        }
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.visible || is_closing_state(&s) {
+            return false;
+        }
+        let Some(generation) = INPUT_SESSION.transfer_if_unchanged(from, hwnd.0 as isize) else {
+            return false;
+        };
+        s.input_generation = Some(generation);
+        true
+    };
+    if transferred {
+        cancel_pending_input_except(hwnd.0 as isize);
+        if is_cycle_open(cycle)
+            && INPUT_SESSION
+                .target()
+                .is_some_and(|target| target.hwnd == hwnd.0 as isize)
+        {
+            let _ = crate::set_foreground_window(hwnd.0 as u64);
+        }
+    }
+    transferred
+}
+
+fn show_single_window(
+    hwnd: HWND,
+    monitor_id: Option<crate::MonitorId>,
+    monitor_rect: Rect,
+    model: OverviewModel,
+    cycle: u64,
+    activate: bool,
+    require_open_cycle: bool,
+) -> bool {
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
+    if require_open_cycle && !is_cycle_open(cycle) {
+        return false;
+    }
+    if shared.lock().unwrap_or_else(|p| p.into_inner()).backdrop == BackdropMode::Acrylic {
+        let applied = unsafe {
+            set_backdrop_accent(
+                hwnd,
+                ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                model.background_opacity,
+            )
+        };
+        if !applied {
+            tracing::warn!("Could not apply overview acrylic tint");
+        }
+    }
+    let (animate, took_over_input) = {
+        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        if require_open_cycle && !is_cycle_open(cycle) {
+            return false;
+        }
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.monitor_id = monitor_id;
+        s.cycle = cycle;
+        s.snapshot_repaint_pending = None;
+        s.invalidate_accent_frame();
+        s.selected = selection_from_model(&model);
+        s.cancel_pending_input();
+        let anim_row = if s.backdrop == BackdropMode::AlphaDim
+            || !model
+                .rows
+                .iter()
+                .any(|r| r.cards.iter().any(card_can_glide))
+        {
+            None
+        } else {
+            Some(model.rows.iter().position(|r| r.is_active).unwrap_or(0))
+        };
+        s.anim = match anim_row {
+            Some(row) if model.anim_ms > 0 => {
+                let gliders = model
+                    .rows
+                    .iter()
+                    .flat_map(|r| r.cards.iter())
+                    .filter(|c| card_can_glide(c))
+                    .count();
+                tracing::debug!(
+                    "overview zoom start: Opening, {}ms, row {}, {} gliding thumbnails",
+                    model.anim_ms,
+                    row,
+                    gliders
+                );
+                Some(AnimState {
+                    phase: AnimPhase::Opening,
+                    started: std::time::Instant::now(),
+                    duration_ms: model.anim_ms,
+                    easing: model.easing,
+                    row,
+                    ticks: 0,
+                    notify: false,
+                })
+            }
+            _ => {
+                tracing::debug!(
+                    "overview open: no zoom (anim_ms={}, animatable active row: {})",
+                    model.anim_ms,
+                    anim_row.is_some()
+                );
+                None
+            }
+        };
+        s.model = model;
+        s.window_rect = monitor_rect;
+        s.hovered = None;
+        s.visible = true;
+        let mut took_over_input = false;
+        if activate {
+            // Re-showing the overlay that already owns keyboard input must
+            // keep its input generation: bumping it would invalidate an
+            // in-flight move reply and orphan the keys queued behind it. Only
+            // a real transfer of input starts a new generation, cancelling
+            // pending input on the previous owner.
+            took_over_input = INPUT_SESSION.acquire_if_changed(hwnd.0 as isize);
+            s.input_generation = INPUT_SESSION.target().map(|target| target.generation);
+        }
+        (s.anim.is_some(), took_over_input)
+    };
+    if took_over_input {
+        // Cancel pending input on whichever overlay owned keyboard input
+        // before this one: the new generation invalidates its in-flight move
+        // reply, and leaving `pending_move` set would keep its keys queued.
+        cancel_pending_input_except(hwnd.0 as isize);
+    }
+    if require_open_cycle && !is_cycle_open(cycle) {
+        return false;
+    }
+    sync_thumbnails(hwnd);
+    if animate {
+        build_chrome_steps(hwnd, monitor_rect.width, monitor_rect.height);
+    }
+    if require_open_cycle && !is_cycle_open(cycle) {
+        return false;
+    }
+    let show_flags = if activate {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_SHOWWINDOW | SWP_NOACTIVATE
+    };
+    crate::window_ops::record_set_window_pos("overview::show", hwnd, show_flags);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            monitor_rect.x,
+            monitor_rect.y,
+            monitor_rect.width,
+            monitor_rect.height,
+            show_flags,
+        );
+    }
+    render_overlay(hwnd);
+    if activate {
+        let _ = crate::set_foreground_window(hwnd.0 as u64);
+    }
+    let topmost_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    crate::window_ops::record_set_window_pos(
+        "overview::show_reassert_topmost",
+        hwnd,
+        topmost_flags,
+    );
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, topmost_flags);
+    }
+    if animate {
+        crate::window_ops::record_post_message("overview::show_start_anim", hwnd);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_OVERVIEW_START_ANIM, WPARAM(0), LPARAM(0));
+        }
+    }
+    sync_mask(hwnd);
+    if require_open_cycle && !is_cycle_open(cycle) {
+        let closed_without_anim = {
+            let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            s.cycle == cycle && !s.visible && s.anim.is_none()
+        };
+        if closed_without_anim {
+            finish_hide_single_window(hwnd);
+        }
+        return false;
+    }
+    true
+}
+
+fn update_single_model(hwnd: HWND, model: OverviewModel) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    if !apply_model_update(&mut shared.lock().unwrap_or_else(|p| p.into_inner()), model) {
+        return;
+    }
+    sync_thumbnails(hwnd);
+    render_overlay(hwnd);
+    sync_mask(hwnd);
+}
+
+fn update_single_model_for_cycle(hwnd: HWND, model: OverviewModel, cycle: u64) -> bool {
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
+    let applied = {
+        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        if !is_cycle_open(cycle) {
+            return false;
+        }
+        apply_model_update(&mut shared.lock().unwrap_or_else(|p| p.into_inner()), model)
+    };
+    if !applied {
+        return false;
+    }
+    sync_thumbnails(hwnd);
+    render_overlay(hwnd);
+    sync_mask(hwnd);
+    true
+}
+
+/// Atomically clear an overlay's visibility for a refresh only while `cycle`
+/// is still open and the overlay is not already closing. Returns `true` if the
+/// caller should finish hiding the Win32 window, or `false` if a close won the
+/// race and the refresh must leave the closing animation (and its `Dismissed`
+/// notification) untouched.
+fn try_retire_state_for_refresh(s: &mut OverviewState, cycle_open: bool) -> bool {
+    if !cycle_open || is_closing_state(s) {
+        return false;
+    }
+    s.visible = false;
+    s.anim = None;
+    true
+}
+
+fn retire_overlay_for_refresh(hwnd: HWND, cycle: u64) -> bool {
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
+    let retired = {
+        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        try_retire_state_for_refresh(&mut s, is_cycle_open(cycle))
+    };
+    if !retired {
+        return false;
+    }
+    finish_hide_single_window(hwnd);
+    true
+}
+
+fn hide_single_window(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.visible = false;
+        s.anim = None;
+    }
+    finish_hide_single_window(hwnd);
+}
+
+fn finish_hide_single_window(hwnd: HWND) {
+    sync_mask(hwnd);
+    crate::window_ops::record_show_window("overview::hide", hwnd);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = ValidateRect(Some(hwnd), None);
+    }
+    drop_all_thumbnails(hwnd);
+    free_chrome_steps(hwnd);
+    drop_hover_cache(hwnd);
+    drop_pending_hover_cache(hwnd);
+}
+
+fn finish_daemon_close(hwnd: HWND, start: CloseStart) {
+    match start {
+        CloseStart::Started => {
+            rebuild_faded_chrome_steps(hwnd);
+            sync_mask(hwnd);
+            crate::window_ops::record_post_message("overview::hide_start_anim", hwnd);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_OVERVIEW_START_ANIM, WPARAM(0), LPARAM(0));
+            }
+        }
+        CloseStart::AlreadyClosing => {}
+        CloseStart::NotAnimatable => finish_hide_single_window(hwnd),
     }
 }
 
@@ -1842,51 +2572,87 @@ fn start_close(s: &mut OverviewState, target_workspace: Option<usize>, notify: b
     CloseStart::Started
 }
 
-/// Overlay-initiated dismissal waits for the animation before sending
-/// `Dismissed`, so the daemon's `hide()` cannot interrupt the glide.
-/// Sends immediately when there is nothing to animate.
-fn user_close(hwnd: HWND) {
-    release_input();
-    let (start, cycle) = {
-        let mut s = state();
-        if !s.visible {
-            return;
+/// Overlay-initiated dismissal closes every visible overlay window together.
+/// At most one animating window carries `notify = true` so `Dismissed { cycle }`
+/// fires once when the zoom-out completes; if no overlay animates, `Dismissed`
+/// is sent immediately after hiding any visible windows.
+fn user_close_all(_trigger_hwnd: HWND) {
+    let (cycle, started_hwnds, non_animatable_hwnds, any_already_closing) = {
+        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let cycle = OVERVIEW_CYCLE.load(Ordering::SeqCst);
+        mark_cycle_closing(cycle);
+        release_input();
+        let hwnds = all_overlay_hwnds();
+        let mut started_hwnds = Vec::new();
+        let mut non_animatable_hwnds = Vec::new();
+        let mut any_already_closing = false;
+
+        for hwnd in hwnds {
+            let Some(shared) = state_arc(hwnd) else {
+                continue;
+            };
+            let notify = started_hwnds.is_empty();
+            let start = {
+                let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                if !s.visible {
+                    continue;
+                }
+                let start = start_close(&mut s, None, notify);
+                if matches!(start, CloseStart::NotAnimatable) {
+                    s.visible = false;
+                    s.anim = None;
+                }
+                start
+            };
+            match start {
+                CloseStart::Started => started_hwnds.push(hwnd),
+                CloseStart::AlreadyClosing => any_already_closing = true,
+                CloseStart::NotAnimatable => non_animatable_hwnds.push(hwnd),
+            }
         }
-        (start_close(&mut s, None, true), s.cycle)
+        (cycle, started_hwnds, non_animatable_hwnds, any_already_closing)
     };
-    match start {
-        CloseStart::Started => {
-            // Faded chrome steps were freed at open-settle: rebuild them
-            // from the retained full frame before the fade-down starts.
-            rebuild_faded_chrome_steps();
-            // Hide the caps before the glide moves the thumbnails.
-            sync_mask();
+
+    let had_non_animatable = !non_animatable_hwnds.is_empty();
+    for hwnd in non_animatable_hwnds {
+        finish_hide_single_window(hwnd);
+    }
+
+    if !started_hwnds.is_empty() {
+        for hwnd in started_hwnds {
+            rebuild_faded_chrome_steps(hwnd);
+            sync_mask(hwnd);
             crate::window_ops::record_post_message("overview::user_close_start_anim", hwnd);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_OVERVIEW_START_ANIM, WPARAM(0), LPARAM(0));
             }
         }
-        CloseStart::AlreadyClosing => {}
-        CloseStart::NotAnimatable => send_event(OverviewEvent::Dismissed { cycle }),
+    } else if had_non_animatable && !any_already_closing {
+        send_event(OverviewEvent::Dismissed { cycle });
     }
 }
 
-/// Unregister every live thumbnail (each `ThumbnailHandle` drop calls
-/// `unregister_raw`). DWM calls happen outside the state lock.
-fn drop_all_thumbnails() {
-    let handles = std::mem::take(&mut state().thumbnails);
+/// Unregister every live thumbnail for `hwnd` (each `ThumbnailHandle` drop
+/// calls `unregister_raw`). DWM calls happen outside the state lock.
+fn drop_all_thumbnails(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    let handles = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).thumbnails);
     drop(handles);
 }
 
 impl Drop for OverviewOverlay {
     fn drop(&mut self) {
         release_input();
-        // Unregister thumbnails BEFORE destroying their destination window
+        // Unregister thumbnails BEFORE destroying their destination windows
         // so DwmUnregisterThumbnail releases valid handles.
-        drop_all_thumbnails();
-        free_chrome_steps();
-        drop_hover_cache();
-        drop_pending_hover_cache();
+        for hwnd in self.all_hwnds() {
+            drop_all_thumbnails(hwnd);
+            free_chrome_steps(hwnd);
+            drop_hover_cache(hwnd);
+            drop_pending_hover_cache(hwnd);
+        }
         // PostThreadMessageW wakes the UI thread if posting to its window fails.
         crate::window_ops::record_post_message("overview::drop_quit", self.hwnd);
         let posted_via_window = unsafe {
@@ -1911,7 +2677,7 @@ impl Drop for OverviewOverlay {
         if let Some(thread) = self._thread.take() {
             let _ = thread.join();
         }
-        state().event_tx.take();
+        EVENT_TX.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 }
 
@@ -1954,8 +2720,11 @@ fn card_can_glide(card: &OverviewCard) -> bool {
 /// fade when inactive). The painted chrome fades separately through the
 /// pre-rendered step frames, see [`AnimPhase`].
 fn sync_thumbnails(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
     let (mode, targets) = {
-        let s = state();
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         let anim = s.anim;
         let k = anim.map(|a| sync_k(&a));
         let targets: Vec<(u64, Rect, u8)> = s
@@ -1990,7 +2759,8 @@ fn sync_thumbnails(hwnd: HWND) {
             .collect();
         (s.backdrop, targets)
     };
-    let mut existing = std::mem::take(&mut state().thumbnails);
+    let mut existing =
+        std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).thumbnails);
     if mode == BackdropMode::AlphaDim {
         drop(existing); // layered fallback: no thumbnails, placeholder bodies
         return;
@@ -2014,7 +2784,7 @@ fn sync_thumbnails(hwnd: HWND) {
         next.insert(wid, handle);
     }
     drop(existing); // windows gone from the model: unregister
-    state().thumbnails = next;
+    shared.lock().unwrap_or_else(|p| p.into_inner()).thumbnails = next;
 }
 
 /// Retarget thumbnails at timer cadence and blit pre-rendered chrome
@@ -2022,9 +2792,15 @@ fn sync_thumbnails(hwnd: HWND) {
 /// On completion, settle thumbnails on card bodies or hide the window;
 /// overlay-initiated closes send `Dismissed` only after hiding.
 fn on_anim_tick(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+        }
+        return;
+    };
     let gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
     let (anim, cycle, updates) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         let anim = match s.anim.as_mut() {
             Some(a) => {
                 // Restart the opening clock after show-time rendering and queued
@@ -2100,7 +2876,7 @@ fn on_anim_tick(hwnd: HWND) {
     }
     match anim.phase {
         AnimPhase::Opening => {
-            if !complete_open(&STATE, cycle) {
+            if !complete_open(&shared, cycle) {
                 return;
             }
             unsafe {
@@ -2112,23 +2888,14 @@ fn on_anim_tick(hwnd: HWND) {
                 anim.ticks
             );
             sync_thumbnails(hwnd);
-            // Adopt the show-time hover cache when the state is
-            // unchanged — the settled full-strength frame is already on
-            // screen, so the settle costs no SDF render at all. A
-            // refresh that landed mid-open invalidates it: repaint the
-            // live model at full strength (which rebuilds the cache).
-            if !adopt_pending_hover_cache() {
+            if !adopt_pending_hover_cache(hwnd) {
                 render_overlay(hwnd);
             }
-            // Keep only the full-strength frame for the close-start
-            // rebuild; the faded step DIBs are freed here (~85MB at
-            // 5120x1440 saved while the overview sits open).
-            demote_chrome_steps_to_full();
-            // Settled: the corner caps are valid now.
-            sync_mask();
+            demote_chrome_steps_to_full(hwnd);
+            sync_mask(hwnd);
         }
         AnimPhase::Closing => {
-            complete_close_if_current(&STATE, &gate, cycle, || {
+            complete_close_if_current(&shared, &gate, cycle, || {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                 }
@@ -2140,18 +2907,16 @@ fn on_anim_tick(hwnd: HWND) {
                 release_input();
                 // Hide before unregistering: tearing thumbnails down while visible
                 // makes DWM briefly composite bare map chrome, causing a close flash.
-                complete_close(&STATE, || unsafe {
+                complete_close(&shared, || unsafe {
                     crate::window_ops::record_show_window("overview::close_anim_hide", hwnd);
                     let _ = ShowWindow(hwnd, SW_HIDE);
-                    // Drop any repaint queued during the close so a later
-                    // composition can't flash the stale map frame.
                     let _ = ValidateRect(Some(hwnd), None);
                 });
-                drop_all_thumbnails();
-                free_chrome_steps();
-                drop_hover_cache();
-                drop_pending_hover_cache();
-                sync_mask();
+                drop_all_thumbnails(hwnd);
+                free_chrome_steps(hwnd);
+                drop_hover_cache(hwnd);
+                drop_pending_hover_cache(hwnd);
+                sync_mask(hwnd);
                 send_event(close_finished_event(anim.notify, cycle));
             });
         }
@@ -2281,7 +3046,7 @@ impl OverviewState {
             return false;
         }
         self.snapshot_repaint_pending = None;
-        self.cycle == cycle && !is_closing_state(self)
+        self.is_current_cycle(cycle) && !is_closing_state(self)
     }
 
     fn alpha_render_superseded(
@@ -2300,10 +3065,21 @@ impl OverviewState {
         self.cycle == cycle
     }
 
+    fn dismisses_on_focus_loss(&self) -> bool {
+        !is_closing_state(self)
+    }
+
     fn cancel_pending_input(&mut self) {
         self.input_generation = None;
         self.pending_move = false;
         self.deferred_keys.clear();
+    }
+
+    fn cancel_window_move(&mut self, generation: u32) {
+        if self.input_generation == Some(generation) && self.pending_move {
+            self.pending_move = false;
+            self.deferred_keys.clear();
+        }
     }
 
     fn move_window_event(
@@ -2383,7 +3159,10 @@ impl OverviewState {
         } else if vk == VK_RETURN.0 {
             self.activation_event()
         } else if (0x31..=0x39).contains(&vk) {
-            Some(OverviewEvent::SwitchWorkspace((vk - 0x31) as usize))
+            Some(OverviewEvent::SwitchWorkspace {
+                monitor_id: self.monitor_id,
+                workspace_index: (vk - 0x31) as usize,
+            })
         } else if vk == OVERVIEW_NOOP {
             None
         } else {
@@ -2492,9 +3271,15 @@ fn handle_key_down(hwnd: HWND, key: InputKey) -> bool {
 }
 
 fn dispatch_pending_input(hwnd: HWND, mut input: Option<InputKey>) -> bool {
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
     let mut consumed = true;
     loop {
-        let result = state().next_input(&mut input);
+        let result = shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .next_input(&mut input);
         let Some(result) = result else {
             break;
         };
@@ -2507,19 +3292,22 @@ fn dispatch_input_result(hwnd: HWND, result: OverviewInputResult) -> bool {
     match result {
         OverviewInputResult::Pass => return false,
         OverviewInputResult::Consumed => {}
-        OverviewInputResult::Close => user_close(hwnd),
+        OverviewInputResult::Close => user_close_all(hwnd),
         OverviewInputResult::Event(event) => send_event(event),
         OverviewInputResult::Repaint => {
             render_overlay(hwnd);
-            sync_mask();
+            sync_mask(hwnd);
         }
     }
     true
 }
 
 fn handle_mouse_button(hwnd: HWND, x: i32, y: i32, middle: bool) {
-    let (card_hit, row_hit) = {
-        let s = state();
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    let (card_hit, row_hit, monitor_id) = {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         // Mid-animation clicks are ignored: the thumbnails are still in
         // flight (open) or the close is already committed.
         if !s.visible || s.anim.is_some() {
@@ -2532,6 +3320,7 @@ fn handle_mouse_button(hwnd: HWND, x: i32, y: i32, middle: bool) {
             s.row_at(x, y)
                 .and_then(|ri| s.model.rows.get(ri))
                 .map(|r| r.workspace_index),
+            s.monitor_id,
         )
     };
     if middle {
@@ -2542,8 +3331,11 @@ fn handle_mouse_button(hwnd: HWND, x: i32, y: i32, middle: bool) {
     }
     match (card_hit, row_hit) {
         (Some(wid), _) => send_event(OverviewEvent::ActivateWindow(wid)),
-        (None, Some(ws_idx)) => send_event(OverviewEvent::SwitchWorkspace(ws_idx)),
-        (None, None) => user_close(hwnd),
+        (None, Some(ws_idx)) => send_event(OverviewEvent::SwitchWorkspace {
+            monitor_id,
+            workspace_index: ws_idx,
+        }),
+        (None, None) => user_close_all(hwnd),
     }
 }
 
@@ -2556,8 +3348,11 @@ fn hover_transition(prev: CardIdx, hit: CardIdx) -> Option<(CardIdx, CardIdx)> {
 }
 
 fn handle_mouse_move(hwnd: HWND, x: i32, y: i32) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
     let (old, new) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         if !s.visible || s.anim.is_some() {
             return;
         }
@@ -2595,20 +3390,55 @@ unsafe extern "system" fn overview_wnd_proc(
     match msg {
         WM_ACTIVATE => {
             // Pull keyboard focus to the overlay when it becomes the
-            // foreground window (SetFocus is same-thread-legal here).
+            // foreground window (SetFocus is same-thread-legal here) and
+            // aim the keyboard-hook input session at this monitor's overlay.
             if wparam.0 & 0xFFFF != WA_INACTIVE as usize {
                 let _ = SetFocus(Some(hwnd));
+                let took_over_input = match state_arc(hwnd) {
+                    Some(shared) => {
+                        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        let visible =
+                            s.visible && !is_closing_state(&s) && is_cycle_open(s.cycle);
+                        let took = visible && INPUT_SESSION.acquire_if_changed(hwnd.0 as isize);
+                        if visible {
+                            s.input_generation =
+                                INPUT_SESSION.target().map(|target| target.generation);
+                        }
+                        took
+                    }
+                    None => false,
+                };
+                // Cancel pending input on the overlay we took input FROM
+                // before touching this overlay's state: the new generation
+                // invalidates its in-flight move reply, and leaving
+                // `pending_move` set would keep its keys queued forever.
+                if took_over_input {
+                    cancel_pending_input_except(hwnd.0 as isize);
+                }
             }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            // Focus moving to another monitor's overview overlay keeps the
+            // multi-monitor overview open.
+            if is_overview_hwnd(wparam.0 as isize)
+                || !state_arc(hwnd).is_some_and(|shared| {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .dismisses_on_focus_loss()
+                })
+            {
+                return LRESULT(0);
+            }
             release_input();
             // Click-away: overlay-owned animated close, but only while
             // logically visible — hide() clears the flag first so
             // daemon-driven hides don't echo a second Dismissed. During a
             // close the daemon's own focus switch steals focus: not a
             // dismissal (start_close returns AlreadyClosing).
-            user_close(hwnd);
+            user_close_all(hwnd);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1), // double-buffered WM_PAINT, no erase
@@ -2630,7 +3460,12 @@ unsafe extern "system" fn overview_wnd_proc(
             LRESULT(0)
         }
         WM_OVERVIEW_SNAPSHOT_READY => {
-            if state().take_snapshot_repaint(lparam.0 as u64) {
+            if state_arc(hwnd).is_some_and(|shared| {
+                shared
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take_snapshot_repaint(lparam.0 as u64)
+            }) {
                 render_overlay(hwnd);
             }
             LRESULT(0)
@@ -2645,7 +3480,8 @@ unsafe extern "system" fn overview_wnd_proc(
         }
         WM_OVERVIEW_NAVIGATE => {
             let (target, key) = decode_input(hwnd, wparam, lparam);
-            let visible = state().visible;
+            let visible = state_arc(hwnd)
+                .is_some_and(|shared| shared.lock().unwrap_or_else(|p| p.into_inner()).visible);
             if let Some(key) = INPUT_SESSION.posted_key(visible, target, key) {
                 handle_key_down(hwnd, key);
             }
@@ -2671,11 +3507,11 @@ unsafe extern "system" fn overview_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let old = {
-                let mut s = state();
+            let old = state_arc(hwnd).and_then(|shared| {
+                let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
                 s.mouse_tracking_armed = false;
                 s.hovered.take()
-            };
+            });
             if old.is_some() && !hover_repaint(hwnd, old, None) {
                 render_overlay(hwnd);
             }
@@ -2686,14 +3522,20 @@ unsafe extern "system" fn overview_wnd_proc(
             // Alt-drag tool (e.g. AltSnap) can otherwise move this interactive
             // overlay. Override the requested move/size back to `window_rect`
             // while visible. `try_lock` avoids any chance of a re-entrant
-            // deadlock if a SetWindowPos on this window fires while STATE is
-            // held; SWP_NOMOVE/NOSIZE callers (the topmost re-assert) are
-            // unaffected because the system ignores the coords then.
-            let rect = STATE
+            // deadlock if a SetWindowPos on this window fires while the state
+            // lock is held; SWP_NOMOVE/NOSIZE callers (the topmost re-assert)
+            // are unaffected because the system ignores the coords then.
+            let rect = OVERLAY_STATES
                 .try_lock()
                 .ok()
-                .filter(|s| s.visible)
-                .map(|s| s.window_rect);
+                .and_then(|map| map.get(&(hwnd.0 as isize)).cloned())
+                .and_then(|shared| {
+                    shared
+                        .try_lock()
+                        .ok()
+                        .filter(|s| s.visible)
+                        .map(|s| s.window_rect)
+                });
             if let (Some(r), Some(wp)) = (rect, (lparam.0 as *mut WINDOWPOS).as_mut()) {
                 wp.x = r.x;
                 wp.y = r.y;
@@ -2712,8 +3554,11 @@ unsafe extern "system" fn overview_wnd_proc(
 /// any thread, same contract as `BorderFrame::render_and_update`). No-op
 /// while hidden.
 fn render_overlay(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
     let (mode, visible) = {
-        let s = state();
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (s.backdrop, s.visible)
     };
     if !visible {
@@ -2724,7 +3569,7 @@ fn render_overlay(hwnd: HWND) {
         // the next WM_PAINT must re-render (and rebuild the cache)
         // instead of re-blitting it.
         {
-            let mut s = state();
+            let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
             s.invalidate_accent_frame();
         }
         unsafe {
@@ -2733,7 +3578,7 @@ fn render_overlay(hwnd: HWND) {
         return;
     }
     let (model, hovered, selected, rect, cycle, generation, snapshot_generation, rendered_snapshot) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         if !s.visible {
             return;
         }
@@ -2762,11 +3607,11 @@ fn render_overlay(hwnd: HWND) {
     }
     unsafe { render_and_update(hwnd, rect, &model, hovered, selected) }
     let needs_redraw = {
-        let s = state();
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         s.alpha_render_superseded(cycle, generation, snapshot_generation, rendered_snapshot)
     };
     if needs_redraw {
-        post_snapshot_repaint(false);
+        post_snapshot_repaint(hwnd, &shared, false);
     }
 }
 
@@ -2981,15 +3826,18 @@ fn apply_frame_fade(pixels: &mut [u32], fade: f32) {
 /// the straight pixel/alpha buffers are kept and a copy of the
 /// premultiplied frame becomes the cache's working DIB, so the
 /// open-settle needs no second SDF pass when the model is unchanged.
-fn build_chrome_steps(w: i32, h: i32) {
-    free_chrome_steps(); // defensive: a re-show without hide would leak
-    drop_pending_hover_cache();
+fn build_chrome_steps(hwnd: HWND, w: i32, h: i32) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    free_chrome_steps(hwnd); // defensive: a re-show without hide would leak
+    drop_pending_hover_cache(hwnd);
     if w <= 0 || h <= 0 {
         return;
     }
     let begun = std::time::Instant::now();
     let (model, selected, mode, thumb_wids) = {
-        let s = state();
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (
             s.model.clone(),
             s.selected,
@@ -3096,7 +3944,7 @@ fn build_chrome_steps(w: i32, h: i32) {
         begun.elapsed() - rendered,
         pending.is_some()
     );
-    let mut s = state();
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
     s.chrome_last_step = Some(0); // step 0 is what the first WM_PAINT blits
     s.chrome_steps = steps;
     s.pending_hover_cache = pending;
@@ -3127,9 +3975,12 @@ unsafe fn free_chrome_step(st: ChromeStep) {
 /// included (hide, close finish, overlay drop). Everything is taken
 /// under the state lock and every blit also runs under it, so the GDI
 /// deletes can never race an in-flight blit.
-fn free_chrome_steps() {
+fn free_chrome_steps(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
     let (steps, full) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         s.chrome_last_step = None;
         (std::mem::take(&mut s.chrome_steps), s.chrome_full.take())
     };
@@ -3153,8 +4004,11 @@ fn take_faded_steps(s: &mut OverviewState) -> Vec<ChromeStep> {
     steps
 }
 
-fn demote_chrome_steps_to_full() {
-    let faded = take_faded_steps(&mut state());
+fn demote_chrome_steps_to_full(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    let faded = take_faded_steps(&mut shared.lock().unwrap_or_else(|p| p.into_inner()));
     for st in faded {
         unsafe { free_chrome_step(st) };
     }
@@ -3168,8 +4022,11 @@ fn demote_chrome_steps_to_full() {
 /// chrome-at-once fallback). No-op when the show-time set is still
 /// alive (Esc-mid-open) or nothing was retained. Runs entirely under
 /// the state lock, so blits and frees can never race it.
-fn rebuild_faded_chrome_steps() {
-    let mut s = state();
+fn rebuild_faded_chrome_steps(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
     if !s.chrome_steps.is_empty() {
         return;
     }
@@ -3224,10 +4081,14 @@ fn rebuild_faded_chrome_steps() {
 unsafe fn paint_frame(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
+    let Some(shared) = state_arc(hwnd) else {
+        let _ = EndPaint(hwnd, &ps);
+        return;
+    };
     // Staged path first. The blit runs under the state lock so a
     // concurrent free_chrome_steps can't delete the DIB mid-blit.
     let staged = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         let step_dc = match s.anim {
             Some(a) if s.visible && !s.chrome_steps.is_empty() => {
                 let step = chrome_step_for_k(sync_k(&a));
@@ -3261,7 +4122,7 @@ unsafe fn paint_frame(hwnd: HWND) {
     // content — a stray WM_PAINT (occlusion, z churn) re-blits it
     // instead of re-running the SDF render.
     let reblitted = {
-        let s = state();
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         match &s.hover_cache {
             Some(c)
                 if s.visible
@@ -3290,7 +4151,7 @@ unsafe fn paint_frame(hwnd: HWND) {
         return;
     }
     let (frame, visible) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (s.begin_accent_frame(), s.visible)
     };
     let mut repaint = false;
@@ -3309,7 +4170,7 @@ unsafe fn paint_frame(hwnd: HWND) {
             thumb_wids: &frame.thumb_wids,
         };
         if let Some(cache) = build_hover_cache(frame.rect.width, frame.rect.height, &input) {
-            repaint = install_hover_cache_and_blit(hdc, cache, &frame);
+            repaint = install_hover_cache_and_blit(&shared, hdc, cache, &frame);
         }
     }
     let _ = EndPaint(hwnd, &ps);
@@ -3321,8 +4182,18 @@ unsafe fn paint_frame(hwnd: HWND) {
 /// Install a freshly-built hover cache, re-apply the live hover state
 /// (the cache base is hover-free), and blit the working frame — all
 /// under one state lock so a concurrent hide can't free it mid-blit.
-unsafe fn install_hover_cache_and_blit(hdc: HDC, cache: HoverCache, frame: &AccentFrame) -> bool {
-    let (stale, repaint) = install_hover_cache_locked(&mut state(), hdc, cache, frame);
+unsafe fn install_hover_cache_and_blit(
+    shared: &Mutex<OverviewState>,
+    hdc: HDC,
+    cache: HoverCache,
+    frame: &AccentFrame,
+) -> bool {
+    let (stale, repaint) = install_hover_cache_locked(
+        &mut shared.lock().unwrap_or_else(|p| p.into_inner()),
+        hdc,
+        cache,
+        frame,
+    );
     if let Some(old) = stale {
         free_hover_cache(old);
     }
@@ -3399,15 +4270,29 @@ unsafe fn free_hover_cache(cache: HoverCache) {
 /// Take and free the cached frame (hide, close finish, overlay drop).
 /// Taken under the state lock — every blit also runs under it, so the
 /// GDI deletes can never race an in-flight blit.
-fn drop_hover_cache() {
-    let cache = state().hover_cache.take();
+fn drop_hover_cache(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    let cache = shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hover_cache
+        .take();
     if let Some(c) = cache {
         unsafe { free_hover_cache(c) };
     }
 }
 
-fn drop_pending_hover_cache() {
-    let pending = state().pending_hover_cache.take();
+fn drop_pending_hover_cache(hwnd: HWND) {
+    let Some(shared) = state_arc(hwnd) else {
+        return;
+    };
+    let pending = shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending_hover_cache
+        .take();
     if let Some(p) = pending {
         unsafe { free_hover_cache(p.cache) };
     }
@@ -3433,9 +4318,12 @@ fn pending_matches_state(p: &PendingHoverCache, s: &OverviewState) -> bool {
 /// the cache duplicates), so no re-render OR blit is needed. Returns
 /// false — pending freed, nothing installed — when the snapshot went
 /// stale (mid-open refresh); the caller re-renders.
-fn adopt_pending_hover_cache() -> bool {
+fn adopt_pending_hover_cache(hwnd: HWND) -> bool {
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
     let (stale, adopted) = {
-        let mut s = state();
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = s.pending_hover_cache.take() else {
             return false;
         };
@@ -3521,7 +4409,10 @@ unsafe fn repaint_card_in_cache(
 /// cache isn't usable (no cache, stale size, full render pending,
 /// AlphaDim fallback) and the caller must fall back to a full render.
 fn hover_repaint(hwnd: HWND, old: Option<(usize, usize)>, new: Option<(usize, usize)>) -> bool {
-    let mut s = state();
+    let Some(shared) = state_arc(hwnd) else {
+        return false;
+    };
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
     let s = &mut *s;
     if s.needs_full_render || s.backdrop == BackdropMode::AlphaDim {
         return false;
@@ -5033,9 +5924,10 @@ mod tests {
         );
         assert_eq!(
             s.next_deferred_input(),
-            Some(OverviewInputResult::Event(OverviewEvent::SwitchWorkspace(
-                2
-            )))
+            Some(OverviewInputResult::Event(OverviewEvent::SwitchWorkspace {
+                monitor_id: None,
+                workspace_index: 2,
+            }))
         );
         assert_eq!(s.next_deferred_input(), Some(OverviewInputResult::Consumed));
         assert_eq!(s.next_deferred_input(), None);
@@ -5266,6 +6158,7 @@ mod tests {
 
     fn overlay_state(model: OverviewModel) -> OverviewState {
         OverviewState {
+            monitor_id: None,
             model,
             visible: true,
             cycle: 0,
@@ -5281,7 +6174,6 @@ mod tests {
             deferred_keys: VecDeque::new(),
             mouse_tracking_armed: false,
             backdrop: BackdropMode::Acrylic,
-            event_tx: None,
             thumbnails: HashMap::new(),
             anim: None,
             chrome_steps: Vec::new(),
@@ -6253,5 +7145,187 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_switch_workspace_input_carries_monitor_id() {
+        let mut s = overlay_state(OverviewModel::default());
+        s.monitor_id = Some(42);
+        assert_eq!(
+            s.handle_input(0x32),
+            OverviewInputResult::Event(OverviewEvent::SwitchWorkspace {
+                monitor_id: Some(42),
+                workspace_index: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn extra_window_is_claimed_even_if_reply_was_not_read() {
+        let (tx, _rx) = mpsc::channel();
+        let mut requests = HashMap::from([(1, CreateWindowRequest::Waiting(tx))]);
+        assert_eq!(publish_created_window(&mut requests, 1, Ok(42)), None);
+        assert!(matches!(
+            requests.remove(&1),
+            Some(CreateWindowRequest::Ready(42))
+        ));
+
+        let (tx, _rx) = mpsc::channel();
+        requests.insert(2, CreateWindowRequest::Waiting(tx));
+        requests.remove(&2);
+        assert_eq!(publish_created_window(&mut requests, 2, Ok(43)), Some(43));
+    }
+
+    #[test]
+    fn retiring_focused_overlay_ignores_focus_loss_but_survivor_dismisses() {
+        let mut retiring = overlay_state(glide_model(0));
+        let mut remaining = overlay_state(glide_model(0));
+        // hide_single_window clears visibility before ShowWindow can trigger
+        // WM_KILLFOCUS and before the caller gives input to the next overlay.
+        retiring.visible = false;
+        assert!(!retiring.dismisses_on_focus_loss());
+        remaining.input_generation = Some(2);
+        remaining.selected = Some((0, 0));
+        assert!(remaining.visible);
+        assert!(matches!(
+            remaining.handle_input(VK_RETURN.0),
+            OverviewInputResult::Event(OverviewEvent::ActivateWindow(_))
+        ));
+        // A real click outside the remaining, visible overlay still closes it.
+        assert!(remaining.dismisses_on_focus_loss());
+    }
+
+    #[test]
+    fn vanished_card_cancels_queued_input_without_retiring_the_overlay() {
+        let mut state = overlay_state(glide_model(0));
+        let generation = state.input_generation.unwrap();
+        state.pending_move = true;
+        state.deferred_keys.push_back(VK_RETURN.0.into());
+        state.cancel_window_move(generation.wrapping_add(1));
+        assert!(state.pending_move);
+        state.cancel_window_move(generation);
+        assert!(state.deferred_keys.is_empty());
+        assert!(!state.pending_move);
+        assert_eq!(state.input_generation, Some(generation));
+        assert!(matches!(
+            state.handle_input(VK_ESCAPE.0),
+            OverviewInputResult::Close
+        ));
+    }
+
+    #[test]
+    fn close_target_keeps_workspace_in_single_overlay_mode() {
+        // Single-overlay mode (`show`) never assigns a monitor id.
+        let single = overlay_state(glide_model(0));
+        assert_eq!(single.monitor_id, None);
+        // Activating a card on another workspace with `all_monitors` off must
+        // still zoom the lone overlay toward that workspace, not the old row.
+        assert_eq!(close_target_workspace(&single, Some(42), Some(3)), Some(3));
+
+        let mut multi = overlay_state(glide_model(0));
+        multi.monitor_id = Some(42);
+        assert_eq!(close_target_workspace(&multi, Some(42), Some(3)), Some(3));
+        assert_eq!(close_target_workspace(&multi, Some(7), Some(3)), None);
+        assert_eq!(close_target_workspace(&multi, None, Some(3)), Some(3));
+    }
+
+    #[test]
+    fn update_plan_hides_removed_updates_existing_and_creates_new_monitors() {
+        let mut mapped = HashMap::new();
+        mapped.insert(1, HWND(100 as *mut c_void));
+        mapped.insert(2, HWND(200 as *mut c_void));
+        let plan = plan_overlay_update(&mapped, &[1, 3]);
+        assert_eq!(plan.hide, vec![HWND(200 as *mut c_void)]);
+        assert_eq!(plan.update, vec![(HWND(100 as *mut c_void), 1)]);
+        // Monitor 3 was empty when the overview opened; its first window must
+        // still get an overlay on refresh.
+        assert_eq!(plan.create, vec![3]);
+    }
+
+    #[test]
+    fn acquire_if_changed_preserves_generation_for_same_target() {
+        let session = OverviewInputSession::new();
+        assert!(session.acquire_if_changed(100));
+        let first = session.target().unwrap();
+        // Re-showing the same overlay keeps the generation so an in-flight
+        // move reply is not invalidated.
+        assert!(!session.acquire_if_changed(100));
+        assert_eq!(session.target().unwrap(), first);
+        // Transferring to another overlay starts a new generation.
+        assert!(session.acquire_if_changed(200));
+        let second = session.target().unwrap();
+        assert_ne!(second.generation, first.generation);
+        assert_eq!(second.hwnd, 200);
+    }
+
+    #[test]
+    fn closing_wins_over_in_flight_refresh_retire() {
+        let mut state = overlay_state(glide_model(0));
+        state.anim = Some(AnimState {
+            phase: AnimPhase::Closing,
+            started: std::time::Instant::now(),
+            duration_ms: 150,
+            easing: state.model.easing,
+            row: 0,
+            ticks: 0,
+            notify: true,
+        });
+        // An in-flight refresh must not clear the closing animation or its
+        // `notify` flag (which delivers `Dismissed` to the daemon).
+        assert!(!try_retire_state_for_refresh(&mut state, true));
+        assert!(state.visible);
+        assert!(matches!(
+            state.anim,
+            Some(AnimState {
+                phase: AnimPhase::Closing,
+                notify: true,
+                ..
+            })
+        ));
+
+        // Even before an individual overlay's anim is installed, once the
+        // group cycle is closing, refresh must abort without hiding it.
+        let mut open_state = overlay_state(glide_model(0));
+        assert!(!try_retire_state_for_refresh(&mut open_state, false));
+        assert!(open_state.visible);
+
+        // When the cycle is open and the overlay is not closing, retiring
+        // clears visibility so WM_KILLFOCUS ignores the hide.
+        assert!(try_retire_state_for_refresh(&mut open_state, true));
+        assert!(!open_state.visible);
+        assert!(open_state.anim.is_none());
+    }
+
+    #[test]
+    fn transfer_if_unchanged_refuses_to_steal_focus_after_close_or_monitor_switch() {
+        let session = OverviewInputSession::new();
+        assert!(session.acquire_if_changed(100));
+        let initial = session.target().unwrap();
+
+        // User picks monitor 300 while a refresh is retiring monitor 100:
+        // the refresh must not take focus back to monitor 200.
+        assert!(session.acquire_if_changed(300));
+        let user_picked = session.target().unwrap();
+        assert_eq!(session.transfer_if_unchanged(initial, 200), None);
+        assert_eq!(session.target(), Some(user_picked));
+
+        // User closes Overview (releases input): refresh must not re-acquire.
+        session.release();
+        assert_eq!(session.transfer_if_unchanged(user_picked, 200), None);
+        assert_eq!(session.target(), None);
+
+        // Normal case: retiring monitor still owns input -> transfer succeeds.
+        assert!(session.acquire_if_changed(100));
+        let active = session.target().unwrap();
+        let next_gen = session
+            .transfer_if_unchanged(active, 200)
+            .expect("transfer should succeed when target is unchanged");
+        assert_eq!(
+            session.target(),
+            Some(OverviewInputTarget {
+                hwnd: 200,
+                generation: next_gen,
+            })
+        );
     }
 }
