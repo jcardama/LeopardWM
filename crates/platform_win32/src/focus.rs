@@ -386,7 +386,7 @@ pub fn set_foreground_window_detailed(
     set_foreground_window_checked(hwnd, None)
 }
 
-fn set_foreground_window_checked(
+pub(crate) fn set_foreground_window_checked(
     window_id: WindowId,
     expected_identity: Option<crate::window_identity::WindowIdentity>,
 ) -> Result<ForegroundRequestOutcome, Win32Error> {

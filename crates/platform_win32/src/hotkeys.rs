@@ -840,7 +840,14 @@ unsafe extern "system" fn sysevent_window_proc(
     }
 }
 
-fn sysevent_window_proc_inner(
+/// Keys and buttons released while the session was locked or asleep are never
+/// seen, so drop the state that waits for them.
+fn forget_missed_releases() {
+    crate::keyboard_hook::reset_focus_lock_state();
+    crate::user_press::cancel_active_modifier_drag();
+}
+
+pub(crate) fn sysevent_window_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: windows::Win32::Foundation::WPARAM,
@@ -896,12 +903,12 @@ fn sysevent_window_proc_inner(
                 || wparam.0 == WTS_CONSOLE_CONNECT as usize
                 || wparam.0 == WTS_REMOTE_CONNECT as usize =>
         {
-            crate::keyboard_hook::reset_focus_lock_state();
+            forget_missed_releases();
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_POWERBROADCAST => {
             if matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
-                crate::keyboard_hook::reset_focus_lock_state();
+                forget_missed_releases();
             }
             let lifecycle = match wparam.0 {
                 PBT_APMSUSPEND => Some(SuspendResumeEvent::Suspend),
@@ -1379,6 +1386,10 @@ mod tests {
         let _guard = HOTKEY_TEST_LOCK
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
+        // These messages also cancel a modifier drag another test may be running.
+        let _drag_guard = crate::user_press::PRESS_COUNT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
         for (message, kind) in [
             (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize),
             (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT as usize),
@@ -1413,6 +1424,9 @@ mod tests {
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
         let _guard = HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        let _drag_guard = crate::user_press::PRESS_COUNT_TEST_LOCK
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
         let previous = SUSPEND_RESUME_SENDER

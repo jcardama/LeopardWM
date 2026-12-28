@@ -188,6 +188,7 @@ async fn setup_daemon_runtime(
     let session_end_event_tx = event_tx.clone();
     if let Err(e) = set_session_end_handler(Arc::new(move || {
         leopardwm_platform_win32::floating_topmost::begin_recovery();
+        leopardwm_platform_win32::stop_modifier_drag();
         restore_windows_for_session_end(
             &session_end_event_tx,
             &apply_worker_cancelled,
@@ -316,6 +317,7 @@ fn install_console_control_signal_handlers(
             // on_window_moved_or_resized and re-park windows at the sentinel.
             // Do not lock AppState: a wedged apply worker could burn the OS budget.
             leopardwm_platform_win32::floating_topmost::begin_recovery();
+            leopardwm_platform_win32::stop_modifier_drag();
             apply_worker_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             apply_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             leopardwm_platform_win32::floating_topmost::recover(
@@ -730,6 +732,7 @@ async fn run_shutdown_cleanup(
     // Terminal: every caller ends the process. Demote first, bounded, and never
     // reconcile again; the latch keeps the writer from promoting after this.
     leopardwm_platform_win32::floating_topmost::begin_recovery();
+    leopardwm_platform_win32::stop_modifier_drag();
     leopardwm_platform_win32::floating_topmost::recover(
         leopardwm_platform_win32::floating_topmost::Scope::Desktop,
         Some(std::time::Instant::now() + SHUTDOWN_TOPMOST_BUDGET),

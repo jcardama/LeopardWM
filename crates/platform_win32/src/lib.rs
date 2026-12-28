@@ -59,7 +59,7 @@ pub use keyboard_hook::*;
 pub use mouse_hook::*;
 pub use user_press::{
     arm_drag_float, disarm_drag_float, install_mouse_press_hook, set_drag_modifier,
-    user_press_count, MousePressHookHandle,
+    stop_modifier_drag, user_press_count, MousePressHookHandle,
 };
 
 pub use elevation::{
