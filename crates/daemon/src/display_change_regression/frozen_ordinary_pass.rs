@@ -123,8 +123,10 @@ fn ordinary_apply_layout_does_not_block_on_unmarked_frozen_window() {
             "healthy window should start away from its target for role {role:?}"
         );
 
+        // The landing's DwmFlush can take 1.5-2.0 s when these tests run together on a busy
+        // compositor; 4000 ms stays below the 5 s layout limit, so a real wait still fails.
         let (done, fired, failsafe) =
-            spawn_failsafe_release(Arc::clone(&frozen.control), Duration::from_millis(1500));
+            spawn_failsafe_release(Arc::clone(&frozen.control), Duration::from_millis(4000));
         state.apply_layout().unwrap();
         let failsafe_fired = fired.load(Ordering::SeqCst);
         let still_paused = frozen.control.pump_paused.load(Ordering::SeqCst);
