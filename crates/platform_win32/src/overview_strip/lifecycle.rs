@@ -4,7 +4,13 @@
 //! overlay thread has done it, so either side sees at once that the other one
 //! already began a close.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::overview::OverviewEvent;
+
+/// Kept in the upper half of `u64` so strip cycles never collide with the
+/// grid overlay's cycle counter or mutate it during parallel tests.
+static NEXT_STRIP_CYCLE: AtomicU64 = AtomicU64::new(1 << 63);
 
 /// Who began a close, which decides the event that ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +56,7 @@ impl Lifecycle {
 
     /// Start a new cycle, abandoning a close still in progress.
     pub(super) fn open(&mut self) -> u64 {
-        self.cycle += 1;
+        self.cycle = NEXT_STRIP_CYCLE.fetch_add(1, Ordering::SeqCst);
         self.phase = Phase::Open;
         self.cycle
     }
@@ -150,5 +156,14 @@ mod tests {
         let mut lifecycle = Lifecycle::new();
         assert!(!lifecycle.begin_close(lifecycle.cycle(), Closer::Daemon));
         assert_eq!(lifecycle.finish_close(lifecycle.cycle()), None);
+    }
+
+    #[test]
+    fn cycles_do_not_collide_with_grid_overlay() {
+        let mut lifecycle = Lifecycle::new();
+        let first = lifecycle.open();
+        let second = lifecycle.open();
+        assert!(first >= (1 << 63));
+        assert!(second > first);
     }
 }

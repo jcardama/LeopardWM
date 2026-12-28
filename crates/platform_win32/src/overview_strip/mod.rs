@@ -115,6 +115,11 @@ pub(crate) fn takes_wheel() -> bool {
     OPEN.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn set_open_for_test(open: bool) {
+    OPEN.store(open, Ordering::SeqCst);
+}
+
 /// The lifecycle, shared by the daemon and the overlay thread. Its lock is only
 /// ever held for a few field accesses, never across a Win32 call. The input
 /// session changes under the same lock, so a close that one side begins cannot

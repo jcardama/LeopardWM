@@ -3890,7 +3890,7 @@ global.configSnapshot = payload.migrated;
 global.num = id => id === 'layout-gap' ? 37 : 0;
 const saved = readConfig();
 assert.strictEqual(saved.layout.gap, 37);
-for (const key of ['layout', 'zoom', 'backdrop_color']) {
+for (const key of ['layout', 'zoom', 'backdrop_color', 'all_monitors']) {
   assert.notStrictEqual(saved.overview[key], undefined);
   assert.strictEqual(saved.overview[key], payload.migrated.overview[key]);
 }
@@ -3901,7 +3901,7 @@ for (const id of ['cycle_width_up', 'cycle_width_down']) {
 process.stdout.write(JSON.stringify(saved.hotkeys));
 "#;
         let migrated = crate::tests::parse_hotkey_test_config(
-            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n",
+            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n\n[overview]\nlayout = \"strip\"\nzoom = 0.35\nbackdrop_color = \"112233\"\nall_monitors = true\n",
         );
         let mut child = Command::new("node")
             .args(["-e", script])

@@ -59,8 +59,9 @@ pub use hotkeys::*;
 pub use keyboard_hook::*;
 pub use mouse_hook::*;
 pub use user_press::{
-    arm_drag_float, disarm_drag_float, install_mouse_press_hook, modifier_drag_stopped,
-    set_drag_modifier, stop_modifier_drag, user_press_count, MousePressHookHandle,
+    arm_drag_float, cancel_active_modifier_drag, disarm_drag_float, install_mouse_press_hook,
+    modifier_drag_stopped, set_drag_modifier, stop_modifier_drag, user_press_count,
+    MousePressHookHandle,
 };
 
 pub use elevation::{
@@ -80,10 +81,11 @@ pub use event_hooks::{
 };
 pub use focus::{
     close_window, current_event_time_ms, cursor_warp_point_in_bounds, get_foreground_window,
-    ms_since_last_user_input, raise_window_no_activate, restore_window_no_activate,
-    set_foreground_window, set_foreground_window_detailed, set_foreground_window_if_responsive,
-    set_foreground_window_if_responsive_detailed, stack_behind_foreground, warp_cursor_to_point,
-    warp_cursor_to_window, window_answers_within, ForegroundRequestOutcome,
+    ms_since_last_user_input, raise_window_no_activate, restore_minimized_window_no_activate_async,
+    restore_window_no_activate, set_foreground_window, set_foreground_window_detailed,
+    set_foreground_window_if_responsive, set_foreground_window_if_responsive_detailed,
+    stack_behind_foreground, warp_cursor_to_point, warp_cursor_to_window, window_answers_within,
+    ForegroundRequestOutcome,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;

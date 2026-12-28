@@ -726,7 +726,15 @@ impl AppState {
             WindowEvent::MoveSizeStart(hwnd, capture) => self.on_move_size_start(hwnd, capture),
             WindowEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
             WindowEvent::ModifierDragEnd(hwnd, Some(drop)) => {
-                self.finish_window_drag(hwnd, Some(drop));
+                if self.overview_open {
+                    if self.active_drag_is_modifier
+                        && self.drag_state.as_ref().is_some_and(|d| d.hwnd == hwnd)
+                    {
+                        self.cancel_modifier_drag(hwnd);
+                    }
+                } else {
+                    self.finish_window_drag(hwnd, Some(drop));
+                }
             }
             WindowEvent::ModifierDragEnd(hwnd, None) => self.cancel_modifier_drag(hwnd),
             WindowEvent::MovedOrResized(hwnd) => {
@@ -3651,6 +3659,10 @@ impl AppState {
         hwnd: u64,
         start_capture: Option<leopardwm_platform_win32::MoveStartCapture>,
     ) {
+        let is_modifier_drag = start_capture.is_some_and(|c| c.modifier_drag);
+        if self.overview_open && is_modifier_drag {
+            return;
+        }
         debug!("User started dragging/resizing window {}", hwnd);
 
         // Distinguish resize (border drag) from move (title bar drag).
@@ -3764,6 +3776,7 @@ impl AppState {
             source_manual_width,
             reorder_highlight_active: false,
         });
+        self.active_drag_is_modifier = is_modifier_drag;
         if !self.paused && self.find_window_workspace(hwnd).is_some() {
             if let Some(capture) = start_capture {
                 leopardwm_platform_win32::arm_drag_float(hwnd, capture.generation);
@@ -3780,14 +3793,17 @@ impl AppState {
         leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, true);
     }
 
-    fn cancel_modifier_drag(&mut self, hwnd: u64) {
-        leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+    pub(crate) fn cancel_modifier_drag(&mut self, hwnd: u64) {
         if self
             .drag_state
             .as_ref()
             .is_none_or(|drag| drag.hwnd != hwnd)
         {
             return;
+        }
+        self.active_drag_is_modifier = false;
+        if leopardwm_platform_win32::is_valid_window(hwnd) {
+            leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
         }
         leopardwm_platform_win32::disarm_drag_float();
         let drag = self.drag_state.take().unwrap();

@@ -579,6 +579,9 @@ pub(crate) struct AppState {
     pub(crate) open_strip: Option<crate::overview_strip::OpenStrip>,
     /// Monitor the strip overlay covers, until it has finished closing.
     pub(crate) covered_monitor: Option<MonitorId>,
+    /// Whether the active `drag_state` began as a `#233` modifier drag.
+    /// Meaningful only while `drag_state` is `Some`.
+    pub(crate) active_drag_is_modifier: bool,
     /// The set last handed to the platform's topmost writer, so an unchanged
     /// set costs no call. `None` until the first request and after a full demotion.
     pub(crate) topmost_memo: Option<Vec<leopardwm_platform_win32::floating_topmost::FloatTarget>>,
@@ -1227,6 +1230,7 @@ impl AppState {
             overview_open: false,
             open_strip: None,
             covered_monitor: None,
+            active_drag_is_modifier: false,
             topmost_memo: None,
             topmost_recheck: false,
             topmost_foreground: None,

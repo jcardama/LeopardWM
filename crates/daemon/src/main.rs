@@ -2083,7 +2083,7 @@ async fn handle_ipc_command(
         let response = state.handle_command(cmd);
         let animating = state.is_animating();
 
-        let rect = state.resize_hint_rect().filter(|_| is_resize);
+        let rect = is_resize.then(|| state.resize_hint_rect()).flatten();
         let duration = state.config.snap_hints.duration_ms;
 
         (response, animating, rect, duration)
@@ -2537,7 +2537,7 @@ async fn handle_hotkey_event(
                         warn!("Hotkey command failed: {}", log_text::text(message));
                     }
                     let animating = state.is_animating();
-                    let rect = state.resize_hint_rect().filter(|_| is_resize);
+                    let rect = is_resize.then(|| state.resize_hint_rect()).flatten();
                     let duration = state.config.snap_hints.duration_ms;
                     (animating, rect, duration, reloaded)
                 };

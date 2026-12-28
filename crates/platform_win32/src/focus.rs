@@ -12,9 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SET_WINDOW_POS_FLAGS,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WS_EX_TOPMOST,
+    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+    SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
 };
 
 /// The current OS foreground window as a `WindowId`, if any. This is
@@ -132,6 +132,72 @@ pub fn restore_window_no_activate(window_id: WindowId) -> Result<(), Win32Error>
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             },
         )
+    }
+}
+
+/// Restore a minimized window without activating it or blocking on an
+/// unresponsive foreign owner.
+///
+/// If the owner is already marked unresponsive or does not answer a bounded
+/// `WM_NULL` probe, this fails without posting `ShowWindow` or
+/// `ShowWindowAsync`, avoiding a queued late restore. On an answering owner it
+/// posts `ShowWindowAsync(SW_SHOWNOACTIVATE)` and polls until a real deadline.
+pub fn restore_minimized_window_no_activate_async(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<(), Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    let Some(identity) = crate::window_identity::capture_window_identity(hwnd) else {
+        return Err(Win32Error::WindowNotFound(window_id));
+    };
+    if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    if !unsafe { IsIconic(hwnd).as_bool() } {
+        return Ok(());
+    }
+    if crate::placement::is_marked_placement_owner(window_id)
+        || !window_thread_answers(hwnd, identity.thread_id, unsafe { GetCurrentThreadId() })
+    {
+        return Err(Win32Error::SetPositionFailed(format!(
+            "Owner of minimized window {} is unresponsive; skipping restore",
+            window_id
+        )));
+    }
+    if !crate::window_identity::window_identity_matches(hwnd, identity) {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    if !unsafe { IsIconic(hwnd).as_bool() } {
+        return Ok(());
+    }
+    crate::window_ops::record_show_window_async("focus::restore_minimized_async", hwnd);
+    if !unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) }.as_bool() {
+        return Err(Win32Error::SetPositionFailed(format!(
+            "ShowWindowAsync failed to restore minimized window {}",
+            window_id
+        )));
+    }
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::from(MAXIMIZED_ASYNC_RESTORE_WAIT_MS));
+    loop {
+        if !crate::window_identity::window_identity_matches(hwnd, identity) {
+            return Err(Win32Error::WindowNotFound(window_id));
+        }
+        if !unsafe { IsIconic(hwnd).as_bool() } {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Win32Error::SetPositionFailed(format!(
+                "Timed out restoring minimized window {} asynchronously",
+                window_id
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(
+            MAXIMIZED_ASYNC_RESTORE_POLL_MS,
+        )));
     }
 }
 

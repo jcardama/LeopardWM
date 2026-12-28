@@ -722,6 +722,10 @@ impl AppState {
         // Aborting BEFORE the model build also clears `ghost_handles`, so
         // those windows get live preview cards instead of placeholders.
         self.abort_active_ghost_transition();
+        // Cancel any active modifier drag BEFORE building models so a detached
+        // source returns to its workspace and an ordinary moved tile snaps back.
+        // Unrelated native OS drags are left untouched.
+        self.cancel_modifier_drag_for_overview();
         let layout = self.overview_layout();
         if layout == OverviewLayout::Grid {
             // Request a best-effort refresh while active windows are still on screen.
@@ -760,6 +764,15 @@ impl AppState {
             overlay.show(overlay_rect, model);
         }
         self.settle_desktop_under_strip();
+    }
+
+    fn cancel_modifier_drag_for_overview(&mut self) {
+        leopardwm_platform_win32::cancel_active_modifier_drag();
+        if self.active_drag_is_modifier {
+            if let Some(hwnd) = self.drag_state.as_ref().map(|d| d.hwnd) {
+                self.cancel_modifier_drag(hwnd);
+            }
+        }
     }
 
     fn ensure_overview_overlay(&mut self, layout: OverviewLayout) -> bool {

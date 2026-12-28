@@ -141,6 +141,7 @@ impl AppState {
                 .build_overview_model()
                 .map(|(area, model)| (area, OverlayModel::Grid(model))),
             OverviewLayout::Strip => {
+                self.prepare_strip_auto_widths();
                 self.load_strip_tab_icons();
                 self.build_strip_model()
                     .map(|(area, model)| (area, OverlayModel::Strip(model)))
@@ -243,6 +244,20 @@ impl AppState {
         self.open_strip
             .as_ref()
             .map_or(self.focused_monitor, |strip| strip.monitor)
+    }
+
+    /// Prepare `#257` automatic widths for every workspace the strip can show,
+    /// including stale inactive ones that have not been laid out since a config
+    /// or membership change.
+    fn prepare_strip_auto_widths(&mut self) {
+        if !self.config.layout.auto_column_width {
+            return;
+        }
+        let monitor = self.strip_monitor();
+        let ws_count = self.workspaces.get(&monitor).map_or(0, Vec::len);
+        for idx in 0..ws_count {
+            self.prepare_workspace_geometry(monitor, idx);
+        }
     }
 
     /// Building the model only reads icons.
@@ -348,6 +363,7 @@ impl AppState {
             return;
         }
         self.move_focus_off_minimized();
+        self.prepare_strip_auto_widths();
         self.load_strip_tab_icons();
         let built = self.build_strip_model();
         let Some(strip) = self.open_strip.as_mut() else {
@@ -640,7 +656,13 @@ impl AppState {
             // The overlay zooms into whatever its last model made active, so a
             // click changes the desktop first and closes afterwards.
             OverviewEvent::ActivateWindow(wid) => {
-                self.activate_from_strip(wid, leopardwm_platform_win32::restore_window_no_activate)
+                let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+                self.activate_from_strip(wid, |id| {
+                    leopardwm_platform_win32::restore_minimized_window_no_activate_async(
+                        id,
+                        expected_token,
+                    )
+                })
             }
             OverviewEvent::SwitchWorkspace {
                 workspace_index: idx,
@@ -2058,5 +2080,227 @@ mod tests {
         state.injected_foreground_hwnd = Some(Some(OVERLAY));
         state.toggle_overview();
         assert!(!crate::input_command_allowed(&state, &cmd, Some(OVERLAY)));
+    }
+
+    #[test]
+    fn strip_ignores_all_monitors_including_on_reload() {
+        let mut config = Config::default();
+        config.overview.layout = OverviewLayout::Strip;
+        config.overview.all_monitors = true;
+        let secondary_area = Rect::new(3840, 0, 1280, 720);
+        let mut state = AppState::new_with_config(
+            config.clone(),
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(1920, 0, 1920, 1080),
+                    work_area: WORK_AREA,
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(3840, 0, 1280, 760),
+                    work_area: secondary_area,
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state.reduce_motion = false;
+        state.injected_high_contrast = Some(false);
+        state.focused_monitor = 1;
+        add_windows(&mut state, 0, &[101]);
+        state
+            .ensure_workspace_exists(2, 0)
+            .unwrap()
+            .insert_window(501, None)
+            .unwrap();
+
+        open(&mut state);
+        let strip = state.open_strip.as_ref().expect("strip open");
+        assert_eq!(strip.monitor, 1);
+        assert_eq!(strip.work_area, WORK_AREA);
+        assert!(strip
+            .model
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.windows)
+            .all(|w| w.window_id != 501));
+
+        // Toggling all_monitors alone leaves the strip open.
+        config.overview.all_monitors = false;
+        state.apply_config(config);
+        assert!(state.overview_open);
+        assert!(state.open_strip.is_some());
+    }
+
+    #[test]
+    fn layout_reload_closes_open_overview_in_both_directions() {
+        let mut state = navigation_state();
+        let grid_cfg = Config::default();
+        let strip_cfg = state.config.clone();
+
+        // Strip -> Grid reload closes the strip and clears stale pending focus.
+        open(&mut state);
+        state.overview_focus_pending = true;
+        state.apply_config(grid_cfg.clone());
+        assert!(!state.overview_open);
+        assert!(state.open_strip.is_none());
+        assert!(state.covered_monitor.is_none());
+        state.settle_strip_after_event();
+        assert!(!state.overview_focus_pending);
+        assert_eq!(state.overview_layout(), OverviewLayout::Grid);
+
+        // Grid -> Strip reload closes the grid cleanly so the next open is strip.
+        state.show_overview();
+        assert!(state.overview_open);
+        assert!(state.open_strip.is_none());
+        state.apply_config(strip_cfg);
+        assert!(!state.overview_open);
+        assert_eq!(state.overview_layout(), OverviewLayout::Strip);
+    }
+
+    #[test]
+    fn grid_pending_focus_survives_settle_strip_after_event() {
+        let mut state = test_state();
+        state.config.overview.layout = OverviewLayout::Grid;
+        state.overview_focus_pending = true;
+        state.settle_strip_after_event();
+        assert!(state.overview_focus_pending);
+    }
+
+    #[test]
+    fn strip_previews_use_settled_auto_and_single_column_full_width() {
+        let mut state = test_state();
+        state.config.layout.gap = 0;
+        state.config.layout.outer_gap_left = 0;
+        state.config.layout.outer_gap_right = 0;
+        state.config.layout.outer_gap_top = 0;
+        state.config.layout.outer_gap_bottom = 0;
+        state.config.layout.auto_column_width = true;
+        state.config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+        state.config.layout.single_column_full_width = true;
+        state.apply_config(state.config.clone());
+
+        add_windows(&mut state, 0, &[101, 102]);
+        add_windows(&mut state, 1, &[201]);
+        // Exercise show_overview directly so stale inactive workspaces must be
+        // prepared by the strip path itself.
+        state.show_overview();
+        let shown = &state.open_strip.as_ref().expect("strip open").model;
+        let ws_windows = |idx| {
+            shown
+                .workspaces
+                .iter()
+                .find(|ws| ws.workspace_index == idx)
+                .unwrap()
+                .windows
+                .as_slice()
+        };
+
+        let ws0 = ws_windows(0);
+        assert_eq!(ws0.len(), 2);
+        assert_eq!(ws0[0].rect.width, WORK_AREA.width / 2);
+        assert_eq!(ws0[1].rect.width, WORK_AREA.width / 2);
+
+        let ws1 = ws_windows(1);
+        assert_eq!(ws1.len(), 1);
+        assert_eq!(ws1[0].rect.width, WORK_AREA.width);
+    }
+
+    #[test]
+    fn strip_hides_tab_strip_on_short_rows() {
+        let mut state = test_state();
+        state.paused = false;
+        state.config.appearance.tab_strip_height = 30;
+        state.config.layout.gap = 10;
+        state.config.layout.rows.workspaces = vec![crate::config::WorkspaceRowsConfig {
+            workspaces: vec![1],
+            split: vec!["1%".to_string(), "99%".to_string()],
+        }];
+        state.apply_config(state.config.clone());
+        add_tabbed_column(&mut state, 0);
+        // Row 0 gets only ~10px, far too short for a 30px tab strip.
+        assert!(!workspace(&mut state, 0).column_has_tab_strip_room(0, 0, WORK_AREA));
+        assert!(windows(&state, 0).iter().all(|w| w.tab_strip.is_none()));
+    }
+
+    #[test]
+    fn opening_overview_cancels_modifier_drag_and_keeps_native_drag() {
+        use windows::core::w;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("overview drag fixture"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _owned = OwnedWindow(hwnd);
+        let wid = hwnd.0 as usize as u64;
+
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[wid]);
+        state.sync_foreground_window();
+        let mod_capture = leopardwm_platform_win32::MoveStartCapture {
+            rect: Rect::new(0, 0, 200, 150),
+            generation: 1,
+            modifier_drag: true,
+        };
+        state.handle_window_event(leopardwm_platform_win32::WindowEvent::MoveSizeStart(
+            wid,
+            Some(mod_capture),
+        ));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(wid));
+
+        open(&mut state);
+        assert!(state.drag_state.is_none());
+        assert!(matches!(
+            state.pending_drag_hint,
+            Some(crate::state::DragHintAction::Hide)
+        ));
+
+        // Queued modifier start while overview is open is ignored.
+        state.handle_window_event(leopardwm_platform_win32::WindowEvent::MoveSizeStart(
+            wid,
+            Some(mod_capture),
+        ));
+        assert!(state.drag_state.is_none());
+
+        // An ordinary native OS drag is left intact when overview opens.
+        state.toggle_overview();
+        state.handle_window_event(leopardwm_platform_win32::WindowEvent::MoveSizeStart(
+            wid, None,
+        ));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(wid));
+        open(&mut state);
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(wid));
     }
 }

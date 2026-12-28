@@ -856,3 +856,138 @@ fn orderly_quit_restores_stashed_monitor_windows_with_bounded_lifetime_without_b
         state
     });
 }
+
+#[test]
+fn strip_minimized_restore_refuses_frozen_owner_without_late_restore() {
+    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::strip_minimized_restore_refuses_frozen_owner_without_late_restore") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let frozen = TopLevelOwner::spawn(Rect::new(100, 100, 300, 200), 0, false, true);
+    let frozen_hwnd = HWND(frozen.window_id as *mut _);
+    let mut state = placement_state(&[]);
+    state.config.overview.layout = crate::config::OverviewLayout::Strip;
+    state.ensure_workspace_exists(1, 0);
+    let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+    ws.insert_window(frozen.window_id, Some(320)).unwrap();
+    ws.mark_minimized(frozen.window_id);
+    state
+        .injected_window_info
+        .insert(frozen.window_id, make_test_window_info(frozen.window_id));
+    state
+        .managed_lifetime_tokens
+        .insert(frozen.window_id, frozen.token);
+    state.show_overview();
+    assert!(state.overview_open);
+
+    minimize_and_wait(frozen.window_id);
+    frozen.pause();
+
+    let sync_before = op_count("focus::restore_no_activate");
+    let async_before = op_count("focus::restore_minimized_async");
+    let (done, fired, failsafe) = frozen.spawn_failsafe_release(Duration::from_millis(1500));
+    let handled = state.handle_strip_event(
+        platform::overview::OverviewEvent::ActivateWindow(frozen.window_id),
+        0,
+        |_| true,
+    );
+    done.store(true, Ordering::SeqCst);
+    failsafe.join().unwrap();
+    assert!(handled);
+    assert!(
+        !fired.load(Ordering::SeqCst),
+        "handle_strip_event(ActivateWindow) blocked on frozen minimized owner until failsafe"
+    );
+    assert_eq!(op_count("focus::restore_no_activate"), sync_before);
+    assert_eq!(op_count("focus::restore_minimized_async"), async_before);
+    assert!(state.overview_open);
+    assert!(state.workspaces[&1][0].is_minimized(frozen.window_id));
+
+    // Unpausing must not trigger a queued late restore.
+    frozen.resume();
+    thread::sleep(Duration::from_millis(50));
+    assert!(unsafe { IsIconic(frozen_hwnd).as_bool() });
+
+    // Responsive minimized owner restores via ShowWindowAsync through handle_strip_event.
+    let sync_before = op_count("focus::restore_no_activate");
+    let async_before = op_count("focus::restore_minimized_async");
+    assert!(state.handle_strip_event(
+        platform::overview::OverviewEvent::ActivateWindow(frozen.window_id),
+        0,
+        |_| true,
+    ));
+    assert_eq!(op_count("focus::restore_no_activate"), sync_before);
+    assert!(op_count("focus::restore_minimized_async") > async_before);
+    assert!(!unsafe { IsIconic(frozen_hwnd).as_bool() });
+    assert!(!state.overview_open);
+    assert!(!state.workspaces[&1][0].is_minimized(frozen.window_id));
+
+    // Marked unresponsive owner skips WM_NULL probe and posts nothing.
+    state.workspaces.get_mut(&1).unwrap()[0].mark_minimized(frozen.window_id);
+    state.show_overview();
+    assert!(state.overview_open);
+    minimize_and_wait(frozen.window_id);
+    frozen.pause();
+    assert!(
+        platform::mark_placement_owner_if_unresponsive(frozen.window_id, Some(frozen.token))
+            .unwrap()
+    );
+    let probes_before = owner_probe_count();
+    let async_before = op_count("focus::restore_minimized_async");
+    let (done, fired, failsafe) = frozen.spawn_failsafe_release(Duration::from_millis(1500));
+    assert!(state.handle_strip_event(
+        platform::overview::OverviewEvent::ActivateWindow(frozen.window_id),
+        0,
+        |_| true,
+    ));
+    done.store(true, Ordering::SeqCst);
+    failsafe.join().unwrap();
+    assert!(!fired.load(Ordering::SeqCst));
+    assert_eq!(owner_probe_count(), probes_before);
+    assert_eq!(op_count("focus::restore_minimized_async"), async_before);
+    assert!(state.overview_open);
+    assert!(state.workspaces[&1][0].is_minimized(frozen.window_id));
+}
+
+#[test]
+fn strip_open_select_and_close_with_frozen_window_preserves_retry() {
+    if run_in_placement_test_process("tests::display_change_regression::frozen_focus_and_quit::strip_open_select_and_close_with_frozen_window_preserves_retry") {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
+
+    let frozen = TopLevelOwner::spawn(Rect::new(100, 100, 300, 200), 0, false, true);
+    let mut state = placement_state(&[]);
+    state.ensure_workspace_exists(1, 0);
+    state.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(frozen.window_id, Some(320))
+        .unwrap();
+    state
+        .injected_window_info
+        .insert(frozen.window_id, make_test_window_info(frozen.window_id));
+    state
+        .managed_lifetime_tokens
+        .insert(frozen.window_id, frozen.token);
+    state.config.overview.layout = crate::config::OverviewLayout::Strip;
+    state.previous_focused_hwnd = Some(frozen.window_id);
+    frozen.pause();
+
+    let start = Instant::now();
+    state.show_overview();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(state.overview_open);
+    assert!(state.pending_unresponsive_focus.is_none());
+
+    state.activate_overview_window(frozen.window_id);
+    assert!(state.pending_unresponsive_focus.is_none());
+
+    state.close_strip(false);
+    assert!(!state.overview_open);
+    let pending = state
+        .pending_unresponsive_focus
+        .expect("closing strip onto frozen window should retain pending retry");
+    assert_eq!(pending.window_id, frozen.window_id);
+}

@@ -210,7 +210,11 @@ impl ModifierDragWorker {
                     self.abort(hwnd, generation);
                     return;
                 }
-                if modifier_drag_stopped() {
+                if modifier_drag_stopped()
+                    || overview_blocks_modifier_drag()
+                    || MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) != generation
+                {
+                    self.abort(hwnd, generation);
                     return;
                 }
                 let _ = crate::focus::set_foreground_window_checked(hwnd, Some(identity));
@@ -525,9 +529,16 @@ pub fn stop_modifier_drag() {
     }
 }
 
-/// End a drag whose release will not be seen, as after a locked session or
-/// sleep, without treating it as a drop.
-pub(crate) fn cancel_active_modifier_drag() {
+fn overview_blocks_modifier_drag() -> bool {
+    crate::overview_strip::takes_wheel() || crate::overview::INPUT_SESSION.target().is_some()
+}
+
+/// End a drag whose release will not be seen, as after a locked session,
+/// sleep, or opening the overview, without treating it as a drop or stopping
+/// future drags.
+pub fn cancel_active_modifier_drag() {
+    MODIFIER_DRAG_GENERATION.fetch_add(1, Ordering::AcqRel);
+    MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::Release);
     SWALLOW_MODIFIER_PRIMARY_UP.store(false, Ordering::Release);
     let hwnd = MODIFIER_DRAG_HWND.swap(0, Ordering::AcqRel);
     if hwnd != 0 {
@@ -588,6 +599,9 @@ fn drag_target_window(
 /// Returns true when the press should be swallowed; subsequent mouse moves
 /// reposition the window on a worker thread until the primary button is released.
 fn try_start_modifier_drag(pt: POINT) -> bool {
+    if overview_blocks_modifier_drag() {
+        return false;
+    }
     let Some(configured) = configured_drag_modifier() else {
         return false;
     };
@@ -639,7 +653,7 @@ fn begin_modifier_drag(
     held: HeldModifiers,
     capture: Option<crate::event_hooks::MoveStartCapture>,
 ) -> bool {
-    if modifier_drag_stopped() {
+    if modifier_drag_stopped() || overview_blocks_modifier_drag() {
         return false;
     }
     let generation = MODIFIER_DRAG_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2300,5 +2314,91 @@ mod tests {
         }
         set_keyboard_observer_installed(keyboard_generation, false);
         set_mouse_observer_installed(mouse_generation, false);
+    }
+
+    #[test]
+    fn strip_overview_blocks_modifier_drag_start_and_cancels_active_drag() {
+        let _sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fake = FakeDragWorker::install();
+        let events = EventCapture::install();
+        let _recording = crate::window_ops::isolate_current_thread();
+        let window = ClampingWindow::new();
+        let identity = identity_of(window.id()).unwrap();
+        struct ResetOpen;
+        impl Drop for ResetOpen {
+            fn drop(&mut self) {
+                crate::overview_strip::set_open_for_test(false);
+            }
+        }
+        let _reset = ResetOpen;
+        set_drag_modifier("Win");
+        assert!(begin_modifier_drag(
+            window.id(),
+            identity,
+            POINT { x: 10, y: 20 },
+            (0, 0),
+            HeldModifiers::default(),
+            None,
+        ));
+        let Ok(ModifierDragCmd::Start { hwnd, .. }) = fake.commands.try_recv() else {
+            panic!("expected Start");
+        };
+        assert_eq!(hwnd, window.id());
+        assert!(is_any_modifier_drag_active());
+
+        cancel_active_modifier_drag();
+        assert!(!is_any_modifier_drag_active());
+        assert!(!modifier_drag_stopped());
+        assert!(matches!(
+            fake.commands.try_recv(),
+            Ok(ModifierDragCmd::End {
+                hwnd,
+                endpoint: DragEndpoint {
+                    past_threshold: false,
+                    ..
+                },
+            }) if hwnd == window.id()
+        ));
+
+        crate::overview_strip::set_open_for_test(true);
+        assert!(!try_start_modifier_drag(POINT { x: 10, y: 20 }));
+        assert!(!begin_modifier_drag(
+            window.id(),
+            identity,
+            POINT { x: 10, y: 20 },
+            (0, 0),
+            HeldModifiers::default(),
+            None,
+        ));
+
+        // Simulate a Start already queued for a live owned window before the strip opened.
+        let generation = MODIFIER_DRAG_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        MODIFIER_DRAG_HWND.store(window.id(), Ordering::Release);
+        let mut worker = ModifierDragWorker::new();
+        worker.handle(ModifierDragCmd::Start {
+            hwnd: window.id(),
+            identity,
+            held: HeldModifiers::default(),
+            generation,
+            start_pos: (0, 0),
+            press: (10, 20),
+            capture: None,
+        });
+        assert!(!is_any_modifier_drag_active());
+        assert_eq!(events.drag_end(), (window.id(), None));
+
+        // After the strip closes, modifier drags work again.
+        crate::overview_strip::set_open_for_test(false);
+        assert!(begin_modifier_drag(
+            window.id(),
+            identity,
+            POINT { x: 10, y: 20 },
+            (0, 0),
+            HeldModifiers::default(),
+            None,
+        ));
+        assert!(is_any_modifier_drag_active());
     }
 }
