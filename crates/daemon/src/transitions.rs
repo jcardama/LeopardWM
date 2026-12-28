@@ -189,7 +189,9 @@ impl AppState {
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
         if self.reduce_motion {
-            self.prepare_layout_geometry();
+            if self.config.layout.auto_column_width {
+                self.prepare_layout_geometry();
+            }
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -206,7 +208,9 @@ impl AppState {
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
         if self.reduce_motion {
-            self.prepare_layout_geometry();
+            if self.config.layout.auto_column_width {
+                self.prepare_layout_geometry();
+            }
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -229,7 +233,9 @@ impl AppState {
         allow_ghosts: bool,
     ) {
         // Finalize target geometry before ghosts capture it or interpolation begins.
-        self.prepare_layout_geometry();
+        if self.config.layout.auto_column_width {
+            self.prepare_layout_geometry();
+        }
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
         // sources, and tells the worker to abort the fade.

@@ -983,6 +983,7 @@ impl Workspace {
         if self.single_column_full_width != enabled {
             for row in &mut self.rows {
                 *row.single_column_manual.get_mut() = None;
+                row.auto_width_signature = None;
             }
         }
         self.single_column_full_width = enabled;

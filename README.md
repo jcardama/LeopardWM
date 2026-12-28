@@ -176,7 +176,13 @@ row's arrangement; newly opened columns use the configured default width.
 Use **Ctrl+Alt+0** (`lwm equalize-widths`) to clear manual widths in the focused
 row and reapply automatic widths. With automatic sizing disabled, the command
 keeps its usual equalization behavior. Floating and minimized-only windows do
-not count as active columns.
+not count as active columns. When `single_column_full_width = true` is also
+enabled, a row's lone active column fills the viewport without overwriting its
+stored width—even when the first `auto_column_widths` fraction is less than
+`1.0`—unless it is explicitly resized while alone. With multiple active
+columns, automatic sizing still applies while respecting manual widths, and
+**Ctrl+Alt+0** (`lwm equalize-widths`) clears both the manual width state and
+the single-column fill pause in the focused row.
 
 A `window_rules` `column_width` applied to a new standalone column also takes
 priority over automatic sizing until the row is reset. When a window joins an

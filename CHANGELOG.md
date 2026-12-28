@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## Unreleased
+
+### Features
+
+- **Columns can now be sized automatically by active column count per row.** Set `auto_column_width = true` and `auto_column_widths` under `[layout]` (defaults to `[1.0, 0.5, 0.3333333333333333]`). Manually resized columns preserve their row until **Ctrl+Alt+0** (`lwm equalize-widths`) resets it, and when `single_column_full_width = true` is also enabled, a lone active column fills without overwriting its stored width. Thanks to @vkravets for the contribution. (#257)
+
 ## 0.4.7
 
 ### Features
