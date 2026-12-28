@@ -495,7 +495,10 @@ impl AppState {
     /// and following that would undo the navigation. Put the one marked last next.
     fn line_up_strip_focus(&self, last: &StripModel) {
         let interrupted_by = self.os_foreground();
-        if interrupted_by.is_none_or(|hwnd| self.find_window_workspace(hwnd).is_some()) {
+        if interrupted_by.is_none_or(|hwnd| {
+            self.find_window_workspace(hwnd).is_some()
+                || leopardwm_platform_win32::is_shell_desktop_window(hwnd)
+        }) {
             return;
         }
         let active = (
@@ -2319,5 +2322,82 @@ mod tests {
         assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(wid));
         open(&mut state);
         assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(wid));
+    }
+
+    #[test]
+    fn dismissing_for_shell_desktop_skips_line_up() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+        let create = |class| unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!("strip dismiss fixture"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let worker_hwnd = create(w!("WorkerW")).unwrap_or_else(|_| unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: w!("WorkerW"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            create(w!("WorkerW")).unwrap()
+        });
+        let _worker = OwnedWindow(worker_hwnd);
+        let worker_id = worker_hwnd.0 as usize as u64;
+        assert!(leopardwm_platform_win32::is_shell_desktop_window(worker_id));
+
+        let other_hwnd = create(w!("STATIC")).unwrap();
+        let _other = OwnedWindow(other_hwnd);
+        let other_id = other_hwnd.0 as usize as u64;
+        assert!(!leopardwm_platform_win32::is_shell_desktop_window(other_id));
+
+        let mut state = navigation_state();
+        for index in [1, 4] {
+            open(&mut state);
+            command(&mut state, IpcCommand::SwitchWorkspace { index });
+            state.previous_focused_hwnd = None;
+            state.injected_foreground_hwnd = Some(Some(worker_id));
+            assert!(state.dismiss_strip());
+            assert!(LINED_UP.take().is_empty(), "workspace index {index}");
+        }
+
+        open(&mut state);
+        command(&mut state, IpcCommand::SwitchWorkspace { index: 1 });
+        state.previous_focused_hwnd = None;
+        state.injected_foreground_hwnd = Some(Some(other_id));
+        assert!(state.dismiss_strip());
+        assert_eq!(LINED_UP.take(), [Some(101)]);
     }
 }

@@ -727,12 +727,10 @@ impl AppState {
             WindowEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
             WindowEvent::ModifierDragEnd(hwnd, Some(drop)) => {
                 if self.overview_open {
-                    if self.active_drag_is_modifier
-                        && self.drag_state.as_ref().is_some_and(|d| d.hwnd == hwnd)
-                    {
-                        self.cancel_modifier_drag(hwnd);
-                    }
-                } else {
+                    self.cancel_modifier_drag(hwnd);
+                } else if self.active_drag_is_modifier
+                    || self.drag_state.as_ref().is_none_or(|d| d.hwnd != hwnd)
+                {
                     self.finish_window_drag(hwnd, Some(drop));
                 }
             }
@@ -3806,17 +3804,20 @@ impl AppState {
     }
 
     pub(crate) fn cancel_modifier_drag(&mut self, hwnd: u64) {
-        if self
+        let matching = self
             .drag_state
             .as_ref()
-            .is_none_or(|drag| drag.hwnd != hwnd)
-        {
+            .is_some_and(|drag| drag.hwnd == hwnd);
+        if matching && !self.active_drag_is_modifier {
             return;
         }
-        self.active_drag_is_modifier = false;
         if leopardwm_platform_win32::is_valid_window(hwnd) {
             leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
         }
+        if !matching {
+            return;
+        }
+        self.active_drag_is_modifier = false;
         leopardwm_platform_win32::disarm_drag_float();
         let drag = self.drag_state.take().unwrap();
         self.pending_drag_hint = Some(DragHintAction::Hide);
@@ -6272,6 +6273,7 @@ mod failed_drop_lookup_tests {
         let last = TestWindow::new();
         let target = TestWindow::new();
         let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        state.active_drag_is_modifier = true;
         state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
         state
             .focused_workspace_mut()
@@ -6307,6 +6309,7 @@ mod failed_drop_lookup_tests {
         let last = TestWindow::new();
         let target = TestWindow::new();
         let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        state.active_drag_is_modifier = true;
         state.handle_window_event(WindowEvent::ModifierDragEnd(dragged.id(), None));
         let ws = state.focused_workspace().unwrap();
         assert!(state.drag_state.is_none());
@@ -6365,6 +6368,70 @@ mod failed_drop_lookup_tests {
             ws.columns()[0].height_weights(),
             expected_weights.as_slice()
         );
+    }
+
+    #[test]
+    fn stale_modifier_end_restores_dwm_without_touching_native_drag() {
+        if crate::tests::run_in_placement_test_process(
+            "event_handler::failed_drop_lookup_tests::stale_modifier_end_restores_dwm_without_touching_native_drag",
+        ) {
+            return;
+        }
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+        let dwm_ops = || -> u64 {
+            leopardwm_platform_win32::window_ops::snapshot()
+                .sites
+                .iter()
+                .filter(|s| s.site == "placement::set_dwm_transitions_disabled")
+                .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+                .sum()
+        };
+        let dragged = TestWindow::new();
+        let hwnd = dragged.id();
+        let mut state = modifier_drag_state();
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(hwnd, Some(600))
+            .unwrap();
+        let drop_info = Some(ModifierDragDrop {
+            rect: Rect::new(0, 0, 400, 300),
+            cursor: (20, 20),
+            shift_held: false,
+        });
+
+        // After a workspace switch takes drag_state, ModifierDragEnd(None)
+        // still restores DWM transitions.
+        start_modifier_drag(&mut state, hwnd);
+        state.cancel_drag_for_workspace_switch();
+        assert!(state.drag_state.is_none());
+        let before = dwm_ops();
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, None));
+        assert!(dwm_ops() > before);
+
+        // During overview, ModifierDragEnd(Some) with no active drag_state
+        // also restores DWM transitions.
+        state.overview_open = true;
+        let before = dwm_ops();
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop_info));
+        assert!(dwm_ops() > before);
+
+        // An active native drag on the same HWND is never touched by either
+        // stale ModifierDragEnd variant (in or out of overview).
+        state.overview_open = false;
+        state.handle_window_event(WindowEvent::MoveSizeStart(hwnd, None));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        let before = dwm_ops();
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, None));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        assert_eq!(dwm_ops(), before);
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop_info));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        assert_eq!(dwm_ops(), before);
+        state.overview_open = true;
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop_info));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        assert_eq!(dwm_ops(), before);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
