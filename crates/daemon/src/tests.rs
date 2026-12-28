@@ -11197,6 +11197,50 @@ fn modifier_drag_start_near_resize_border_is_classified_as_move() {
 }
 
 #[test]
+fn modifier_drag_of_a_frozen_window_ends_without_waiting_for_it() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    // Never resumed, so its thread does not pump messages.
+    let frozen = display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    let hwnd = frozen.window_id;
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    state.reduce_motion = true;
+    state.paused = false;
+    state
+        .injected_window_info
+        .insert(200, make_test_window_info(200));
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(hwnd, Some(600)).unwrap();
+    ws.insert_window(200, Some(600)).unwrap();
+    let started = std::time::Instant::now();
+
+    state.handle_window_event(WindowEvent::MoveSizeStart(
+        hwnd,
+        Some(leopardwm_platform_win32::MoveStartCapture {
+            rect: Rect::new(100, 100, 500, 500),
+            generation: 1,
+            modifier_drag: true,
+        }),
+    ));
+    let slot = state.snapshot_layout()[&200];
+    let cursor = (slot.x + 10, slot.y + slot.height - 20);
+    state.update_drag_hint_at(hwnd, cursor.0, cursor.1, 1, false);
+    state.handle_window_event(WindowEvent::ModifierDragEnd(
+        hwnd,
+        Some(leopardwm_platform_win32::ModifierDragDrop {
+            rect: Rect::new(cursor.0, cursor.1, 500, 500),
+            cursor,
+            shift_held: false,
+        }),
+    ));
+
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(state.drag_state.is_none());
+    let columns = state.focused_workspace().unwrap().columns();
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].windows(), &[200, hwnd]);
+}
+
+#[test]
 fn test_resize_narrowing_clamps_scroll_reveals_column_and_syncs_taskbar() {
     // Without the post-apply sync, an instant reduce-motion resize correction leaves
     // column 0's taskbar button hidden.

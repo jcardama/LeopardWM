@@ -96,6 +96,20 @@ impl ModifierSides {
     pub fn is_empty(self) -> bool {
         self.bits() == 0
     }
+
+    fn from_bits(bits: u8) -> Self {
+        let has = |bit: u8| bits & (1 << bit) != 0;
+        Self {
+            lctrl: has(0),
+            rctrl: has(1),
+            lalt: has(2),
+            ralt: has(3),
+            lshift: has(4),
+            rshift: has(5),
+            lwin: has(6),
+            rwin: has(7),
+        }
+    }
 }
 
 /// Physical modifier keys currently held down, sampled independently per side.
@@ -193,6 +207,18 @@ impl Modifiers {
             | (self.win as i32) << 3
             | (self.fn_mods as i32) << 4
             | (self.sides.bits() as i32) << 16
+    }
+
+    /// Inverse of [`Modifiers::bits`].
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            ctrl: bits & 1 != 0,
+            alt: bits & 2 != 0,
+            shift: bits & 4 != 0,
+            win: bits & 8 != 0,
+            fn_mods: (bits >> 4) as u16 & 0x0FFF,
+            sides: ModifierSides::from_bits((bits >> 16) as u8),
+        }
     }
 
     /// True if this binding pattern uses any side-specific constraint beyond
@@ -1078,6 +1104,127 @@ pub fn parse_vk(key: &str) -> Option<u32> {
     }
 }
 
+/// Add the Ctrl/Alt/Shift/Win modifier named by the upper-case `token`.
+/// Returns false, leaving `modifiers` unchanged, for any other token.
+fn apply_modifier_token(modifiers: &mut Modifiers, token: &str) -> bool {
+    match token {
+        "CTRL" | "CONTROL" => modifiers.ctrl = true,
+        "LCTRL" => {
+            modifiers.ctrl = true;
+            modifiers.sides.lctrl = true;
+        }
+        "RCTRL" => {
+            modifiers.ctrl = true;
+            modifiers.sides.rctrl = true;
+        }
+        "ALT" | "LALT" => {
+            modifiers.alt = true;
+            modifiers.sides.lalt = true;
+        }
+        "RALT" => {
+            modifiers.alt = true;
+            modifiers.sides.ralt = true;
+        }
+        "SHIFT" => modifiers.shift = true,
+        "LSHIFT" => {
+            modifiers.shift = true;
+            modifiers.sides.lshift = true;
+        }
+        "RSHIFT" => {
+            modifiers.shift = true;
+            modifiers.sides.rshift = true;
+        }
+        "WIN" | "SUPER" | "META" => modifiers.win = true,
+        "LWIN" => {
+            modifiers.win = true;
+            modifiers.sides.lwin = true;
+        }
+        "RWIN" => {
+            modifiers.win = true;
+            modifiers.sides.rwin = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Alt and LAlt are identical (left only) and keep existing stable IDs by
+/// leaving both Alt side bits cleared unless RAlt is also required.
+fn normalize_left_alt(modifiers: &mut Modifiers) {
+    if modifiers.sides.lalt && !modifiers.sides.ralt {
+        modifiers.sides.lalt = false;
+    }
+}
+
+/// Parse a drag modifier such as "Win" or "Alt+RShift": the hotkey modifier
+/// names (plus "Menu" for Alt) joined by `+`, without a key.
+///
+/// Returns `Some(None)` for "none" or an empty string (disabled), and `None`
+/// when any part is not a modifier. F13–F24 are not drag modifiers.
+pub fn parse_drag_modifier_string(s: &str) -> Option<Option<Modifiers>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    let mut modifiers = Modifiers::default();
+    for part in trimmed.split('+') {
+        let token = part.trim().to_ascii_uppercase();
+        let token = if token == "MENU" { "ALT" } else { &token };
+        if !apply_modifier_token(&mut modifiers, token) {
+            return None;
+        }
+    }
+    normalize_left_alt(&mut modifiers);
+    Some(Some(modifiers))
+}
+
+/// Format Ctrl/Alt/Shift/Win modifiers and their sides in the canonical form
+/// accepted by [`parse_drag_modifier_string`]. Empty modifiers format as "".
+pub fn format_modifiers(modifiers: Modifiers) -> String {
+    let sides = modifiers.sides;
+    let mut parts = Vec::new();
+    let mut push = |held: bool, left: bool, right: bool, names: [&'static str; 3]| {
+        if !held {
+            return;
+        }
+        if left {
+            parts.push(names[1]);
+        }
+        if right {
+            parts.push(names[2]);
+        }
+        if !left && !right {
+            parts.push(names[0]);
+        }
+    };
+    push(
+        modifiers.ctrl,
+        sides.lctrl,
+        sides.rctrl,
+        ["Ctrl", "LCtrl", "RCtrl"],
+    );
+    // Plain "Alt" already means left Alt, so both sides read "Alt+RAlt".
+    push(
+        modifiers.alt,
+        sides.lalt,
+        sides.ralt,
+        ["Alt", "Alt", "RAlt"],
+    );
+    push(
+        modifiers.shift,
+        sides.lshift,
+        sides.rshift,
+        ["Shift", "LShift", "RShift"],
+    );
+    push(
+        modifiers.win,
+        sides.lwin,
+        sides.rwin,
+        ["Win", "LWin", "RWin"],
+    );
+    parts.join("+")
+}
+
 /// Parse a hotkey string like "Win+Shift+H" into modifiers and virtual key code.
 ///
 /// Modifier tokens are Ctrl/Alt/Shift/Win, side-specific LCtrl/RCtrl/LAlt/RAlt/
@@ -1095,51 +1242,12 @@ pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
     let mut modifiers = Modifiers::default();
 
     for part in &parts[..parts.len() - 1] {
-        match part.to_uppercase().as_str() {
-            "CTRL" | "CONTROL" => modifiers.ctrl = true,
-            "LCTRL" => {
-                modifiers.ctrl = true;
-                modifiers.sides.lctrl = true;
-            }
-            "RCTRL" => {
-                modifiers.ctrl = true;
-                modifiers.sides.rctrl = true;
-            }
-            "ALT" | "LALT" => {
-                modifiers.alt = true;
-                modifiers.sides.lalt = true;
-            }
-            "RALT" => {
-                modifiers.alt = true;
-                modifiers.sides.ralt = true;
-            }
-            "SHIFT" => modifiers.shift = true,
-            "LSHIFT" => {
-                modifiers.shift = true;
-                modifiers.sides.lshift = true;
-            }
-            "RSHIFT" => {
-                modifiers.shift = true;
-                modifiers.sides.rshift = true;
-            }
-            "WIN" | "SUPER" | "META" => modifiers.win = true,
-            "LWIN" => {
-                modifiers.win = true;
-                modifiers.sides.lwin = true;
-            }
-            "RWIN" => {
-                modifiers.win = true;
-                modifiers.sides.rwin = true;
-            }
-            other => modifiers.fn_mods |= parse_vk(other).and_then(fn_mod_bit)?,
+        let token = part.to_uppercase();
+        if !apply_modifier_token(&mut modifiers, &token) {
+            modifiers.fn_mods |= parse_vk(&token).and_then(fn_mod_bit)?;
         }
     }
-
-    // Alt and LAlt are identical (left only) and keep existing stable IDs by
-    // leaving both Alt side bits cleared unless RAlt is also required.
-    if modifiers.sides.lalt && !modifiers.sides.ralt {
-        modifiers.sides.lalt = false;
-    }
+    normalize_left_alt(&mut modifiers);
 
     let key = parts.last()?;
     let vk = parse_vk(key)?;
@@ -1769,6 +1877,50 @@ mod tests {
             "RCtrl",
         ] {
             assert!(parse_hotkey_string(rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn drag_modifier_names_parse_format_and_round_trip() {
+        for (input, canonical) in [
+            ("ctrl", "Ctrl"),
+            ("Control", "Ctrl"),
+            ("LCtrl", "LCtrl"),
+            ("rctrl", "RCtrl"),
+            ("lctrl+RCtrl", "LCtrl+RCtrl"),
+            ("Ctrl+LCtrl", "LCtrl"),
+            ("Alt", "Alt"),
+            ("LAlt", "Alt"),
+            ("menu", "Alt"),
+            ("RAlt", "RAlt"),
+            ("RAlt+LAlt", "Alt+RAlt"),
+            ("Shift", "Shift"),
+            ("LShift", "LShift"),
+            ("RSHIFT", "RShift"),
+            ("win", "Win"),
+            ("Super", "Win"),
+            ("Meta", "Win"),
+            ("LWin", "LWin"),
+            ("RWin", "RWin"),
+            (" shift + alt ", "Alt+Shift"),
+            ("rwin+rshift+ralt+rctrl", "RCtrl+RAlt+RShift+RWin"),
+        ] {
+            let modifiers = parse_drag_modifier_string(input)
+                .flatten()
+                .unwrap_or_else(|| panic!("rejected {input:?}"));
+            assert_eq!(format_modifiers(modifiers), canonical, "{input:?}");
+            assert_eq!(parse_drag_modifier_string(canonical), Some(Some(modifiers)));
+            assert_eq!(Modifiers::from_bits(modifiers.bits()), modifiers);
+            assert_ne!(modifiers.bits(), 0, "zero is reserved for disabled");
+        }
+        for disabled in ["", "  ", "none", "NONE"] {
+            assert_eq!(parse_drag_modifier_string(disabled), Some(None));
+        }
+        for invalid in [
+            "F1", "F13", "F24", "Win+F13", "Win+H", "Banana", "Ctrl+", "+Win", "Win++Alt",
+            "Win+none", "LMenu",
+        ] {
+            assert_eq!(parse_drag_modifier_string(invalid), None, "{invalid:?}");
         }
     }
 

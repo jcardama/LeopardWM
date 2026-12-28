@@ -177,7 +177,8 @@
         },
         "drag_modifier": {
           "default": "none",
-          "description": "Hold these keys (for example \"Win\" or \"Alt+Shift\") and drag with the\nprimary mouse button anywhere inside a window to move it, instead of\ngrabbing the title bar. \"none\" disables it.",
+          "description": "Hold these keys (for example \"Win\" or \"Alt+Shift\") and drag with the\nprimary mouse button anywhere inside a window to move it, instead of\ngrabbing the title bar. Takes the hotkey modifier names, including\none-sided ones such as \"RWin\"; \"Alt\" means left Alt. \"none\" disables it.",
+          "pattern": "^\\s*(?:([Nn][Oo][Nn][Ee])|([Cc][Tt][Rr][Ll]|[Cc][Oo][Nn][Tt][Rr][Oo][Ll]|[Ll][Cc][Tt][Rr][Ll]|[Rr][Cc][Tt][Rr][Ll]|[Aa][Ll][Tt]|[Mm][Ee][Nn][Uu]|[Ll][Aa][Ll][Tt]|[Rr][Aa][Ll][Tt]|[Ss][Hh][Ii][Ff][Tt]|[Ll][Ss][Hh][Ii][Ff][Tt]|[Rr][Ss][Hh][Ii][Ff][Tt]|[Ww][Ii][Nn]|[Ss][Uu][Pp][Ee][Rr]|[Mm][Ee][Tt][Aa]|[Ll][Ww][Ii][Nn]|[Rr][Ww][Ii][Nn])(?:\\s*\\+\\s*([Cc][Tt][Rr][Ll]|[Cc][Oo][Nn][Tt][Rr][Oo][Ll]|[Ll][Cc][Tt][Rr][Ll]|[Rr][Cc][Tt][Rr][Ll]|[Aa][Ll][Tt]|[Mm][Ee][Nn][Uu]|[Ll][Aa][Ll][Tt]|[Rr][Aa][Ll][Tt]|[Ss][Hh][Ii][Ff][Tt]|[Ll][Ss][Hh][Ii][Ff][Tt]|[Rr][Ss][Hh][Ii][Ff][Tt]|[Ww][Ii][Nn]|[Ss][Uu][Pp][Ee][Rr]|[Mm][Ee][Tt][Aa]|[Ll][Ww][Ii][Nn]|[Rr][Ww][Ii][Nn]))*)?\\s*$",
           "type": "string"
         },
         "fixed_size_windows": {

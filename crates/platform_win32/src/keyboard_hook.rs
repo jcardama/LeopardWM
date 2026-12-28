@@ -441,21 +441,26 @@ pub(crate) fn mask_focus_lock(vk: u32) {
 
 /// Mask a held Win or Alt key so releasing it after a swallowed mouse chord
 /// does not open the Start menu or activate a window's menu bar.
-pub(crate) fn mask_modifier_key(vk: u32) {
-    if vk != VK_MENU as u32 && vk != VK_LWIN as u32 {
-        return;
-    }
-    let down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
-    let live = Modifiers {
-        ctrl: down(VK_CONTROL),
-        alt: down(VK_MENU),
-        shift: down(VK_SHIFT),
-        win: down(VK_LWIN) || down(VK_RWIN),
-        fn_mods: 0,
-        ..Default::default()
-    };
-    if let Some(mask) = focus_lock_mask(vk, true, live) {
+pub(crate) fn mask_modifier_key(held: HeldModifiers) {
+    if let Some(mask) = menu_mask_for_held(held) {
         unsafe { send_menu_mask(mask) };
+    }
+}
+
+/// Sample the physical Ctrl/Alt/Shift/Win keys per side. F13–F24 are left
+/// clear: only the keyboard hook can track them.
+pub(crate) fn held_modifiers() -> HeldModifiers {
+    let down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
+    HeldModifiers {
+        lctrl: down(VK_LCONTROL),
+        rctrl: down(VK_RCONTROL),
+        lalt: down(VK_LMENU),
+        ralt: down(VK_RMENU),
+        lshift: down(VK_LSHIFT),
+        rshift: down(VK_RSHIFT),
+        lwin: down(VK_LWIN),
+        rwin: down(VK_RWIN),
+        fn_mods: 0,
     }
 }
 
@@ -931,17 +936,7 @@ unsafe fn keyboard_ll_hook_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> 
     // looks the overview up again once matching is done.
     let overview_open_at_match = crate::overview::input_target().is_some();
     let held = if msg == KeyMsg::Down {
-        HeldModifiers {
-            lctrl: GetAsyncKeyState(VK_LCONTROL) < 0,
-            rctrl: GetAsyncKeyState(VK_RCONTROL) < 0,
-            lalt: GetAsyncKeyState(VK_LMENU) < 0,
-            ralt: GetAsyncKeyState(VK_RMENU) < 0,
-            lshift: GetAsyncKeyState(VK_LSHIFT) < 0,
-            rshift: GetAsyncKeyState(VK_RSHIFT) < 0,
-            lwin: GetAsyncKeyState(VK_LWIN) < 0,
-            rwin: GetAsyncKeyState(VK_RWIN) < 0,
-            fn_mods: 0,
-        }
+        held_modifiers()
     } else {
         HeldModifiers::default()
     };

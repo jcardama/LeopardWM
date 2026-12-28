@@ -180,6 +180,22 @@ fn focus_lock_modifiers() -> Vec<String> {
     values
 }
 
+/// Modifier names accepted in `behavior.drag_modifier`.
+const DRAG_MODIFIER_NAMES: &[&str] = &[
+    "ctrl", "control", "lctrl", "rctrl", "alt", "menu", "lalt", "ralt", "shift", "lshift",
+    "rshift", "win", "super", "meta", "lwin", "rwin",
+];
+
+/// "none", nothing, or modifier names joined by `+`, in any case.
+fn drag_modifier_pattern() -> String {
+    let names: Vec<String> = DRAG_MODIFIER_NAMES.iter().map(|s| s.to_string()).collect();
+    let name = variant_regex(&names, false);
+    let name = name.trim_start_matches('^').trim_end_matches('$');
+    let none = variant_regex(&["none".to_string()], false);
+    let none = none.trim_start_matches('^').trim_end_matches('$');
+    format!(r"^\s*(?:{none}|{name}(?:\s*\+\s*{name})*)?\s*$")
+}
+
 fn variant_regex(values: &[String], sep_flexible: bool) -> String {
     let alts: Vec<String> = values
         .iter()
@@ -579,6 +595,8 @@ fn apply_field_constraints(defs: &mut Map<String, Value>) {
         prop_mut(defs, "BehaviorConfig", "focus_lock_modifier"),
         &focus_lock_modifiers(),
     );
+    prop_mut(defs, "BehaviorConfig", "drag_modifier")
+        .insert("pattern".into(), json!(drag_modifier_pattern()));
 }
 
 fn apply_legacy_and_conditionals(defs: &mut Map<String, Value>) {
@@ -1132,6 +1150,31 @@ fn config_schema_matches_runtime_rules() {
                 true,
             );
         }
+    }
+    let combined = DRAG_MODIFIER_NAMES.join(" + ");
+    for value in DRAG_MODIFIER_NAMES
+        .iter()
+        .copied()
+        .chain([combined.as_str(), "none", "", " "])
+    {
+        for v in [value, &value.to_ascii_uppercase()] {
+            assert_schema_and_validate(
+                &schema,
+                &format!("[behavior]\ndrag_modifier = \"{v}\"\n"),
+                "behavior.drag_modifier",
+                true,
+            );
+        }
+    }
+    for value in [
+        "F1", "F13", "Win+F24", "Win+none", "Ctrl+", "+Win", "LMenu", "Win+H",
+    ] {
+        assert_schema_and_validate(
+            &schema,
+            &format!("[behavior]\ndrag_modifier = \"{value}\"\n"),
+            "behavior.drag_modifier",
+            false,
+        );
     }
     for loc in supported_locales() {
         assert_schema_and_validate(

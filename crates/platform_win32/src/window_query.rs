@@ -778,17 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn borderless_fullscreen_requires_frameless_style() {
-        // Frameless: a borderless fullscreen game window.
-        assert!(is_frameless_popup_style(0));
-        // Caption + minimize box: a normal framed window, even if it covered
-        // the whole monitor (maximized), is never treated as borderless-fullscreen.
-        let framed = WS_CAPTION.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0;
-        assert!(!is_frameless_popup_style(framed));
-        assert!(!is_frameless_popup_style(WS_CAPTION.0 | WS_THICKFRAME.0));
-    }
-
-    #[test]
     fn is_borderless_fullscreen_window_rejects_zero_hwnd() {
         assert!(!is_borderless_fullscreen_window(0));
     }

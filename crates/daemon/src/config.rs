@@ -925,7 +925,8 @@ pub struct BehaviorConfig {
 
     /// Hold these keys (for example "Win" or "Alt+Shift") and drag with the
     /// primary mouse button anywhere inside a window to move it, instead of
-    /// grabbing the title bar. "none" disables it.
+    /// grabbing the title bar. Takes the hotkey modifier names, including
+    /// one-sided ones such as "RWin"; "Alt" means left Alt. "none" disables it.
     #[serde(default = "default_drag_modifier")]
     pub drag_modifier: String,
 
@@ -1170,41 +1171,12 @@ fn validate_drag_modifier(behavior: &mut BehaviorConfig, warnings: &mut Vec<Conf
 }
 
 fn normalize_drag_modifier(modifier: &str) -> Option<String> {
-    let trimmed = modifier.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return Some("none".to_string());
-    }
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut win = false;
-    for part in trimmed.split('+') {
-        match part.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "menu" => alt = true,
-            "shift" => shift = true,
-            "win" | "super" => win = true,
-            _ => return None,
-        }
-    }
-    let mut parts = Vec::with_capacity(4);
-    if ctrl {
-        parts.push("Ctrl");
-    }
-    if alt {
-        parts.push("Alt");
-    }
-    if shift {
-        parts.push("Shift");
-    }
-    if win {
-        parts.push("Win");
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("+"))
-    }
+    Some(
+        match leopardwm_platform_win32::parse_drag_modifier_string(modifier)? {
+            Some(modifiers) => leopardwm_platform_win32::format_modifiers(modifiers),
+            None => default_drag_modifier(),
+        },
+    )
 }
 
 fn default_active_border_color() -> String {
@@ -3102,6 +3074,10 @@ mod tests {
             ("shift + alt", "Alt+Shift"),
             ("Ctrl+Alt", "Ctrl+Alt"),
             ("win+ctrl", "Ctrl+Win"),
+            ("meta", "Win"),
+            ("LAlt", "Alt"),
+            ("ralt+lctrl", "LCtrl+RAlt"),
+            ("rwin+rshift", "RShift+RWin"),
         ] {
             let mut config: Config =
                 toml::from_str(&format!("[behavior]\ndrag_modifier = \"{input}\"")).unwrap();
@@ -3113,7 +3089,7 @@ mod tests {
             assert_eq!(config.behavior.drag_modifier, expected, "{input:?}");
         }
 
-        for invalid in ["banana", "Win+Banana", "Win+none", "Ctrl+"] {
+        for invalid in ["banana", "Win+Banana", "Win+none", "Ctrl+", "F13", "Win+H"] {
             let mut config: Config =
                 toml::from_str(&format!("[behavior]\ndrag_modifier = \"{invalid}\"")).unwrap();
             let warnings = config.validate();

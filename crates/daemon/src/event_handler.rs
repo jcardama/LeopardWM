@@ -6315,6 +6315,289 @@ mod failed_drop_lookup_tests {
         );
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Release {
+        Drop,
+        ShiftDrop,
+        Cancel,
+    }
+
+    fn modifier_drag_state() -> AppState {
+        let monitor = MonitorInfo {
+            monitor_path: None,
+            id: 1,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: 1.0,
+        };
+        let mut config = config::Config::default();
+        config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        let mut state = AppState::new_with_config(config, vec![monitor]);
+        state.reduce_motion = true;
+        state.paused = false;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        state
+    }
+
+    fn start_modifier_drag(state: &mut AppState, hwnd: u64) {
+        state.handle_window_event(WindowEvent::MoveSizeStart(
+            hwnd,
+            Some(leopardwm_platform_win32::MoveStartCapture {
+                rect: Rect::new(0, 0, 200, 100),
+                generation: 1,
+                modifier_drag: true,
+            }),
+        ));
+        assert_eq!(state.drag_state.as_ref().map(|drag| drag.hwnd), Some(hwnd));
+    }
+
+    fn release_modifier_drag(state: &mut AppState, hwnd: u64, cursor: (i32, i32), how: Release) {
+        let drop = (how != Release::Cancel).then(|| ModifierDragDrop {
+            rect: Rect::new(cursor.0 - 100, cursor.1 - 50, 200, 100),
+            cursor,
+            shift_held: how == Release::ShiftDrop,
+        });
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop));
+        assert!(state.drag_state.is_none());
+        assert!(!state
+            .focused_workspace()
+            .unwrap()
+            .contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+
+    fn row_columns(state: &AppState, row: usize) -> Vec<Vec<u64>> {
+        state
+            .focused_workspace()
+            .unwrap()
+            .columns_for_row(row)
+            .iter()
+            .map(|column| column.windows().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn modifier_drag_from_stacked_and_tabbed_columns_previews_drops_and_cancels() {
+        for tabbed in [false, true] {
+            for how in [Release::Drop, Release::ShiftDrop, Release::Cancel] {
+                let dragged = TestWindow::new();
+                let peer = TestWindow::new();
+                let target = TestWindow::new();
+                let (dragged, peer, target) = (dragged.id(), peer.id(), target.id());
+                // Kept alive for the whole case: the daemon validates handles.
+                let mut state = modifier_drag_state();
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(dragged, Some(600)).unwrap();
+                ws.insert_window_in_column(peer, 0).unwrap();
+                ws.insert_window(target, Some(600)).unwrap();
+                if tabbed {
+                    ws.columns_mut()[0].set_tabbed(0);
+                }
+                ws.focus_window(dragged).unwrap();
+                state.apply_layout().unwrap();
+                let slot = state.snapshot_layout()[&target];
+                let cursor = (slot.x + slot.width * 3 / 4, slot.y + slot.height - 20);
+
+                start_modifier_drag(&mut state, dragged);
+                state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, false);
+                assert!(state
+                    .focused_workspace()
+                    .unwrap()
+                    .contains_window(DRAG_PLACEHOLDER_HWND));
+                release_modifier_drag(&mut state, dragged, cursor, how);
+
+                let expected = match how {
+                    Release::Drop => vec![vec![peer], vec![target, dragged]],
+                    Release::ShiftDrop => vec![vec![target], vec![dragged, peer]],
+                    Release::Cancel => vec![vec![dragged, peer], vec![target]],
+                };
+                assert_eq!(row_columns(&state, 0), expected, "{tabbed} {how:?}");
+                if how != Release::Drop {
+                    let ws = state.focused_workspace().unwrap();
+                    let (_, column, _) = ws.find_window_location_rc(dragged).unwrap();
+                    let column = &ws.columns()[column];
+                    assert_eq!(column.is_tabbed(), tabbed, "{how:?}");
+                    assert_eq!(column.active_tab_idx(), tabbed.then_some(0), "{how:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn modifier_drag_keeps_manual_width_under_automatic_sizing() {
+        for how in [Release::Drop, Release::ShiftDrop, Release::Cancel] {
+            let windows = [TestWindow::new(), TestWindow::new(), TestWindow::new()];
+            let [dragged, second, third] = windows.each_ref().map(TestWindow::id);
+            let mut state = modifier_drag_state();
+            state.config.layout.auto_column_width = true;
+            state.config.layout.auto_column_widths = [0.8, 0.5, 0.25];
+            let ws = state.focused_workspace_mut().unwrap();
+            for id in [dragged, second, third] {
+                ws.insert_window(id, Some(400)).unwrap();
+            }
+            state.apply_layout().unwrap();
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.focus_window(dragged).unwrap();
+            ws.set_column_width(0, 500).unwrap();
+            state.apply_layout().unwrap();
+            let widths = |state: &AppState| -> Vec<i32> {
+                let ws = state.focused_workspace().unwrap();
+                ws.columns().iter().map(|column| column.width()).collect()
+            };
+            let before = widths(&state);
+            assert_eq!(before[0], 500);
+            let layout = state.snapshot_layout();
+            let cursor = match how {
+                Release::ShiftDrop => (
+                    layout[&third].x + layout[&third].width * 3 / 4,
+                    layout[&third].y + 300,
+                ),
+                _ => (layout[&second].x + 10, layout[&second].y + 300),
+            };
+
+            start_modifier_drag(&mut state, dragged);
+            // Shift+drag reorders live; a plain drag previews a merge.
+            state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, how == Release::ShiftDrop);
+            release_modifier_drag(&mut state, dragged, cursor, how);
+
+            let ws = state.focused_workspace().unwrap();
+            match how {
+                Release::Drop => {
+                    assert_eq!(row_columns(&state, 0), [vec![dragged, second], vec![third]]);
+                    assert!(!ws.manual_width_for_window(dragged));
+                    let half = ws.visible_width(state.viewport_width_for(1)) / 2;
+                    assert!(widths(&state).iter().all(|w| (w - half).abs() <= 20));
+                }
+                Release::ShiftDrop => {
+                    assert_eq!(
+                        row_columns(&state, 0),
+                        [vec![second], vec![third], vec![dragged]]
+                    );
+                    assert!(ws.manual_width_for_window(dragged));
+                    assert_eq!(widths(&state), [before[1], before[2], 500]);
+                }
+                Release::Cancel => {
+                    assert!(ws.manual_width_for_window(dragged));
+                    assert_eq!(widths(&state), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn modifier_drag_of_a_lone_filled_column_keeps_stored_widths() {
+        for how in [Release::Drop, Release::ShiftDrop, Release::Cancel] {
+            let windows = [TestWindow::new(), TestWindow::new()];
+            let [dragged, other] = windows.each_ref().map(TestWindow::id);
+            let mut state = modifier_drag_state();
+            state.config.layout.auto_column_width = true;
+            state.config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+            state.config.layout.single_column_full_width = true;
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.set_single_column_full_width(true);
+            ws.set_row_layout(&[0.5, 0.5]);
+            ws.insert_window_in_row(dragged, 0, None).unwrap();
+            ws.insert_window_in_row(other, 1, None).unwrap();
+            state.apply_layout().unwrap();
+            let viewport = state.layout_viewport(1);
+            let geometry = |state: &AppState, id: u64| -> (i32, i32) {
+                let ws = state.focused_workspace().unwrap();
+                let (row, column, _) = ws.find_window_location_rc(id).unwrap();
+                let placed = ws.compute_placements_animated(viewport);
+                let placed = placed.iter().find(|p| p.window_id == id).unwrap();
+                (
+                    ws.column_for_row(row, column).unwrap().width(),
+                    placed.rect.width,
+                )
+            };
+            let filled = state
+                .focused_workspace()
+                .unwrap()
+                .visible_width(viewport.width);
+            let (dragged_stored, _) = geometry(&state, dragged);
+            let (other_stored, other_shown) = geometry(&state, other);
+            assert_eq!(other_shown, filled);
+            assert_ne!(dragged_stored, filled);
+            let slot = state.snapshot_layout()[&other];
+            let cursor = (slot.x + slot.width - 40, slot.y + slot.height - 20);
+
+            start_modifier_drag(&mut state, dragged);
+            state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, how == Release::ShiftDrop);
+            assert_eq!(geometry(&state, dragged).0, dragged_stored, "preview");
+            release_modifier_drag(&mut state, dragged, cursor, how);
+
+            match how {
+                Release::Drop => {
+                    assert_eq!(row_columns(&state, 1), [vec![other, dragged]]);
+                    assert_eq!(geometry(&state, dragged), (other_stored, filled));
+                }
+                Release::ShiftDrop => {
+                    assert_eq!(row_columns(&state, 1), [vec![other], vec![dragged]]);
+                    let (stored, shown) = geometry(&state, other);
+                    assert_eq!(stored, shown, "two columns no longer fill");
+                    assert!(shown < filled * 3 / 5);
+                }
+                Release::Cancel => {
+                    assert_eq!(row_columns(&state, 0), [vec![dragged]]);
+                    assert_eq!(row_columns(&state, 1), [vec![other]]);
+                    assert_eq!(geometry(&state, dragged), (dragged_stored, filled));
+                    assert_eq!(geometry(&state, other), (other_stored, filled));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_destroyed_during_a_modifier_drag_leaves_no_drag_behind() {
+        for destroyed_first in [true, false] {
+            for confirmed in [false, true] {
+                let dragged = TestWindow::new();
+                let peer = TestWindow::new();
+                let target = TestWindow::new();
+                let hwnd = dragged.id();
+                let mut state = modifier_drag_state();
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(hwnd, Some(600)).unwrap();
+                ws.insert_window_in_column(peer.id(), 0).unwrap();
+                ws.insert_window(target.id(), Some(600)).unwrap();
+                state.apply_layout().unwrap();
+                let slot = state.snapshot_layout()[&target.id()];
+                let cursor = (slot.x + 10, slot.y + 300);
+                start_modifier_drag(&mut state, hwnd);
+                state.update_drag_hint_at(hwnd, cursor.0, cursor.1, 1, false);
+                drop(dragged);
+
+                let end = WindowEvent::ModifierDragEnd(
+                    hwnd,
+                    confirmed.then(|| ModifierDragDrop {
+                        rect: Rect::new(cursor.0, cursor.1, 200, 100),
+                        cursor,
+                        shift_held: false,
+                    }),
+                );
+                let mut events = [WindowEvent::Destroyed(hwnd), end];
+                if !destroyed_first {
+                    events.reverse();
+                }
+                for event in events {
+                    state.handle_window_event(event);
+                }
+
+                let ws = state.focused_workspace().unwrap();
+                assert!(state.drag_state.is_none());
+                assert!(!ws.contains_window(hwnd), "{destroyed_first} {confirmed}");
+                assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+                assert_eq!(
+                    row_columns(&state, 0),
+                    [vec![peer.id()], vec![target.id()]],
+                    "{destroyed_first} {confirmed}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn merge_drop_missing_monitor_restores_source_slot() {
         let dragged = TestWindow::new();
