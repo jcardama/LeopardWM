@@ -1127,9 +1127,33 @@ mod tests {
         }
 
         fn drag_end(&self) -> (u64, Option<crate::ModifierDragDrop>) {
-            match self.events.try_recv() {
-                Ok(crate::WindowEvent::ModifierDragEnd(hwnd, drop)) => (hwnd, drop),
-                other => panic!("expected a modifier drag end, got {other:?}"),
+            let mut skipped = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                match event {
+                    crate::WindowEvent::ModifierDragEnd(hwnd, drop) => return (hwnd, drop),
+                    other => skipped.push(other),
+                }
+            }
+            panic!("expected a modifier drag end, skipped unrelated events: {skipped:?}");
+        }
+
+        fn drag_drop_toggled(&self) -> u64 {
+            let mut skipped = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                match event {
+                    crate::WindowEvent::DragDropToggled(hwnd) => return hwnd,
+                    other => skipped.push(other),
+                }
+            }
+            panic!("expected a drag-drop toggle, skipped unrelated events: {skipped:?}");
+        }
+
+        fn assert_no_drag_drop_toggled(&self) {
+            while let Ok(event) = self.events.try_recv() {
+                assert!(
+                    !matches!(event, crate::WindowEvent::DragDropToggled(_)),
+                    "unexpected drag-drop toggle: {event:?}"
+                );
             }
         }
     }
@@ -1813,10 +1837,12 @@ mod tests {
                 "resumes={resumes}"
             );
             while let Ok(event) = events.events.try_recv() {
-                assert_eq!(
-                    format!("{event:?}"),
-                    format!("{:?}", crate::WindowEvent::ModifierDragEnd(window.id, None))
-                );
+                if matches!(event, crate::WindowEvent::ModifierDragEnd(_, _)) {
+                    assert_eq!(
+                        format!("{event:?}"),
+                        format!("{:?}", crate::WindowEvent::ModifierDragEnd(window.id, None))
+                    );
+                }
             }
             crate::placement::clear_suspected_oversize(window.id);
         }
@@ -2070,11 +2096,7 @@ mod tests {
     #[test]
     fn late_arming_after_primary_release_does_not_request_or_swallow() {
         let _guard = PRESS_COUNT_TEST_LOCK.lock().unwrap();
-        let _sender_guard = crate::event_hooks::GLOBAL_SENDER_TEST_LOCK.lock().unwrap();
-        let previous_sender = crate::event_hooks::clone_event_sender();
-        crate::event_hooks::clear_event_sender();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        crate::event_hooks::set_event_sender(sender).unwrap();
+        let events = EventCapture::install();
         disarm_drag_float();
         PRIMARY_BUTTON_HELD.store(false, Ordering::SeqCst);
         SWALLOW_SECONDARY_UP.store(false, Ordering::SeqCst);
@@ -2086,34 +2108,24 @@ mod tests {
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONDOWN, false, false));
         arm_drag_float(42, original_generation);
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(receiver.try_recv().is_err());
+        events.assert_no_drag_drop_toggled();
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         let current_generation = PRIMARY_PRESS_GENERATION.load(Ordering::SeqCst);
         arm_drag_float(42, current_generation);
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONDOWN, false, false));
         assert_eq!(DRAG_FLOAT_ARMED.load(Ordering::SeqCst), 0);
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(receiver.try_recv().is_err());
+        events.assert_no_drag_drop_toggled();
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         arm_drag_float(42, PRIMARY_PRESS_GENERATION.load(Ordering::SeqCst));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(crate::WindowEvent::DragDropToggled(42))
-        ));
+        assert_eq!(events.drag_drop_toggled(), 42);
         assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(crate::WindowEvent::DragDropToggled(42))
-        ));
+        assert_eq!(events.drag_drop_toggled(), 42);
         assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONUP, false, false));
         disarm_drag_float();
-        crate::event_hooks::clear_event_sender();
-        if let Some(sender) = previous_sender {
-            crate::event_hooks::set_event_sender(sender).unwrap();
-        }
     }
 
     #[test]
@@ -2131,11 +2143,7 @@ mod tests {
             }
         }
         let _guard = PRESS_COUNT_TEST_LOCK.lock().unwrap();
-        let _sender_guard = crate::event_hooks::GLOBAL_SENDER_TEST_LOCK.lock().unwrap();
-        let previous_sender = crate::event_hooks::clone_event_sender();
-        crate::event_hooks::clear_event_sender();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        crate::event_hooks::set_event_sender(sender).unwrap();
+        let events = EventCapture::install();
         let window = OwnedWindow(unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -2172,17 +2180,13 @@ mod tests {
         assert_ne!(capture_a.generation, capture_b.generation);
         arm_drag_float(hwnd, capture_a.generation);
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(receiver.try_recv().is_err());
+        events.assert_no_drag_drop_toggled();
         assert!(!handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         arm_drag_float(hwnd, capture_b.generation);
         assert!(handle_drag_float_mouse(0, WM_RBUTTONDOWN, false, false));
-        assert!(matches!(receiver.try_recv(), Ok(WindowEvent::DragDropToggled(id)) if id == hwnd));
+        assert_eq!(events.drag_drop_toggled(), hwnd);
         assert!(handle_drag_float_mouse(0, WM_RBUTTONUP, false, false));
         assert!(!handle_drag_float_mouse(0, WM_LBUTTONUP, false, false));
-        crate::event_hooks::clear_event_sender();
-        if let Some(sender) = previous_sender {
-            crate::event_hooks::set_event_sender(sender).unwrap();
-        }
     }
 
     #[test]

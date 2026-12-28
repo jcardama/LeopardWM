@@ -76,8 +76,35 @@ fn crash_report_preserves_existing_file_in_temp_root() {
 
 pub(super) fn run_in_placement_test_process(test_name: &str) -> bool {
     const CHILD_ENV: &str = "LEOPARDWM_TEST_PLACEMENT_CHILD";
+    const MAX_CONCURRENT_CHILDREN: usize = 4;
     if std::env::var(CHILD_ENV).as_deref() == Ok(test_name) {
         return false;
+    }
+    struct PlacementTestSlot;
+    impl PlacementTestSlot {
+        fn state() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+            static STATE: (std::sync::Mutex<usize>, std::sync::Condvar) =
+                (std::sync::Mutex::new(0), std::sync::Condvar::new());
+            &STATE
+        }
+
+        fn acquire() -> Self {
+            let (lock, cvar) = Self::state();
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *active >= MAX_CONCURRENT_CHILDREN {
+                active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+            }
+            *active += 1;
+            Self
+        }
+    }
+    impl Drop for PlacementTestSlot {
+        fn drop(&mut self) {
+            let (lock, cvar) = Self::state();
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *active -= 1;
+            cvar.notify_one();
+        }
     }
     fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -88,6 +115,7 @@ pub(super) fn run_in_placement_test_process(test_name: &str) -> bool {
         });
         receiver
     }
+    let _slot = PlacementTestSlot::acquire();
     // Other tests' native batches clear process-global parked and off-screen records.
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])

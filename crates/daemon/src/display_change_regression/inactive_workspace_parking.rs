@@ -426,6 +426,13 @@ fn follow_workspace_switch_interrupted_and_leaving_probes_once() {
 
     let mut slow_state =
         setup_two_workspace_state(&[slow.second_id], &[entering_slow.window_id], true);
+    slow_state.ensure_workspace_exists(1, 2);
+    slow_state.workspaces.get_mut(&1).unwrap()[2]
+        .insert_window(slow.first_id, Some(320))
+        .unwrap();
+    slow_state
+        .injected_window_info
+        .insert(slow.first_id, make_test_window_info(slow.first_id));
     slow_state
         .managed_lifetime_tokens
         .insert(slow.first_id, slow.first_token);
@@ -455,6 +462,13 @@ fn follow_workspace_switch_interrupted_and_leaving_probes_once() {
 
     let mut hung_state =
         setup_two_workspace_state(&[hung.second_id], &[entering_hung.window_id], true);
+    hung_state.ensure_workspace_exists(1, 2);
+    hung_state.workspaces.get_mut(&1).unwrap()[2]
+        .insert_window(hung.first_id, Some(320))
+        .unwrap();
+    hung_state
+        .injected_window_info
+        .insert(hung.first_id, make_test_window_info(hung.first_id));
     hung_state
         .managed_lifetime_tokens
         .insert(hung.first_id, hung.first_token);
