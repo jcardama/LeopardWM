@@ -418,7 +418,17 @@ impl Workspace {
     /// Resize active columns when a row's composition or viewport changes.
     /// A manually resized active column preserves its row until explicitly reset.
     pub fn auto_size_columns(&mut self, viewport_width: i32, widths: Option<[f64; 3]>) -> bool {
-        self.auto_size_columns_for_row(viewport_width, widths, None)
+        self.auto_size_columns_for_row(viewport_width, widths, None, None)
+    }
+
+    /// Resize active columns across all rows except `skip_row`.
+    pub fn auto_size_columns_except_row(
+        &mut self,
+        viewport_width: i32,
+        widths: [f64; 3],
+        skip_row: usize,
+    ) -> bool {
+        self.auto_size_columns_for_row(viewport_width, Some(widths), None, Some(skip_row))
     }
 
     fn auto_size_columns_for_row(
@@ -426,10 +436,11 @@ impl Workspace {
         viewport_width: i32,
         widths: Option<[f64; 3]>,
         only_row: Option<usize>,
+        skip_row: Option<usize>,
     ) -> bool {
         let mut changed = false;
         for row_index in 0..self.rows.len() {
-            if only_row.is_some_and(|row| row != row_index) {
+            if only_row.is_some_and(|row| row != row_index) || skip_row == Some(row_index) {
                 continue;
             }
             let Some(widths) = widths else {
@@ -519,22 +530,32 @@ impl Workspace {
         changed
     }
 
+    fn clear_row_min_sizes(&mut self, row_idx: usize) {
+        for col in &self.rows[row_idx].columns {
+            for wid in col.windows() {
+                self.window_min_widths.remove(wid);
+                self.window_min_heights.remove(wid);
+            }
+        }
+    }
+
     /// Return every column in the focused row to the automatic width policy.
     pub fn reset_automatic_column_widths(&mut self, viewport_width: i32, widths: [f64; 3]) {
-        let row = &mut self.rows[self.focused_row];
+        let fr = self.focused_row;
+        self.clear_row_min_sizes(fr);
+        let row = &mut self.rows[fr];
         row.maximized_column = None;
         let cleared_fill_pause = row.single_column_manual.get_mut().take().is_some();
         for column in &mut row.columns {
             column.manual_width = false;
         }
         row.auto_width_signature = None;
-        let changed =
-            self.auto_size_columns_for_row(viewport_width, Some(widths), Some(self.focused_row));
+        let changed = self.auto_size_columns_for_row(viewport_width, Some(widths), Some(fr), None);
         if cleared_fill_pause && !changed && self.single_column_full_width {
-            if let Some(animation) = self.rows[self.focused_row].active_animation.take() {
-                self.rows[self.focused_row].scroll_offset = animation.current_offset();
+            if let Some(animation) = self.rows[fr].active_animation.take() {
+                self.rows[fr].scroll_offset = animation.current_offset();
             }
-            self.ensure_focused_visible_for_row(self.focused_row, viewport_width);
+            self.ensure_focused_visible_for_row(fr, viewport_width);
         }
     }
 
@@ -545,12 +566,7 @@ impl Workspace {
         if self.rows[fr].columns.is_empty() {
             return;
         }
-        for col in &self.rows[fr].columns {
-            for wid in col.windows() {
-                self.window_min_widths.remove(wid);
-                self.window_min_heights.remove(wid);
-            }
-        }
+        self.clear_row_min_sizes(fr);
 
         let active_flags: Vec<bool> = self.rows[fr]
             .columns

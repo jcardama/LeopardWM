@@ -40228,3 +40228,85 @@ fn auto_and_fill_explicit_switch_prepares_incoming_geometry_for_motion_modes() {
         }
     }
 }
+
+#[test]
+fn auto_width_drag_detach_manual_column_preserves_peers_until_drop() {
+    let _desktop = display_change_regression::FixtureDesktop::enter();
+    let dragged =
+        display_change_regression::PlacementOwner::spawn_at(Rect::new(100, 100, 500, 500));
+    dragged.resume();
+    let (_, _, mut state) = auto_fill_test_state(true, false, false);
+    for id in [dragged.window_id, 200, 300, 400, 500, 600] {
+        state
+            .injected_window_info
+            .insert(id, make_test_window_info(id));
+    }
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.set_reduce_motion(true);
+    ws.set_row_layout(&[0.5, 0.5]);
+    for id in [dragged.window_id, 200, 300] {
+        ws.insert_window_in_row(id, 0, None).unwrap();
+    }
+    for id in [400, 500, 600] {
+        ws.insert_window_in_row(id, 1, None).unwrap();
+    }
+    state.prepare_layout_geometry();
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.focus_window(dragged.window_id).unwrap();
+    ws.set_column_width(0, 500).unwrap();
+    let row0_widths = |state: &AppState| -> Vec<i32> {
+        state.focused_workspace().unwrap().rows()[0]
+            .columns()
+            .iter()
+            .map(|c| c.width())
+            .collect()
+    };
+    let row1_widths = |state: &AppState| -> Vec<i32> {
+        state.focused_workspace().unwrap().rows()[1]
+            .columns()
+            .iter()
+            .map(|c| c.width())
+            .collect()
+    };
+    assert_eq!(row0_widths(&state), vec![500, 400, 400]);
+    assert_eq!(row1_widths(&state), vec![400, 400, 400]);
+
+    state.handle_window_event(WindowEvent::MoveSizeStart(dragged.window_id, None));
+    assert!(state.drag_state.as_ref().unwrap().source_manual_width);
+
+    // Detaching the only manual column keeps source-row peers intact during preview.
+    state.toggle_drag_drop(dragged.window_id);
+    assert!(state.drag_state.as_ref().unwrap().removed_from_source);
+    assert_eq!(row0_widths(&state), vec![400, 400]);
+
+    // Other rows on the same workspace still auto-size normally while row 0 is held.
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .remove_window(600)
+        .unwrap();
+    state.apply_layout().unwrap();
+    assert_eq!(row0_widths(&state), vec![400, 400]);
+    assert_eq!(row1_widths(&state), vec![600, 600]);
+
+    // Toggling back restores the manual column without freezing peers at 1/2.
+    state.toggle_drag_drop(dragged.window_id);
+    assert!(!state.drag_state.as_ref().unwrap().removed_from_source);
+    assert_eq!(row0_widths(&state), vec![500, 400, 400]);
+    assert!(state
+        .focused_workspace()
+        .unwrap()
+        .manual_width_for_window(dragged.window_id));
+
+    // A real float drop clears the guard and recalculates the remaining peers.
+    state.toggle_drag_drop(dragged.window_id);
+    let drag = state.drag_state.take().unwrap();
+    assert!(state
+        .finalize_float_drag(&drag, Rect::new(100, 100, 500, 500), None)
+        .unwrap());
+    assert!(state
+        .focused_workspace()
+        .unwrap()
+        .is_floating(dragged.window_id));
+    assert_eq!(row0_widths(&state), vec![600, 600]);
+}

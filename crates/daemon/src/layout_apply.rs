@@ -573,39 +573,72 @@ impl AppState {
         index: usize,
     ) {
         let width = self.viewport_width_for(monitor);
-        let widths = self
-            .config
-            .layout
-            .auto_column_width
-            .then_some(self.config.layout.auto_column_widths);
         if let Some(workspace) = self
             .workspaces
             .get_mut(&monitor)
             .and_then(|workspaces| workspaces.get_mut(index))
         {
             workspace.commit_pending_min_size_clears();
-            workspace.auto_size_columns(width, widths);
+        }
+        self.auto_size_workspace(monitor, index);
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor)
+            .and_then(|workspaces| workspaces.get_mut(index))
+        {
             workspace.reconcile_scroll_bounds(width);
+        }
+    }
+
+    fn detached_manual_drag_row(
+        &self,
+        monitor: leopardwm_platform_win32::MonitorId,
+        index: usize,
+    ) -> Option<usize> {
+        self.drag_state
+            .as_ref()
+            .filter(|drag| {
+                drag.is_tiled
+                    && drag.removed_from_source
+                    && drag.source_manual_width
+                    && drag.source_monitor == monitor
+                    && drag.source_workspace_idx == index
+            })
+            .map(|drag| drag.source_row)
+    }
+
+    fn auto_size_workspace(&mut self, monitor: leopardwm_platform_win32::MonitorId, index: usize) {
+        let width = self.viewport_width_for(monitor);
+        let auto_widths = self
+            .config
+            .layout
+            .auto_column_width
+            .then_some(self.config.layout.auto_column_widths);
+        let held_row = auto_widths
+            .is_some()
+            .then(|| self.detached_manual_drag_row(monitor, index))
+            .flatten();
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor)
+            .and_then(|workspaces| workspaces.get_mut(index))
+        {
+            match (auto_widths, held_row) {
+                (Some(widths), Some(row)) => {
+                    workspace.auto_size_columns_except_row(width, widths, row);
+                }
+                _ => {
+                    workspace.auto_size_columns(width, auto_widths);
+                }
+            }
         }
     }
 
     fn update_auto_column_widths(&mut self) {
         let monitor_ids: Vec<_> = self.workspaces.keys().copied().collect();
         for monitor_id in monitor_ids {
-            let width = self.viewport_width_for(monitor_id);
             let index = self.active_workspace_idx(monitor_id);
-            if let Some(workspace) = self
-                .workspaces
-                .get_mut(&monitor_id)
-                .and_then(|workspaces| workspaces.get_mut(index))
-            {
-                let auto_widths = self
-                    .config
-                    .layout
-                    .auto_column_width
-                    .then_some(self.config.layout.auto_column_widths);
-                workspace.auto_size_columns(width, auto_widths);
-            }
+            self.auto_size_workspace(monitor_id, index);
         }
     }
 

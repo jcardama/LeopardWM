@@ -556,6 +556,41 @@ mod tests {
     }
 
     #[test]
+    fn auto_width_reset_clears_focused_row_min_sizes_only() {
+        let widths = [1.0, 0.5, 1.0 / 3.0];
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_row_layout(&[0.5, 0.5]);
+        for id in 1..=3 {
+            ws.insert_window_in_row(id, 0, None).unwrap();
+        }
+        for id in 4..=5 {
+            ws.insert_window_in_row(id, 1, None).unwrap();
+        }
+        ws.auto_size_columns(1200, Some(widths));
+        ws.focus_window(1).unwrap();
+        ws.set_column_width(0, 700).unwrap();
+        ws.set_window_min_width(1, 700);
+        ws.set_window_min_height(1, 500);
+        ws.set_window_min_width(4, 800);
+        ws.set_window_min_height(4, 450);
+
+        ws.reset_automatic_column_widths(1200, widths);
+
+        assert!(ws.rows()[0].columns().iter().all(|c| c.width() == 400));
+        assert_eq!(
+            ws.effective_column_width(0, ws.rows()[0].column(0).unwrap(), 1200),
+            400
+        );
+        assert_eq!(ws.window_min_height(1), None);
+        assert!(!ws.manual_width_for_window(1));
+        assert_eq!(
+            ws.effective_column_width(1, ws.rows()[1].column(0).unwrap(), 1200),
+            800
+        );
+        assert_eq!(ws.window_min_height(4), Some(450));
+    }
+
+    #[test]
     fn auto_and_fill_free_and_snap_resize_height_only_vs_saved_width() {
         let viewport = Rect::new(0, 0, 1200, 800);
         let widths = [0.6, 0.5, 1.0 / 3.0];
