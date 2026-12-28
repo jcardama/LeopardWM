@@ -2668,8 +2668,9 @@ impl AppState {
         self.hand_foreground_to_placeholder(hwnd, reason);
     }
 
-    /// `hwnd` must hold the foreground now.
-    pub(crate) fn hand_foreground_to_placeholder(&mut self, hwnd: u64, reason: &str) {
+    /// `hwnd` must hold the foreground now. Returns true when this call
+    /// transferred foreground to the placeholder.
+    pub(crate) fn hand_foreground_to_placeholder(&mut self, hwnd: u64, reason: &str) -> bool {
         info!(
             "Attempting foreground handoff for window {} to the focus placeholder: {}",
             hwnd, reason
@@ -2679,22 +2680,33 @@ impl AppState {
             .get(&self.focused_monitor)
             .map(|monitor| monitor.work_area);
         #[cfg(test)]
-        if let Some(work_area) = work_area {
-            self.foreground_release_requests.push((hwnd, work_area));
+        {
+            if let Some(work_area) = work_area {
+                self.foreground_release_requests.push((hwnd, work_area));
+            }
+            self.focus_placeholder.is_some()
         }
         #[cfg(not(test))]
         if let (Some(placeholder), Some(work_area)) = (self.focus_placeholder.as_ref(), work_area) {
             match placeholder.release_foreground(hwnd, work_area) {
-                Ok(true) => info!(
-                    "Released foreground window {} to the focus placeholder",
-                    hwnd
-                ),
-                Ok(false) => {}
-                Err(error) => warn!(
-                    "Could not release foreground window {} to the focus placeholder: {:?}",
-                    hwnd, error
-                ),
+                Ok(true) => {
+                    info!(
+                        "Released foreground window {} to the focus placeholder",
+                        hwnd
+                    );
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    warn!(
+                        "Could not release foreground window {} to the focus placeholder: {:?}",
+                        hwnd, error
+                    );
+                    false
+                }
             }
+        } else {
+            false
         }
     }
 

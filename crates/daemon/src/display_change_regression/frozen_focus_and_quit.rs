@@ -971,8 +971,13 @@ fn strip_open_select_and_close_with_frozen_window_preserves_retry() {
     state
         .managed_lifetime_tokens
         .insert(frozen.window_id, frozen.token);
+    let placeholder = platform::focus_placeholder::FocusPlaceholder::new().unwrap();
+    let placeholder_id = placeholder.window_id();
+    state.focus_placeholder = Some(placeholder);
     state.config.overview.layout = crate::config::OverviewLayout::Strip;
     state.previous_focused_hwnd = Some(frozen.window_id);
+    let overlay_id = state.strip_window_id().unwrap();
+    state.injected_foreground_hwnd = Some(Some(overlay_id));
     frozen.pause();
 
     let start = Instant::now();
@@ -990,4 +995,27 @@ fn strip_open_select_and_close_with_frozen_window_preserves_retry() {
         .pending_unresponsive_focus
         .expect("closing strip onto frozen window should retain pending retry");
     assert_eq!(pending.window_id, frozen.window_id);
+    assert_eq!(pending.observed_foreground, Some(placeholder_id));
+    assert!(!state.foreground_release_requests.is_empty());
+
+    // Actual retry runs once foreground sits on our placeholder and target answers.
+    let mut retried = Vec::new();
+    let did_retry = state.retry_pending_unresponsive_focus_with(
+        || Some(placeholder_id),
+        |probe| probe == frozen.window_id,
+        |_, wid| retried.push(wid),
+    );
+    assert!(did_retry);
+    assert_eq!(retried, [frozen.window_id]);
+
+    // An unrelated interrupter keeps foreground and is not handed to placeholder.
+    state.foreground_release_requests.clear();
+    state.injected_foreground_hwnd = Some(Some(999_999));
+    state.show_overview();
+    state.close_strip(false);
+    assert!(state.foreground_release_requests.is_empty());
+    let pending = state
+        .pending_unresponsive_focus
+        .expect("pending retry recorded");
+    assert_eq!(pending.observed_foreground, Some(999_999));
 }

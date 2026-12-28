@@ -49,6 +49,9 @@ pub(super) struct Thumbnails {
     wallpaper_crop: Rect,
     /// Back to front.
     slots: Vec<Slot>,
+    /// Lowest slot index whose crop changed from `Some` to `None`, so DWM
+    /// clears its retained `rcSource` via re-registration on the next `draw`.
+    reregister_from: usize,
     /// Sources that failed since the overlay opened. They are not tried again,
     /// which also keeps the log to one warning each.
     failed: HashSet<Source>,
@@ -65,6 +68,7 @@ impl Thumbnails {
             work_area: Rect::new(0, 0, 0, 0),
             wallpaper_crop: Rect::new(0, 0, 0, 0),
             slots: Vec::new(),
+            reregister_from: usize::MAX,
             failed: HashSet::new(),
             pictures: HashMap::new(),
         }
@@ -77,6 +81,7 @@ impl Thumbnails {
         self.wallpaper_crop = wallpaper_crop(work_area, thumbnail::virtual_screen_origin());
         self.failed.clear();
         self.slots.retain(|slot| slot.handle.is_some());
+        self.reregister_from = usize::MAX;
         self.measure();
     }
 
@@ -84,14 +89,15 @@ impl Thumbnails {
     /// composites it once more with only its backdrop.
     pub(super) fn clear(&mut self) {
         self.slots.clear();
+        self.reregister_from = usize::MAX;
         self.pictures.clear();
     }
 
     /// Read the crops again, as windows may have been resized or restyled.
     pub(super) fn measure(&mut self) {
         let high_contrast = crate::is_high_contrast_enabled();
-        for slot in &mut self.slots {
-            slot.crop = match slot.source {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let next = match slot.source {
                 Source::Wallpaper(_) => Some(self.wallpaper_crop),
                 Source::Window(window_id) => slot
                     .handle
@@ -99,6 +105,9 @@ impl Thumbnails {
                     .and_then(|handle| measure_window(handle, window_id, high_contrast)),
                 Source::Border | Source::TabStrip(_) => None,
             };
+            if slot.handle.is_some() && apply_crop(slot, next) {
+                self.reregister_from = self.reregister_from.min(index);
+            }
         }
     }
 
@@ -109,7 +118,9 @@ impl Thumbnails {
         wanted.retain(|(source, _)| {
             !source.is_picture() || self.pictures.get(source).is_some_and(Option::is_some)
         });
-        let kept = kept_slots(self.slots.iter().map(|slot| slot.source), &wanted);
+        let kept = kept_slots(self.slots.iter().map(|slot| slot.source), &wanted)
+            .min(self.reregister_from);
+        self.reregister_from = usize::MAX;
         // Unregistered only once the replacements are in place, so that DWM
         // cannot composite a frame with holes.
         let replaced = self.slots.split_off(kept);
@@ -196,25 +207,37 @@ fn tab_strip_source(strip: &StripTabs) -> Source {
     Source::TabStrip(strip.tabs.first().map_or(0, |tab| tab.window_id))
 }
 
-/// What `frame` shows, back to front. The border lies directly above its
-/// window, as on the desktop, so windows drawn later cover it.
+/// Update a slot's crop, returning true when a previously set crop is cleared
+/// (DWM retains the old `rcSource` unless the thumbnail is re-registered).
+fn apply_crop(slot: &mut Slot, next: Option<Rect>) -> bool {
+    let cleared = slot.crop.is_some() && next.is_none();
+    slot.crop = next;
+    cleared
+}
+
+/// What `frame` shows, back to front. The border and tab strip travel with
+/// their owning window, so windows drawn in front cover both and a tabbed
+/// column drawn in front of a float keeps its tabs above that float.
 fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
     let wallpapers = frame
         .workspaces
         .iter()
         .map(|workspace| (Source::Wallpaper(workspace.workspace_index), workspace.rect));
-    let tab_strips = frame
-        .tab_strips
-        .iter()
-        .map(|tab_strip| (tab_strip_source(&tab_strip.strip), tab_strip.rect));
     let windows = frame.windows.iter().flat_map(|window| {
         let border = frame
             .border
             .filter(|border| border.window_id == window.window_id)
             .map(|border| (Source::Border, border.rect));
-        std::iter::once((Source::Window(window.window_id), window.rect)).chain(border)
+        let tab_strip = frame
+            .tab_strips
+            .iter()
+            .find(|ts| ts.window_id == window.window_id)
+            .map(|ts| (tab_strip_source(&ts.strip), ts.rect));
+        std::iter::once((Source::Window(window.window_id), window.rect))
+            .chain(border)
+            .chain(tab_strip)
     });
-    wallpapers.chain(tab_strips).chain(windows).collect()
+    wallpapers.chain(windows).collect()
 }
 
 /// How many registered sources can stay. From the first difference on, all
@@ -377,8 +400,10 @@ mod tests {
                     icon: None,
                 },
             });
-            let mut frame = frame(&[0], &[tabs[active].window_id, 3]);
+            let owner = tabs[active].window_id;
+            let mut frame = frame(&[0], &[owner, 3]);
             frame.tab_strips.push(TabStripFrame {
+                window_id: owner,
                 strip: Arc::new(StripTabs {
                     tabs: tabs.into(),
                     active,
@@ -393,10 +418,79 @@ mod tests {
             contents(&frame)
         };
         let order: Vec<_> = showing(1).into_iter().map(|s| s.0).collect();
-        let mut expected = vec![Source::Wallpaper(0), Source::TabStrip(4)];
-        expected.extend([Source::Window(5), Source::Window(3)]);
+        let expected = vec![
+            Source::Wallpaper(0),
+            Source::Window(5),
+            Source::TabStrip(4),
+            Source::Window(3),
+        ];
         assert_eq!(order, expected);
-        assert_eq!(kept(&showing(0), &showing(1)), 2);
+        assert_eq!(kept(&showing(0), &showing(1)), 1);
+    }
+
+    #[test]
+    fn tab_strip_sits_with_owner_in_front_of_or_behind_float() {
+        let order_for = |windows: &[u64]| {
+            let tabs = [4, 5].map(|window_id| StripTab {
+                window_id,
+                label: TabLabel {
+                    title: String::new(),
+                    icon: None,
+                },
+            });
+            let mut frame = frame(&[0], windows);
+            frame.tab_strips.push(TabStripFrame {
+                window_id: 4,
+                strip: Arc::new(StripTabs {
+                    tabs: tabs.into(),
+                    active: 0,
+                    height: 28,
+                    gap: 8,
+                    colors: TabStripColors::default(),
+                    scale_factor: 1.0,
+                }),
+                rect: RECT,
+                size: (20, 20),
+            });
+            contents(&frame)
+                .into_iter()
+                .map(|(source, _)| source)
+                .collect::<Vec<_>>()
+        };
+        // Float behind tabbed column: tab strip sits above the float.
+        assert_eq!(
+            order_for(&[9, 4]),
+            [
+                Source::Wallpaper(0),
+                Source::Window(9),
+                Source::Window(4),
+                Source::TabStrip(4),
+            ]
+        );
+        // Float in front of tabbed column: float covers the tab strip.
+        assert_eq!(
+            order_for(&[4, 9]),
+            [
+                Source::Wallpaper(0),
+                Source::Window(4),
+                Source::TabStrip(4),
+                Source::Window(9),
+            ]
+        );
+    }
+
+    #[test]
+    fn clearing_a_crop_requests_reregistration() {
+        let mut slot = Slot {
+            source: Source::Window(1),
+            handle: None,
+            crop: None,
+        };
+        assert!(!apply_crop(&mut slot, None));
+        assert!(!apply_crop(&mut slot, Some(RECT)));
+        assert!(!apply_crop(&mut slot, Some(Rect::new(1, 2, 3, 4))));
+        assert!(apply_crop(&mut slot, None));
+        assert_eq!(slot.crop, None);
     }
 
     #[test]

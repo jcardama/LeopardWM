@@ -370,10 +370,23 @@ impl Overlay {
         }
         // With the platform helper's focus-stealing fallbacks, so that keys
         // arrive without a click.
-        match crate::set_foreground_window(self.hwnd.0 as u64) {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!("Overview was denied the foreground"),
-            Err(error) => tracing::warn!("Overview could not take the foreground: {error}"),
+        let granted = match crate::set_foreground_window(self.hwnd.0 as u64) {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!("Overview was denied the foreground");
+                false
+            }
+            Err(error) => {
+                tracing::warn!("Overview could not take the foreground: {error}");
+                false
+            }
+        };
+        let actual_fg = unsafe { GetForegroundWindow().0 as isize };
+        if !foreground_acquired(granted, actual_fg, self.hwnd.0 as isize) {
+            // Do not leave the strip blocking input without keyboard focus or
+            // steal focus from an interrupter.
+            post_for_this_cycle(WM_STRIP_DISMISS);
+            return;
         }
         // Windows sends no WM_ACTIVATE, which does this otherwise, if the
         // overlay was still this thread's active window.
@@ -584,6 +597,10 @@ fn low_word(param: isize) -> i32 {
     i32::from(param as i16)
 }
 
+fn foreground_acquired(granted: bool, actual_foreground: isize, own_hwnd: isize) -> bool {
+    granted || (own_hwnd != 0 && actual_foreground == own_hwnd)
+}
+
 fn high_word(param: isize) -> i32 {
     i32::from((param >> 16) as i16)
 }
@@ -715,5 +732,14 @@ mod tests {
         assert_eq!(behind(&[(2, true), (7, true)]), None);
         assert_eq!(behind(&[(1, false), (2, false)]), None);
         assert_eq!(behind(&[]), None);
+    }
+
+    #[test]
+    fn denied_foreground_dismisses_unless_actually_foreground() {
+        assert!(foreground_acquired(true, 0, 9));
+        assert!(foreground_acquired(false, 9, 9));
+        assert!(!foreground_acquired(false, 7, 9));
+        assert!(!foreground_acquired(false, 0, 9));
+        assert!(!foreground_acquired(false, 0, 0));
     }
 }

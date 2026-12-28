@@ -555,18 +555,35 @@ impl AppState {
     /// Without a window that can take the foreground now, the focus placeholder
     /// takes it: Windows would otherwise activate some other window once the
     /// overlay hides, and following that one would undo the navigation.
+    /// The same applies when closing onto an unresponsive target so the retry
+    /// observes our placeholder instead of the hidden strip overlay.
     fn hand_over_strip_foreground(&mut self) {
         self.sync_foreground_window();
         let waiting = self
             .previous_focused_hwnd
             .is_some_and(leopardwm_platform_win32::is_placement_cloaked);
-        if self.previous_focused_hwnd.is_some() && !waiting {
+        let waiting_unresponsive = self.pending_unresponsive_focus.is_some_and(|pending| {
+            Some(pending.window_id) == self.previous_focused_hwnd
+                && pending.probe_hwnd == pending.window_id
+        });
+        if self.previous_focused_hwnd.is_some() && !waiting && !waiting_unresponsive {
             return;
         }
         let overlay = self.strip_window_id();
         if let Some(overlay) = overlay.filter(|_| self.os_foreground() == overlay) {
-            self.hand_foreground_to_placeholder(overlay, "strip overview closing");
-            self.overview_focus_pending = waiting;
+            if self.hand_foreground_to_placeholder(overlay, "strip overview closing") {
+                self.overview_focus_pending = waiting;
+                if waiting_unresponsive {
+                    if let (Some(placeholder_id), Some(pending)) = (
+                        self.focus_placeholder.as_ref().map(|p| p.window_id()),
+                        self.pending_unresponsive_focus.as_mut(),
+                    ) {
+                        if pending.observed_foreground == Some(overlay) {
+                            pending.observed_foreground = Some(placeholder_id);
+                        }
+                    }
+                }
+            }
         }
     }
 

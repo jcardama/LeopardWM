@@ -140,8 +140,7 @@ struct Tile {
 pub(super) struct Frame {
     /// The whole area of each workspace, which is where its wallpaper goes.
     pub(super) workspaces: Vec<WorkspaceFrame>,
-    /// Drawn behind the windows. Tiled ones leave room for them, and floating
-    /// ones may cover them.
+    /// Drawn with their owning window in `windows`.
     pub(super) tab_strips: Vec<TabStripFrame>,
     /// Later entries are drawn over earlier ones.
     pub(super) windows: Vec<WindowFrame>,
@@ -162,6 +161,8 @@ pub(super) struct BorderFrame {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TabStripFrame {
+    /// The visible window in the tabbed column that owns this strip.
+    pub(super) window_id: u64,
     pub(super) strip: Arc<StripTabs>,
     pub(super) rect: Rect,
     /// Width and height at desktop zoom, once the column has come to rest.
@@ -368,6 +369,7 @@ impl Scene {
             let strip = tile.tab_strip.as_ref()?;
             let settled = tile.area.to;
             Some(TabStripFrame {
+                window_id: tile.window_id,
                 strip: Arc::clone(strip),
                 rect: project(tile.area.at(progress).tab_strip(strip)),
                 size: ((settled.right - settled.left).round() as i32, strip.height),
@@ -415,18 +417,22 @@ impl Scene {
             x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
         };
         let frame = self.frame(now);
-        if let Some(window) = frame.windows.iter().rev().find(|w| contains(w.rect)) {
-            return Some(Hit::Window {
-                window_id: window.window_id,
-            });
-        }
-        if let Some(TabStripFrame { strip, rect, .. }) =
-            frame.tab_strips.iter().find(|s| contains(s.rect))
-        {
-            let index = (x - rect.x) as usize * strip.tabs.len() / rect.width as usize;
-            return strip.tabs.get(index).map(|tab| Hit::Tab {
-                window_id: tab.window_id,
-            });
+        for window in frame.windows.iter().rev() {
+            if let Some(TabStripFrame { strip, rect, .. }) = frame
+                .tab_strips
+                .iter()
+                .find(|ts| ts.window_id == window.window_id && contains(ts.rect))
+            {
+                let index = (x - rect.x) as usize * strip.tabs.len() / rect.width as usize;
+                return strip.tabs.get(index).map(|tab| Hit::Tab {
+                    window_id: tab.window_id,
+                });
+            }
+            if contains(window.rect) {
+                return Some(Hit::Window {
+                    window_id: window.window_id,
+                });
+            }
         }
         frame
             .workspaces
@@ -812,6 +818,13 @@ mod tests {
         model.workspaces[0].windows.push(window(9, 10, 200));
         let covered = opened(&model, now).hit_test(255, 160, open);
         assert_eq!(covered, Some(Hit::Window { window_id: 9 }));
+
+        // With floating_above_tiled off, a float behind the tabbed column must
+        // not intercept clicks on its tab strip.
+        let mut behind = tabbed();
+        behind.workspaces[0].windows.insert(0, window(9, 10, 200));
+        let uncovered = opened(&behind, now).hit_test(255, 160, open);
+        assert_eq!(uncovered, hit_tab(21));
     }
 
     #[test]
