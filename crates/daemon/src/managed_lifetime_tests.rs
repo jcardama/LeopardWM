@@ -345,6 +345,7 @@ fn recycled_managed_hwnd_destroyed_before_create_drops_old_lifetime() {
     state.hidden_column_widths.insert(
         10,
         crate::state::HiddenColumnWidth {
+            manual_width: false,
             hidden_at: Instant::now(),
             width: 400,
             managed_token: None,
@@ -377,6 +378,7 @@ fn recycled_managed_hwnd_created_before_destroy_keeps_replacement() {
     state.hidden_column_widths.insert(
         10,
         crate::state::HiddenColumnWidth {
+            manual_width: false,
             hidden_at: Instant::now(),
             width: 400,
             managed_token: None,
@@ -736,6 +738,7 @@ fn removed_tiled_drag(hwnd: u64) -> DragState {
         source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
         reorder_highlight_active: false,
     }
 }
@@ -1178,6 +1181,7 @@ fn enumerate_after_recycle_retires_old_membership_then_admits_once() {
     state.hidden_column_widths.insert(
         10,
         crate::state::HiddenColumnWidth {
+            manual_width: false,
             hidden_at: Instant::now(),
             width: 400,
             managed_token: None,

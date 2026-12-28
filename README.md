@@ -166,6 +166,23 @@ Start the daemon:
 
 A default config is created automatically at `%APPDATA%\leopardwm\config\config.toml`. Customize via the tray icon → Settings, or edit the file directly.
 
+To automatically size columns per row, set `auto_column_width = true` and
+`auto_column_widths = [1.0, 0.5, 0.3333333333333333]` under `[layout]`.
+The three fractions apply to one, two, or three or more active columns.
+Set `center_columns = "single"` to center a single column. Widths
+are recalculated when the row composition or viewport changes while all active
+columns use automatic widths. A manually resized active column preserves the
+row's arrangement; newly opened columns use the configured default width.
+Use **Ctrl+Alt+0** (`lwm equalize-widths`) to clear manual widths in the focused
+row and reapply automatic widths. With automatic sizing disabled, the command
+keeps its usual equalization behavior. Floating and minimized-only windows do
+not count as active columns.
+
+A `window_rules` `column_width` applied to a new standalone column also takes
+priority over automatic sizing until the row is reset. When a window joins an
+existing stack, the stack keeps its current width and width policy. Automatic
+re-admission still prefers a remembered width over the initial rule width.
+
 By default, resizing a tiled window with the mouse snaps to width and height presets. Set `mouse_resize = "free"` under `[layout]`, or choose Free under Settings → Layout → Mouse resize, to keep the dragged size instead.
 
 By default, partially visible tiled columns can overlap another monitor. Set `offscreen_mode = "park"` under `[layout]`, or choose Park off-screen under Settings → Layout → Off-screen columns, to move columns that would overlap another monitor outside the virtual screen. Oversized columns retain the default behavior.

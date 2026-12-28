@@ -120,6 +120,7 @@ fn in_membership_drag(hwnd: u64) -> DragState {
         source_single_column_manual: false,
         source_left_neighbor: None,
         source_column_width: None,
+        source_manual_width: false,
         reorder_highlight_active: false,
     }
 }

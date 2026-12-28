@@ -225,6 +225,7 @@ impl From<WorkspaceRepr> for Workspace {
                 fit_release: Default::default(),
                 single_column_manual: Default::default(),
                 edge_alignment: None,
+                auto_width_signature: None,
             };
             (vec![row], 0, vec![1.0])
         };

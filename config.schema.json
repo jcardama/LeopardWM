@@ -675,6 +675,25 @@
     "LayoutConfig": {
       "additionalProperties": false,
       "properties": {
+        "auto_column_width": {
+          "default": false,
+          "description": "Automatically fit up to three columns; additional columns scroll.",
+          "type": "boolean"
+        },
+        "auto_column_widths": {
+          "default": [
+            1.0,
+            0.5,
+            0.3333333333333333
+          ],
+          "description": "Width fractions for one, two, and three or more active columns.",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
         "center_columns": {
           "$ref": "#/definitions/CenterColumnsConfig",
           "default": "off"
@@ -1620,6 +1639,12 @@
         }
       ],
       "default": {
+        "auto_column_width": false,
+        "auto_column_widths": [
+          1.0,
+          0.5,
+          0.3333333333333333
+        ],
         "center_columns": "off",
         "center_past_edges": false,
         "centering_mode": "center",

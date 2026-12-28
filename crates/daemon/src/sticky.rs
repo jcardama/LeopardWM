@@ -120,6 +120,7 @@ impl AppState {
             let source = &self.workspaces[&mon][ws_idx];
             let is_floating = source.is_floating(wid);
             let is_minimized = source.is_minimized(wid);
+            let manual_width = source.manual_width_for_window(wid);
 
             if !is_floating {
                 let group = self.workspaces.get(&mon).and_then(|workspaces| {
@@ -188,6 +189,9 @@ impl AppState {
                     .and_then(|v| v.get_mut(active))
                     .map(|ws| {
                         let appended = ws.append_window_no_focus(wid, width).is_ok();
+                        if appended {
+                            ws.set_manual_width_for_window(wid, manual_width);
+                        }
                         if appended && is_minimized {
                             ws.carry_minimized(wid);
                         }
@@ -206,7 +210,9 @@ impl AppState {
                         .get_mut(&mon)
                         .and_then(|v| v.get_mut(ws_idx))
                     {
-                        let _ = ws.insert_window(wid, None);
+                        if ws.insert_window(wid, width).is_ok() {
+                            ws.set_manual_width_for_window(wid, manual_width);
+                        }
                         if is_minimized {
                             ws.carry_minimized(wid);
                         }
