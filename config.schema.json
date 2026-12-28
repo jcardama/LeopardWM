@@ -175,6 +175,11 @@
           "description": "Whether to disable Windows 11 Snap Layouts for tiled windows.\nRemoves WS_MAXIMIZEBOX from managed tiled windows to prevent edge-drag\nsnapping and the snap layout flyout. Restored when windows leave tiling.",
           "type": "boolean"
         },
+        "drag_modifier": {
+          "default": "none",
+          "description": "Hold these keys (for example \"Win\" or \"Alt+Shift\") and drag with the\nprimary mouse button anywhere inside a window to move it, instead of\ngrabbing the title bar. \"none\" disables it.",
+          "type": "string"
+        },
         "fixed_size_windows": {
           "allOf": [
             {
@@ -1492,6 +1497,7 @@
       "default": {
         "check_for_updates": true,
         "disable_snap_layouts": true,
+        "drag_modifier": "none",
         "fixed_size_windows": "float",
         "floating_above_tiled": false,
         "focus_crosses_monitors": false,

@@ -439,6 +439,26 @@ pub(crate) fn mask_focus_lock(vk: u32) {
     }
 }
 
+/// Mask a held Win or Alt key so releasing it after a swallowed mouse chord
+/// does not open the Start menu or activate a window's menu bar.
+pub(crate) fn mask_modifier_key(vk: u32) {
+    if vk != VK_MENU as u32 && vk != VK_LWIN as u32 {
+        return;
+    }
+    let down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
+    let live = Modifiers {
+        ctrl: down(VK_CONTROL),
+        alt: down(VK_MENU),
+        shift: down(VK_SHIFT),
+        win: down(VK_LWIN) || down(VK_RWIN),
+        fn_mods: 0,
+        ..Default::default()
+    };
+    if let Some(mask) = focus_lock_mask(vk, true, live) {
+        unsafe { send_menu_mask(mask) };
+    }
+}
+
 fn menu_mask_flags(ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<u16> {
     if win && !ctrl && !alt && !shift {
         Some(VK_CONTROL as u16)
