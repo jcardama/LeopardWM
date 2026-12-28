@@ -55,11 +55,26 @@ pub enum OverviewEvent {
         binding_generation: Option<u64>,
     },
     /// Dismiss the overview without acting (Esc, backdrop click, focus loss).
+    /// The strip layout sends it only for focus loss.
     Dismissed { cycle: u64 },
     /// A daemon-requested close finished hiding the overlay. It carries no
     /// action: it wakes the daemon so it re-derives what the overlay level
     /// suppresses.
     CloseFinished,
+    /// Move the focus one step; the overview stays open (strip layout). The
+    /// generations mean the same as in `MoveWindow`.
+    Navigate {
+        direction: OverviewDirection,
+        generation: u32,
+        binding_generation: Option<u64>,
+    },
+    /// Make the workspace (0-based) active; the overview stays open (strip layout).
+    FocusWorkspace(usize),
+    /// Go to the previous or next workspace on the strip; the overview stays
+    /// open (strip layout).
+    StepWorkspace { forward: bool },
+    /// Close where the focus is now (strip layout: Enter, Esc, backdrop click).
+    Close { cycle: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +104,9 @@ pub enum OverviewAction {
     Noop,
 }
 
-const OVERVIEW_MOVE_UP: u16 = 0x100;
-const OVERVIEW_MOVE_DOWN: u16 = 0x101;
-const OVERVIEW_NOOP: u16 = 0x102;
+pub(crate) const OVERVIEW_MOVE_UP: u16 = 0x100;
+pub(crate) const OVERVIEW_MOVE_DOWN: u16 = 0x101;
+pub(crate) const OVERVIEW_NOOP: u16 = 0x102;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverviewInput {
@@ -123,9 +138,9 @@ impl OverviewInput {
 /// A key in the overlay's input queue. `binding` is the binding generation a
 /// mapped hotkey was decided under; native keys carry none and are never stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InputKey {
-    key: u16,
-    binding: Option<u64>,
+pub(crate) struct InputKey {
+    pub(crate) key: u16,
+    pub(crate) binding: Option<u64>,
 }
 
 impl From<u16> for InputKey {
@@ -137,10 +152,10 @@ impl From<u16> for InputKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OverviewInputTarget {
     hwnd: isize,
-    generation: u32,
+    pub(crate) generation: u32,
 }
 
-struct OverviewInputSession {
+pub(crate) struct OverviewInputSession {
     hwnd: AtomicIsize,
     generation: AtomicU32,
 }
@@ -153,7 +168,7 @@ impl OverviewInputSession {
         }
     }
 
-    fn acquire(&self, hwnd: isize) {
+    pub(crate) fn acquire(&self, hwnd: isize) {
         self.hwnd.store(0, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.hwnd.store(hwnd, Ordering::SeqCst);
@@ -191,7 +206,7 @@ impl OverviewInputSession {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn target(&self) -> Option<OverviewInputTarget> {
+    pub(crate) fn target(&self) -> Option<OverviewInputTarget> {
         let generation = self.generation.load(Ordering::SeqCst);
         let hwnd = self.hwnd.load(Ordering::SeqCst);
         (hwnd != 0 && generation == self.generation.load(Ordering::SeqCst))
@@ -203,7 +218,7 @@ impl OverviewInputSession {
             .is_some_and(|target| target.generation == generation)
     }
 
-    fn posted_key(
+    pub(crate) fn posted_key(
         &self,
         visible: bool,
         target: OverviewInputTarget,
@@ -213,7 +228,7 @@ impl OverviewInputSession {
     }
 }
 
-static INPUT_SESSION: OverviewInputSession = OverviewInputSession::new();
+pub(crate) static INPUT_SESSION: OverviewInputSession = OverviewInputSession::new();
 
 /// O(1), lock-free: the keyboard hook must never wait for overview rendering.
 pub(crate) fn input_target() -> Option<OverviewInputTarget> {
@@ -231,7 +246,7 @@ pub fn is_input_session_current(generation: u32) -> bool {
 }
 
 fn release_input() {
-    INPUT_SESSION.release();
+    release_input_session();
     let states: Vec<Arc<Mutex<OverviewState>>> = OVERLAY_STATES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -245,6 +260,10 @@ fn release_input() {
             .cancel_pending_input();
     }
     crate::keyboard_hook::clear_overview_press_ownership();
+}
+
+pub(crate) fn release_input_session() {
+    INPUT_SESSION.release();
 }
 
 /// Cancel pending keyboard moves on every overlay except `keep`. Used when
@@ -282,7 +301,11 @@ fn encode_input(target: OverviewInputTarget, input: OverviewInput) -> (WPARAM, L
     )
 }
 
-fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTarget, InputKey) {
+pub(crate) fn decode_input(
+    hwnd: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> (OverviewInputTarget, InputKey) {
     let binding = (wparam.0 >> BINDING_SHIFT) as u64;
     (
         OverviewInputTarget {
@@ -496,7 +519,7 @@ const WM_QUIT_OVERVIEW_THREAD: u32 = WM_USER + 5;
 /// must run on the overlay's own thread so WM_TIMER lands in its queue.
 const WM_OVERVIEW_START_ANIM: u32 = WM_USER + 6;
 
-const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
+pub(crate) const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
 const WM_OVERVIEW_REPLAY_INPUT: u32 = WM_USER + 8;
 const WM_OVERVIEW_SNAPSHOT_READY: u32 = WM_USER + 9;
 const WM_OVERVIEW_CREATE_WINDOW: u32 = WM_USER + 10;

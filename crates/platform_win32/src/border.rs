@@ -499,6 +499,11 @@ impl BorderFrame {
         }
     }
 
+    /// Whether the frame is always on top, as it is around a window that is.
+    pub fn is_topmost(&self) -> bool {
+        window_is_topmost(self.hwnd)
+    }
+
     fn live_target(&self, target_hwnd: u64) -> Option<HWND> {
         let target = HWND(target_hwnd as *mut c_void);
         if target.is_invalid() || unsafe { !IsWindow(Some(target)).as_bool() } {
@@ -623,7 +628,7 @@ impl BorderFrame {
         width: u32,
         position: BorderPosition,
     ) {
-        let (color_bgr, base_radius) = {
+        let (color_bgr, corner_radius) = {
             let mut state = BORDER_STATE.lock().unwrap();
             state.cached_w = w;
             state.cached_h = h;
@@ -633,63 +638,90 @@ impl BorderFrame {
             state.cached_corner_radius = state.corner_radius;
             (state.color_bgr, state.corner_radius)
         };
+        let overlay = leopardwm_core_layout::Rect::new(x, y, w, h);
+        paint_frame(
+            self.hwnd,
+            overlay,
+            width,
+            position,
+            color_bgr,
+            corner_radius,
+        );
+    }
+}
 
-        unsafe {
-            // Create a 32-bit top-down DIB section for per-pixel alpha
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // negative = top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
+/// Move the layered window `hwnd` to `overlay` (screen coordinates) and draw a
+/// frame along its edges. `corner_radius` is that of the window it surrounds.
+pub(crate) fn paint_frame(
+    hwnd: HWND,
+    overlay: leopardwm_core_layout::Rect,
+    width: u32,
+    position: BorderPosition,
+    color_bgr: u32,
+    corner_radius: f32,
+) {
+    let leopardwm_core_layout::Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = overlay;
+
+    unsafe {
+        // Create a 32-bit top-down DIB section for per-pixel alpha
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // negative = top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
                 ..Default::default()
-            };
+            },
+            ..Default::default()
+        };
 
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-            let Ok(hbitmap) = hbitmap else {
-                return;
-            };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(hbitmap) = hbitmap else {
+            return;
+        };
 
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-            fill_border_pixels(pixels, w, h, width, position, color_bgr, base_radius);
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        fill_border_pixels(pixels, w, h, width, position, color_bgr, corner_radius);
 
-            let hdc_screen = GetDC(None);
-            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-            let old = SelectObject(hdc_mem, hbitmap.into());
+        let hdc_screen = GetDC(None);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let old = SelectObject(hdc_mem, hbitmap.into());
 
-            let pt_dst = POINT { x, y };
-            let sz = SIZE { cx: w, cy: h };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
+        let pt_dst = POINT { x, y };
+        let sz = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
 
-            crate::window_ops::record_update_layered_window("border::paint", self.hwnd);
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                Some(hdc_screen),
-                Some(&pt_dst),
-                Some(&sz),
-                Some(hdc_mem),
-                Some(&pt_src),
-                windows::Win32::Foundation::COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
+        crate::window_ops::record_update_layered_window("border::paint", hwnd);
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(hdc_screen),
+            Some(&pt_dst),
+            Some(&sz),
+            Some(hdc_mem),
+            Some(&pt_src),
+            windows::Win32::Foundation::COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
 
-            SelectObject(hdc_mem, old);
-            let _ = DeleteDC(hdc_mem);
-            ReleaseDC(None, hdc_screen);
-            let _ = DeleteObject(hbitmap.into());
-        }
+        SelectObject(hdc_mem, old);
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
+        let _ = DeleteObject(hbitmap.into());
     }
 }
 

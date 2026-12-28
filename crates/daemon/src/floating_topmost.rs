@@ -106,7 +106,7 @@ fn recheck_needed(candidates: bool, remembered_fullscreen: bool, report: &Report
 }
 
 impl AppState {
-    fn floating_topmost_enabled(&self) -> bool {
+    pub(crate) fn floating_topmost_enabled(&self) -> bool {
         self.config.behavior.floating_above_tiled && self.config.behavior.track_focus_changes
     }
 

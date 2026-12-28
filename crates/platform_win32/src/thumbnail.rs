@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
@@ -212,20 +212,37 @@ pub fn update(
     opacity: u8,
     visible: bool,
 ) -> Result<(), Win32Error> {
+    update_cropped(handle, dest_client_rect, None, opacity, visible)
+}
+
+/// [`update`], showing only the `source` part of the source window, in the
+/// pixels [`source_size`] counts. `None` keeps whatever crop was set before.
+pub fn update_cropped(
+    handle: isize,
+    dest_client_rect: Rect,
+    source: Option<Rect>,
+    opacity: u8,
+    visible: bool,
+) -> Result<(), Win32Error> {
     if handle == 0 {
         return Err(Win32Error::SetPositionFailed(
             "thumbnail::update called with null handle".into(),
         ));
     }
+    let edges = |rect: Rect| RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.x + rect.width,
+        bottom: rect.y + rect.height,
+    };
+    let mut flags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+    if source.is_some() {
+        flags |= DWM_TNP_RECTSOURCE;
+    }
     let props = DWM_THUMBNAIL_PROPERTIES {
-        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-        rcDestination: RECT {
-            left: dest_client_rect.x,
-            top: dest_client_rect.y,
-            right: dest_client_rect.x + dest_client_rect.width,
-            bottom: dest_client_rect.y + dest_client_rect.height,
-        },
-        rcSource: RECT::default(),
+        dwFlags: flags,
+        rcDestination: edges(dest_client_rect),
+        rcSource: source.map(edges).unwrap_or_default(),
         opacity,
         fVisible: BOOL::from(visible),
         fSourceClientAreaOnly: BOOL::from(false),
@@ -634,7 +651,7 @@ unsafe fn init_layered_transparent(hwnd: HWND) {
     ReleaseDC(None, screen_dc);
 }
 
-fn virtual_screen_origin() -> (i32, i32) {
+pub(crate) fn virtual_screen_origin() -> (i32, i32) {
     unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),

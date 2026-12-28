@@ -25,6 +25,7 @@ mod managed_lifetime_tests;
 mod monitors;
 mod notify;
 mod overview;
+mod overview_strip;
 mod persistence;
 mod physical_placement;
 mod quit_fallback;
@@ -2082,11 +2083,7 @@ async fn handle_ipc_command(
         let response = state.handle_command(cmd);
         let animating = state.is_animating();
 
-        let rect = if is_resize && state.config.snap_hints.enabled {
-            state.get_focused_column_rect()
-        } else {
-            None
-        };
+        let rect = state.resize_hint_rect().filter(|_| is_resize);
         let duration = state.config.snap_hints.duration_ms;
 
         (response, animating, rect, duration)
@@ -2183,8 +2180,12 @@ fn flush_drag_hint(state: &mut AppState, overlay: &Option<OverlayWindow>) {
     if let Some(hint) = state.pending_drag_hint.take() {
         if let Some(overlay) = overlay {
             match hint {
-                crate::state::DragHintAction::ShowGhost { rect } => overlay.show_snap_target(rect),
-                crate::state::DragHintAction::Hide => overlay.hide(),
+                // It would lie above the strip overview, at desktop zoom.
+                crate::state::DragHintAction::ShowGhost { rect } if state.open_strip.is_none() => {
+                    overlay.show_snap_target(rect);
+                }
+                crate::state::DragHintAction::ShowGhost { .. }
+                | crate::state::DragHintAction::Hide => overlay.hide(),
             }
         }
     }
@@ -2444,6 +2445,10 @@ fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u6
     let current = state.injected_foreground_hwnd.flatten();
     #[cfg(not(test))]
     let current = leopardwm_platform_win32::get_foreground_window();
+    // The strip overview holds the foreground for the focused window it marks.
+    if state.open_strip.is_some() && captured.is_some() && captured == state.strip_window_id() {
+        return captured == current && !state.focus_is_minimized();
+    }
     if matches!(
         cmd,
         IpcCommand::MoveToWorkspace { .. }
@@ -2532,11 +2537,7 @@ async fn handle_hotkey_event(
                         warn!("Hotkey command failed: {}", log_text::text(message));
                     }
                     let animating = state.is_animating();
-                    let rect = if is_resize && state.config.snap_hints.enabled {
-                        state.get_focused_column_rect()
-                    } else {
-                        None
-                    };
+                    let rect = state.resize_hint_rect().filter(|_| is_resize);
                     let duration = state.config.snap_hints.duration_ms;
                     (animating, rect, duration, reloaded)
                 };
@@ -3612,6 +3613,17 @@ async fn handle_overview_event(
     event: leopardwm_platform_win32::overview::OverviewEvent,
 ) {
     use leopardwm_platform_win32::overview::OverviewEvent;
+    let bindings = ctx.hotkey_state.generation;
+    let handled_by_strip = ctx.state.lock().await.with_icon_refresh_scope(|s| {
+        s.handle_strip_event(
+            event,
+            bindings,
+            leopardwm_platform_win32::overview::is_input_session_current,
+        )
+    });
+    if handled_by_strip {
+        return;
+    }
     match event {
         OverviewEvent::ActivateWindow(wid) => {
             let mut s = ctx.state.lock().await;
@@ -3665,11 +3677,7 @@ async fn handle_overview_event(
         }
         OverviewEvent::Dismissed { cycle } => {
             let mut s = ctx.state.lock().await;
-            if s.overview_open
-                && s.overview_overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.is_current_cycle(cycle))
-            {
+            if s.is_open_overview_cycle(cycle) && !s.dismiss_strip() {
                 // The overlay already played its zoom-out and hid itself
                 // before sending Dismissed (or had nothing to animate):
                 // pure bookkeeping (open flag + foreground sync) over an
@@ -3677,8 +3685,18 @@ async fn handle_overview_event(
                 s.hide_overview();
             }
         }
+        OverviewEvent::Close { cycle } => {
+            let mut s = ctx.state.lock().await;
+            if s.is_open_overview_cycle(cycle) {
+                s.hide_overview_animated(None);
+            }
+        }
         // Carries no action: the after-event reconcile releases overlay suppression.
         OverviewEvent::CloseFinished => {}
+        // Only the strip sends these; see `handle_strip_event`.
+        OverviewEvent::Navigate { .. }
+        | OverviewEvent::FocusWorkspace(_)
+        | OverviewEvent::StepWorkspace { .. } => {}
     }
     let mut state = ctx.state.lock().await;
     if state.is_animating() && !*ctx.animation_active {
@@ -4409,6 +4427,7 @@ async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>, topmost: floating_topmo
     let (should_arm_idle_reapply, display_retry_generation) = {
         let mut state = ctx.state.lock().await;
         if topmost.reconciles(*ctx.animation_active) {
+            state.settle_strip_after_event();
             state.reconcile_floating_topmost(false);
         }
         let timer_needed = state.idle_layout_reapply_timer_needed();

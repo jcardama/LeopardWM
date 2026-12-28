@@ -32,6 +32,7 @@ All source in `crates/daemon/src/`. All AppState fields are `pub(crate)` for mul
 | `config.rs` | TOML config parsing, defaults, validation, HotkeyConfig, WindowRule, theme |
 | `ipc_server.rs` | Named-pipe IPC server, client handler, forwarding threads, join_with_timeout |
 | `startup.rs` | StartupInfo, ASCII banner, crash report, duplicate-instance detection |
+| `overview_strip.rs` | Strip overview: its model, input events and foreground handover, plus the wrapper that holds either layout's overlay |
 | `floating_topmost.rs` | Pure desired set for the floating always-on-top layer (fullscreen and overview suppression), the foreground observation cache, and the reconcile that hands the set to the platform writer |
 | `quit_fallback.rs` | One-shot tray Quit deadline, graceful completion arbitration, and bounded emergency exit |
 | `tray.rs` | System tray icon + context menu (settings, restart, quit) |

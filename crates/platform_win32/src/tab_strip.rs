@@ -654,8 +654,7 @@ impl TabStripOverlay {
         }
 
         let close_min_tab_w_px = (CLOSE_BTN_MIN_TAB_W_LOGICAL as f64 * scale_factor).round() as i32;
-        let title_min_tab_w_px =
-            (TITLE_VISIBLE_MIN_TAB_W_LOGICAL as f64 * scale_factor).round() as i32;
+        let title_min_tab_w_px = title_min_tab_width(scale_factor);
 
         // Empty close-hit geometry makes narrow tabs' close-first click path a no-op.
         // Match render_strip_inner's geometry: parity matching keeps the pill and
@@ -1276,6 +1275,42 @@ fn render_strip_now(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+fn title_min_tab_width(scale_factor: f64) -> i32 {
+    (TITLE_VISIBLE_MIN_TAB_W_LOGICAL as f64 * scale_factor).round() as i32
+}
+
+/// Paint a tab strip at rest, with nothing hovered, into any layered window and
+/// move it to `area` (screen coordinates).
+pub(crate) fn paint_at_rest(
+    hwnd: HWND,
+    area: leopardwm_core_layout::Rect,
+    tabs: &[TabLabel],
+    active_idx: usize,
+    colors: TabStripColors,
+    scale_factor: f64,
+) {
+    if tabs.is_empty() {
+        return;
+    }
+    // Only a hovered tab has a close button.
+    let close_min_tab_w_px = i32::MAX;
+    render_strip_inner(
+        hwnd,
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        tabs,
+        active_idx,
+        colors,
+        None,
+        None,
+        None,
+        close_min_tab_w_px,
+        title_min_tab_width(scale_factor),
+    );
+}
+
 /// Render from a state snapshot without holding the registry lock.
 #[allow(clippy::too_many_arguments)]
 fn render_strip_inner(
@@ -1625,7 +1660,6 @@ fn render_strip_inner(
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
         let _ = DeleteObject(hbitmap.into());
-
         rendered.is_ok()
     }
 }

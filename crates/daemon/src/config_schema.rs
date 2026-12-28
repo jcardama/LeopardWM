@@ -553,6 +553,11 @@ fn apply_field_constraints(defs: &mut Map<String, Value>) {
     }
 
     set_bounds(
+        prop_mut(defs, "OverviewConfig", "zoom"),
+        Some(super::MIN_OVERVIEW_ZOOM),
+        Some(super::MAX_OVERVIEW_ZOOM),
+    );
+    set_bounds(
         prop_mut(defs, "WindowRule", "column_width"),
         Some(0.05),
         Some(1.0),
@@ -576,6 +581,7 @@ fn apply_field_constraints(defs: &mut Map<String, Value>) {
         ("AppearanceConfig", "tab_strip_active_bg"),
         ("AppearanceConfig", "tab_strip_active_text"),
         ("AppearanceConfig", "tab_strip_inactive_text"),
+        ("OverviewConfig", "backdrop_color"),
         ("WindowRule", "border_color"),
     ] {
         let p = prop_mut(defs, ty, field);

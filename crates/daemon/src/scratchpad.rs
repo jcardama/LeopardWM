@@ -547,6 +547,12 @@ impl AppState {
         {
             let _ = self.position_scratchpad_window(wid, rect, frame_insets);
         }
+        if self.open_strip.is_some() {
+            // No focus event comes while the strip overview keeps the foreground.
+            self.previous_focused_hwnd = Some(wid);
+            self.sync_foreground_window();
+            return true;
+        }
         // Deliberately do NOT pre-set previous_focused_hwnd here. Setting
         // the OS foreground fires EVENT_SYSTEM_FOREGROUND; the Focused
         // handler then shows the border once the window has composited at
@@ -719,8 +725,10 @@ impl AppState {
             let _ = ws.focus_window(wid);
         }
         self.previous_focused_hwnd = Some(wid);
-        let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
-        crate::ui_sync::restore_minimized_for_focus_with_identity(wid, expected_token);
+        if !self.strip_keeps_foreground() {
+            let expected_token = self.managed_lifetime_tokens.get(&wid).copied();
+            crate::ui_sync::restore_minimized_for_focus_with_identity(wid, expected_token);
+        }
         Some(wid)
     }
 }

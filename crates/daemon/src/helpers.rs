@@ -213,7 +213,10 @@ impl AppState {
         // Reload can change ghost-animation settings or monitor assumptions;
         // abort the in-flight transition before applying the new config.
         self.abort_active_ghost_transition();
-        if self.overview_open && self.config.overview.all_monitors != config.overview.all_monitors {
+        if self.overview_open
+            && self.open_strip.is_none()
+            && self.config.overview.all_monitors != config.overview.all_monitors
+        {
             self.hide_overview();
         }
         let old_border_on = self.config.appearance.active_border;
@@ -924,6 +927,15 @@ impl AppState {
             .copied()
             .find(|&w| w != window_id);
         Some((row, col, sibling))
+    }
+
+    /// Where to flash the snap hint after a resize command. Not over the strip
+    /// overview, which shows the column somewhere else.
+    pub(crate) fn resize_hint_rect(&self) -> Option<Rect> {
+        if !self.config.snap_hints.enabled || self.open_strip.is_some() {
+            return None;
+        }
+        self.get_focused_column_rect()
     }
 
     pub(crate) fn get_focused_column_rect(&self) -> Option<Rect> {

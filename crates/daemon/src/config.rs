@@ -86,18 +86,62 @@ impl Default for GlazewmCompatConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct OverviewConfig {
-    /// How overview cards render their body.
+    /// How the overview arranges workspaces.
+    pub layout: OverviewLayout,
+    /// How overview cards render their body. Grid layout only.
     pub render: OverviewRender,
     /// Background tint opacity (0–255); omitted preserves the mode's default.
+    /// Grid layout only.
     pub background_opacity: Option<u8>,
     /// Show the overview on every connected monitor simultaneously instead of
-    /// only the focused monitor.
+    /// only the focused monitor. Grid layout only.
     pub all_monitors: bool,
+    /// Size of a workspace relative to the work area (0.1–0.75). Strip layout
+    /// only.
+    pub zoom: f64,
+    /// Color around and between the workspaces as 6 hex digits without `#`.
+    /// Strip layout only.
+    pub backdrop_color: String,
+}
+
+const DEFAULT_OVERVIEW_ZOOM: f64 = 0.5;
+const MIN_OVERVIEW_ZOOM: f64 = 0.1;
+const MAX_OVERVIEW_ZOOM: f64 = 0.75;
+
+fn default_overview_backdrop_color() -> String {
+    "262626".to_string()
+}
+
+impl Default for OverviewConfig {
+    fn default() -> Self {
+        Self {
+            layout: OverviewLayout::default(),
+            render: OverviewRender::default(),
+            background_opacity: None,
+            all_monitors: false,
+            zoom: DEFAULT_OVERVIEW_ZOOM,
+            backdrop_color: default_overview_backdrop_color(),
+        }
+    }
+}
+
+/// How the overview arranges workspaces: a map of scaled-down rows, or the
+/// desktop itself zoomed out.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewLayout {
+    /// One row of cards per workspace, each scaled to show all its columns.
+    #[default]
+    Grid,
+    /// Workspaces stacked vertically at one zoom, each at its own scroll
+    /// position.
+    Strip,
 }
 
 /// How overview cards render their body: live DWM thumbnails of the
@@ -1955,6 +1999,7 @@ impl Config {
         }
 
         self.validate_layout_presets(&mut warnings);
+        self.validate_overview(&mut warnings);
 
         let modifier = self.behavior.focus_lock_modifier.trim();
         let canonical = normalize_focus_lock_modifier(modifier);
@@ -2020,6 +2065,51 @@ impl Config {
             }
         }
 
+        self.validate_tab_strip(&mut warnings);
+
+        if let Some(value) = self.behavior.invalid_workspace_edge_wrap.take() {
+            warnings.push(ConfigWarning {
+                field: "behavior.workspace_edge_wrap".to_string(),
+                message: format!("Invalid workspace_edge_wrap {value} (must be off/wrap/clamp or true/false), falling back to off"),
+            });
+        }
+
+        {
+            let normalized = self.behavior.log_level.to_lowercase();
+            let valid = matches!(
+                normalized.as_str(),
+                "trace" | "debug" | "info" | "warn" | "error"
+            );
+            if !valid {
+                warnings.push(ConfigWarning {
+                    field: "behavior.log_level".to_string(),
+                    message: format!(
+                        "Invalid log_level '{}' (must be trace/debug/info/warn/error), reset to default",
+                        self.behavior.log_level
+                    ),
+                });
+                self.behavior.log_level = default_log_level();
+            }
+        }
+
+        {
+            let requested = self.gestures.diagnostic_capture_secs;
+            let clamped = clamp_diagnostic_capture_secs(requested);
+            if clamped != requested {
+                warnings.push(ConfigWarning {
+                    field: "gestures.diagnostic_capture_secs".to_string(),
+                    message: format!(
+                        "gestures.diagnostic_capture_secs ({requested}) exceeds max, clamped to {clamped}"
+                    ),
+                });
+                self.gestures.diagnostic_capture_secs = clamped;
+            }
+        }
+
+        warnings
+    }
+
+    fn validate_tab_strip(&mut self, warnings: &mut Vec<ConfigWarning>) {
         // Invalid strip heights reset to the default so a typo cannot hide the
         // strip or make it consume the screen. Colors require six hex digits.
         for (field, value, default_fn) in [
@@ -2079,47 +2169,37 @@ impl Config {
             });
             self.appearance.tab_strip_height = default_tab_strip_height();
         }
+    }
 
-        if let Some(value) = self.behavior.invalid_workspace_edge_wrap.take() {
+    fn validate_overview(&mut self, warnings: &mut Vec<ConfigWarning>) {
+        let zoom = self.overview.zoom;
+        // `clamp` passes NaN through.
+        let valid_zoom = if zoom.is_nan() {
+            DEFAULT_OVERVIEW_ZOOM
+        } else {
+            zoom.clamp(MIN_OVERVIEW_ZOOM, MAX_OVERVIEW_ZOOM)
+        };
+        if zoom != valid_zoom {
             warnings.push(ConfigWarning {
-                field: "behavior.workspace_edge_wrap".to_string(),
-                message: format!("Invalid workspace_edge_wrap {value} (must be off/wrap/clamp or true/false), falling back to off"),
+                field: "overview.zoom".to_string(),
+                message: format!(
+                    "overview.zoom ({zoom}) must be between {MIN_OVERVIEW_ZOOM} and {MAX_OVERVIEW_ZOOM}, set to {valid_zoom}"
+                ),
             });
+            self.overview.zoom = valid_zoom;
         }
 
-        {
-            let normalized = self.behavior.log_level.to_lowercase();
-            let valid = matches!(
-                normalized.as_str(),
-                "trace" | "debug" | "info" | "warn" | "error"
-            );
-            if !valid {
-                warnings.push(ConfigWarning {
-                    field: "behavior.log_level".to_string(),
-                    message: format!(
-                        "Invalid log_level '{}' (must be trace/debug/info/warn/error), reset to default",
-                        self.behavior.log_level
-                    ),
-                });
-                self.behavior.log_level = default_log_level();
-            }
+        let color = &self.overview.backdrop_color;
+        if color.len() != 6 || !color.chars().all(|c| c.is_ascii_hexdigit()) {
+            warnings.push(ConfigWarning {
+                field: "overview.backdrop_color".to_string(),
+                message: format!(
+                    "Invalid hex color '{}' (must be 6 hex chars, e.g. \"262626\"), reset to default",
+                    color
+                ),
+            });
+            self.overview.backdrop_color = default_overview_backdrop_color();
         }
-
-        {
-            let requested = self.gestures.diagnostic_capture_secs;
-            let clamped = clamp_diagnostic_capture_secs(requested);
-            if clamped != requested {
-                warnings.push(ConfigWarning {
-                    field: "gestures.diagnostic_capture_secs".to_string(),
-                    message: format!(
-                        "gestures.diagnostic_capture_secs ({requested}) exceeds max, clamped to {clamped}"
-                    ),
-                });
-                self.gestures.diagnostic_capture_secs = clamped;
-            }
-        }
-
-        warnings
     }
 
     fn validate_layout_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
@@ -4843,6 +4923,61 @@ secondary_default_width_preset = 4
         assert_eq!(config.overview.render, OverviewRender::Live);
         assert_eq!(Config::default().overview.render, OverviewRender::Live);
         assert_eq!(config.overview.background_opacity, None);
+    }
+
+    #[test]
+    fn overview_layout_defaults_to_grid_and_parses_strip() {
+        let config: Config = toml::from_str("").expect("parse");
+        assert_eq!(config.overview.layout, OverviewLayout::Grid);
+        assert_eq!(Config::default().overview.layout, OverviewLayout::Grid);
+        assert_eq!(config.overview.zoom, 0.5);
+        assert_eq!(config.overview.backdrop_color, "262626");
+
+        let config: Config = toml::from_str(
+            "[overview]\nlayout = \"strip\"\nzoom = 0.4\nbackdrop_color = \"1a2B3c\"\n",
+        )
+        .expect("parse");
+        let mut restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(!restored
+            .validate()
+            .iter()
+            .any(|w| w.field.starts_with("overview.")));
+        assert_eq!(restored.overview.layout, OverviewLayout::Strip);
+        assert_eq!(restored.overview.zoom, 0.4);
+        assert_eq!(restored.overview.backdrop_color, "1a2B3c");
+    }
+
+    #[test]
+    fn overview_zoom_is_clamped_with_a_warning() {
+        for (zoom, expected) in [
+            ("0.1", 0.1),
+            ("0.75", 0.75),
+            ("0.09", 0.1),
+            ("-1.0", 0.1),
+            ("1", 0.75),
+            ("inf", 0.75),
+            ("nan", 0.5),
+        ] {
+            let mut config: Config =
+                toml::from_str(&format!("[overview]\nzoom = {zoom}\n")).expect("parse");
+            let unchanged = config.overview.zoom == expected;
+            let warned = config.validate().iter().any(|w| w.field == "overview.zoom");
+            assert_eq!(config.overview.zoom, expected, "{zoom}");
+            assert_eq!(warned, !unchanged, "{zoom}");
+        }
+    }
+
+    #[test]
+    fn overview_backdrop_color_resets_when_invalid() {
+        for color in ["ZZZZZZ", "FFF", "#262626", ""] {
+            let mut config = Config::default();
+            config.overview.backdrop_color = color.to_string();
+            let warnings = config.validate();
+            assert_eq!(config.overview.backdrop_color, "262626", "{color}");
+            assert!(warnings
+                .iter()
+                .any(|w| w.field == "overview.backdrop_color"));
+        }
     }
 
     #[test]

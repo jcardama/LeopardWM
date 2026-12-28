@@ -915,14 +915,31 @@
       "properties": {
         "all_monitors": {
           "default": false,
-          "description": "Show the overview on every connected monitor simultaneously instead of\nonly the focused monitor.",
+          "description": "Show the overview on every connected monitor simultaneously instead of\nonly the focused monitor. Grid layout only.",
           "type": "boolean"
         },
+        "backdrop_color": {
+          "default": "262626",
+          "description": "Color around and between the workspaces as 6 hex digits without `#`.\nStrip layout only.",
+          "maxLength": 6,
+          "minLength": 6,
+          "pattern": "^[0-9A-Fa-f]{6}$",
+          "type": "string"
+        },
         "background_opacity": {
-          "description": "Background tint opacity (0–255); omitted preserves the mode's default.",
+          "description": "Background tint opacity (0–255); omitted preserves the mode's default.\nGrid layout only.",
           "maximum": 255,
           "minimum": 0,
           "type": "integer"
+        },
+        "layout": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OverviewLayout"
+            }
+          ],
+          "default": "grid",
+          "description": "How the overview arranges workspaces."
         },
         "render": {
           "allOf": [
@@ -931,10 +948,32 @@
             }
           ],
           "default": "live",
-          "description": "How overview cards render their body."
+          "description": "How overview cards render their body. Grid layout only."
+        },
+        "zoom": {
+          "default": 0.5,
+          "description": "Size of a workspace relative to the work area (0.1–0.75). Strip layout\nonly.",
+          "maximum": 0.75,
+          "minimum": 0.1,
+          "type": "number"
         }
       },
       "type": "object"
+    },
+    "OverviewLayout": {
+      "description": "How the overview arranges workspaces: a map of scaled-down rows, or the\ndesktop itself zoomed out.",
+      "oneOf": [
+        {
+          "const": "grid",
+          "description": "One row of cards per workspace, each scaled to show all its columns.",
+          "type": "string"
+        },
+        {
+          "const": "strip",
+          "description": "Workspaces stacked vertically at one zoom, each at its own scroll\nposition.",
+          "type": "string"
+        }
+      ]
     },
     "OverviewRender": {
       "description": "How overview cards render their body: live DWM thumbnails of the\nwindows, cached capture-on-hide snapshots, or the static icon\nplaceholder.",
@@ -1698,7 +1737,10 @@
       ],
       "default": {
         "all_monitors": false,
-        "render": "live"
+        "backdrop_color": "262626",
+        "layout": "grid",
+        "render": "live",
+        "zoom": 0.5
       },
       "description": "Overview-mode configuration."
     },
