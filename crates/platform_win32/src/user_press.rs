@@ -7,12 +7,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PeekMessageW, PostThreadMessageW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
-    WindowFromPoint, GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDRAG, SM_CYDRAG,
-    SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_XBUTTONDOWN,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, PeekMessageW,
+    PostThreadMessageW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
+    GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
 };
 
 pub(crate) const SELF_INJECTED_INPUT_TAG: usize = 0x4C57_4D49;
@@ -60,7 +59,9 @@ static MODIFIER_DRAG_STEP: Mutex<()> = Mutex::new(());
 /// How long [`stop_modifier_drag`] waits for the command being handled.
 const MODIFIER_DRAG_STOP_WAIT: Duration = Duration::from_millis(100);
 
-fn modifier_drag_stopped() -> bool {
+/// Whether [`stop_modifier_drag`] has run.
+#[doc(hidden)]
+pub fn modifier_drag_stopped() -> bool {
     MODIFIER_DRAG_SHUTTING_DOWN.load(Ordering::SeqCst)
 }
 
@@ -133,13 +134,15 @@ fn drag_window_origin(cursor: (i32, i32), offset: (i32, i32), size: (i32, i32)) 
     )
 }
 
-fn apply_modifier_drag_pos(hwnd: u64, x: i32, y: i32) -> bool {
+fn apply_modifier_drag_pos(hwnd: u64, identity: WindowIdentity, x: i32, y: i32) -> bool {
     let raw = HWND(hwnd as usize as *mut std::ffi::c_void);
     // SWP_ASYNCWINDOWPOS posts the move without waiting on the target's UI
     // thread, so a slow or hung target cannot block drag teardown or future drags.
     let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     unsafe {
-        if !IsWindow(Some(raw)).as_bool() || IsHungAppWindow(raw).as_bool() {
+        if !crate::window_identity::window_identity_matches(raw, identity)
+            || IsHungAppWindow(raw).as_bool()
+        {
             return false;
         }
         if modifier_drag_stopped() {
@@ -300,8 +303,10 @@ impl ModifierDragWorker {
             return;
         }
         self.last_move_at = Instant::now();
-        match position {
-            Some((x, y)) if apply_modifier_drag_pos(hwnd, x, y) => self.queued = position,
+        match position.zip(self.identity) {
+            Some(((x, y), identity)) if apply_modifier_drag_pos(hwnd, identity, x, y) => {
+                self.queued = position
+            }
             _ => self.abort(hwnd, generation),
         }
     }
@@ -415,7 +420,7 @@ impl ModifierDragWorker {
         deadline: Instant,
         queued: &mut Option<(i32, i32)>,
     ) -> Option<()> {
-        if !self.owns(hwnd) || !apply_modifier_drag_pos(hwnd, position.0, position.1) {
+        if !apply_modifier_drag_pos(hwnd, self.identity?, position.0, position.1) {
             return None;
         }
         *queued = Some(position);
@@ -1591,7 +1596,8 @@ mod tests {
         ] {
             let window = ClampingWindow::new();
             if let Some((x, y)) = queued {
-                assert!(apply_modifier_drag_pos(window.id(), x, y));
+                let identity = identity_of(window.id()).unwrap();
+                assert!(apply_modifier_drag_pos(window.id(), identity, x, y));
             }
             let before = drag_moves_posted();
             let mut worker = worker_for(window.id());
@@ -1724,6 +1730,39 @@ mod tests {
         assert_eq!(events.drag_end(), (window.id(), None));
         assert_eq!(drag_moves_posted(), 0);
         assert_eq!(queued_owner_target(window.id()), None);
+    }
+
+    #[test]
+    fn a_drag_move_refuses_a_window_of_another_identity() {
+        let _fake = FakeDragWorker::install();
+        let window = ClampingWindow::new();
+        let identity = identity_of(window.id()).unwrap();
+        let other = WindowIdentity {
+            thread_id: identity.thread_id + 1,
+            ..identity
+        };
+
+        assert!(!apply_modifier_drag_pos(window.id(), other, 120, 100));
+        assert_eq!(window.position(), (100, 100));
+        assert!(apply_modifier_drag_pos(window.id(), identity, 120, 100));
+        assert_eq!(window.position(), (120, 100));
+    }
+
+    #[test]
+    fn shutdown_stop_returns_on_a_thread_already_handling_a_command() {
+        let _fake = FakeDragWorker::install();
+        let (done, stopped) = std::sync::mpsc::channel();
+        // As in a panic hook running on a drag worker that panicked mid-command.
+        std::thread::spawn(move || {
+            let _step = MODIFIER_DRAG_STEP
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            stop_modifier_drag();
+            done.send(()).unwrap();
+        });
+        stopped
+            .recv_timeout(MODIFIER_DRAG_STOP_WAIT + Duration::from_secs(2))
+            .expect("the stop waited on its own thread's command");
     }
 
     #[test]

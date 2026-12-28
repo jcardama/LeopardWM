@@ -124,6 +124,7 @@ impl QuitFallback {
                 }
                 // The takeover latch stops the event loop promoting any float while recovery runs.
                 leopardwm_platform_win32::floating_topmost::begin_recovery();
+                leopardwm_platform_win32::stop_modifier_drag();
                 cancelled.store(true, Ordering::SeqCst);
                 epoch.fetch_add(1, Ordering::SeqCst);
                 stop_tray();
@@ -225,6 +226,38 @@ mod tests {
         assert_eq!(exited.recv_timeout(MARGIN).unwrap(), 0);
         assert!(started.elapsed() < SHORT + SHORT + MARGIN);
         assert!(!quit.complete());
+    }
+
+    #[test]
+    fn takeover_stops_modifier_drag_before_recovery() {
+        // The stop is process-wide and permanent, so observe it in a process of its own.
+        const CHILD: &str = "LEOPARDWM_QUIT_DRAG_STOP_FIXTURE";
+        const STOPPED_FIRST: i32 = 42;
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!leopardwm_platform_win32::modifier_drag_stopped());
+            let (seen, observed) = mpsc::channel();
+            let (quit, exited) = coordinator(
+                move |_| {
+                    seen.send(leopardwm_platform_win32::modifier_drag_stopped())
+                        .unwrap();
+                },
+                SHORT,
+                SHORT,
+            );
+            quit.arm();
+            assert!(observed.recv_timeout(MARGIN).unwrap());
+            exited.recv_timeout(MARGIN).unwrap();
+            std::process::exit(STOPPED_FIRST);
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "quit_fallback::tests::takeover_stops_modifier_drag_before_recovery",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(STOPPED_FIRST));
     }
 
     #[test]

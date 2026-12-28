@@ -1188,6 +1188,8 @@ fn install_panic_hook() {
             log_text::panic_record(info.location(), log_text::panic_payload(info.payload()))
         );
         eprintln!("[leopardwm] PANIC detected — emergency uncloaking all windows");
+        // No drag move may land on a window after recovery has placed it.
+        leopardwm_platform_win32::stop_modifier_drag();
         // Floats come down before any style or geometry recovery touches them.
         leopardwm_platform_win32::floating_topmost::recover(
             leopardwm_platform_win32::floating_topmost::Scope::Desktop,
