@@ -1654,10 +1654,12 @@ mod tests {
             .is_some());
         assert_eq!(queued_owner_target(window.id()), Some((200, 100)));
 
-        // The first check sees the owner answer, the second probes the record.
-        for _ in 0..2 {
-            std::thread::sleep(Duration::from_millis(260));
-            let _ = crate::placement::pending_async_position(window.id());
+        // Stay strictly below ASYNC_POSITION_PENDING_LIMIT (10 s) so the owner probe clears it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::placement::pending_async_position(window.id())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
         }
 
         assert!(!crate::placement::pending_async_position(window.id()));

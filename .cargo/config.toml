@@ -9,3 +9,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Native window tests share one compositor; cap default concurrency.
+[env]
+RUST_TEST_THREADS = "4"

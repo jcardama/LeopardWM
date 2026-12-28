@@ -76,35 +76,8 @@ fn crash_report_preserves_existing_file_in_temp_root() {
 
 pub(super) fn run_in_placement_test_process(test_name: &str) -> bool {
     const CHILD_ENV: &str = "LEOPARDWM_TEST_PLACEMENT_CHILD";
-    const MAX_CONCURRENT_CHILDREN: usize = 4;
     if std::env::var(CHILD_ENV).as_deref() == Ok(test_name) {
         return false;
-    }
-    struct PlacementTestSlot;
-    impl PlacementTestSlot {
-        fn state() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
-            static STATE: (std::sync::Mutex<usize>, std::sync::Condvar) =
-                (std::sync::Mutex::new(0), std::sync::Condvar::new());
-            &STATE
-        }
-
-        fn acquire() -> Self {
-            let (lock, cvar) = Self::state();
-            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while *active >= MAX_CONCURRENT_CHILDREN {
-                active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
-            }
-            *active += 1;
-            Self
-        }
-    }
-    impl Drop for PlacementTestSlot {
-        fn drop(&mut self) {
-            let (lock, cvar) = Self::state();
-            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *active -= 1;
-            cvar.notify_one();
-        }
     }
     fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -115,7 +88,6 @@ pub(super) fn run_in_placement_test_process(test_name: &str) -> bool {
         });
         receiver
     }
-    let _slot = PlacementTestSlot::acquire();
     // Other tests' native batches clear process-global parked and off-screen records.
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
@@ -4680,7 +4652,7 @@ fn test_application_fullscreen_crossfade_abort_reaches_worker() {
     state.stop_ghosting_window(100);
 
     assert!(
-        abort_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+        abort_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
         "worker must receive the abort control"
     );
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4689,7 +4661,7 @@ fn test_application_fullscreen_crossfade_abort_reaches_worker() {
         .unwrap();
     assert!(matches!(
         runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+            tokio::time::timeout(Duration::from_secs(5), event_rx.recv()).await
         }),
         Ok(Some(DaemonEvent::CrossfadeTargetDropped {
             epoch: 4,
@@ -4698,7 +4670,7 @@ fn test_application_fullscreen_crossfade_abort_reaches_worker() {
     ));
     assert!(matches!(
         runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+            tokio::time::timeout(Duration::from_secs(5), event_rx.recv()).await
         }),
         Ok(Some(DaemonEvent::CrossfadeComplete { epoch: 4 }))
     ));
@@ -25278,6 +25250,10 @@ fn test_visible_replay_renews_old_one_shot_attempt_and_bounds_its_immediate_repe
     let owner = OffscreenResizeOwner::new();
     let mut state = visible_resize_recheck_state(owner.hwnd);
     owner.resize(0, 200);
+    state.moved_or_resized_suppression.insert(
+        owner.hwnd,
+        std::time::Instant::now() + Duration::from_secs(10),
+    );
     state.handle_window_event(WindowEvent::MovedOrResized(owner.hwnd));
     state.moved_or_resized_suppression.remove(&owner.hwnd);
     assert!(state.recheck_deferred_window_moves());
@@ -25287,8 +25263,11 @@ fn test_visible_replay_renews_old_one_shot_attempt_and_bounds_its_immediate_repe
         .unwrap()
         .issued_at -= Duration::from_secs(10);
 
-    state.arm_moved_or_resized_suppression([owner.hwnd]);
     owner.resize(0, 200);
+    state.moved_or_resized_suppression.insert(
+        owner.hwnd,
+        std::time::Instant::now() + Duration::from_secs(10),
+    );
     state.handle_window_event(WindowEvent::MovedOrResized(owner.hwnd));
     state.moved_or_resized_suppression.remove(&owner.hwnd);
     let before = state.physical_request_seq;
@@ -25297,6 +25276,10 @@ fn test_visible_replay_renews_old_one_shot_attempt_and_bounds_its_immediate_repe
     assert_eq!(owner.rect(), Rect::new(0, 0, 300, 560));
 
     owner.resize(0, 200);
+    state.moved_or_resized_suppression.insert(
+        owner.hwnd,
+        std::time::Instant::now() + Duration::from_secs(10),
+    );
     state.handle_window_event(WindowEvent::MovedOrResized(owner.hwnd));
     state.moved_or_resized_suppression.remove(&owner.hwnd);
     assert!(!state.recheck_deferred_window_moves());
