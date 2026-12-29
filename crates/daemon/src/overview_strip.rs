@@ -176,6 +176,7 @@ impl AppState {
             .filter(|&idx| idx == active_workspace || self.prev_next_stops_at(monitor, idx))
             .map(|idx| StripWorkspace {
                 workspace_index: idx,
+                label: self.config.workspaces.label_for(idx),
                 windows: ws_vec
                     .get(idx)
                     .map(|ws| {
@@ -2399,5 +2400,57 @@ mod tests {
         state.injected_foreground_hwnd = Some(Some(other_id));
         assert!(state.dismiss_strip());
         assert_eq!(LINED_UP.take(), [Some(101)]);
+    }
+
+    #[test]
+    fn strip_model_carries_configured_workspace_labels_and_refreshes() {
+        let mut state = test_state();
+        state.config.workspaces.names = vec![
+            "web".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "  chat  ".to_string(),
+        ];
+        add_windows(&mut state, 0, &[101]);
+        add_windows(&mut state, 3, &[401]);
+
+        let labels_of = |model: &StripModel| {
+            model
+                .workspaces
+                .iter()
+                .map(|ws| (ws.workspace_index, ws.label.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels_of(&model(&state)),
+            [
+                (0, "1 web".to_string()),
+                (1, "2".to_string()),
+                (2, "3".to_string()),
+                (3, "4 chat".to_string()),
+                (4, "5".to_string()),
+                (5, "6".to_string()),
+                (6, "7".to_string()),
+                (7, "8".to_string()),
+                (8, "9".to_string()),
+            ]
+        );
+
+        state.config.behavior.skip_empty_workspaces = true;
+        assert_eq!(
+            labels_of(&model(&state)),
+            [(0, "1 web".to_string()), (3, "4 chat".to_string())]
+        );
+
+        open(&mut state);
+        state.config.workspaces.names[0] = "browser".to_string();
+        state.config.workspaces.names[3] = "".to_string();
+        state.refresh_strip();
+        assert!(state.overview_open);
+        assert!(state.open_strip.is_some());
+        assert_eq!(
+            labels_of(&state.open_strip.as_ref().unwrap().model),
+            [(0, "1 browser".to_string()), (3, "4".to_string())]
+        );
     }
 }

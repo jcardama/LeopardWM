@@ -35,7 +35,7 @@ enum Source {
     TabStrip(WindowId),
     /// One side (0..4: top, bottom, left, right) of the shade outside the view.
     Shade(usize),
-    /// The workspace number label above the workspace with this index.
+    /// The workspace label above the workspace with this index.
     WorkspaceLabel(usize),
 }
 
@@ -215,7 +215,7 @@ impl Thumbnails {
         for label in &frame.workspace_labels {
             let style = workspace_label_style(label.active, frame.backdrop_bgr, high_contrast);
             let subject = Subject::WorkspaceLabel(WorkspaceLabelSubject {
-                number: label.number,
+                text: label.label.clone(),
                 font_px: label.font_px,
                 style,
             });
@@ -759,7 +759,7 @@ mod tests {
                 .into_iter()
                 .map(|(workspace_index, y)| WorkspaceLabelFrame {
                     workspace_index,
-                    number: workspace_index + 1,
+                    label: (workspace_index + 1).to_string(),
                     rect: Rect::new(offset_x, y, 18, 27),
                     font_px: 20,
                     active: active == workspace_index,
@@ -805,5 +805,32 @@ mod tests {
         );
         assert_eq!(fixed_crop(Source::WorkspaceLabel(0), RECT), None);
         assert_eq!(fixed_crop(Source::WorkspaceLabel(4), RECT), None);
+    }
+
+    #[test]
+    fn changing_workspace_label_keeps_slots_and_layer_order() {
+        let with_labels = |labels: [(&str, i32); 2]| {
+            let mut f = frame(&[0, 4], &[1, 2]);
+            f.shade = [RECT; 4];
+            f.workspace_labels = [(0, 0, labels[0]), (4, 300, labels[1])]
+                .into_iter()
+                .map(|(workspace_index, y, (text, width))| WorkspaceLabelFrame {
+                    workspace_index,
+                    label: text.to_string(),
+                    rect: Rect::new(0, y, width, 27),
+                    font_px: 20,
+                    active: workspace_index == 0,
+                })
+                .collect();
+            f
+        };
+
+        let before = contents(&with_labels([("1", 18), ("5", 18)]), false);
+        let after = contents(&with_labels([("1 web", 120), ("5 chat", 140)]), false);
+        assert_eq!(kept(&before, &after), before.len());
+        assert_eq!(
+            before.iter().map(|s| s.0).collect::<Vec<_>>(),
+            after.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
     }
 }

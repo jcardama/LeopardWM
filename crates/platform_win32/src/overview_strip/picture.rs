@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HBITMAP,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
+    HBITMAP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,7 +36,7 @@ pub(super) struct LabelStyle {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WorkspaceLabelSubject {
-    pub(super) number: usize,
+    pub(super) text: String,
     pub(super) font_px: i32,
     pub(super) style: LabelStyle,
 }
@@ -253,8 +254,27 @@ fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32) {
     }
 }
 
+/// Replace line breaks and tabs with spaces so labels stay on one line.
+pub(super) fn sanitize_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn paint_text(hwnd: HWND, area: Rect, label: &WorkspaceLabelSubject) {
-    let text = label.number.to_string();
+    let text = sanitize_single_line(&label.text);
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let weight = if label.style.semibold {
         FW_SEMIBOLD.0 as i32
@@ -270,7 +290,7 @@ fn paint_text(hwnd: HWND, area: Rect, label: &WorkspaceLabelSubject) {
             label.style.color_bgr,
             area.width,
             area.height,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         if hbitmap.is_invalid() {
             return;
@@ -464,5 +484,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sanitize_single_line_normalizes_breaks_and_tabs_and_preserves_text() {
+        assert_eq!(sanitize_single_line("1 web"), "1 web");
+        assert_eq!(sanitize_single_line("1 a\r\nb\rc\nd\te"), "1 a b c d e");
+        assert_eq!(sanitize_single_line("2 R&D\t開発"), "2 R&D 開発");
+    }
+
+    #[test]
+    fn workspace_label_subject_equality_tracks_text_changes() {
+        let style = workspace_label_style(true, 0x262626, false);
+        let a = WorkspaceLabelSubject {
+            text: "1 web".to_string(),
+            font_px: 20,
+            style,
+        };
+        let same = a.clone();
+        let renamed = WorkspaceLabelSubject {
+            text: "1 docs".to_string(),
+            font_px: 20,
+            style,
+        };
+        assert_eq!(a, same);
+        assert_ne!(a, renamed);
     }
 }

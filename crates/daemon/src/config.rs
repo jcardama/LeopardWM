@@ -188,6 +188,16 @@ impl WorkspacesConfig {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
     }
+
+    /// Resolve the display label for a 0-based workspace index:
+    /// `"N name"` when named, or `"N"` when unnamed.
+    pub fn label_for(&self, index_0based: usize) -> String {
+        let number = index_0based + 1;
+        match self.name_for(index_0based) {
+            Some(name) => format!("{number} {name}"),
+            None => number.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4907,6 +4917,22 @@ secondary_default_width_preset = 4
         assert_eq!(config.workspaces.name_for(1), None);
         assert_eq!(config.workspaces.name_for(2).as_deref(), Some("chat"));
         assert_eq!(config.workspaces.name_for(8), None);
+    }
+
+    #[test]
+    fn test_workspace_names_label_for() {
+        let mut config = Config::default();
+        config.workspaces.names = vec![
+            "web".to_string(),
+            "".to_string(),
+            "   \t  ".to_string(),
+            "  chat  ".to_string(),
+        ];
+        assert_eq!(config.workspaces.label_for(0), "1 web");
+        assert_eq!(config.workspaces.label_for(1), "2");
+        assert_eq!(config.workspaces.label_for(2), "3");
+        assert_eq!(config.workspaces.label_for(3), "4 chat");
+        assert_eq!(config.workspaces.label_for(8), "9");
     }
 
     #[test]

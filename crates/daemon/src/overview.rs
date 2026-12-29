@@ -382,10 +382,7 @@ impl AppState {
                     first.selected = true;
                 }
             }
-            let label = match self.config.workspaces.name_for(ws_idx) {
-                Some(name) => format!("{} {}", ws_idx + 1, name),
-                None => format!("{}", ws_idx + 1),
-            };
+            let label = self.config.workspaces.label_for(ws_idx);
             let panel_w = match content_w {
                 Some(cw) => (cw + 2 * BODY_INSET).min(geom.panel.width),
                 None => geom.panel.width, // no visible content: keep full width

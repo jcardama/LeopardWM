@@ -700,6 +700,7 @@ mod tests {
     fn model() -> StripModel {
         let workspace = |workspace_index, window_id| StripWorkspace {
             workspace_index,
+            label: (workspace_index + 1).to_string(),
             windows: vec![StripWindow {
                 window_id,
                 rect: Rect::new(0, 0, 100, 100),

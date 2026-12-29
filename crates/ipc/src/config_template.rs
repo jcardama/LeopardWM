@@ -250,9 +250,9 @@ reduce_motion_on_battery = true
 # backdrop_color = "262626"
 
 [workspaces]
-# Optional display names for workspaces 1-9, by position. Shown in
-# `lwm query workspace` and pushed to bars over IPC. Leave an entry empty
-# ("") to keep that workspace's number. Omit the list to name nothing.
+# Optional display names for workspaces 1-9, by position. Shown in the
+# Overview, `lwm query workspace`, and pushed to bars over IPC. Leave an entry
+# empty ("") to keep that workspace's number. Omit the list to name nothing.
 # names = ["web", "code", "chat", "media"]
 
 [glazewm_compat]

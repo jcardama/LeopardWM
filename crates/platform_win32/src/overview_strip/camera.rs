@@ -128,6 +128,7 @@ impl Clock {
 #[derive(Debug, Clone)]
 struct Lane {
     workspace_index: usize,
+    label: String,
     area: Glide,
     /// Back to front.
     tiles: Vec<Tile>,
@@ -154,16 +155,16 @@ pub(super) struct Frame {
     pub(super) border: Option<BorderFrame>,
     /// Top, bottom, left, and right dimming rects around the active workspace viewport.
     pub(super) shade: [Rect; 4],
-    /// Workspace number labels, positioned above each workspace's projected top-left corner.
+    /// Workspace labels, positioned above each workspace's projected top-left corner.
     pub(super) workspace_labels: Vec<WorkspaceLabelFrame>,
     /// COLORREF byte order (`0x00BBGGRR`).
     pub(super) backdrop_bgr: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WorkspaceLabelFrame {
     pub(super) workspace_index: usize,
-    pub(super) number: usize,
+    pub(super) label: String,
     pub(super) rect: Rect,
     pub(super) font_px: i32,
     pub(super) active: bool,
@@ -428,15 +429,34 @@ impl Scene {
         // Segoe UI digits fit within ~1.35× font_px vertically with descender room.
         let label_h = ((f64::from(font_px) * 1.35).ceil() as i32).min(gap_px);
         let bottom_margin = (gap_px - label_h).min((font_px / 5).max(1));
-        workspaces
+        let center_x = self.width / 2.0;
+        let resting_workspace_w = (center_x + center_x * self.zoom).round() as i32
+            - (center_x - center_x * self.zoom).round() as i32;
+        if resting_workspace_w <= 0 {
+            return Vec::new();
+        }
+        self.lanes
             .iter()
-            .map(|ws| {
+            .zip(workspaces)
+            .map(|(lane, ws)| {
                 let number = ws.workspace_index + 1;
+                let number_str = number.to_string();
                 let digits = number.ilog10() as i32 + 1;
-                let label_w = (f64::from(digits) * f64::from(font_px) * 0.7).ceil() as i32 + 4;
+                let unnamed_w = (f64::from(digits) * f64::from(font_px) * 0.7).ceil() as i32 + 4;
+                let label_w = if lane.label == number_str {
+                    unnamed_w
+                } else {
+                    let estimated_w =
+                        ((lane.label.chars().count() as f64) * f64::from(font_px) * 1.5).ceil()
+                            as i32;
+                    estimated_w
+                        .saturating_add(8)
+                        .max(unnamed_w)
+                        .min(resting_workspace_w)
+                };
                 WorkspaceLabelFrame {
                     workspace_index: ws.workspace_index,
-                    number,
+                    label: lane.label.clone(),
                     rect: Rect::new(
                         ws.rect.x,
                         ws.rect.y - bottom_margin - label_h,
@@ -602,8 +622,14 @@ fn arrange(width: f64, height: f64, model: &StripModel) -> (Vec<Lane>, f64) {
                 tab_strip: window.tab_strip.clone(),
             }
         });
+        let label = if workspace.label.is_empty() {
+            (workspace.workspace_index + 1).to_string()
+        } else {
+            workspace.label.clone()
+        };
         Lane {
             workspace_index: workspace.workspace_index,
+            label,
             area: Glide::resting(Area {
                 left: 0.0,
                 top,
@@ -643,6 +669,7 @@ mod tests {
     fn workspace(workspace_index: usize, windows: Vec<StripWindow>) -> StripWorkspace {
         StripWorkspace {
             workspace_index,
+            label: (workspace_index + 1).to_string(),
             windows,
         }
     }
@@ -1245,9 +1272,9 @@ mod tests {
             closed
                 .workspace_labels
                 .iter()
-                .map(|l| (l.workspace_index, l.number, l.active))
+                .map(|l| (l.workspace_index, l.label.as_str(), l.active))
                 .collect::<Vec<_>>(),
-            [(0, 1, false), (1, 2, true), (4, 5, false)]
+            [(0, "1", false), (1, "2", true), (4, "5", false)]
         );
         assert!(closed.workspace_labels[0].rect.y + closed.workspace_labels[0].rect.height <= 0);
         assert!(closed.workspace_labels[1].rect.y + closed.workspace_labels[1].rect.height <= 0);
@@ -1277,9 +1304,9 @@ mod tests {
                 frame
                     .workspace_labels
                     .iter()
-                    .map(|l| (l.number, l.active))
+                    .map(|l| (l.label.as_str(), l.active))
                     .collect::<Vec<_>>(),
-                [(1, false), (2, false), (5, true)]
+                [("1", false), ("2", false), ("5", true)]
             );
             for (ws, label) in frame.workspaces.iter().zip(&frame.workspace_labels) {
                 assert_eq!(label.rect.x, ws.rect.x);
@@ -1326,5 +1353,58 @@ mod tests {
             let cy = label.rect.y + label.rect.height / 2;
             assert_eq!(scene.hit_test(cx, cy, open), None);
         }
+    }
+
+    #[test]
+    fn workspace_label_widths_preserve_unnamed_rect_and_clamp_named_labels() {
+        let now = Instant::now();
+        let mut m = three(1);
+        m.workspaces[0].label = "".to_string();
+        m.workspaces[1].label = "2 開発".to_string();
+        m.workspaces[2].label = format!("5 {}", "very-long-name-".repeat(20));
+
+        let scene = Scene::open(1920, 1080, 1.0, &m, now);
+        let closed = scene.frame(now);
+        let open = scene.frame(ms(now, 200));
+
+        // Empty label falls back to workspace number and keeps exact unnamed width.
+        let unnamed = &open.workspace_labels[0];
+        let expected_unnamed_w = (1.0_f64 * 20.0 * 0.7).ceil() as i32 + 4;
+        assert_eq!(unnamed.label, "1");
+        assert_eq!(unnamed.rect.width, expected_unnamed_w);
+
+        // Short CJK name gets wider than the unnamed rect and stays constant across zoom.
+        let cjk = &open.workspace_labels[1];
+        assert_eq!(cjk.label, "2 開発");
+        assert!(cjk.rect.width > unnamed.rect.width);
+        assert_eq!(cjk.rect.width, closed.workspace_labels[1].rect.width);
+        assert!(
+            cjk.rect.x + cjk.rect.width
+                <= open.workspaces[1].rect.x + open.workspaces[1].rect.width
+        );
+
+        // Very long name clamps at the resting workspace right edge.
+        let long = &open.workspace_labels[2];
+        assert_eq!(
+            long.rect.width, open.workspaces[2].rect.width,
+            "long label must stop at the resting workspace width"
+        );
+        assert_eq!(long.rect.width, closed.workspace_labels[2].rect.width);
+    }
+
+    #[test]
+    fn updating_only_a_workspace_label_does_not_restart_running_motion() {
+        let now = Instant::now();
+        let mut scene = opened(&three(0), now);
+        scene.update(&three(1), ms(now, 200));
+        let mut renamed = three(1);
+        renamed.workspaces[1].label = "2 code".to_string();
+        scene.update(&renamed, ms(now, 350));
+        assert!(!scene.is_settled(ms(now, 499)));
+        assert!(scene.is_settled(ms(now, 500)));
+        assert_eq!(
+            scene.frame(ms(now, 350)).workspace_labels[1].label,
+            "2 code"
+        );
     }
 }

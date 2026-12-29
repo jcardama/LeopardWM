@@ -67,6 +67,8 @@ pub struct StripTab {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripWorkspace {
     pub workspace_index: usize,
+    /// Display label for the workspace (for example `"1"` or `"1 web"`).
+    pub label: String,
     /// Back to front.
     pub windows: Vec<StripWindow>,
 }
