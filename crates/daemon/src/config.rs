@@ -1001,9 +1001,10 @@ pub struct BehaviorConfig {
     #[serde(skip)]
     pub(crate) invalid_workspace_edge_wrap: Option<String>,
 
-    /// Warp the mouse cursor onto the focused window after a focus-navigation
-    /// command (focus left/right/up/down/next/prev/start/end and the monitor
-    /// focus/move commands). Off by default.
+    /// Warp the mouse cursor onto the focused window after focus-navigation
+    /// commands (focus left/right/up/down/next/prev/start/end and the monitor
+    /// focus/move commands) and tiled move commands (move column/window,
+    /// expel, and move to adjacent row). Off by default.
     #[serde(default = "default_false")]
     pub mouse_follows_focus: bool,
 

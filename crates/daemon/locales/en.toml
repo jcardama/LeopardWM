@@ -303,7 +303,7 @@
 "settings.behavior.focus_lock_modifier.description" = "Hold this key to move the mouse without changing focus"
 "settings.text.focus_lock_none" = "None"
 "settings.behavior.mouse_follows_focus.label" = "Mouse follows focus"
-"settings.behavior.mouse_follows_focus.description" = "Move the cursor onto the focused window after focus commands (inverse of focus follows mouse)"
+"settings.behavior.mouse_follows_focus.description" = "Move the cursor onto the focused window after focus and tiled move commands (inverse of focus follows mouse)"
 "settings.behavior.workspace_edge_wrap.label" = "Workspace edge wrap"
 "settings.behavior.workspace_edge_wrap.description" = "At a column edge, stay on the workspace (off), switch and wrap (wrap), or stop at the ends (clamp)"
 "settings.behavior.follow_window_to_workspace.label" = "Follow moved windows"

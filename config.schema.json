@@ -294,7 +294,7 @@
         },
         "mouse_follows_focus": {
           "default": false,
-          "description": "Warp the mouse cursor onto the focused window after a focus-navigation\ncommand (focus left/right/up/down/next/prev/start/end and the monitor\nfocus/move commands). Off by default.",
+          "description": "Warp the mouse cursor onto the focused window after focus-navigation\ncommands (focus left/right/up/down/next/prev/start/end and the monitor\nfocus/move commands) and tiled move commands (move column/window,\nexpel, and move to adjacent row). Off by default.",
           "type": "boolean"
         },
         "move_crosses_monitors": {

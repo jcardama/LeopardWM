@@ -61,6 +61,24 @@ enum VerticalWorkspaceMove {
 }
 
 #[derive(Clone, Copy)]
+enum CheckedCommandPolicy {
+    NoSync,
+    SyncFocus,
+    WarpOnMove,
+    SyncFocusAndWarpOnMove,
+}
+
+impl CheckedCommandPolicy {
+    fn sync_focus(self) -> bool {
+        matches!(self, Self::SyncFocus | Self::SyncFocusAndWarpOnMove)
+    }
+
+    fn warp_on_move(self) -> bool {
+        matches!(self, Self::WarpOnMove | Self::SyncFocusAndWarpOnMove)
+    }
+}
+
+#[derive(Clone, Copy)]
 enum MoveFocusAction {
     SyncNow,
     SyncDetached,
@@ -635,7 +653,7 @@ impl AppState {
 
     fn execute_checked_workspace_command(
         &mut self,
-        sync_focus: bool,
+        policy: CheckedCommandPolicy,
         f: impl FnOnce(&mut Workspace, i32) -> WorkspaceCommandChange,
     ) -> IpcResponse {
         let viewport_width = self.focused_viewport().width;
@@ -646,7 +664,7 @@ impl AppState {
         };
         match change {
             WorkspaceCommandChange::None => {
-                if sync_focus {
+                if policy.sync_focus() {
                     self.sync_foreground_window();
                 }
                 return IpcResponse::Ok;
@@ -656,7 +674,7 @@ impl AppState {
                 self.start_layout_transition(snapshot);
             }
         }
-        let apply_result = if sync_focus {
+        let apply_result = if policy.sync_focus() {
             self.apply_layout_before_focus_sync()
         } else {
             self.apply_layout()
@@ -665,19 +683,31 @@ impl AppState {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         self.sync_taskbar_buttons();
-        if sync_focus {
+        if policy.sync_focus() {
             self.sync_foreground_window();
+        }
+        if policy.warp_on_move()
+            && matches!(change, WorkspaceCommandChange::Structural)
+            && self.config.behavior.mouse_follows_focus
+            && self.open_strip.is_none()
+        {
+            if let Some(hwnd) = self
+                .focused_workspace()
+                .and_then(|ws| ws.focused_visible_window())
+            {
+                self.warp_cursor_to_window_target(hwnd, false);
+            }
         }
         IpcResponse::Ok
     }
 
     fn execute_strip_mutation(
         &mut self,
-        sync_focus: bool,
+        policy: CheckedCommandPolicy,
         log_msg: &'static str,
         mutate: impl FnOnce(&mut Workspace) -> bool,
     ) -> IpcResponse {
-        self.execute_checked_workspace_command(sync_focus, |ws, vw| {
+        self.execute_checked_workspace_command(policy, |ws, vw| {
             let changed = mutate(ws);
             let outcome = ensure_visible_after_mutation(ws, vw, changed);
             if changed {
@@ -688,24 +718,27 @@ impl AppState {
     }
 
     fn move_window_to_adjacent_row(&mut self, up: bool) -> IpcResponse {
-        self.execute_checked_workspace_command(true, |ws, vw| {
-            let source_row = ws.focused_row();
-            let _ = if up {
-                ws.move_window_to_row_up()
-            } else {
-                ws.move_window_to_row_down()
-            };
-            let moved = ws.focused_row() != source_row;
-            if moved {
-                ws.reconcile_scroll_bounds(vw);
-                info!(
-                    "Moved window to row {} -> row {}",
-                    if up { "up" } else { "down" },
-                    ws.focused_row()
-                );
-            }
-            ensure_visible_after_mutation(ws, vw, moved)
-        })
+        self.execute_checked_workspace_command(
+            CheckedCommandPolicy::SyncFocusAndWarpOnMove,
+            |ws, vw| {
+                let source_row = ws.focused_row();
+                let _ = if up {
+                    ws.move_window_to_row_up()
+                } else {
+                    ws.move_window_to_row_down()
+                };
+                let moved = ws.focused_row() != source_row;
+                if moved {
+                    ws.reconcile_scroll_bounds(vw);
+                    info!(
+                        "Moved window to row {} -> row {}",
+                        if up { "up" } else { "down" },
+                        ws.focused_row()
+                    );
+                }
+                ensure_visible_after_mutation(ws, vw, moved)
+            },
+        )
     }
 
     fn exit_fullscreen_if_active(&mut self) -> bool {
@@ -764,26 +797,16 @@ impl AppState {
                 ws.ensure_focused_visible_animated(vw);
                 info!("Focus end -> column {}", ws.focused_column_index());
             }),
-            IpcCommand::MoveColumnToStart => {
-                self.execute_checked_workspace_command(false, |ws, vw| {
-                    let moved = ws.move_column_to_start();
-                    let change = ensure_visible_after_mutation(ws, vw, moved);
-                    if moved {
-                        info!("Moved column to start");
-                    }
-                    change
-                })
-            }
-            IpcCommand::MoveColumnToEnd => {
-                self.execute_checked_workspace_command(false, |ws, vw| {
-                    let moved = ws.move_column_to_end();
-                    let change = ensure_visible_after_mutation(ws, vw, moved);
-                    if moved {
-                        info!("Moved column to end");
-                    }
-                    change
-                })
-            }
+            IpcCommand::MoveColumnToStart => self.execute_strip_mutation(
+                CheckedCommandPolicy::WarpOnMove,
+                "Moved column to start",
+                Workspace::move_column_to_start,
+            ),
+            IpcCommand::MoveColumnToEnd => self.execute_strip_mutation(
+                CheckedCommandPolicy::WarpOnMove,
+                "Moved column to end",
+                Workspace::move_column_to_end,
+            ),
             _ => unreachable!("handle_strip_end_command called with a non-strip-end command"),
         }
     }
@@ -917,16 +940,19 @@ impl AppState {
                     debug!("Ignoring {:?} while the floating window is fullscreen", cmd);
                     return Some(IpcResponse::Ok);
                 }
-                Some(self.execute_checked_workspace_command(false, |ws, _vw| {
-                    let before = floating_rect(ws, hwnd);
-                    ws.resize_floating(hwnd, delta);
-                    if floating_rect(ws, hwnd) != before {
-                        info!("Resized floating window {} by {}", hwnd, delta);
-                        WorkspaceCommandChange::Structural
-                    } else {
-                        WorkspaceCommandChange::None
-                    }
-                }))
+                Some(self.execute_checked_workspace_command(
+                    CheckedCommandPolicy::NoSync,
+                    |ws, _vw| {
+                        let before = floating_rect(ws, hwnd);
+                        ws.resize_floating(hwnd, delta);
+                        if floating_rect(ws, hwnd) != before {
+                            info!("Resized floating window {} by {}", hwnd, delta);
+                            WorkspaceCommandChange::Structural
+                        } else {
+                            WorkspaceCommandChange::None
+                        }
+                    },
+                ))
             }
             IpcCommand::QueryFocused => {
                 let ws = self.focused_workspace()?;
@@ -996,7 +1022,7 @@ impl AppState {
         };
         let width_presets = self.config.layout.width_presets.clone();
         let height_presets = self.config.layout.height_presets.clone();
-        self.execute_checked_workspace_command(false, |ws, _| {
+        self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _| {
             let before = floating_rect(ws, hwnd);
             match cmd {
                 IpcCommand::MoveColumnLeft | IpcCommand::MoveWindowLeft | IpcCommand::NudgeLeft => {
@@ -1211,35 +1237,43 @@ impl AppState {
             | IpcCommand::FocusEnd
             | IpcCommand::MoveColumnToStart
             | IpcCommand::MoveColumnToEnd => self.handle_strip_end_command(cmd),
-            IpcCommand::MoveColumnLeft => {
-                self.execute_strip_mutation(false, "Moved column left", Workspace::move_column_left)
-            }
+            IpcCommand::MoveColumnLeft => self.execute_strip_mutation(
+                CheckedCommandPolicy::WarpOnMove,
+                "Moved column left",
+                Workspace::move_column_left,
+            ),
             IpcCommand::MoveColumnRight => self.execute_strip_mutation(
-                false,
+                CheckedCommandPolicy::WarpOnMove,
                 "Moved column right",
                 Workspace::move_column_right,
             ),
-            IpcCommand::MoveWindowLeft => {
-                self.execute_strip_mutation(true, "Moved window left", Workspace::move_window_left)
-            }
+            IpcCommand::MoveWindowLeft => self.execute_strip_mutation(
+                CheckedCommandPolicy::SyncFocusAndWarpOnMove,
+                "Moved window left",
+                Workspace::move_window_left,
+            ),
             IpcCommand::MoveWindowRight => self.execute_strip_mutation(
-                true,
+                CheckedCommandPolicy::SyncFocusAndWarpOnMove,
                 "Moved window right",
                 Workspace::move_window_right,
             ),
             IpcCommand::ExpelToLeft => self.execute_strip_mutation(
-                true,
+                CheckedCommandPolicy::SyncFocusAndWarpOnMove,
                 "Expelled window to left",
                 Workspace::expel_to_left,
             ),
-            IpcCommand::ExpelToRight => self.expel_tiled_focus_to_right(),
+            IpcCommand::ExpelToRight => self.execute_strip_mutation(
+                CheckedCommandPolicy::SyncFocusAndWarpOnMove,
+                "Expelled window to right",
+                Workspace::expel_to_right,
+            ),
             IpcCommand::ConsumeFromLeft => self.execute_strip_mutation(
-                true,
+                CheckedCommandPolicy::SyncFocus,
                 "Consumed window from left",
                 Workspace::consume_from_left,
             ),
             IpcCommand::ConsumeFromRight => self.execute_strip_mutation(
-                true,
+                CheckedCommandPolicy::SyncFocus,
                 "Consumed window from right",
                 Workspace::consume_from_right,
             ),
@@ -1277,7 +1311,7 @@ impl AppState {
                 self.move_to_monitor(None, monitor_below, "down")
             }
             IpcCommand::Resize { delta } => {
-                self.execute_checked_workspace_command(false, |ws, vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, vw| {
                     let changed = ws.resize_focused_column(delta, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
@@ -1355,7 +1389,7 @@ impl AppState {
                 if let Err(message) = validate_set_width_fraction(fraction) {
                     return IpcResponse::error(message);
                 }
-                self.execute_checked_workspace_command(false, |ws, vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, vw| {
                     let changed = ws.set_focused_column_width_fraction(fraction, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
@@ -1387,7 +1421,7 @@ impl AppState {
             | IpcCommand::CycleHeightUp
             | IpcCommand::CycleHeightDown => self.handle_preset_cycle(cmd),
             IpcCommand::EqualizeColumnHeights => {
-                self.execute_checked_workspace_command(false, |ws, _vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _vw| {
                     if ws.equalize_focused_column_heights() {
                         info!("Equalized column heights");
                         WorkspaceCommandChange::Structural
@@ -1444,7 +1478,9 @@ impl AppState {
                 self.toggle_overview();
                 IpcResponse::Ok
             }
-            IpcCommand::ToggleTabbed => self.execute_checked_workspace_command(false, |ws, _vw| {
+            IpcCommand::ToggleTabbed => self.execute_checked_workspace_command(
+                CheckedCommandPolicy::NoSync,
+                |ws, _vw| {
                 if ws.toggle_focused_column_tabbed_mode() {
                     info!("Toggled tabbed mode on focused column");
                     WorkspaceCommandChange::Structural
@@ -1500,11 +1536,20 @@ impl AppState {
         if Some(hwnd) == before {
             return;
         }
+        self.warp_cursor_to_window_target(hwnd, true);
+    }
+
+    // `allow_window_fallback` stays false for tiled moves so paused and
+    // application-fullscreen states do not fall back to a live-window warp.
+    fn warp_cursor_to_window_target(&mut self, hwnd: u64, allow_window_fallback: bool) {
         let viewport = self
             .monitors
             .contains_key(&self.focused_monitor)
             .then(|| self.layout_viewport(self.focused_monitor));
         let target_point = self.cursor_warp_target_point(hwnd, viewport);
+        if target_point.is_none() && !allow_window_fallback {
+            return;
+        }
         #[cfg(not(test))]
         if let Some((cx, cy)) = target_point {
             leopardwm_platform_win32::warp_cursor_to_point(cx, cy);
@@ -1554,7 +1599,7 @@ impl AppState {
         match cmd {
             IpcCommand::CycleWidth => {
                 let presets = self.config.layout.width_presets.clone();
-                self.execute_checked_workspace_command(false, |ws, vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, vw| {
                     let changed = ws.cycle_width(&presets, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
@@ -1565,7 +1610,7 @@ impl AppState {
             }
             IpcCommand::CycleHeight => {
                 let presets = self.config.layout.height_presets.clone();
-                self.execute_checked_workspace_command(false, |ws, _vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _vw| {
                     if ws.cycle_height(&presets) {
                         info!("Cycled window height");
                         WorkspaceCommandChange::Structural
@@ -1576,7 +1621,7 @@ impl AppState {
             }
             IpcCommand::CycleWidthUp => {
                 let presets = self.config.layout.width_presets.clone();
-                self.execute_checked_workspace_command(false, |ws, vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, vw| {
                     let changed = ws.cycle_width_up(&presets, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
@@ -1587,7 +1632,7 @@ impl AppState {
             }
             IpcCommand::CycleWidthDown => {
                 let presets = self.config.layout.width_presets.clone();
-                self.execute_checked_workspace_command(false, |ws, vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, vw| {
                     let changed = ws.cycle_width_down(&presets, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
@@ -1598,7 +1643,7 @@ impl AppState {
             }
             IpcCommand::CycleHeightUp => {
                 let presets = self.config.layout.height_presets.clone();
-                self.execute_checked_workspace_command(false, |ws, _vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _vw| {
                     if ws.cycle_height_up(&presets) {
                         info!("Cycled window height up");
                         WorkspaceCommandChange::Structural
@@ -1609,7 +1654,7 @@ impl AppState {
             }
             IpcCommand::CycleHeightDown => {
                 let presets = self.config.layout.height_presets.clone();
-                self.execute_checked_workspace_command(false, |ws, _vw| {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _vw| {
                     if ws.cycle_height_down(&presets) {
                         info!("Cycled window height down");
                         WorkspaceCommandChange::Structural
@@ -2041,24 +2086,27 @@ impl AppState {
             VerticalWorkspaceMove::WithinWorkspace => {}
         }
         let move_across_rows = self.config.behavior.move_window_across_rows;
-        self.execute_checked_workspace_command(true, move |ws, vw| {
-            let source_row = ws.focused_row();
-            let moved = if up {
-                ws.move_window_up(move_across_rows)
-            } else {
-                ws.move_window_down(move_across_rows)
-            };
-            if ws.focused_row() != source_row {
-                ws.reconcile_scroll_bounds(vw);
-                ws.ensure_focused_visible_animated(vw);
-            }
-            if moved {
-                info!("Moved window {} in column", if up { "up" } else { "down" });
-                WorkspaceCommandChange::Structural
-            } else {
-                WorkspaceCommandChange::None
-            }
-        })
+        self.execute_checked_workspace_command(
+            CheckedCommandPolicy::SyncFocusAndWarpOnMove,
+            move |ws, vw| {
+                let source_row = ws.focused_row();
+                let moved = if up {
+                    ws.move_window_up(move_across_rows)
+                } else {
+                    ws.move_window_down(move_across_rows)
+                };
+                if ws.focused_row() != source_row {
+                    ws.reconcile_scroll_bounds(vw);
+                    ws.ensure_focused_visible_animated(vw);
+                }
+                if moved {
+                    info!("Moved window {} in column", if up { "up" } else { "down" });
+                    WorkspaceCommandChange::Structural
+                } else {
+                    WorkspaceCommandChange::None
+                }
+            },
+        )
     }
 
     fn vertical_workspace_move(&self, up: bool) -> VerticalWorkspaceMove {
@@ -3353,18 +3401,11 @@ impl AppState {
     /// from `handle_command`.
     pub(crate) fn untab_tiled_focus(&mut self) -> IpcResponse {
         self.exit_fullscreen_if_active();
-        self.expel_tiled_focus_to_right()
-    }
-
-    fn expel_tiled_focus_to_right(&mut self) -> IpcResponse {
-        self.execute_checked_workspace_command(true, |ws, vw| {
-            let moved = ws.expel_to_right();
-            let change = ensure_visible_after_mutation(ws, vw, moved);
-            if moved {
-                info!("Expelled window to right");
-            }
-            change
-        })
+        self.execute_strip_mutation(
+            CheckedCommandPolicy::SyncFocus,
+            "Expelled window to right",
+            Workspace::expel_to_right,
+        )
     }
 
     pub(crate) fn handle_tab_action_activation_with_restore(
@@ -5439,5 +5480,274 @@ mod cursor_warp_tests {
                 sec_ws1_bottom_right.1
             )]
         );
+    }
+
+    fn half_and_stack_state(mouse_follows_focus: bool) -> AppState {
+        let mut state = test_state(Rect::new(0, 0, 1000, 1000), false);
+        state.config.behavior.workspace_edge_wrap = WorkspaceEdgeWrap::Off;
+        state.config.behavior.mouse_follows_focus = mouse_follows_focus;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(101, Some(500)).unwrap();
+        ws.insert_window(102, Some(500)).unwrap();
+        ws.insert_window_in_column(103, 1).unwrap();
+        ws.set_focus(1, 1).unwrap();
+        state.previous_focused_hwnd = Some(103);
+        state
+    }
+
+    #[test]
+    fn move_column_left_warps_cursor_in_half_and_stack_layout() {
+        let mut state = half_and_stack_state(true);
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveColumnLeft),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&state, 1, 0, 103),
+            Rect::new(0, 500, 500, 500)
+        );
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(250, 750)]
+        );
+        state.cursor_warp_targets.clear();
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveColumnLeft),
+            IpcResponse::Ok
+        );
+        assert!(state.cursor_warp_targets.is_empty());
+
+        let mut off = half_and_stack_state(false);
+        assert_eq!(
+            off.handle_command(IpcCommand::MoveColumnLeft),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&off, 1, 0, 103),
+            Rect::new(0, 500, 500, 500)
+        );
+        assert!(off.cursor_warp_targets.is_empty());
+    }
+
+    #[test]
+    fn move_window_up_warps_cursor_in_half_and_stack_layout() {
+        let mut state = half_and_stack_state(true);
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveWindowUp),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&state, 1, 0, 103),
+            Rect::new(500, 0, 500, 500)
+        );
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(750, 250)]
+        );
+        state.cursor_warp_targets.clear();
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveWindowUp),
+            IpcResponse::Ok
+        );
+        assert!(state.cursor_warp_targets.is_empty());
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveWindowDown),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&state, 1, 0, 103),
+            Rect::new(500, 500, 500, 500)
+        );
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(750, 750)]
+        );
+
+        let mut off = half_and_stack_state(false);
+        assert_eq!(
+            off.handle_command(IpcCommand::MoveWindowUp),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&off, 1, 0, 103),
+            Rect::new(500, 0, 500, 500)
+        );
+        assert!(off.cursor_warp_targets.is_empty());
+    }
+
+    #[test]
+    fn move_column_centered_with_unchanged_rect_still_warps_cursor() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
+        let ws = state.focused_workspace_mut().unwrap();
+        for id in 101..=104 {
+            ws.insert_window(id, Some(400)).unwrap();
+        }
+        ws.set_focus(1, 0).unwrap();
+        ws.set_scroll_offset(100.0);
+        state.previous_focused_hwnd = Some(102);
+        let before = settled_rect_for(&state, 1, 0, 102);
+        let (cx, cy) = rect_center(before);
+        assert_eq!(
+            state.handle_command(IpcCommand::MoveColumnRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(state.focused_workspace().unwrap().focused_column_index(), 2);
+        assert_eq!(settled_rect_for(&state, 1, 0, 102), before);
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(cx, cy)]
+        );
+    }
+
+    #[test]
+    fn expel_left_from_stack_top_and_other_moves_warp_cursor_once() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(101, Some(400)).unwrap();
+        ws.insert_window(102, Some(400)).unwrap();
+        ws.insert_window_in_column(103, 1).unwrap();
+        ws.set_focus(1, 0).unwrap();
+        state.previous_focused_hwnd = Some(102);
+        // (row, col, win) stays (0, 1, 0) while column_count goes 2 -> 3.
+        assert_eq!(
+            state.handle_command(IpcCommand::ExpelToLeft),
+            IpcResponse::Ok
+        );
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(
+            (
+                ws.column_count(),
+                ws.focused_column_index(),
+                ws.focused_window_index_in_column()
+            ),
+            (3, 1, 0)
+        );
+        let (cx, cy) = rect_center(settled_rect_for(&state, 1, 0, 102));
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(cx, cy)]
+        );
+
+        for (cmd, moves) in [
+            (IpcCommand::ExpelToLeft, false),
+            (IpcCommand::MoveWindowRight, true),
+            (IpcCommand::ExpelToRight, true),
+            (IpcCommand::MoveColumnToStart, true),
+            (IpcCommand::MoveColumnToStart, false),
+            (IpcCommand::MoveColumnToEnd, true),
+            (IpcCommand::MoveColumnToEnd, false),
+            (IpcCommand::MoveWindowLeft, true),
+            (IpcCommand::MoveColumnRight, false),
+        ] {
+            state.cursor_warp_targets.clear();
+            let before = settled_rect_for(&state, 1, 0, 102);
+            assert_eq!(
+                state.handle_command(cmd.clone()),
+                IpcResponse::Ok,
+                "{cmd:?}"
+            );
+            let after = settled_rect_for(&state, 1, 0, 102);
+            assert_eq!(after != before, moves, "{cmd:?}");
+            let expected: Vec<_> = moves
+                .then(|| rect_center(after))
+                .map(|(x, y)| CursorWarpTarget::Point(x, y))
+                .into_iter()
+                .collect();
+            assert_eq!(state.cursor_warp_targets, expected, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn move_window_to_adjacent_row_warps_cursor_once() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 1000), false);
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.set_row_layout(&[0.5, 0.5]);
+        ws.insert_window_in_row(101, 0, Some(500)).unwrap();
+        ws.insert_window_in_row(102, 0, Some(500)).unwrap();
+        ws.insert_window_in_row(201, 1, Some(500)).unwrap();
+        ws.focus_window(101).unwrap();
+        state.previous_focused_hwnd = Some(101);
+        for (cmd, expected_row) in [
+            (IpcCommand::MoveWindowToRowDown, Some(1)),
+            (IpcCommand::MoveWindowToRowUp, Some(0)),
+            (IpcCommand::MoveWindowToRowUp, None),
+        ] {
+            state.cursor_warp_targets.clear();
+            assert_eq!(
+                state.handle_command(cmd.clone()),
+                IpcResponse::Ok,
+                "{cmd:?}"
+            );
+            assert_eq!(
+                state.focused_workspace().unwrap().focused_row(),
+                expected_row.unwrap_or(0),
+                "{cmd:?}"
+            );
+            let expected: Vec<_> = expected_row
+                .map(|_| rect_center(settled_rect_for(&state, 1, 0, 101)))
+                .map(|(x, y)| CursorWarpTarget::Point(x, y))
+                .into_iter()
+                .collect();
+            assert_eq!(state.cursor_warp_targets, expected, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn moved_window_warp_skips_paused_fullscreen_failed_consume_and_vertical_wrap() {
+        let mut paused = half_and_stack_state(true);
+        paused.paused = true;
+        assert_eq!(
+            paused.handle_command(IpcCommand::MoveColumnLeft),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&paused, 1, 0, 103),
+            Rect::new(0, 500, 500, 500)
+        );
+        assert!(paused.cursor_warp_targets.is_empty());
+
+        let mut fs = half_and_stack_state(true);
+        fs.application_fullscreen.insert(
+            103,
+            ApplicationFullscreenState {
+                monitor_id: 1,
+                rect: Rect::new(0, 0, 1000, 1000),
+            },
+        );
+        assert_eq!(fs.handle_command(IpcCommand::MoveWindowUp), IpcResponse::Ok);
+        assert!(fs.cursor_warp_targets.is_empty());
+
+        let mut failed = half_and_stack_state(true);
+        failed.reduce_motion = true;
+        failed.sync_workspace_motion();
+        failed.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO));
+        assert!(matches!(
+            failed.handle_command(IpcCommand::MoveColumnLeft),
+            IpcResponse::Error { .. }
+        ));
+        assert!(failed.cursor_warp_targets.is_empty());
+
+        let mut consume = half_and_stack_state(true);
+        consume
+            .focused_workspace_mut()
+            .unwrap()
+            .set_focus(0, 0)
+            .unwrap();
+        consume.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            consume.handle_command(IpcCommand::ConsumeFromRight),
+            IpcResponse::Ok
+        );
+        assert!(consume.cursor_warp_targets.is_empty());
+
+        let mut wrap = half_and_stack_state(true);
+        wrap.config.behavior.workspace_edge_wrap = WorkspaceEdgeWrap::Wrap;
+        wrap.ensure_workspace_exists(1, 1);
+        assert_eq!(
+            wrap.handle_command(IpcCommand::MoveWindowDown),
+            IpcResponse::Ok
+        );
+        assert!(wrap.cursor_warp_targets.is_empty());
     }
 }

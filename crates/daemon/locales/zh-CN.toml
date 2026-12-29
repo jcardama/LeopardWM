@@ -303,7 +303,7 @@
 "settings.behavior.focus_lock_modifier.description" = "按住此键时移动鼠标不改变焦点"
 "settings.text.focus_lock_none" = "无"
 "settings.behavior.mouse_follows_focus.label" = "鼠标跟随焦点"
-"settings.behavior.mouse_follows_focus.description" = "执行聚焦命令后将鼠标指针移到焦点窗口（与“焦点跟随鼠标”相反）"
+"settings.behavior.mouse_follows_focus.description" = "执行聚焦或平铺移动命令后将鼠标指针移到焦点窗口（与“焦点跟随鼠标”相反）"
 "settings.behavior.workspace_edge_wrap.label" = "跨边缘切换工作区"
 "settings.behavior.workspace_edge_wrap.description" = "在列边缘时，停留在当前工作区（关闭）、循环切换（循环），或在两端停止（限制）"
 "settings.behavior.follow_window_to_workspace.label" = "跟随移动的窗口"

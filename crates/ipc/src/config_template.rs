@@ -183,8 +183,8 @@ focus_follows_mouse = false
 # Floating move and keyboard or wheel nudge distance in logical pixels (1-1000).
 # move_step = 50
 
-# Warp the mouse cursor onto the focused window after a focus-navigation command
-# (the inverse of focus_follows_mouse). Default false.
+# Warp the mouse cursor onto the focused window after focus-navigation or tiled
+# move commands (the inverse of focus_follows_mouse). Default false.
 # mouse_follows_focus = false
 
 # When a window is fullscreen, carry fullscreen to the next focused window
