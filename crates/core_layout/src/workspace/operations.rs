@@ -710,6 +710,7 @@ impl Workspace {
             return false;
         }
         let source_col = row.focused_column;
+        let manual_width = row.columns[source_col].manual_width;
         let (width, cache) = match &row.maximized_column {
             Some(state) if row.columns[source_col].contains(state.sentinel_window) => {
                 (state.original_width, state.width_fraction_cache.clone())
@@ -729,6 +730,7 @@ impl Workspace {
             row.focused_window_in_column = old_len.saturating_sub(1);
         }
         let mut new_col = Column::new(wid, width);
+        new_col.manual_width = manual_width;
         new_col.width_fraction_cache = cache;
         row.columns.insert(source_col, new_col);
         row.auto_width_signature = None;
@@ -745,6 +747,7 @@ impl Workspace {
             return false;
         }
         let source_col = row.focused_column;
+        let manual_width = row.columns[source_col].manual_width;
         let (width, cache) = match &row.maximized_column {
             Some(state) if row.columns[source_col].contains(state.sentinel_window) => {
                 (state.original_width, state.width_fraction_cache.clone())
@@ -764,6 +767,7 @@ impl Workspace {
             row.focused_window_in_column = old_len.saturating_sub(1);
         }
         let mut new_col = Column::new(wid, width);
+        new_col.manual_width = manual_width;
         new_col.width_fraction_cache = cache;
         row.columns.insert(source_col + 1, new_col);
         row.auto_width_signature = None;

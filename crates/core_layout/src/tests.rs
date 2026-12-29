@@ -444,6 +444,60 @@ mod tests {
     }
 
     #[test]
+    fn expelled_column_preserves_manual_width_policy_after_source_removed() {
+        type Expel = fn(&mut Workspace) -> bool;
+        let widths = Some([1.0, 0.5, 1.0 / 3.0]);
+        for (dir_name, expel) in [
+            ("expel left", Workspace::expel_to_left as Expel),
+            ("expel right", Workspace::expel_to_right as Expel),
+        ] {
+            for (source_state, manual, maximize, expected_width) in [
+                ("manual", true, false, 700),
+                ("manual maximized", true, true, 700),
+                ("automatic", false, false, 1200),
+            ] {
+                let case = format!("{dir_name}, {source_state}");
+                let mut ws = Workspace::with_gaps(0, 0);
+                ws.insert_window(1, None).unwrap();
+                ws.insert_window_in_column(2, 0).unwrap();
+                ws.auto_size_columns(1200, widths);
+                if manual {
+                    ws.set_column_width(0, 700).unwrap();
+                }
+                if maximize {
+                    assert!(
+                        ws.toggle_maximize_column(1200),
+                        "{case}: expected source column to maximize"
+                    );
+                }
+                let expelled_wid = ws
+                    .focused_window()
+                    .unwrap_or_else(|| panic!("{case}: expected focused window before expel"));
+                let leftover_wid = ws.columns()[0]
+                    .windows()
+                    .iter()
+                    .copied()
+                    .find(|&id| id != expelled_wid)
+                    .unwrap_or_else(|| panic!("{case}: expected window left in source column"));
+                assert!(expel(&mut ws), "{case}: expel should succeed");
+                ws.auto_size_columns(1200, widths);
+                ws.remove_window(leftover_wid).unwrap();
+                ws.auto_size_columns(1200, widths);
+                let expelled_col = ws
+                    .columns()
+                    .iter()
+                    .find(|col| col.contains(expelled_wid))
+                    .unwrap_or_else(|| panic!("{case}: expelled column should remain"));
+                assert_eq!(
+                    expelled_col.width(),
+                    expected_width,
+                    "{case}: expelled column width after removing source column"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn auto_and_fill_combinations_first_fraction_active_count_and_minimized_peers() {
         let viewport = Rect::new(0, 0, 1200, 800);
         let widths = [0.6, 0.5, 1.0 / 3.0];
