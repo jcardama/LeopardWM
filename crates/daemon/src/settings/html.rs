@@ -1344,6 +1344,16 @@ input[type="range"]::-webkit-slider-thumb {
             </div>
           </div>
           <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.overview.layout.label"></div><div class="field-desc" data-i18n="settings.overview.layout.description"></div></div>
+            <div class="combobox" id="cb-overview-layout">
+              <button class="combobox-trigger" type="button"><span class="combobox-text" data-i18n="settings.text.overview_layout_grid"></span><svg class="combobox-chevron" viewBox="0 0 12 12"><path d="M2.15 4.65a.5.5 0 01.7 0L6 7.79l3.15-3.14a.5.5 0 11.7.7l-3.5 3.5a.5.5 0 01-.7 0l-3.5-3.5a.5.5 0 010-.7z"/></svg></button>
+              <div class="combobox-popup">
+                <div class="combobox-option selected" data-value="grid" data-i18n="settings.text.overview_layout_grid"></div>
+                <div class="combobox-option" data-value="strip" data-i18n="settings.text.overview_layout_strip"></div>
+              </div>
+            </div>
+          </div>
+          <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.overview.render.label"></div><div class="field-desc" data-i18n="settings.overview.render.description"></div></div>
             <div class="combobox" id="cb-overview-render">
               <button class="combobox-trigger" type="button"><span class="combobox-text" data-i18n="settings.text.live_previews"></span><svg class="combobox-chevron" viewBox="0 0 12 12"><path d="M2.15 4.65a.5.5 0 01.7 0L6 7.79l3.15-3.14a.5.5 0 11.7.7l-3.5 3.5a.5.5 0 01-.7 0l-3.5-3.5a.5.5 0 010-.7z"/></svg></button>
@@ -2073,6 +2083,7 @@ function init(cfg) {
   setVal('behavior-drag_modifier', dragMod.trim().toLowerCase() === 'none' ? '' : dragMod);
   setCb('cb-behavior-new_window_monitor', cfg.behavior.new_window_monitor || 'opening');
   setCb('cb-behavior-fixed_size_windows', cfg.behavior.fixed_size_windows || 'float');
+  setCb('cb-overview-layout', (cfg.overview && cfg.overview.layout) || 'grid');
   setCb('cb-overview-render', (cfg.overview && cfg.overview.render) || 'live');
 
   if (cfg.hotkeys) {
@@ -3022,6 +3033,7 @@ function readConfig(splitReads) {
       names: readWorkspaceNames()
     },
     overview: {
+      layout: cbVal('cb-overview-layout'),
       render: cbVal('cb-overview-render')
     },
     glazewm_compat: {
@@ -3745,7 +3757,7 @@ const rows = [];
 const tbody = { appendChild(row) { rows.push(row); }, set innerHTML(_) { rows.length = 0; } };
 const controls = {};
 global.document = {
-  getElementById(id) { return id === 'hotkeys-body' ? tbody : (controls[id] ||= {value:''}); },
+  getElementById(id) { return id === 'hotkeys-body' ? tbody : (controls[id] ||= {value:'', dataset:{}, querySelectorAll: () => [], querySelector: () => ({textContent:''})}); },
   querySelectorAll(selector) { return selector === '#hotkeys-body tr[data-cmd]' ? rows.filter(row => row.dataset.cmd) : []; },
   querySelector() { return null; },
   createElement() {
@@ -3778,7 +3790,8 @@ global.readPresets = () => [0.5];
 global.lastValidDefaultWidthPreset = 1;
 global.lastValidSecondaryWidthPreset = null;
 global.lastValidWidthPresets = [0.5];
-global.num = () => 0; global.cbVal = global.val = () => ''; global.checked = () => false;
+global.num = () => 0; global.val = () => ''; global.checked = () => false;
+eval(section('function cbVal(', 'function hexToInput('));
 global.inputToHex = () => ''; global.readWorkspaceRows = global.readRules = global.readWorkspaceNames = () => [];
 global.readRowSplit = () => ['100%']; global.gestureCaptureSecs = 0; global.configSnapshot = {};
 const bindings = {'Ctrl+Alt+Bracket_Left':'focus_left', 'Ctrl+Alt+[':'focus_right'};
@@ -3888,9 +3901,10 @@ const {disabled, scroll_modifier, ...loadedBindings} = loaded;
 loadHotkeysSorted(loadedBindings, scroll_modifier, disabled);
 global.configSnapshot = payload.migrated;
 global.num = id => id === 'layout-gap' ? 37 : 0;
+setCb('cb-overview-layout', payload.migrated.overview.layout);
 const saved = readConfig();
 assert.strictEqual(saved.layout.gap, 37);
-for (const key of ['layout', 'zoom', 'backdrop_color', 'all_monitors']) {
+for (const key of ['layout', 'zoom', 'backdrop_color', 'all_monitors', 'background_opacity']) {
   assert.notStrictEqual(saved.overview[key], undefined);
   assert.strictEqual(saved.overview[key], payload.migrated.overview[key]);
 }
@@ -3901,7 +3915,7 @@ for (const id of ['cycle_width_up', 'cycle_width_down']) {
 process.stdout.write(JSON.stringify(saved.hotkeys));
 "#;
         let migrated = crate::tests::parse_hotkey_test_config(
-            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n\n[overview]\nlayout = \"strip\"\nzoom = 0.35\nbackdrop_color = \"112233\"\nall_monitors = true\n",
+            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n\n[overview]\nlayout = \"strip\"\nzoom = 0.35\nbackdrop_color = \"112233\"\nall_monitors = true\nbackground_opacity = 120\n",
         );
         let mut child = Command::new("node")
             .args(["-e", script])
@@ -4342,6 +4356,62 @@ for (const test of cases) {
   }
 }
 assert.deepStrictEqual(failures, []);
+{
+  const makeOpt = (value, textContent) => {
+    const classes = new Set(), attrs = {};
+    return { dataset: { value }, textContent, attrs,
+      classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+      setAttribute: (k, v) => { attrs[k] = v; } };
+  };
+  const label = { textContent: '' };
+  const opts = [makeOpt('grid', 'Grid'), makeOpt('strip', 'Strip')];
+  const comboEl = { dataset: {},
+    querySelectorAll: s => s === '.combobox-option' ? opts : [],
+    querySelector: s => s === '.combobox-text' ? label : { textContent: '' } };
+  controls['cb-overview-layout'] = comboEl;
+  const assertSelected = expected => {
+    assert.strictEqual(comboEl.dataset.value, expected);
+    assert.strictEqual(label.textContent, expected === 'strip' ? 'Strip' : 'Grid');
+    for (const opt of opts) {
+      const selected = opt.dataset.value === expected;
+      assert.strictEqual(opt.classList.contains('selected'), selected);
+      assert.strictEqual(opt.attrs['aria-selected'], String(selected));
+    }
+  };
+  const hidden = { zoom: 0.35, backdrop_color: '112233', all_monitors: true, background_opacity: 120 };
+  const assertHidden = actual => {
+    for (const [key, value] of Object.entries(hidden)) {
+      assert.strictEqual(actual[key], value, 'hidden overview.' + key);
+    }
+  };
+  const withStrip = JSON.parse(JSON.stringify(payload.config));
+  withStrip.overview = { layout: 'strip', render: 'live', ...hidden };
+  init(withStrip);
+  assertSelected('strip');
+  let savedOverview = readConfig().overview;
+  assert.strictEqual(savedOverview.layout, 'strip');
+  assertHidden(savedOverview);
+  setCb('cb-overview-layout', 'grid');
+  assertSelected('grid');
+  savedOverview = readConfig().overview;
+  assert.strictEqual(savedOverview.layout, 'grid');
+  assertHidden(savedOverview);
+  const missingLayout = JSON.parse(JSON.stringify(payload.config));
+  missingLayout.overview = { render: 'live', ...hidden };
+  init(missingLayout);
+  assertSelected('grid');
+  savedOverview = readConfig().overview;
+  assert.strictEqual(savedOverview.layout, 'grid');
+  assertHidden(savedOverview);
+  const missingOverview = JSON.parse(JSON.stringify(payload.config));
+  delete missingOverview.overview;
+  init(missingOverview);
+  assertSelected('grid');
+  assert.strictEqual(readConfig().overview.layout, 'grid');
+  setCb('cb-overview-layout', 'strip');
+  assertSelected('strip');
+  assert.strictEqual(readConfig().overview.layout, 'strip');
+}
 global.setTimeout = originalTimeout; global.clearTimeout = originalClearTimeout;
 "#;
         let mut child = Command::new("node")
