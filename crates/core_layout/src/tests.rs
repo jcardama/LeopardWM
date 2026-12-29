@@ -451,10 +451,10 @@ mod tests {
             ("expel left", Workspace::expel_to_left as Expel),
             ("expel right", Workspace::expel_to_right as Expel),
         ] {
-            for (source_state, manual, maximize, expected_width) in [
-                ("manual", true, false, 700),
-                ("manual maximized", true, true, 700),
-                ("automatic", false, false, 1200),
+            for (source_state, manual, maximize, width_with_source, expected_width) in [
+                ("manual", true, false, 700, 700),
+                ("manual maximized", true, true, 700, 700),
+                ("automatic", false, false, 600, 1200),
             ] {
                 let case = format!("{dir_name}, {source_state}");
                 let mut ws = Workspace::with_gaps(0, 0);
@@ -481,6 +481,16 @@ mod tests {
                     .unwrap_or_else(|| panic!("{case}: expected window left in source column"));
                 assert!(expel(&mut ws), "{case}: expel should succeed");
                 ws.auto_size_columns(1200, widths);
+                let expelled_col = ws
+                    .columns()
+                    .iter()
+                    .find(|col| col.contains(expelled_wid))
+                    .unwrap_or_else(|| panic!("{case}: expelled column should exist"));
+                assert_eq!(
+                    expelled_col.width(),
+                    width_with_source,
+                    "{case}: expelled column width while source column remains"
+                );
                 ws.remove_window(leftover_wid).unwrap();
                 ws.auto_size_columns(1200, widths);
                 let expelled_col = ws
