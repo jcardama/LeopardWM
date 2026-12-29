@@ -7,7 +7,7 @@ use leopardwm_core_layout::{Rect, WindowId};
 use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
 use super::camera::Frame;
-use super::picture::{Picture, Subject};
+use super::picture::{workspace_label_style, Picture, Subject, WorkspaceLabelSubject};
 use super::StripTabs;
 use crate::placement::frame_rect_to_visible_rect;
 use crate::thumbnail::{self, ThumbnailHandle};
@@ -35,12 +35,17 @@ enum Source {
     TabStrip(WindowId),
     /// One side (0..4: top, bottom, left, right) of the shade outside the view.
     Shade(usize),
+    /// The workspace number label above the workspace with this index.
+    WorkspaceLabel(usize),
 }
 
 impl Source {
     /// Whether it is shown through a [`Picture`].
     fn is_picture(self) -> bool {
-        matches!(self, Self::Border | Self::TabStrip(_) | Self::Shade(_))
+        matches!(
+            self,
+            Self::Border | Self::TabStrip(_) | Self::Shade(_) | Self::WorkspaceLabel(_)
+        )
     }
 
     /// Maps all shade sides to the single shared [`Picture`].
@@ -207,6 +212,19 @@ impl Thumbnails {
                 Subject::Shade(frame.backdrop_bgr),
             );
         }
+        for label in &frame.workspace_labels {
+            let style = workspace_label_style(label.active, frame.backdrop_bgr, high_contrast);
+            let subject = Subject::WorkspaceLabel(WorkspaceLabelSubject {
+                number: label.number,
+                font_px: label.font_px,
+                style,
+            });
+            self.paint(
+                Source::WorkspaceLabel(label.workspace_index),
+                (label.rect.width, label.rect.height),
+                subject,
+            );
+        }
     }
 
     fn paint(&mut self, source: Source, (width, height): (i32, i32), subject: Subject) {
@@ -230,11 +248,12 @@ impl Thumbnails {
         let window_id = match source {
             Source::Wallpaper(_) => self.desktop,
             Source::Window(window_id) => window_id,
-            Source::Border | Source::TabStrip(_) | Source::Shade(_) => self
-                .pictures
-                .get(&source.picture_key())?
-                .as_ref()?
-                .window_id(),
+            Source::Border | Source::TabStrip(_) | Source::Shade(_) | Source::WorkspaceLabel(_) => {
+                self.pictures
+                    .get(&source.picture_key())?
+                    .as_ref()?
+                    .window_id()
+            }
         };
         thumbnail::register_for_window(self.overlay, window_id)
             .inspect_err(|error| {
@@ -250,12 +269,39 @@ fn tab_strip_source(strip: &StripTabs) -> Source {
     Source::TabStrip(strip.tabs.first().map_or(0, |tab| tab.window_id))
 }
 
+/// Effective DPI scale factor for the monitor showing `work_area`.
+pub(super) fn monitor_scale_factor(work_area: Rect) -> f64 {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let rect = RECT {
+        left: work_area.x,
+        top: work_area.y,
+        right: work_area.x.saturating_add(work_area.width),
+        bottom: work_area.y.saturating_add(work_area.height),
+    };
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    }
+    let raw = f64::from(dpi_x) / 96.0;
+    if raw.is_finite() && raw > 0.0 {
+        raw.clamp(1.0, 8.0)
+    } else {
+        1.0
+    }
+}
+
 /// Crop for sources whose source rect does not depend on querying a live window.
 fn fixed_crop(source: Source, wallpaper_crop: Rect) -> Option<Rect> {
     match source {
         Source::Wallpaper(_) => Some(wallpaper_crop),
         Source::Shade(_) => Some(SHADE_CROP),
-        Source::Window(_) | Source::Border | Source::TabStrip(_) => None,
+        Source::Window(_) | Source::Border | Source::TabStrip(_) | Source::WorkspaceLabel(_) => {
+            None
+        }
     }
 }
 
@@ -270,7 +316,8 @@ fn apply_crop(slot: &mut Slot, next: Option<Rect>) -> bool {
 /// What `frame` shows, back to front. The border and tab strip travel with
 /// their owning window, so windows drawn in front cover both and a tabbed
 /// column drawn in front of a float keeps its tabs above that float. The shade
-/// sits last on top of everything, dimming what lies outside the active view.
+/// sits above all windows to dim what lies outside the active view, and
+/// workspace number labels sit last on top of the shade.
 fn contents(frame: &Frame, high_contrast: bool) -> Vec<(Source, Rect)> {
     let wallpapers = frame
         .workspaces
@@ -297,7 +344,15 @@ fn contents(frame: &Frame, high_contrast: bool) -> Vec<(Source, Rect)> {
         .enumerate()
         .filter(|&(_, rect)| rect.width > 0 && rect.height > 0)
         .map(|(side, rect)| (Source::Shade(side), rect));
-    wallpapers.chain(windows).chain(shade).collect()
+    let labels = frame
+        .workspace_labels
+        .iter()
+        .map(|label| (Source::WorkspaceLabel(label.workspace_index), label.rect));
+    wallpapers
+        .chain(windows)
+        .chain(shade)
+        .chain(labels)
+        .collect()
 }
 
 /// How many registered sources can stay. From the first difference on, all
@@ -348,7 +403,9 @@ fn window_crop(
 
 #[cfg(test)]
 mod tests {
-    use super::super::camera::{BorderFrame, TabStripFrame, WindowFrame, WorkspaceFrame};
+    use super::super::camera::{
+        BorderFrame, TabStripFrame, WindowFrame, WorkspaceFrame, WorkspaceLabelFrame,
+    };
     use super::super::{StripBorder, StripTab};
     use super::*;
     use crate::border::BorderPosition;
@@ -384,6 +441,7 @@ mod tests {
             tab_strips: Vec::new(),
             border: None,
             shade: [Rect::new(0, 0, 0, 0); 4],
+            workspace_labels: Vec::new(),
             backdrop_bgr: 0,
         }
     }
@@ -687,5 +745,65 @@ mod tests {
         assert_eq!(crop((814, 607), true), Some(Rect::new(0, 0, 814, 607)));
         // Too small to have anything left.
         assert_eq!(window_crop((10, 5), (10, 5), insets, false), None);
+    }
+
+    #[test]
+    fn workspace_labels_sit_above_shade_and_keep_slots_on_scroll_and_selection() {
+        let labeled_frame = |active: usize, offset_x: i32| {
+            let mut f = frame(&[0, 4], &[1, 2]);
+            for w in &mut f.windows {
+                w.rect.x += offset_x;
+            }
+            f.shade = [RECT; 4];
+            f.workspace_labels = [(0, 0), (4, 300)]
+                .into_iter()
+                .map(|(workspace_index, y)| WorkspaceLabelFrame {
+                    workspace_index,
+                    number: workspace_index + 1,
+                    rect: Rect::new(offset_x, y, 18, 27),
+                    font_px: 20,
+                    active: active == workspace_index,
+                })
+                .collect();
+            f
+        };
+
+        let initial = labeled_frame(0, 0);
+        let normal = contents(&initial, false);
+        assert_eq!(
+            normal.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [
+                Source::Wallpaper(0),
+                Source::Wallpaper(4),
+                Source::Window(1),
+                Source::Window(2),
+                Source::Shade(0),
+                Source::Shade(1),
+                Source::Shade(2),
+                Source::Shade(3),
+                Source::WorkspaceLabel(0),
+                Source::WorkspaceLabel(4),
+            ]
+        );
+        assert_eq!(
+            contents(&initial, true)
+                .iter()
+                .map(|s| s.0)
+                .collect::<Vec<_>>(),
+            [
+                Source::Wallpaper(0),
+                Source::Wallpaper(4),
+                Source::Window(1),
+                Source::Window(2),
+                Source::WorkspaceLabel(0),
+                Source::WorkspaceLabel(4),
+            ]
+        );
+        assert_eq!(
+            kept(&normal, &contents(&labeled_frame(4, -200), false)),
+            normal.len()
+        );
+        assert_eq!(fixed_crop(Source::WorkspaceLabel(0), RECT), None);
+        assert_eq!(fixed_crop(Source::WorkspaceLabel(4), RECT), None);
     }
 }

@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HBITMAP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -25,11 +26,78 @@ const CLASS: PCWSTR = w!("LeopardWMOverviewPicture");
 /// Opacity of the dimming shade outside the active view (55% of 255).
 pub(super) const SHADE_OPACITY: u8 = 140;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LabelStyle {
+    /// COLORREF byte order (`0x00BBGGRR`).
+    pub(super) color_bgr: u32,
+    pub(super) semibold: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorkspaceLabelSubject {
+    pub(super) number: usize,
+    pub(super) font_px: i32,
+    pub(super) style: LabelStyle,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Subject {
     Border(StripBorder),
     TabStrip(Arc<StripTabs>),
     Shade(u32),
+    WorkspaceLabel(WorkspaceLabelSubject),
+}
+
+/// Choose readable workspace label colors for `backdrop_bgr` (`0x00BBGGRR`),
+/// using pure black or white in high-contrast mode.
+pub(super) fn workspace_label_style(
+    active: bool,
+    backdrop_bgr: u32,
+    high_contrast: bool,
+) -> LabelStyle {
+    let lum = luminance_bgr(backdrop_bgr);
+    let color_bgr = if high_contrast {
+        if lum > 0.1791 {
+            0x000000
+        } else {
+            0xFFFFFF
+        }
+    } else if lum > 0.1791 {
+        if active {
+            0x141414
+        } else if lum >= 0.33 {
+            0x4D4D4D
+        } else {
+            0x2B2B2B
+        }
+    } else if active {
+        0xF5F5F5
+    } else if lum <= 0.09 {
+        0xA6A6A6
+    } else {
+        0xD6D6D6
+    };
+    LabelStyle {
+        color_bgr,
+        semibold: active,
+    }
+}
+
+/// Relative sRGB luminance of `color_bgr` (`0x00BBGGRR`), used against the
+/// WCAG equal-contrast crossing point (≈ 0.1791).
+fn luminance_bgr(color_bgr: u32) -> f64 {
+    let linearize = |channel: u32| {
+        let c = f64::from(channel & 0xFF) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let r = linearize(color_bgr);
+    let g = linearize(color_bgr >> 8);
+    let b = linearize(color_bgr >> 16);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// Belongs to the thread that created it, which its `HWND` keeps it on.
@@ -132,6 +200,7 @@ impl Picture {
                 );
             }
             Some((_, Subject::Shade(color_bgr))) => paint_solid(self.hwnd, area, *color_bgr),
+            Some((_, Subject::WorkspaceLabel(label))) => paint_text(self.hwnd, area, label),
             None => {}
         }
     }
@@ -140,10 +209,9 @@ impl Picture {
 /// Fill the layered window `hwnd` with a solid opaque color (`0x00BBGGRR`).
 fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32) {
     let Rect {
-        x,
-        y,
         width: w,
         height: h,
+        ..
     } = area;
     if w <= 0 || h <= 0 {
         return;
@@ -180,44 +248,81 @@ fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32) {
         }
 
         std::slice::from_raw_parts_mut(bits as *mut u32, count).fill(pixel);
-
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        if hdc_mem.is_invalid() {
-            ReleaseDC(None, hdc_screen);
-            let _ = DeleteObject(hbitmap.into());
-            return;
-        }
-        let old = SelectObject(hdc_mem, hbitmap.into());
-
-        let pt_dst = POINT { x, y };
-        let sz = SIZE { cx: w, cy: h };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-
-        crate::window_ops::record_update_layered_window("overview_strip::shade_paint", hwnd);
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            Some(hdc_screen),
-            Some(&pt_dst),
-            Some(&sz),
-            Some(hdc_mem),
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        SelectObject(hdc_mem, old);
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
+        update_layered_bitmap(hwnd, area, hbitmap, "overview_strip::shade_paint");
         let _ = DeleteObject(hbitmap.into());
     }
+}
+
+fn paint_text(hwnd: HWND, area: Rect, label: &WorkspaceLabelSubject) {
+    let text = label.number.to_string();
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let weight = if label.style.semibold {
+        FW_SEMIBOLD.0 as i32
+    } else {
+        FW_NORMAL.0 as i32
+    };
+    unsafe {
+        let hbitmap = crate::tab_strip::create_text_bitmap(
+            &utf16,
+            "Segoe UI",
+            label.font_px,
+            weight,
+            label.style.color_bgr,
+            area.width,
+            area.height,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if hbitmap.is_invalid() {
+            return;
+        }
+        update_layered_bitmap(hwnd, area, hbitmap, "overview_strip::label_paint");
+        let _ = DeleteObject(hbitmap.into());
+    }
+}
+
+/// Composite a premultiplied 32-bpp BGRA `hbitmap` onto the layered window
+/// `hwnd` at `area` (screen coordinates).
+unsafe fn update_layered_bitmap(hwnd: HWND, area: Rect, hbitmap: HBITMAP, site: &'static str) {
+    let hdc_screen = GetDC(None);
+    let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+    if hdc_mem.is_invalid() {
+        ReleaseDC(None, hdc_screen);
+        return;
+    }
+    let old = SelectObject(hdc_mem, hbitmap.into());
+
+    let pt_dst = POINT {
+        x: area.x,
+        y: area.y,
+    };
+    let sz = SIZE {
+        cx: area.width,
+        cy: area.height,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+
+    crate::window_ops::record_update_layered_window(site, hwnd);
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        Some(hdc_screen),
+        Some(&pt_dst),
+        Some(&sz),
+        Some(hdc_mem),
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    );
+
+    SelectObject(hdc_mem, old);
+    let _ = DeleteDC(hdc_mem);
+    ReleaseDC(None, hdc_screen);
 }
 
 impl Drop for Picture {
@@ -245,5 +350,119 @@ unsafe extern "system" fn window_proc(
         // it under the overlay.
         WM_CLOSE => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color_bgr: u32) -> f64 {
+        let lin = |ch: u32| {
+            let c = f64::from(ch & 0xFF) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(color_bgr) + 0.7152 * lin(color_bgr >> 8) + 0.0722 * lin(color_bgr >> 16)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn workspace_label_style_handles_dark_light_and_high_contrast() {
+        for dark in [0x262626, 0xFF0000] {
+            let active = workspace_label_style(true, dark, false);
+            let inactive = workspace_label_style(false, dark, false);
+            assert!(active.semibold && !inactive.semibold);
+            assert_eq!(inactive.color_bgr, 0xA6A6A6);
+            assert!(luminance(active.color_bgr) > luminance(inactive.color_bgr));
+            assert!(contrast(active.color_bgr, dark) >= 4.5);
+            assert!(contrast(inactive.color_bgr, dark) >= 3.0);
+            for (is_active, expected_weight) in [(true, true), (false, false)] {
+                let hc = workspace_label_style(is_active, dark, true);
+                assert_eq!(
+                    hc,
+                    LabelStyle {
+                        color_bgr: 0xFFFFFF,
+                        semibold: expected_weight
+                    }
+                );
+                assert!(contrast(hc.color_bgr, dark) >= 4.5);
+            }
+        }
+        for light in [0xFFFFFF, 0x00FFFF] {
+            let active = workspace_label_style(true, light, false);
+            let inactive = workspace_label_style(false, light, false);
+            assert!(active.semibold && !inactive.semibold);
+            assert_eq!(inactive.color_bgr, 0x4D4D4D);
+            assert!(luminance(active.color_bgr) < luminance(inactive.color_bgr));
+            assert!(contrast(active.color_bgr, light) >= 4.5);
+            assert!(contrast(inactive.color_bgr, light) >= 4.5);
+            for (is_active, expected_weight) in [(true, true), (false, false)] {
+                let hc = workspace_label_style(is_active, light, true);
+                assert_eq!(
+                    hc,
+                    LabelStyle {
+                        color_bgr: 0x000000,
+                        semibold: expected_weight
+                    }
+                );
+                assert!(contrast(hc.color_bgr, light) >= 4.5);
+            }
+        }
+        for mid in [0x757575, 0x808080] {
+            let active = workspace_label_style(true, mid, false);
+            let inactive = workspace_label_style(false, mid, false);
+            assert!(active.semibold && !inactive.semibold);
+            assert!(
+                contrast(inactive.color_bgr, mid) >= 3.0,
+                "mid={mid:#08x} inactive={:#08x} contrast={:.2}",
+                inactive.color_bgr,
+                contrast(inactive.color_bgr, mid)
+            );
+            assert!(
+                contrast(active.color_bgr, mid) > contrast(inactive.color_bgr, mid),
+                "mid={mid:#08x} active contrast must exceed inactive"
+            );
+        }
+        for v in 0u32..=255 {
+            let gray = v | (v << 8) | (v << 16);
+            let active = workspace_label_style(true, gray, false);
+            let inactive = workspace_label_style(false, gray, false);
+            assert!(
+                contrast(inactive.color_bgr, gray) >= 3.0,
+                "gray={gray:#08x} inactive={:#08x} contrast={:.2}",
+                inactive.color_bgr,
+                contrast(inactive.color_bgr, gray)
+            );
+            assert!(contrast(active.color_bgr, gray) > contrast(inactive.color_bgr, gray));
+            let expected_hc = if luminance(gray) > 0.1791 {
+                0x000000
+            } else {
+                0xFFFFFF
+            };
+            for is_active in [true, false] {
+                let hc = workspace_label_style(is_active, gray, true);
+                assert_eq!(
+                    hc,
+                    LabelStyle {
+                        color_bgr: expected_hc,
+                        semibold: is_active
+                    }
+                );
+                assert!(
+                    contrast(hc.color_bgr, gray) >= 4.5,
+                    "gray={gray:#08x} hc={:#08x} contrast={:.2}",
+                    hc.color_bgr,
+                    contrast(hc.color_bgr, gray)
+                );
+            }
+        }
     }
 }

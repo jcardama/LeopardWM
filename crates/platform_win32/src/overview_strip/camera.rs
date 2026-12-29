@@ -16,6 +16,12 @@ use crate::border::BorderPosition;
 /// heights. The excess over 1 is the gap, which keeps the neighbors of the
 /// active workspace off screen at desktop zoom.
 const PITCH: f64 = 1.1;
+/// Nominal workspace label font size in pixels at 96 DPI.
+const BASE_LABEL_FONT_PX: f64 = 20.0;
+/// Maximum fraction of the scaled inter-workspace pitch gap a label's font may use.
+const LABEL_GAP_FRACTION: f64 = 0.6;
+/// Smallest legible label font size; smaller labels are omitted.
+const MIN_LABEL_FONT_PX: i32 = 9;
 
 /// Edges rather than a size, so that neighbors which share an edge still share
 /// it after scaling and rounding.
@@ -148,8 +154,19 @@ pub(super) struct Frame {
     pub(super) border: Option<BorderFrame>,
     /// Top, bottom, left, and right dimming rects around the active workspace viewport.
     pub(super) shade: [Rect; 4],
+    /// Workspace number labels, positioned above each workspace's projected top-left corner.
+    pub(super) workspace_labels: Vec<WorkspaceLabelFrame>,
     /// COLORREF byte order (`0x00BBGGRR`).
     pub(super) backdrop_bgr: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorkspaceLabelFrame {
+    pub(super) workspace_index: usize,
+    pub(super) number: usize,
+    pub(super) rect: Rect,
+    pub(super) font_px: i32,
+    pub(super) active: bool,
 }
 
 /// The focus border in one frame, corners included.
@@ -205,6 +222,7 @@ pub(super) enum Hit {
 pub(super) struct Scene {
     width: f64,
     height: f64,
+    scale_factor: f64,
     /// [`StripModel::zoom`] of the latest model.
     zoom: f64,
     backdrop_bgr: u32,
@@ -226,7 +244,13 @@ pub(super) struct Scene {
 impl Scene {
     /// A scene that starts as the desktop and zooms out to `model`. `width` and
     /// `height` are the work area size in pixels.
-    pub(super) fn open(width: i32, height: i32, model: &StripModel, now: Instant) -> Self {
+    pub(super) fn open(
+        width: i32,
+        height: i32,
+        scale_factor: f64,
+        model: &StripModel,
+        now: Instant,
+    ) -> Self {
         let width = f64::from(width.max(0));
         let height = f64::from(height.max(0));
         let (lanes, camera) = arrange(width, height, model);
@@ -234,6 +258,7 @@ impl Scene {
         Self {
             width,
             height,
+            scale_factor,
             zoom: model.zoom,
             backdrop_bgr: model.backdrop_bgr,
             zoom_ms: model.zoom_ms,
@@ -304,7 +329,8 @@ impl Scene {
     }
 
     /// Zoom out to `model` again from however far a close has got.
-    pub(super) fn reopen(&mut self, model: &StripModel, now: Instant) {
+    pub(super) fn reopen(&mut self, model: &StripModel, scale_factor: f64, now: Instant) {
+        self.scale_factor = scale_factor;
         let openness = self.openness(now);
         self.update(model, now);
         let left = (1.0 - openness).clamp(0.0, 1.0);
@@ -358,15 +384,18 @@ impl Scene {
             Rect::new(right, top, overlay_w - right, bottom - top),
         ];
 
+        let workspaces: Vec<_> = self
+            .lanes
+            .iter()
+            .map(|lane| WorkspaceFrame {
+                workspace_index: lane.workspace_index,
+                rect: project(lane.area.at(progress)),
+            })
+            .collect();
+        let workspace_labels = self.workspace_label_frames(&workspaces);
+
         Frame {
-            workspaces: self
-                .lanes
-                .iter()
-                .map(|lane| WorkspaceFrame {
-                    workspace_index: lane.workspace_index,
-                    rect: project(lane.area.at(progress)),
-                })
-                .collect(),
+            workspaces,
             tab_strips: self.tab_strip_frames(progress, project),
             windows: self
                 .lanes
@@ -380,8 +409,45 @@ impl Scene {
                 .collect(),
             border: self.border_frame(progress, project),
             shade,
+            workspace_labels,
             backdrop_bgr: self.backdrop_bgr,
         }
+    }
+
+    /// Sized for the resting overview zoom so label bitmaps stay 1:1 sharp and
+    /// never stretch across zoom levels.
+    fn workspace_label_frames(&self, workspaces: &[WorkspaceFrame]) -> Vec<WorkspaceLabelFrame> {
+        let gap_world = (self.height * PITCH).round() - self.height;
+        let Some(font_px) = workspace_label_font_px(gap_world, self.zoom, self.scale_factor) else {
+            return Vec::new();
+        };
+        let gap_px = (gap_world * self.zoom).floor() as i32;
+        if gap_px <= 0 {
+            return Vec::new();
+        }
+        // Segoe UI digits fit within ~1.35× font_px vertically with descender room.
+        let label_h = ((f64::from(font_px) * 1.35).ceil() as i32).min(gap_px);
+        let bottom_margin = (gap_px - label_h).min((font_px / 5).max(1));
+        workspaces
+            .iter()
+            .map(|ws| {
+                let number = ws.workspace_index + 1;
+                let digits = number.ilog10() as i32 + 1;
+                let label_w = (f64::from(digits) * f64::from(font_px) * 0.7).ceil() as i32 + 4;
+                WorkspaceLabelFrame {
+                    workspace_index: ws.workspace_index,
+                    number,
+                    rect: Rect::new(
+                        ws.rect.x,
+                        ws.rect.y - bottom_margin - label_h,
+                        label_w,
+                        label_h,
+                    ),
+                    font_px,
+                    active: ws.workspace_index == self.active_workspace,
+                }
+            })
+            .collect()
     }
 
     /// Like the border, each follows the window it belongs to.
@@ -494,6 +560,26 @@ impl Scene {
     }
 }
 
+/// Label font size in pixels for a workspace pitch gap of `gap_world` viewed
+/// at `scale` on a monitor with DPI factor `scale_factor`. Returns `None` when
+/// the capped size falls below 9px.
+pub(super) fn workspace_label_font_px(
+    gap_world: f64,
+    scale: f64,
+    scale_factor: f64,
+) -> Option<i32> {
+    if !gap_world.is_finite() || !scale.is_finite() || !scale_factor.is_finite() {
+        return None;
+    }
+    if gap_world <= 0.0 || scale <= 0.0 || scale_factor <= 0.0 {
+        return None;
+    }
+    let dpi_px = BASE_LABEL_FONT_PX * scale_factor;
+    let cap_px = gap_world * scale * LABEL_GAP_FRACTION;
+    let font_px = dpi_px.min(cap_px).floor() as i32;
+    (font_px >= MIN_LABEL_FONT_PX).then_some(font_px)
+}
+
 /// Where `model` puts everything in the world, at rest, and the camera that
 /// centers its active workspace (the first one if that is missing).
 fn arrange(width: f64, height: f64, model: &StripModel) -> (Vec<Lane>, f64) {
@@ -592,7 +678,7 @@ mod tests {
     }
 
     fn opened(model: &StripModel, now: Instant) -> Scene {
-        Scene::open(WIDTH, HEIGHT, model, now)
+        Scene::open(WIDTH, HEIGHT, 1.0, model, now)
     }
 
     fn rect_of(frame: &Frame, window_id: u64) -> Rect {
@@ -668,9 +754,12 @@ mod tests {
         let mut scene = opened(&three(0), now);
         scene.update(&three(1), ms(now, 200));
         let retarget = ms(now, 320);
-        let before = scene.frame(retarget);
+        let mut expected = scene.frame(retarget);
         scene.update(&three(4), retarget);
-        assert_eq!(scene.frame(retarget), before);
+        for label in &mut expected.workspace_labels {
+            label.active = label.workspace_index == 4;
+        }
+        assert_eq!(scene.frame(retarget), expected);
         assert_eq!(scene.frame(ms(now, 620)).workspaces[2].rect.y, 150);
     }
 
@@ -729,7 +818,7 @@ mod tests {
         scene.close(ms(now, 200));
         let halfway = ms(now, 300);
         let before = scene.frame(halfway);
-        scene.reopen(&three(1), halfway);
+        scene.reopen(&three(1), 1.0, halfway);
         assert_eq!(scene.frame(halfway), before);
         assert!(!scene.is_settled(ms(now, 399)));
         let open = ms(now, 400);
@@ -959,7 +1048,7 @@ mod tests {
         scene.update(&model(0, Vec::new()), ms(now, 20));
         scene.close(ms(now, 30));
 
-        let flat = Scene::open(0, -5, &three(0), now);
+        let flat = Scene::open(0, -5, 1.0, &three(0), now);
         flat.frame(ms(now, 100));
         flat.hit_test(0, 0, now);
     }
@@ -1031,7 +1120,7 @@ mod tests {
         for zoom in [0.17, 0.33, 0.55, 0.71] {
             let mut m = three(1);
             m.zoom = zoom;
-            let odd = Scene::open(1001, 601, &m, now);
+            let odd = Scene::open(1001, 601, 1.0, &m, now);
             let f_half = odd.frame(ms(now, 100));
             let f_open = odd.frame(ms(now, 200));
             let view_half = bright_rect(1001, 601, f_half.shade);
@@ -1049,7 +1138,7 @@ mod tests {
         for height in [HEIGHT, 1002] {
             let mut initial = three(0);
             initial.backdrop_bgr = 0x112233;
-            let mut scene = Scene::open(WIDTH, height, &initial, now);
+            let mut scene = Scene::open(WIDTH, height, 1.0, &initial, now);
             let settled_shade = scene.frame(ms(now, 200)).shade;
 
             let mut switched = three(4);
@@ -1088,7 +1177,7 @@ mod tests {
                 for zoom in [0.33, 0.5, 0.71] {
                     let mut initial = three(active);
                     initial.zoom = zoom;
-                    let mut scene = Scene::open(WIDTH, height, &initial, now);
+                    let mut scene = Scene::open(WIDTH, height, 1.0, &initial, now);
                     let open = scene.frame(ms(now, 200));
                     let open_view = bright_rect(WIDTH, height, open.shade);
                     assert_eq!(
@@ -1143,5 +1232,99 @@ mod tests {
             scene.hit_test(252, 500, open),
             Some(Hit::Workspace { workspace_index: 1 })
         );
+    }
+
+    #[test]
+    fn workspace_labels_follow_workspaces_and_stay_offscreen_when_closed() {
+        let now = Instant::now();
+        let mut scene = Scene::open(1920, 1080, 1.0, &three(1), now);
+        let scaled_gap = (((1080.0 * PITCH).round() - 1080.0) * 0.5).floor() as i32;
+
+        let closed = scene.frame(now);
+        assert_eq!(
+            closed
+                .workspace_labels
+                .iter()
+                .map(|l| (l.workspace_index, l.number, l.active))
+                .collect::<Vec<_>>(),
+            [(0, 1, false), (1, 2, true), (4, 5, false)]
+        );
+        assert!(closed.workspace_labels[0].rect.y + closed.workspace_labels[0].rect.height <= 0);
+        assert!(closed.workspace_labels[1].rect.y + closed.workspace_labels[1].rect.height <= 0);
+        assert!(closed.workspace_labels[2].rect.y >= 1080);
+
+        let size = (
+            closed.workspace_labels[0].rect.width,
+            closed.workspace_labels[0].rect.height,
+        );
+        for frame in [scene.frame(ms(now, 100)), scene.frame(ms(now, 200))] {
+            for (ws, label) in frame.workspaces.iter().zip(&frame.workspace_labels) {
+                assert_eq!(
+                    (label.rect.x, label.rect.width, label.rect.height),
+                    (ws.rect.x, size.0, size.1)
+                );
+                assert!(
+                    label.rect.y + label.rect.height < ws.rect.y
+                        && label.rect.y >= ws.rect.y - scaled_gap
+                );
+            }
+        }
+
+        scene.update(&three(4), ms(now, 200));
+        for elapsed in [0, 150, 300] {
+            let frame = scene.frame(ms(now, 200 + elapsed));
+            assert_eq!(
+                frame
+                    .workspace_labels
+                    .iter()
+                    .map(|l| (l.number, l.active))
+                    .collect::<Vec<_>>(),
+                [(1, false), (2, false), (5, true)]
+            );
+            for (ws, label) in frame.workspaces.iter().zip(&frame.workspace_labels) {
+                assert_eq!(label.rect.x, ws.rect.x);
+                assert!(
+                    label.rect.y + label.rect.height < ws.rect.y
+                        && label.rect.y >= ws.rect.y - scaled_gap
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_label_size_scales_with_dpi_caps_at_gap_and_omits_tiny() {
+        assert_eq!(workspace_label_font_px(108.0, 0.5, 1.0), Some(20));
+        assert_eq!(workspace_label_font_px(108.0, 0.5, 1.5), Some(30));
+        assert_eq!(workspace_label_font_px(144.0, 0.5, 2.0), Some(40));
+        assert_eq!(
+            workspace_label_font_px((600.0 * PITCH).round() - 600.0, 0.5, 1.0),
+            Some(18)
+        );
+        assert_eq!(workspace_label_font_px(100.0, 0.5, 2.0), Some(30));
+        assert_eq!(workspace_label_font_px(108.0, 0.15, 1.0), Some(9));
+        assert_eq!(workspace_label_font_px(108.0, 0.13, 1.0), None);
+        assert_eq!(workspace_label_font_px(0.0, 0.5, 1.0), None);
+        assert_eq!(workspace_label_font_px(f64::NAN, 0.5, 1.0), None);
+
+        let now = Instant::now();
+        let mut tiny = three(1);
+        tiny.zoom = 0.13;
+        assert!(Scene::open(1920, 1080, 1.0, &tiny, now)
+            .frame(ms(now, 200))
+            .workspace_labels
+            .is_empty());
+    }
+
+    #[test]
+    fn hit_test_ignores_workspace_labels() {
+        let now = Instant::now();
+        let open = ms(now, 200);
+        let scene = Scene::open(1920, 1080, 1.0, &three(1), now);
+        let frame = scene.frame(open);
+        for label in &frame.workspace_labels {
+            let cx = label.rect.x + label.rect.width / 2;
+            let cy = label.rect.y + label.rect.height / 2;
+            assert_eq!(scene.hit_test(cx, cy, open), None);
+        }
     }
 }

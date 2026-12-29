@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::camera::Scene;
 use super::input::{click_event, key_outcome, wheel_events, wheel_motion, Context, KeyOutcome};
 use super::lifecycle::Closer;
-use super::thumbnails::Thumbnails;
+use super::thumbnails::{monitor_scale_factor, Thumbnails};
 use super::wheel::Wheel;
 use super::{Shared, StripModel};
 use crate::floating_topmost::{is_topmost, z_order};
@@ -300,12 +300,13 @@ impl Overlay {
         // Still there if the last close has not finished, to carry on from.
         let earlier = self.view.take().map(|view| view.scene);
         let earlier = earlier.filter(|_| ON_SCREEN.get().work_area == Some(work_area));
+        let scale_factor = monitor_scale_factor(work_area);
         let scene_at = |now| match earlier.clone() {
             Some(mut scene) => {
-                scene.reopen(model, now);
+                scene.reopen(model, scale_factor, now);
                 scene
             }
-            None => Scene::open(work_area.width, work_area.height, model, now),
+            None => Scene::open(work_area.width, work_area.height, scale_factor, model, now),
         };
         ON_SCREEN.set(OnScreen {
             hwnd: self.hwnd,

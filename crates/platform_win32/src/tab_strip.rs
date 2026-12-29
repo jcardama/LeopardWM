@@ -2258,6 +2258,8 @@ pub(crate) unsafe fn create_menu_glyph_bitmap(glyph: u16, color_bgr: u32) -> HBI
     create_glyph_bitmap_at_size(glyph, color_bgr, size)
 }
 
+const TEXT_SUPERSAMPLE: i32 = 3;
+
 /// Like `create_menu_glyph_bitmap` but renders at a caller-specified
 /// pixel size. Used by the rename popup's check button, where the
 /// target rect is computed from the tab cell rather than the menu's
@@ -2266,16 +2268,80 @@ pub(crate) unsafe fn create_glyph_bitmap_at_size(glyph: u16, color_bgr: u32, siz
     if size <= 0 {
         return HBITMAP::default();
     }
-    const SS: i32 = 3; // supersample factor
-    let big = size * SS;
+    // Glyph fills ~80% of the cell — matches Terminal's visual weight.
+    let glyph_h_px = (size * TEXT_SUPERSAMPLE * 8) / 10;
+    create_text_bitmap_ss(
+        &[glyph],
+        "Segoe Fluent Icons",
+        glyph_h_px,
+        FW_NORMAL.0 as i32,
+        color_bgr,
+        size,
+        size,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    )
+}
 
-    // Render the glyph as white text into a `big × big` temp DIB.
+/// Rasterize `text_utf16` at `font_height_px` into a premultiplied 32-bpp BGRA
+/// bitmap using supersampled greyscale anti-aliasing for transparent backgrounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn create_text_bitmap(
+    text_utf16: &[u16],
+    face_name: &str,
+    font_height_px: i32,
+    font_weight: i32,
+    color_bgr: u32,
+    width: i32,
+    height: i32,
+    format: DRAW_TEXT_FORMAT,
+) -> HBITMAP {
+    let Some(font_height_ss_px) = font_height_px.checked_mul(TEXT_SUPERSAMPLE) else {
+        return HBITMAP::default();
+    };
+    create_text_bitmap_ss(
+        text_utf16,
+        face_name,
+        font_height_ss_px,
+        font_weight,
+        color_bgr,
+        width,
+        height,
+        format,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_text_bitmap_ss(
+    text_utf16: &[u16],
+    face_name: &str,
+    font_height_ss_px: i32,
+    font_weight: i32,
+    color_bgr: u32,
+    width: i32,
+    height: i32,
+    format: DRAW_TEXT_FORMAT,
+) -> HBITMAP {
+    const SS: i32 = TEXT_SUPERSAMPLE;
+    if width <= 0 || height <= 0 || font_height_ss_px <= 0 {
+        return HBITMAP::default();
+    }
+    let (Some(big_w), Some(big_h)) = (width.checked_mul(SS), height.checked_mul(SS)) else {
+        return HBITMAP::default();
+    };
+    let Some(big_bytes) = (big_w as usize)
+        .checked_mul(big_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return HBITMAP::default();
+    };
+
+    // Render as white text into a `big_w × big_h` temp DIB.
     // We read its green channel as the alpha mask later.
     let bmi_big = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: big,
-            biHeight: -big,
+            biWidth: big_w,
+            biHeight: -big_h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -2292,18 +2358,16 @@ pub(crate) unsafe fn create_glyph_bitmap_at_size(glyph: u16, color_bgr: u32, siz
     let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
     let old_bm = SelectObject(hdc_mem, big_bmp.into());
 
-    let big_pixels = std::slice::from_raw_parts_mut(big_bits as *mut u8, (big * big * 4) as usize);
+    let big_pixels = std::slice::from_raw_parts_mut(big_bits as *mut u8, big_bytes);
     big_pixels.fill(0);
 
-    let face: Vec<u16> = "Segoe Fluent Icons\0".encode_utf16().collect();
-    // Glyph fills ~80% of the cell — matches Terminal's visual weight.
-    let glyph_h_px = (big * 8) / 10;
+    let face: Vec<u16> = face_name.encode_utf16().chain(std::iter::once(0)).collect();
     let font = CreateFontW(
-        -glyph_h_px,
+        -font_height_ss_px,
         0,
         0,
         0,
-        FW_NORMAL.0 as i32,
+        font_weight,
         0,
         0,
         0,
@@ -2317,19 +2381,14 @@ pub(crate) unsafe fn create_glyph_bitmap_at_size(glyph: u16, color_bgr: u32, siz
     let old_font = SelectObject(hdc_mem, font.into());
     SetTextColor(hdc_mem, windows::Win32::Foundation::COLORREF(0x00FFFFFF));
     SetBkMode(hdc_mem, TRANSPARENT);
-    let mut text = [glyph, 0];
+    let mut text = text_utf16.to_vec();
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: big,
-        bottom: big,
+        right: big_w,
+        bottom: big_h,
     };
-    let _ = DrawTextW(
-        hdc_mem,
-        &mut text[..1],
-        &mut rect,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    let _ = DrawTextW(hdc_mem, &mut text, &mut rect, format);
 
     SelectObject(hdc_mem, old_font);
     let _ = DeleteObject(font.into());
@@ -2339,7 +2398,7 @@ pub(crate) unsafe fn create_glyph_bitmap_at_size(glyph: u16, color_bgr: u32, siz
 
     // Snapshot the supersampled green channel as the alpha mask, then
     // free the big DIB before we allocate the target one.
-    let mut mask: Vec<u8> = Vec::with_capacity((big * big) as usize);
+    let mut mask: Vec<u8> = Vec::with_capacity((big_w * big_h) as usize);
     {
         let mut i = 0usize;
         while i < big_pixels.len() {
@@ -2355,8 +2414,8 @@ pub(crate) unsafe fn create_glyph_bitmap_at_size(glyph: u16, color_bgr: u32, siz
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
+            biWidth: width,
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -2368,25 +2427,25 @@ pub(crate) unsafe fn create_glyph_bitmap_at_size(glyph: u16, color_bgr: u32, siz
     let Ok(hbitmap) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
         return HBITMAP::default();
     };
-    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
     pixels.fill(0);
 
     let src_b = (color_bgr >> 16) & 0xFF;
     let src_g = (color_bgr >> 8) & 0xFF;
     let src_r = color_bgr & 0xFF;
     let divisor = (SS * SS) as u32;
-    for dy in 0..size {
-        for dx in 0..size {
+    for dy in 0..height {
+        for dx in 0..width {
             let mut sum: u32 = 0;
             for sy in 0..SS {
                 for sx in 0..SS {
                     let bx = dx * SS + sx;
                     let by = dy * SS + sy;
-                    sum += mask[(by * big + bx) as usize] as u32;
+                    sum += mask[(by * big_w + bx) as usize] as u32;
                 }
             }
             let alpha = sum / divisor;
-            let idx = ((dy * size + dx) * 4) as usize;
+            let idx = ((dy * width + dx) * 4) as usize;
             pixels[idx] = ((src_b * alpha) / 255) as u8;
             pixels[idx + 1] = ((src_g * alpha) / 255) as u8;
             pixels[idx + 2] = ((src_r * alpha) / 255) as u8;
