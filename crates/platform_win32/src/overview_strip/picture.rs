@@ -9,8 +9,12 @@ use std::sync::Arc;
 
 use leopardwm_core_layout::{Rect, WindowId};
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::thumbnails::OPAQUE;
@@ -18,11 +22,14 @@ use super::{StripBorder, StripTabs};
 use crate::tab_strip::TabStripColors;
 
 const CLASS: PCWSTR = w!("LeopardWMOverviewPicture");
+/// Opacity of the dimming shade outside the active view (55% of 255).
+pub(super) const SHADE_OPACITY: u8 = 140;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Subject {
     Border(StripBorder),
     TabStrip(Arc<StripTabs>),
+    Shade(u32),
 }
 
 /// Belongs to the thread that created it, which its `HWND` keeps it on.
@@ -88,6 +95,7 @@ impl Picture {
     pub(super) fn opacity(&self) -> u8 {
         match &self.painted {
             Some((_, Subject::TabStrip(strip))) => strip.colors.opacity,
+            Some((_, Subject::Shade(_))) => SHADE_OPACITY,
             _ => OPAQUE,
         }
     }
@@ -123,8 +131,92 @@ impl Picture {
                     strip.scale_factor,
                 );
             }
+            Some((_, Subject::Shade(color_bgr))) => paint_solid(self.hwnd, area, *color_bgr),
             None => {}
         }
+    }
+}
+
+/// Fill the layered window `hwnd` with a solid opaque color (`0x00BBGGRR`).
+fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32) {
+    let Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = area;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(count) = (w as usize).checked_mul(h as usize) else {
+        return;
+    };
+    let r = color_bgr & 0xFF;
+    let g = (color_bgr >> 8) & 0xFF;
+    let b = (color_bgr >> 16) & 0xFF;
+    let pixel = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(hbitmap) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(hbitmap.into());
+            return;
+        }
+
+        std::slice::from_raw_parts_mut(bits as *mut u32, count).fill(pixel);
+
+        let hdc_screen = GetDC(None);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.is_invalid() {
+            ReleaseDC(None, hdc_screen);
+            let _ = DeleteObject(hbitmap.into());
+            return;
+        }
+        let old = SelectObject(hdc_mem, hbitmap.into());
+
+        let pt_dst = POINT { x, y };
+        let sz = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        crate::window_ops::record_update_layered_window("overview_strip::shade_paint", hwnd);
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(hdc_screen),
+            Some(&pt_dst),
+            Some(&sz),
+            Some(hdc_mem),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+
+        SelectObject(hdc_mem, old);
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
+        let _ = DeleteObject(hbitmap.into());
     }
 }
 

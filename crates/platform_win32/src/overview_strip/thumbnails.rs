@@ -14,6 +14,16 @@ use crate::thumbnail::{self, ThumbnailHandle};
 
 pub(super) const OPAQUE: u8 = 255;
 
+const SHADE_PICTURE_SIZE: (i32, i32) = (4, 4);
+/// Sample the inner 2x2 of the 4x4 shade picture so DWM filtering never
+/// touches the outer edge pixels.
+const SHADE_CROP: Rect = Rect {
+    x: 1,
+    y: 1,
+    width: 2,
+    height: 2,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
     /// The desktop behind the workspace with this index.
@@ -23,12 +33,22 @@ enum Source {
     Border,
     /// The tab strip whose first tab stands for this window.
     TabStrip(WindowId),
+    /// One side (0..4: top, bottom, left, right) of the shade outside the view.
+    Shade(usize),
 }
 
 impl Source {
     /// Whether it is shown through a [`Picture`].
     fn is_picture(self) -> bool {
-        matches!(self, Self::Border | Self::TabStrip(_))
+        matches!(self, Self::Border | Self::TabStrip(_) | Self::Shade(_))
+    }
+
+    /// Maps all shade sides to the single shared [`Picture`].
+    fn picture_key(self) -> Source {
+        match self {
+            Self::Shade(_) => Self::Shade(0),
+            other => other,
+        }
     }
 }
 
@@ -58,6 +78,7 @@ pub(super) struct Thumbnails {
     /// Pictures the open overlay has needed so far, `None` for those whose
     /// window could not be created.
     pictures: HashMap<Source, Option<Picture>>,
+    high_contrast: bool,
 }
 
 impl Thumbnails {
@@ -71,6 +92,7 @@ impl Thumbnails {
             reregister_from: usize::MAX,
             failed: HashSet::new(),
             pictures: HashMap::new(),
+            high_contrast: false,
         }
     }
 
@@ -96,14 +118,14 @@ impl Thumbnails {
     /// Read the crops again, as windows may have been resized or restyled.
     pub(super) fn measure(&mut self) {
         let high_contrast = crate::is_high_contrast_enabled();
+        self.high_contrast = high_contrast;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let next = match slot.source {
-                Source::Wallpaper(_) => Some(self.wallpaper_crop),
                 Source::Window(window_id) => slot
                     .handle
                     .as_ref()
                     .and_then(|handle| measure_window(handle, window_id, high_contrast)),
-                Source::Border | Source::TabStrip(_) => None,
+                other => fixed_crop(other, self.wallpaper_crop),
             };
             if slot.handle.is_some() && apply_crop(slot, next) {
                 self.reregister_from = self.reregister_from.min(index);
@@ -113,10 +135,14 @@ impl Thumbnails {
 
     /// Put everything where `frame` has it, registering what is missing.
     pub(super) fn draw(&mut self, frame: &Frame) {
-        let mut wanted = contents(frame);
-        self.paint_pictures(frame);
+        let mut wanted = contents(frame, self.high_contrast);
+        self.paint_pictures(frame, self.high_contrast);
         wanted.retain(|(source, _)| {
-            !source.is_picture() || self.pictures.get(source).is_some_and(Option::is_some)
+            !source.is_picture()
+                || self
+                    .pictures
+                    .get(&source.picture_key())
+                    .is_some_and(Option::is_some)
         });
         let kept = kept_slots(self.slots.iter().map(|slot| slot.source), &wanted)
             .min(self.reregister_from);
@@ -141,7 +167,10 @@ impl Thumbnails {
             };
             // DWM rejects empty rects, which small windows can shrink to.
             let rect = Rect::new(rect.x, rect.y, rect.width.max(1), rect.height.max(1));
-            let picture = self.pictures.get(&slot.source).and_then(Option::as_ref);
+            let picture = self
+                .pictures
+                .get(&slot.source.picture_key())
+                .and_then(Option::as_ref);
             let opacity = picture.map_or(OPAQUE, Picture::opacity);
             let updated =
                 thumbnail::update_cropped(handle.as_isize(), rect, slot.crop, opacity, true);
@@ -158,13 +187,25 @@ impl Thumbnails {
     }
 
     /// Have everything ready that `frame` shows through a picture.
-    fn paint_pictures(&mut self, frame: &Frame) {
+    fn paint_pictures(&mut self, frame: &Frame, high_contrast: bool) {
         if let Some(border) = frame.border {
             self.paint(Source::Border, border.size, Subject::Border(border.style));
         }
         for tab_strip in &frame.tab_strips {
             let subject = Subject::TabStrip(Arc::clone(&tab_strip.strip));
             self.paint(tab_strip_source(&tab_strip.strip), tab_strip.size, subject);
+        }
+        if !high_contrast
+            && frame
+                .shade
+                .iter()
+                .any(|rect| rect.width > 0 && rect.height > 0)
+        {
+            self.paint(
+                Source::Shade(0),
+                SHADE_PICTURE_SIZE,
+                Subject::Shade(frame.backdrop_bgr),
+            );
         }
     }
 
@@ -189,9 +230,11 @@ impl Thumbnails {
         let window_id = match source {
             Source::Wallpaper(_) => self.desktop,
             Source::Window(window_id) => window_id,
-            Source::Border | Source::TabStrip(_) => {
-                self.pictures.get(&source)?.as_ref()?.window_id()
-            }
+            Source::Border | Source::TabStrip(_) | Source::Shade(_) => self
+                .pictures
+                .get(&source.picture_key())?
+                .as_ref()?
+                .window_id(),
         };
         thumbnail::register_for_window(self.overlay, window_id)
             .inspect_err(|error| {
@@ -207,6 +250,15 @@ fn tab_strip_source(strip: &StripTabs) -> Source {
     Source::TabStrip(strip.tabs.first().map_or(0, |tab| tab.window_id))
 }
 
+/// Crop for sources whose source rect does not depend on querying a live window.
+fn fixed_crop(source: Source, wallpaper_crop: Rect) -> Option<Rect> {
+    match source {
+        Source::Wallpaper(_) => Some(wallpaper_crop),
+        Source::Shade(_) => Some(SHADE_CROP),
+        Source::Window(_) | Source::Border | Source::TabStrip(_) => None,
+    }
+}
+
 /// Update a slot's crop, returning true when a previously set crop is cleared
 /// (DWM retains the old `rcSource` unless the thumbnail is re-registered).
 fn apply_crop(slot: &mut Slot, next: Option<Rect>) -> bool {
@@ -217,8 +269,9 @@ fn apply_crop(slot: &mut Slot, next: Option<Rect>) -> bool {
 
 /// What `frame` shows, back to front. The border and tab strip travel with
 /// their owning window, so windows drawn in front cover both and a tabbed
-/// column drawn in front of a float keeps its tabs above that float.
-fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
+/// column drawn in front of a float keeps its tabs above that float. The shade
+/// sits last on top of everything, dimming what lies outside the active view.
+fn contents(frame: &Frame, high_contrast: bool) -> Vec<(Source, Rect)> {
     let wallpapers = frame
         .workspaces
         .iter()
@@ -237,7 +290,14 @@ fn contents(frame: &Frame) -> Vec<(Source, Rect)> {
             .chain(border)
             .chain(tab_strip)
     });
-    wallpapers.chain(windows).collect()
+    let shade = (!high_contrast)
+        .then_some(frame.shade)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|&(_, rect)| rect.width > 0 && rect.height > 0)
+        .map(|(side, rect)| (Source::Shade(side), rect));
+    wallpapers.chain(windows).chain(shade).collect()
 }
 
 /// How many registered sources can stay. From the first difference on, all
@@ -302,7 +362,7 @@ mod tests {
     };
 
     fn sources(workspaces: &[usize], windows: &[u64]) -> Vec<(Source, Rect)> {
-        contents(&frame(workspaces, windows))
+        contents(&frame(workspaces, windows), false)
     }
 
     fn frame(workspaces: &[usize], windows: &[u64]) -> Frame {
@@ -323,6 +383,8 @@ mod tests {
                 .collect(),
             tab_strips: Vec::new(),
             border: None,
+            shade: [Rect::new(0, 0, 0, 0); 4],
+            backdrop_bgr: 0,
         }
     }
 
@@ -339,7 +401,7 @@ mod tests {
                 corner_radius: 8.0,
             },
         });
-        contents(&frame)
+        contents(&frame, false)
     }
 
     fn kept(old: &[(Source, Rect)], new: &[(Source, Rect)]) -> usize {
@@ -391,6 +453,113 @@ mod tests {
     }
 
     #[test]
+    fn shade_sits_last_omits_empty_rects_and_is_skipped_in_high_contrast() {
+        let mut shaded = frame(&[0], &[1, 2]);
+        let tabs = [2, 5].map(|window_id| StripTab {
+            window_id,
+            label: TabLabel {
+                title: String::new(),
+                icon: None,
+            },
+        });
+        shaded.tab_strips.push(TabStripFrame {
+            window_id: 2,
+            strip: Arc::new(StripTabs {
+                tabs: tabs.into(),
+                active: 0,
+                height: 28,
+                gap: 8,
+                colors: TabStripColors::default(),
+                scale_factor: 1.0,
+            }),
+            rect: RECT,
+            size: (20, 20),
+        });
+        shaded.shade = [RECT, Rect::new(0, 0, 0, 5), RECT, RECT];
+        shaded.border = Some(BorderFrame {
+            window_id: 1,
+            rect: RECT,
+            size: (20, 20),
+            style: StripBorder {
+                color_bgr: 0,
+                width: 2,
+                position: BorderPosition::Inside,
+                corner_radius: 8.0,
+            },
+        });
+        let order: Vec<_> = contents(&shaded, false).into_iter().map(|s| s.0).collect();
+        assert_eq!(
+            order,
+            [
+                Source::Wallpaper(0),
+                Source::Window(1),
+                Source::Border,
+                Source::Window(2),
+                Source::TabStrip(2),
+                Source::Shade(0),
+                Source::Shade(2),
+                Source::Shade(3),
+            ]
+        );
+
+        let hc_order: Vec<_> = contents(&shaded, true).into_iter().map(|s| s.0).collect();
+        assert_eq!(
+            hc_order,
+            [
+                Source::Wallpaper(0),
+                Source::Window(1),
+                Source::Border,
+                Source::Window(2),
+                Source::TabStrip(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn kept_slots_preserves_wallpapers_and_windows_with_shade() {
+        let shaded_frame = |windows: &[u64], offset_x: i32| {
+            let mut f = frame(&[0, 1], windows);
+            for w in &mut f.windows {
+                w.rect.x += offset_x;
+            }
+            f.shade = [RECT; 4];
+            f.border = Some(BorderFrame {
+                window_id: 1,
+                rect: RECT,
+                size: (20, 20),
+                style: StripBorder {
+                    color_bgr: 0,
+                    width: 2,
+                    position: BorderPosition::Inside,
+                    corner_radius: 8.0,
+                },
+            });
+            contents(&f, false)
+        };
+        let initial = shaded_frame(&[1, 2], 0);
+        // Scroll: all slots kept.
+        assert_eq!(kept(&initial, &shaded_frame(&[1, 2], -200)), initial.len());
+        // Adding a window at the end: existing wallpapers, windows, and border kept.
+        assert_eq!(kept(&initial, &shaded_frame(&[1, 2, 3], 0)), 5);
+    }
+
+    #[test]
+    fn shade_uses_an_inner_crop_inside_its_picture() {
+        let (w, h) = SHADE_PICTURE_SIZE;
+        for side in 0..4 {
+            let crop = fixed_crop(Source::Shade(side), RECT).expect("shade crop");
+            assert!(crop.x > 0 && crop.y > 0);
+            assert!(crop.width > 0 && crop.height > 0);
+            assert!(crop.x + crop.width < w);
+            assert!(crop.y + crop.height < h);
+            assert_eq!(crop, SHADE_CROP);
+        }
+        assert_eq!(fixed_crop(Source::Wallpaper(0), RECT), Some(RECT));
+        assert_eq!(fixed_crop(Source::Border, RECT), None);
+        assert_eq!(fixed_crop(Source::TabStrip(1), RECT), None);
+    }
+
+    #[test]
     fn switching_tabs_registers_only_the_windows_again() {
         let showing = |active: usize| {
             let tabs = [4, 5].map(|window_id| StripTab {
@@ -415,7 +584,7 @@ mod tests {
                 rect: RECT,
                 size: (20, 20),
             });
-            contents(&frame)
+            contents(&frame, false)
         };
         let order: Vec<_> = showing(1).into_iter().map(|s| s.0).collect();
         let expected = vec![
@@ -452,7 +621,7 @@ mod tests {
                 rect: RECT,
                 size: (20, 20),
             });
-            contents(&frame)
+            contents(&frame, false)
                 .into_iter()
                 .map(|(source, _)| source)
                 .collect::<Vec<_>>()

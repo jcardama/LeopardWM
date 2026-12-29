@@ -146,6 +146,10 @@ pub(super) struct Frame {
     pub(super) windows: Vec<WindowFrame>,
     /// `None` when there is no border to draw.
     pub(super) border: Option<BorderFrame>,
+    /// Top, bottom, left, and right dimming rects around the active workspace viewport.
+    pub(super) shade: [Rect; 4],
+    /// COLORREF byte order (`0x00BBGGRR`).
+    pub(super) backdrop_bgr: u32,
 }
 
 /// The focus border in one frame, corners included.
@@ -203,6 +207,7 @@ pub(super) struct Scene {
     height: f64,
     /// [`StripModel::zoom`] of the latest model.
     zoom: f64,
+    backdrop_bgr: u32,
     zoom_ms: u32,
     active_workspace: usize,
     /// [`StripModel::border`] of the latest model.
@@ -230,6 +235,7 @@ impl Scene {
             width,
             height,
             zoom: model.zoom,
+            backdrop_bgr: model.backdrop_bgr,
             zoom_ms: model.zoom_ms,
             active_workspace: model.active_workspace,
             border: model.border,
@@ -291,6 +297,7 @@ impl Scene {
         }
         self.lanes = lanes;
         self.zoom = model.zoom;
+        self.backdrop_bgr = model.backdrop_bgr;
         self.zoom_ms = model.zoom_ms;
         self.active_workspace = model.active_workspace;
         self.border = model.border;
@@ -333,6 +340,23 @@ impl Scene {
             let (left, top) = (x(area.left), y(area.top));
             Rect::new(left, top, x(area.right) - left, y(area.bottom) - top)
         };
+        // Compute viewport edges without adding and subtracting camera so rounding cannot jitter them.
+        let view_left = (center_x - center_x * scale).round() as i32;
+        let view_right = (center_x + center_x * scale).round() as i32;
+        let view_top = (center_y - center_y * scale).round() as i32;
+        let view_bottom = (center_y + center_y * scale).round() as i32;
+        let overlay_w = self.width.round() as i32;
+        let overlay_h = self.height.round() as i32;
+        let left = view_left.clamp(0, overlay_w);
+        let top = view_top.clamp(0, overlay_h);
+        let right = view_right.clamp(0, overlay_w);
+        let bottom = view_bottom.clamp(0, overlay_h);
+        let shade = [
+            Rect::new(0, 0, overlay_w, top),
+            Rect::new(0, bottom, overlay_w, overlay_h - bottom),
+            Rect::new(0, top, left, bottom - top),
+            Rect::new(right, top, overlay_w - right, bottom - top),
+        ];
 
         Frame {
             workspaces: self
@@ -355,6 +379,8 @@ impl Scene {
                 })
                 .collect(),
             border: self.border_frame(progress, project),
+            shade,
+            backdrop_bgr: self.backdrop_bgr,
         }
     }
 
@@ -471,7 +497,7 @@ impl Scene {
 /// Where `model` puts everything in the world, at rest, and the camera that
 /// centers its active workspace (the first one if that is missing).
 fn arrange(width: f64, height: f64, model: &StripModel) -> (Vec<Lane>, f64) {
-    let pitch = height * PITCH;
+    let pitch = (height * PITCH).round();
     let top_of = |slot: usize| slot as f64 * pitch;
     let lane = |(slot, workspace): (usize, &StripWorkspace)| {
         let top = top_of(slot);
@@ -943,5 +969,179 @@ mod tests {
         let now = Instant::now();
         let frame = opened(&three(7), now).frame(now);
         assert_eq!(frame.workspaces[0].rect, Rect::new(0, 0, WIDTH, HEIGHT));
+    }
+
+    fn bright_rect(width: i32, height: i32, shade: [Rect; 4]) -> Rect {
+        Rect::new(
+            shade[2].width,
+            shade[0].height,
+            width - shade[2].width - shade[3].width,
+            height - shade[0].height - shade[1].height,
+        )
+    }
+
+    fn assert_partition(width: i32, height: i32, view: Rect, shade: [Rect; 4]) {
+        let contains = |r: Rect, x: i32, y: i32| {
+            r.width > 0
+                && r.height > 0
+                && x >= r.x
+                && x < r.x + r.width
+                && y >= r.y
+                && y < r.y + r.height
+        };
+        let pieces = [view, shade[0], shade[1], shade[2], shade[3]];
+        for y in 0..height {
+            for x in 0..width {
+                let hits = pieces.iter().filter(|&&r| contains(r, x, y)).count();
+                assert_eq!(
+                    hits, 1,
+                    "pixel ({x}, {y}) covered {hits} times: view={view:?} shade={shade:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn view_and_shade_partition_overlay_across_zoom_states() {
+        let now = Instant::now();
+        let scene = opened(&three(1), now);
+
+        // Closed / desktop zoom: all 4 shade sides are empty and bright rect covers the overlay.
+        let closed = scene.frame(now);
+        assert!(closed.shade.iter().all(|r| r.width <= 0 || r.height <= 0));
+        assert_eq!(
+            bright_rect(WIDTH, HEIGHT, closed.shade),
+            Rect::new(0, 0, WIDTH, HEIGHT)
+        );
+
+        // Half-open and fully open: centered and exact partition with active workspace.
+        let half = scene.frame(ms(now, 100));
+        let half_view = bright_rect(WIDTH, HEIGHT, half.shade);
+        assert_eq!(half_view, half.workspaces[1].rect);
+        assert_eq!(half_view, Rect::new(125, 75, 750, 450));
+        assert_partition(WIDTH, HEIGHT, half_view, half.shade);
+
+        let open = scene.frame(ms(now, 200));
+        let open_view = bright_rect(WIDTH, HEIGHT, open.shade);
+        assert_eq!(open_view, open.workspaces[1].rect);
+        assert_eq!(open_view, Rect::new(250, 150, 500, 300));
+        assert_partition(WIDTH, HEIGHT, open_view, open.shade);
+
+        // Odd dimensions and odd zooms still partition cleanly without seams or overlaps.
+        for zoom in [0.17, 0.33, 0.55, 0.71] {
+            let mut m = three(1);
+            m.zoom = zoom;
+            let odd = Scene::open(1001, 601, &m, now);
+            let f_half = odd.frame(ms(now, 100));
+            let f_open = odd.frame(ms(now, 200));
+            let view_half = bright_rect(1001, 601, f_half.shade);
+            let view_open = bright_rect(1001, 601, f_open.shade);
+            assert_eq!(view_half, f_half.workspaces[1].rect);
+            assert_eq!(view_open, f_open.workspaces[1].rect);
+            assert_partition(1001, 601, view_half, f_half.shade);
+            assert_partition(1001, 601, view_open, f_open.shade);
+        }
+    }
+
+    #[test]
+    fn view_stays_fixed_during_workspace_switch_and_scroll() {
+        let now = Instant::now();
+        for height in [HEIGHT, 1002] {
+            let mut initial = three(0);
+            initial.backdrop_bgr = 0x112233;
+            let mut scene = Scene::open(WIDTH, height, &initial, now);
+            let settled_shade = scene.frame(ms(now, 200)).shade;
+
+            let mut switched = three(4);
+            switched.backdrop_bgr = 0x445566;
+            scene.update(&switched, ms(now, 200));
+            for elapsed in 0..=300 {
+                let frame = scene.frame(ms(now, 200 + elapsed));
+                assert_eq!(
+                    frame.shade, settled_shade,
+                    "height={height} elapsed={elapsed}"
+                );
+                assert_eq!(frame.backdrop_bgr, 0x445566);
+            }
+
+            let mut scrolled = switched;
+            for win in &mut scrolled.workspaces[2].windows {
+                win.rect.x -= 400;
+            }
+            scene.update(&scrolled, ms(now, 500));
+            for elapsed in [0, 50, 100] {
+                let frame = scene.frame(ms(now, 500 + elapsed));
+                assert_eq!(
+                    frame.shade, settled_shade,
+                    "height={height} elapsed={elapsed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resting_active_workspace_matches_view_and_pan_keeps_shade_fixed() {
+        let now = Instant::now();
+        let active_workspaces = [0, 1, 4];
+        for height in 1000..=1007 {
+            for (slot, &active) in active_workspaces.iter().enumerate() {
+                for zoom in [0.33, 0.5, 0.71] {
+                    let mut initial = three(active);
+                    initial.zoom = zoom;
+                    let mut scene = Scene::open(WIDTH, height, &initial, now);
+                    let open = scene.frame(ms(now, 200));
+                    let open_view = bright_rect(WIDTH, height, open.shade);
+                    assert_eq!(
+                        open_view, open.workspaces[slot].rect,
+                        "height={height} active={active} zoom={zoom}"
+                    );
+                    assert_partition(WIDTH, height, open_view, open.shade);
+
+                    let next_active = active_workspaces[(slot + 1) % active_workspaces.len()];
+                    let mut switched = three(next_active);
+                    switched.zoom = zoom;
+                    scene.update(&switched, ms(now, 200));
+                    for elapsed in [0, 75, 150, 225, 300] {
+                        let pan = scene.frame(ms(now, 200 + elapsed));
+                        assert_eq!(
+                            pan.shade, open.shade,
+                            "height={height} active={active}->{next_active} zoom={zoom} elapsed={elapsed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_test_finds_windows_and_workspaces_under_the_shade() {
+        let now = Instant::now();
+        let open = ms(now, 200);
+        let scene = opened(&three(0), now);
+        let frame = scene.frame(open);
+        let in_shade = |x: i32, y: i32| {
+            frame.shade.iter().any(|r| {
+                r.width > 0
+                    && r.height > 0
+                    && x >= r.x
+                    && x < r.x + r.width
+                    && y >= r.y
+                    && y < r.y + r.height
+            })
+        };
+
+        // Scrolled-out window 2 sits inside the right shade rect.
+        assert!(in_shade(800, 300));
+        assert_eq!(
+            scene.hit_test(800, 300, open),
+            Some(Hit::Window { window_id: 2 })
+        );
+
+        // Workspace 1 sits below workspace 0, inside the bottom shade rect.
+        assert!(in_shade(252, 500));
+        assert_eq!(
+            scene.hit_test(252, 500, open),
+            Some(Hit::Workspace { workspace_index: 1 })
+        );
     }
 }
