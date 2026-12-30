@@ -13,14 +13,14 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, W
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
-    HBITMAP,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HBITMAP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::thumbnails::OPAQUE;
 use super::{StripBorder, StripTabs};
+use crate::bitmap::top_down_bmi;
 use crate::tab_strip::TabStripColors;
 
 const CLASS: PCWSTR = w!("LeopardWMOverviewPicture");
@@ -238,18 +238,7 @@ fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32, opacity: u8) {
     let pixel = solid_pixel(color_bgr, opacity);
 
     unsafe {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let bmi = top_down_bmi(w, h);
 
         let mut bits: *mut c_void = std::ptr::null_mut();
         let Ok(hbitmap) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
