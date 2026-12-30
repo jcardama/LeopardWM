@@ -146,7 +146,8 @@ focus_follows_mouse = false
 # Hold these keys and drag with the left mouse button anywhere inside a window
 # to move it (niri-style), instead of grabbing the title bar. Examples:
 # "Win", "Alt", "Alt+Shift". Exactly these modifiers must be held. "none" disables.
-# One-sided names ("LCtrl", "RAlt", "RWin", ...) work too; "Alt" means left Alt.
+# One-sided names ("LCtrl", "RAlt", "RWin", ...) work too; "Alt" means left Alt,
+# and a Shift required by it does not flip plain_drag_action.
 # drag_modifier = "none"
 
 # Taskbar buttons: "hide_offscreen" (default, hide inactive workspaces and

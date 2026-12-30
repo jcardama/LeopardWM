@@ -550,7 +550,8 @@ impl AppState {
     }
 
     /// Compute and show a drag hint overlay.
-    /// The configured plain-drag action and Shift select opposite modes.
+    /// The configured plain-drag action and Shift select opposite modes,
+    /// unless Shift is required by `drag_modifier`.
     pub(crate) fn update_drag_hint(&mut self, hwnd: u64) {
         // No drag ghost while tiling is paused.
         if self.paused {
@@ -753,6 +754,19 @@ impl AppState {
         (row, strip_hit)
     }
 
+    /// Whether this drag should reorder columns instead of merging windows.
+    /// Shift required by `drag_modifier` does not invert `plain_drag_action`.
+    pub(crate) fn drag_reorders(&self, shift_held: bool) -> bool {
+        let shift = shift_held
+            && !(self.active_drag_is_modifier
+                && leopardwm_platform_win32::parse_drag_modifier_string(
+                    &self.config.behavior.drag_modifier,
+                )
+                .flatten()
+                .is_some_and(|modifiers| modifiers.shift));
+        self.config.behavior.plain_drag_action.reorders(shift)
+    }
+
     pub(crate) fn update_drag_hint_at(
         &mut self,
         hwnd: u64,
@@ -770,7 +784,7 @@ impl AppState {
             None => return,
         };
 
-        let reorders = self.config.behavior.plain_drag_action.reorders(shift_held);
+        let reorders = self.drag_reorders(shift_held);
         self.drag_state.as_mut().unwrap().preview_reorders = Some(reorders);
         if reorders {
             self.update_shift_drag_hint_at(

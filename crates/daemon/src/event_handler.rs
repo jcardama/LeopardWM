@@ -4025,9 +4025,9 @@ impl AppState {
                 drag.start_visible_rect
                     .zip(end_visible_rect)
                     .is_some_and(|(start, end)| start != end)
-                    && drag.preview_reorders.is_some_and(|reorders| {
-                        reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
-                    })
+                    && drag
+                        .preview_reorders
+                        .is_some_and(|reorders| reorders != self.drag_reorders(shift_held))
                     && !self.managed_lifetime_replaced(hwnd)
                     && preview_monitor == drag.source_monitor
                     && self
@@ -4042,8 +4042,7 @@ impl AppState {
                         })
                         .is_some_and(|workspace| {
                             let viewport = self.layout_viewport(drag.source_monitor);
-                            let row = if self.config.behavior.plain_drag_action.reorders(shift_held)
-                            {
+                            let row = if self.drag_reorders(shift_held) {
                                 crate::drag::target_row_for_cursor(workspace, viewport, cursor.1)
                             } else {
                                 self.merge_target_row_for_cursor(
@@ -4090,18 +4089,17 @@ impl AppState {
                         if row != drag.source_row {
                             return None;
                         }
-                        let placeholder_before_source =
-                            self.config.behavior.plain_drag_action.reorders(shift_held)
-                                && drag.preview_mode == crate::state::DragPreviewMode::Body
-                                && workspace
-                                    .find_window_location_rc(crate::state::DRAG_PLACEHOLDER_HWND)
-                                    .is_some_and(|(placeholder_row, placeholder_col, _)| {
-                                        placeholder_row == row
-                                            && placeholder_col < column
-                                            && workspace.rows()[row]
-                                                .column(placeholder_col)
-                                                .is_some_and(|col| col.len() == 1)
-                                    });
+                        let placeholder_before_source = self.drag_reorders(shift_held)
+                            && drag.preview_mode == crate::state::DragPreviewMode::Body
+                            && workspace
+                                .find_window_location_rc(crate::state::DRAG_PLACEHOLDER_HWND)
+                                .is_some_and(|(placeholder_row, placeholder_col, _)| {
+                                    placeholder_row == row
+                                        && placeholder_col < column
+                                        && workspace.rows()[row]
+                                            .column(placeholder_col)
+                                            .is_some_and(|col| col.len() == 1)
+                                });
                         Some(column - usize::from(placeholder_before_source))
                     });
                 if let Some(column) = column {
@@ -4128,7 +4126,7 @@ impl AppState {
         shift_held: bool,
         cursor: Option<(i32, i32)>,
     ) {
-        if self.config.behavior.plain_drag_action.reorders(shift_held) {
+        if self.drag_reorders(shift_held) {
             self.finalize_shift_drag(drag, target_monitor, rect, cursor);
         } else {
             self.finalize_drag_merge(hwnd, drag, target_monitor, rect, cursor);
@@ -6541,6 +6539,75 @@ mod failed_drop_lookup_tests {
                     assert_eq!(column.active_tab_idx(), tabbed.then_some(0), "{how:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shift_in_drag_modifier_does_not_invert_plain_drag_action() {
+        use crate::config::DragAction;
+        for (drag_modifier, is_modifier_drag, plain_action, expected_reorders) in [
+            ("Alt+Shift", true, DragAction::Merge, false),
+            ("Alt+LShift", true, DragAction::Merge, false),
+            ("Alt+RShift", true, DragAction::Reorder, true),
+            ("Alt", true, DragAction::Merge, true),
+            ("Alt+Shift", false, DragAction::Merge, true),
+        ] {
+            let dragged = TestWindow::new();
+            let peer = TestWindow::new();
+            let target = TestWindow::new();
+            let (dragged, peer, target) = (dragged.id(), peer.id(), target.id());
+            let mut state = modifier_drag_state();
+            state.config.behavior.drag_modifier = drag_modifier.to_string();
+            state.config.behavior.plain_drag_action = plain_action;
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window(dragged, Some(600)).unwrap();
+            ws.insert_window_in_column(peer, 0).unwrap();
+            ws.insert_window(target, Some(600)).unwrap();
+            ws.focus_window(dragged).unwrap();
+            state.apply_layout().unwrap();
+            let slot = state.snapshot_layout()[&target];
+            let cursor = (slot.x + slot.width * 3 / 4, slot.y + slot.height - 20);
+            let label = format!("{drag_modifier} modifier={is_modifier_drag} {plain_action:?}");
+
+            if is_modifier_drag {
+                start_modifier_drag(&mut state, dragged);
+            } else {
+                state
+                    .injected_cursor_on_resize_border
+                    .insert(dragged, false);
+                state.handle_window_event(WindowEvent::MoveSizeStart(dragged, None));
+                assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(dragged));
+            }
+            state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, true);
+            assert_eq!(
+                state
+                    .drag_state
+                    .as_ref()
+                    .and_then(|drag| drag.preview_reorders),
+                Some(expected_reorders),
+                "{label}"
+            );
+            assert_eq!(
+                state
+                    .focused_workspace()
+                    .unwrap()
+                    .contains_window(DRAG_PLACEHOLDER_HWND),
+                !expected_reorders,
+                "{label}"
+            );
+
+            if is_modifier_drag {
+                release_modifier_drag(&mut state, dragged, cursor, Release::ShiftDrop);
+            } else {
+                state.finish_tiled_drop_at(dragged, 1, 1, &slot, cursor, true, None);
+            }
+
+            let expected_columns = if expected_reorders {
+                vec![vec![target], vec![dragged, peer]]
+            } else {
+                vec![vec![peer], vec![target, dragged]]
+            };
+            assert_eq!(row_columns(&state, 0), expected_columns, "{label}");
         }
     }
 
