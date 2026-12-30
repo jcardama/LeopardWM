@@ -612,7 +612,13 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 2px; }
   padding: 3px 8px;
   text-align: center;
 }
-.rule-column-width[aria-invalid="true"] { border-color: var(--danger); }
+input[aria-invalid="true"] { border-color: var(--danger); }
+.field-error {
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 16px;
+  margin-top: 4px;
+}
 .rule-column-width-error {
   padding: 0 12px 6px;
   color: var(--danger);
@@ -1319,7 +1325,7 @@ input[type="range"]::-webkit-slider-thumb {
             </div>
           </div>
           <div class="field">
-            <div class="field-info"><div class="field-label" data-i18n="settings.behavior.drag_modifier.label"></div><div class="field-desc" data-i18n="settings.behavior.drag_modifier.description"></div></div>
+            <div class="field-info"><div class="field-label" data-i18n="settings.behavior.drag_modifier.label"></div><div class="field-desc" data-i18n="settings.behavior.drag_modifier.description"></div><div id="behavior-drag_modifier-error" class="field-error" role="alert" aria-live="polite" hidden></div></div>
             <input type="text" id="behavior-drag_modifier" data-i18n-placeholder="settings.behavior.drag_modifier.placeholder">
           </div>
           <div class="field">
@@ -1677,6 +1683,7 @@ function refreshLocale(strings, language) {
     validateRuleColumnWidth(tr);
     updateRuleSummary(tr);
   });
+  validateDragModifier();
   refreshDefaultWidthPresetOptions();
   refreshDuplicateWarnings();
   renderFailedHotkeys();
@@ -2079,8 +2086,10 @@ function init(cfg) {
   setCb('cb-behavior-tab_close_action', cfg.behavior.tab_close_action || 'close_window');
   setCb('cb-behavior-new_window_placement', cfg.behavior.new_window_placement || 'new_column');
   setCb('cb-behavior-plain_drag_action', cfg.behavior.plain_drag_action || 'merge');
-  var dragMod = cfg.behavior.drag_modifier || 'none';
-  setVal('behavior-drag_modifier', dragMod.trim().toLowerCase() === 'none' ? '' : dragMod);
+  var dragMod = (cfg.behavior.drag_modifier || '').trim();
+  lastValidDragModifier = !dragMod || /^none$/i.test(dragMod) ? 'none' : dragMod;
+  setVal('behavior-drag_modifier', lastValidDragModifier === 'none' ? '' : lastValidDragModifier);
+  validateDragModifier();
   setCb('cb-behavior-new_window_monitor', cfg.behavior.new_window_monitor || 'opening');
   setCb('cb-behavior-fixed_size_windows', cfg.behavior.fixed_size_windows || 'float');
   setCb('cb-overview-layout', (cfg.overview && cfg.overview.layout) || 'grid');
@@ -3095,11 +3104,43 @@ function readDisabledHotkeys() {
   return Object.keys(bound).filter(function(c) { return !bound[c] && defaultKeyForCmd(c); });
 }
 
+var lastValidDragModifier = 'none';
+var DRAG_MODIFIER_TOKENS = Object.create(null);
+[
+  'CTRL', 'CONTROL', 'LCTRL', 'RCTRL',
+  'ALT', 'LALT', 'RALT', 'MENU',
+  'SHIFT', 'LSHIFT', 'RSHIFT',
+  'WIN', 'SUPER', 'META', 'LWIN', 'RWIN'
+].forEach(function(token) { DRAG_MODIFIER_TOKENS[token] = true; });
+function isValidDragModifier(raw) {
+  var trimmed = String(raw == null ? '' : raw).trim();
+  if (!trimmed || /^none$/i.test(trimmed)) return true;
+  var parts = trimmed.split('+');
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim();
+    if (!/^[A-Za-z]+$/.test(part) || !DRAG_MODIFIER_TOKENS[part.toUpperCase()]) return false;
+  }
+  return true;
+}
+function validateDragModifier() {
+  var input = document.getElementById('behavior-drag_modifier');
+  if (!input) return true;
+  var error = document.getElementById('behavior-drag_modifier-error');
+  var valid = isValidDragModifier(input.value);
+  var message = valid ? '' : t('settings.behavior.drag_modifier.invalid');
+  if (typeof input.setCustomValidity === 'function') input.setCustomValidity(message);
+  if (typeof input.setAttribute === 'function') input.setAttribute('aria-invalid', String(!valid));
+  if (error) {
+    error.textContent = message;
+    error.hidden = valid;
+  }
+  return valid;
+}
 function readDragModifier() {
   var el = document.getElementById('behavior-drag_modifier');
-  if (!el) return 'none';
+  if (!el || !isValidDragModifier(el.value)) return lastValidDragModifier;
   var value = (el.value || '').trim();
-  return !value || value.toLowerCase() === 'none' ? 'none' : value;
+  return !value || /^none$/i.test(value) ? 'none' : value;
 }
 
 function readScrollModifier() {
@@ -3287,15 +3328,18 @@ function sendSave() {
   var splitReads = [];
   var config = readConfig(splitReads);
   var id = ++_nextSaveId;
-  _pendingSave = { id: id, inputs: splitReads, generation: configGeneration };
+  _pendingSave = { id: id, inputs: splitReads, generation: configGeneration, dragModifier: config.behavior.drag_modifier };
   window.ipc.postMessage(JSON.stringify({ action: 'save', id: id, config: config }));
   requestSaveResult(id);
 }
 window.lwmSaveResult = function(id, success) {
   if (!_pendingSave || _pendingSave.id !== id || typeof success !== 'boolean') return;
   clearTimeout(_saveRetryTimer);
-  var inputs = _pendingSave.generation === configGeneration ? _pendingSave.inputs : [];
+  var sameGeneration = _pendingSave.generation === configGeneration;
+  var inputs = sameGeneration ? _pendingSave.inputs : [];
+  var dragModifier = _pendingSave.dragModifier;
   _pendingSave = null;
+  if (success && sameGeneration) lastValidDragModifier = dragModifier;
   inputs.forEach(function(item) {
     if (success) {
       // A serialized fallback is already the accepted split; keep its text association.
@@ -3340,6 +3384,7 @@ document.querySelectorAll('input[type="checkbox"], input[type="color"], input[ty
 document.querySelectorAll('input[type="text"], input[type="number"]').forEach(function(el) {
   if (el.hasAttribute('data-no-config')) return;
   el.addEventListener('input', function() {
+    if (el.id === 'behavior-drag_modifier' && !validateDragModifier()) return;
     delete el._rejectedSplitText;
     el._splitRevision = (el._splitRevision || 0) + 1;
     autoSave(500);
@@ -4042,10 +4087,14 @@ for (const [section, keys] of Object.entries({layout: ['centering_mode', 'center
 
 function input(id, className) {
   const listeners = [];
-  return { id, value: '', checked: false, dataset: {},
+  const attrs = {};
+  return { id, value: '', checked: false, dataset: {}, attrs, customValidity: '', hidden: false, textContent: '',
     classList: { contains(name) { return name === className; } },
     querySelectorAll() { return []; }, querySelector() { return { textContent: '' }; },
     hasAttribute() { return false; }, hasChildNodes() { return true; },
+    setAttribute(name, value) { attrs[name] = String(value); },
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+    setCustomValidity(message) { this.customValidity = message; },
     addEventListener(type, fn) { if (type === 'input') listeners.push(fn); },
     edit(value) { this.value = value; listeners.forEach(fn => fn()); } };
 }
@@ -4053,10 +4102,13 @@ const controls = {};
 const rows = [];
 const tbody = { appendChild(row) { rows.push(row); }, set innerHTML(_) { rows.length = 0; } };
 global.document = {
+  documentElement: { lang: 'en' },
   getElementById(id) { return id === 'workspace-rows-body' ? tbody : (controls[id] ||= input(id)); },
   querySelectorAll(selector) {
     if (selector === '#workspace-rows-body tr') return rows;
-    if (selector === 'input[type="text"], input[type="number"]') return [this.getElementById('layout-rows-split')];
+    if (selector === 'input[type="text"], input[type="number"]') {
+      return [this.getElementById('layout-rows-split'), this.getElementById('behavior-drag_modifier'), this.getElementById('layout-gap')];
+    }
     return [];
   },
   createElement() {
@@ -4072,7 +4124,12 @@ global.autoSave = () => {};
 global.escAttr = s => s || '';
 global.wrapAllInputs = global.addPresetRow = global.refreshDefaultWidthPresetOptions = () => {};
 global.loadHotkeysSorted = global.renderFailedHotkeys = global.addRuleRow = global.updateScrollLabels = () => {};
+global.refreshCommandLabels = global.refreshDuplicateWarnings = () => {};
 global.deleteIcon = '';
+eval(section('var localeStrings =', 'function languageOptionsMarkup('));
+localeStrings = payload.english;
+eval(section('function refreshLocale(', '/* ── Navigation'));
+eval(section('var lastValidDragModifier', 'function readScrollModifier()'));
 eval(section('function init(cfg)', '/* ── Delete icon'));
 eval(section('/* Debounced: text and number inputs */', '/* Troubleshooting */'));
 const reloaded = JSON.parse(JSON.stringify(payload.config));
@@ -4412,6 +4469,107 @@ assert.deepStrictEqual(failures, []);
   assertSelected('strip');
   assert.strictEqual(readConfig().overview.layout, 'strip');
 }
+{
+  eval(section('/* ── Auto-save', '/* Immediate: toggles'));
+  timers.clear();
+  const dragEl = document.getElementById('behavior-drag_modifier');
+  const dragErr = document.getElementById('behavior-drag_modifier-error');
+  const gapEl = document.getElementById('layout-gap');
+  const loadDrag = value => {
+    const cfg = JSON.parse(JSON.stringify(payload.config));
+    cfg.behavior.drag_modifier = value;
+    init(cfg);
+  };
+  const assertDragValid = () => {
+    assert.strictEqual(dragEl.attrs['aria-invalid'], 'false');
+    assert.strictEqual(dragEl.customValidity, '');
+    assert.strictEqual(dragErr.hidden, true);
+    assert.strictEqual(dragErr.textContent, '');
+  };
+  const assertDragInvalid = expectedMessage => {
+    assert.strictEqual(dragEl.attrs['aria-invalid'], 'true');
+    assert.ok(dragEl.customValidity.length > 0);
+    assert.strictEqual(dragErr.hidden, false);
+    assert.strictEqual(dragErr.textContent, expectedMessage);
+  };
+
+  loadDrag('Win');
+  assert.strictEqual(dragEl.value, 'Win');
+  assertDragValid();
+  autoSave(0); tick(0);
+  assert.strictEqual(sent.at(-1).config.behavior.drag_modifier, 'Win');
+  reply(true);
+
+  for (const invalidValue of ['Windows', 'Win Shift', 'Win+']) {
+    const before = sent.length;
+    timers.clear();
+    dragEl.edit(invalidValue);
+    assertDragInvalid(payload.english['settings.behavior.drag_modifier.invalid']);
+    assert.strictEqual(timers.size, 0, 'invalid drag modifier must not schedule autosave');
+    assert.strictEqual(sent.length, before);
+  }
+  gapEl.edit('42');
+  assert.ok(timers.size > 0, 'editing another field while drag modifier is invalid still saves');
+  tick(500);
+  assert.strictEqual(sent.at(-1).config.layout.gap, 42);
+  assert.strictEqual(sent.at(-1).config.behavior.drag_modifier, 'Win');
+  reply(true);
+
+  // Valid edit promotes only after matching-generation save success.
+  dragEl.edit('Ctrl+Alt');
+  assertDragValid();
+  tick(500);
+  const failedSave = sent.at(-1);
+  assert.strictEqual(failedSave.config.behavior.drag_modifier, 'Ctrl+Alt');
+  dragEl.edit('Windows');
+  assertDragInvalid(payload.english['settings.behavior.drag_modifier.invalid']);
+  window.lwmSaveResult(failedSave.id, false);
+  gapEl.edit('43'); tick(500);
+  assert.strictEqual(sent.at(-1).config.behavior.drag_modifier, 'Win', 'failed save must not promote drag modifier');
+  reply(true);
+
+  dragEl.edit('shift + alt');
+  assertDragValid();
+  tick(500);
+  const okSave = sent.at(-1);
+  assert.strictEqual(okSave.config.behavior.drag_modifier, 'shift + alt');
+  dragEl.edit('Windows');
+  assertDragInvalid(payload.english['settings.behavior.drag_modifier.invalid']);
+  window.lwmSaveResult(okSave.id, true);
+  gapEl.edit('44'); tick(500);
+  assert.strictEqual(sent.at(-1).config.behavior.drag_modifier, 'shift + alt', 'accepted save must promote drag modifier');
+  reply(true);
+
+  // Locale refresh updates an active invalid message.
+  refreshLocale(payload.chinese, 'zh-CN');
+  assertDragInvalid(payload.chinese['settings.behavior.drag_modifier.invalid']);
+  refreshLocale(payload.english, 'en');
+  assertDragInvalid(payload.english['settings.behavior.drag_modifier.invalid']);
+
+  // Reload resets the field and clears invalid state.
+  const reloadedDrag = JSON.parse(JSON.stringify(payload.config));
+  reloadedDrag.behavior.drag_modifier = 'RWin';
+  applyReloadConfig(reloadedDrag);
+  assert.strictEqual(dragEl.value, 'RWin');
+  assertDragValid();
+
+  // Clearing to empty string or 'none' clears invalid state and saves 'none'.
+  dragEl.edit('Windows');
+  assertDragInvalid(payload.english['settings.behavior.drag_modifier.invalid']);
+  dragEl.edit('');
+  assertDragValid();
+  tick(500);
+  assert.strictEqual(sent.at(-1).config.behavior.drag_modifier, 'none');
+  reply(true);
+
+  dragEl.edit('Windows');
+  assertDragInvalid(payload.english['settings.behavior.drag_modifier.invalid']);
+  dragEl.edit('none');
+  assertDragValid();
+  tick(500);
+  assert.strictEqual(sent.at(-1).config.behavior.drag_modifier, 'none');
+  reply(true);
+}
 global.setTimeout = originalTimeout; global.clearTimeout = originalClearTimeout;
 "#;
         let mut child = Command::new("node")
@@ -4436,6 +4594,8 @@ global.setTimeout = originalTimeout; global.clearTimeout = originalClearTimeout;
             "html": SETTINGS_HTML,
             "script": super::tray_config_script(&config).unwrap(),
             "config": config,
+            "english": serde_json::from_str::<serde_json::Value>(&crate::locale::page_json("en")).unwrap(),
+            "chinese": serde_json::from_str::<serde_json::Value>(&crate::locale::page_json("zh-CN")).unwrap(),
         });
         child
             .stdin
@@ -4519,8 +4679,9 @@ global.deleteIcon = '';
 global.loadHotkeysSorted = global.renderFailedHotkeys = global.addRuleRow = global.updateScrollLabels = () => {};
 global.readRules = global.readWorkspaceNames = global.readDisabledHotkeys = global.readWorkspaceRows = () => [];
 global.readHotkeys = () => ({});
-global.readScrollModifier = global.readDragModifier = () => 'none';
+global.readScrollModifier = () => 'none';
 global.readRowSplit = (_, fallback) => fallback;
+eval(section('var lastValidDragModifier', 'function readScrollModifier()'));
 eval(section('function val(id)', 'function applyTrayConfig('));
 eval(section('function init(cfg)', '/* ── Delete icon'));
 eval(section('function readConfig(', 'function readWorkspaceNames()'));
@@ -4783,6 +4944,112 @@ assert.deepStrictEqual(failures, []);
         ));
         assert!(!SETTINGS_HTML.contains("validateRuleColumnWidths"));
         assert!(SETTINGS_HTML.contains("Object.assign({}, tr._rule || {})"));
+    }
+
+    #[test]
+    #[ignore = "Needs Node.js on PATH for the optional Settings JavaScript check"]
+    fn drag_modifier_js_validation_matches_rust_parser() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut samples: Vec<String> = [
+            "",
+            "   ",
+            "none",
+            "NONE",
+            " None ",
+            "Ctrl",
+            "Control",
+            "LCtrl",
+            "RCtrl",
+            "Alt",
+            "LAlt",
+            "RAlt",
+            "Menu",
+            "Shift",
+            "LShift",
+            "RShift",
+            "Win",
+            "Super",
+            "Meta",
+            "LWin",
+            "RWin",
+            "ctrl+alt",
+            "ALT + rshift",
+            "  shift + menu + rwin  ",
+            "Super+Control+LAlt",
+            "Windows",
+            "Win Shift",
+            "Win+",
+            "+Win",
+            "Win++Shift",
+            "Win+ +Shift",
+            "Cmd",
+            "Option",
+            "Hyper",
+            "AltGr",
+            "W\u{0131}n",
+            "Alt+A",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for f in 1..=24 {
+            samples.push(format!("F{f}"));
+            samples.push(format!("Alt+F{f}"));
+        }
+
+        let cases: Vec<_> = samples
+            .iter()
+            .map(|input| {
+                serde_json::json!({
+                    "input": input,
+                    "valid": leopardwm_platform_win32::parse_drag_modifier_string(input).is_some(),
+                })
+            })
+            .collect();
+
+        let script = r#"
+const assert = require('assert');
+const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const html = payload.html;
+const a = html.indexOf('var lastValidDragModifier');
+const b = html.indexOf('function readScrollModifier()', a);
+assert(a >= 0 && b > a, 'missing drag modifier validation functions');
+eval(html.slice(a, b));
+const mismatches = [];
+for (const c of payload.cases) {
+  const actual = isValidDragModifier(c.input);
+  if (actual !== c.valid) {
+    mismatches.push({ input: c.input, expected: c.valid, actual });
+  }
+}
+assert.deepStrictEqual(mismatches, []);
+"#;
+        let mut child = Command::new("node")
+            .args(["-e", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Node.js is required for the Settings JavaScript test");
+        let payload = serde_json::json!({
+            "html": SETTINGS_HTML,
+            "cases": cases,
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

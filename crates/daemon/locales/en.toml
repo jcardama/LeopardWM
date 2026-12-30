@@ -335,6 +335,7 @@
 "settings.behavior.drag_modifier.label" = "Drag modifier"
 "settings.behavior.drag_modifier.description" = "Hold these keys and drag with the left mouse button anywhere inside a window to move it without grabbing the title bar. Alt means the left Alt key"
 "settings.behavior.drag_modifier.placeholder" = "Win, Alt, Alt+Shift, RWin; empty to turn off"
+"settings.behavior.drag_modifier.invalid" = "Use modifier names joined with +, such as Win, Alt, Alt+Shift, or RWin, or leave blank to turn off."
 "settings.behavior.new_window_placement.label" = "New window placement"
 "settings.behavior.new_window_placement.description" = "Where newly opened windows go: their own column or stacked into the focused column"
 "settings.behavior.new_window_monitor.label" = "New window monitor"

@@ -7,6 +7,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Fixes
 
 - **Modifier-dragging a slow window now catches up to where you stopped the pointer** instead of staying behind until you move the mouse again or release it.
+- **Settings now flags invalid Drag modifier values with an inline message instead of silently turning the feature off**, keeping the last valid modifier active while other settings still save.
 
 ## 0.5.0
 

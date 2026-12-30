@@ -335,6 +335,7 @@
 "settings.behavior.drag_modifier.label" = "拖动修饰键"
 "settings.behavior.drag_modifier.description" = "按住这些键并在窗口任意位置按住鼠标左键拖动，即可移动窗口而无需拖动标题栏。Alt 指左 Alt 键"
 "settings.behavior.drag_modifier.placeholder" = "Win、Alt、Alt+Shift、RWin；留空以关闭"
+"settings.behavior.drag_modifier.invalid" = "请使用以 + 连接的修饰键名称（如 Win、Alt、Alt+Shift、RWin），或留空以关闭。"
 "settings.behavior.new_window_placement.label" = "新窗口放置方式"
 "settings.behavior.new_window_placement.description" = "新打开的窗口放置位置：独立列还是堆叠到焦点所在列"
 "settings.behavior.new_window_monitor.label" = "新窗口显示器"
