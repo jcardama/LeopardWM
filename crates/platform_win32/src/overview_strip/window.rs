@@ -748,3 +748,174 @@ mod tests {
         assert!(!foreground_acquired(false, 0, 0));
     }
 }
+
+#[cfg(test)]
+mod native_hit_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::POINT;
+
+    unsafe extern "system" fn underlay_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            attributes: *const c_void,
+        ) -> *mut c_void;
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+    struct Desktop(*mut c_void, *mut c_void);
+    impl Drop for Desktop {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetThreadDesktop(self.0);
+                let _ = CloseDesktop(self.1);
+            }
+        }
+    }
+    struct Window(HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    #[test]
+    fn transparent_background_keeps_native_hit_target() {
+        std::thread::spawn(|| unsafe {
+            let name: Vec<u16> = format!("LeopardWM-hit-test-{}", std::process::id())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let original = GetThreadDesktop(GetCurrentThreadId());
+            let desktop = CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0x1000_0000,
+                std::ptr::null(),
+            );
+            assert!(!desktop.is_null());
+            assert_ne!(SetThreadDesktop(desktop), 0);
+            let _desktop = Desktop(original, desktop);
+            let class = w!("LeopardWMHitTestUnderlay");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(underlay_proc),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let underlay = Window(
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    class,
+                    None,
+                    WS_POPUP,
+                    20,
+                    20,
+                    300,
+                    200,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let overlay = Window(create_window().unwrap());
+            SetWindowPos(
+                underlay.0,
+                Some(HWND_TOP),
+                20,
+                20,
+                300,
+                200,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            SetWindowPos(
+                overlay.0,
+                Some(HWND_TOPMOST),
+                20,
+                20,
+                300,
+                200,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let point = POINT { x: 170, y: 120 };
+            let area = Rect::new(20, 20, 300, 200);
+            ON_SCREEN.set(OnScreen {
+                hwnd: overlay.0,
+                cycle: 1,
+                work_area: Some(area),
+                backdrop_bgr: 0,
+            });
+            let mut thumbnails = Thumbnails::new(overlay.0 .0 as isize);
+            thumbnails.open(area);
+            let mut model = StripModel {
+                zoom: 0.5,
+                backdrop_bgr: 0,
+                background_opacity: 0,
+                border: None,
+                zoom_ms: 0,
+                scroll_ms: 0,
+                switch_ms: 0,
+                easing: leopardwm_core_layout::Easing::Linear,
+                active_workspace: 0,
+                workspaces: vec![],
+            };
+            for opacity in [0, 50, 255] {
+                model.background_opacity = opacity;
+                let now = Instant::now();
+                let scene = Scene::open(area.width, area.height, 1.0, &model, now);
+                thumbnails.draw(&scene.frame(now));
+                let _ = InvalidateRect(Some(overlay.0), None, false);
+                let _ = UpdateWindow(overlay.0);
+                wait_for_vsync();
+                assert_eq!(WindowFromPoint(point), overlay.0, "opacity {opacity}");
+                let packed = ((point.y as isize) << 16) | (point.x as isize & 0xffff);
+                assert_eq!(
+                    SendMessageW(
+                        overlay.0,
+                        WM_NCHITTEST,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(packed))
+                    )
+                    .0,
+                    HTCLIENT as isize
+                );
+            }
+            thumbnails.clear();
+            ON_SCREEN.set(OnScreen {
+                hwnd: HWND(std::ptr::null_mut()),
+                cycle: 0,
+                work_area: None,
+                backdrop_bgr: 0,
+            });
+            // A genuinely transparent layered host should let Windows pick
+            // the fixture underneath, proving the probe can detect the bug.
+            let style = GetWindowLongPtrW(overlay.0, GWL_EXSTYLE);
+            SetWindowLongPtrW(overlay.0, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+            SetLayeredWindowAttributes(overlay.0, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            wait_for_vsync();
+            assert_eq!(WindowFromPoint(point), underlay.0, "zero-alpha control");
+        })
+        .join()
+        .unwrap();
+    }
+}
