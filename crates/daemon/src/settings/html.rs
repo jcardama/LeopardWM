@@ -2086,7 +2086,7 @@ function init(cfg) {
   setCb('cb-behavior-tab_close_action', cfg.behavior.tab_close_action || 'close_window');
   setCb('cb-behavior-new_window_placement', cfg.behavior.new_window_placement || 'new_column');
   setCb('cb-behavior-plain_drag_action', cfg.behavior.plain_drag_action || 'merge');
-  var dragMod = (cfg.behavior.drag_modifier || '').trim();
+  var dragMod = trimRustWhitespace(cfg.behavior.drag_modifier);
   lastValidDragModifier = !dragMod || /^none$/i.test(dragMod) ? 'none' : dragMod;
   setVal('behavior-drag_modifier', lastValidDragModifier === 'none' ? '' : lastValidDragModifier);
   validateDragModifier();
@@ -3105,6 +3105,10 @@ function readDisabledHotkeys() {
 }
 
 var lastValidDragModifier = 'none';
+var RUST_WHITESPACE_EDGE = /^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+|[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+$/g;
+function trimRustWhitespace(s) {
+  return String(s == null ? '' : s).replace(RUST_WHITESPACE_EDGE, '');
+}
 var DRAG_MODIFIER_TOKENS = Object.create(null);
 [
   'CTRL', 'CONTROL', 'LCTRL', 'RCTRL',
@@ -3113,11 +3117,11 @@ var DRAG_MODIFIER_TOKENS = Object.create(null);
   'WIN', 'SUPER', 'META', 'LWIN', 'RWIN'
 ].forEach(function(token) { DRAG_MODIFIER_TOKENS[token] = true; });
 function isValidDragModifier(raw) {
-  var trimmed = String(raw == null ? '' : raw).trim();
+  var trimmed = trimRustWhitespace(raw);
   if (!trimmed || /^none$/i.test(trimmed)) return true;
   var parts = trimmed.split('+');
   for (var i = 0; i < parts.length; i++) {
-    var part = parts[i].trim();
+    var part = trimRustWhitespace(parts[i]);
     if (!/^[A-Za-z]+$/.test(part) || !DRAG_MODIFIER_TOKENS[part.toUpperCase()]) return false;
   }
   return true;
@@ -3128,8 +3132,8 @@ function validateDragModifier() {
   var error = document.getElementById('behavior-drag_modifier-error');
   var valid = isValidDragModifier(input.value);
   var message = valid ? '' : t('settings.behavior.drag_modifier.invalid');
-  if (typeof input.setCustomValidity === 'function') input.setCustomValidity(message);
-  if (typeof input.setAttribute === 'function') input.setAttribute('aria-invalid', String(!valid));
+  input.setCustomValidity(message);
+  input.setAttribute('aria-invalid', String(!valid));
   if (error) {
     error.textContent = message;
     error.hidden = valid;
@@ -3139,7 +3143,7 @@ function validateDragModifier() {
 function readDragModifier() {
   var el = document.getElementById('behavior-drag_modifier');
   if (!el || !isValidDragModifier(el.value)) return lastValidDragModifier;
-  var value = (el.value || '').trim();
+  var value = trimRustWhitespace(el.value);
   return !value || /^none$/i.test(value) ? 'none' : value;
 }
 
@@ -4643,7 +4647,8 @@ function element() {
   return { value: '', checked: false, dataset: {}, hidden: true,
     classList: { add() {}, remove() {} },
     querySelectorAll() { return []; }, querySelector() { return element(); },
-    hasChildNodes() { return true; }, addEventListener() {} };
+    hasChildNodes() { return true; }, addEventListener() {},
+    setCustomValidity() {}, setAttribute() {} };
 }
 const controls = {}, rows = {width: [], height: []};
 const bodies = Object.fromEntries(Object.keys(rows).map(kind => [kind, {
@@ -4947,6 +4952,59 @@ assert.deepStrictEqual(failures, []);
     }
 
     #[test]
+    fn drag_modifier_tokens_match_config_schema_and_parser() {
+        use std::collections::HashSet;
+
+        let start = SETTINGS_HTML
+            .find("var DRAG_MODIFIER_TOKENS = Object.create(null);")
+            .expect("missing DRAG_MODIFIER_TOKENS declaration");
+        let list_start = SETTINGS_HTML[start..]
+            .find('[')
+            .map(|offset| start + offset + 1)
+            .expect("missing DRAG_MODIFIER_TOKENS array start");
+        let list_end = SETTINGS_HTML[list_start..]
+            .find(']')
+            .map(|offset| list_start + offset)
+            .expect("missing DRAG_MODIFIER_TOKENS array end");
+        let array_body = &SETTINGS_HTML[list_start..list_end];
+
+        let mut js_tokens = Vec::new();
+        let mut js_set = HashSet::new();
+        for part in array_body.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let token = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("expected single-quoted token, got {trimmed:?}"));
+            assert!(!token.is_empty(), "empty token in DRAG_MODIFIER_TOKENS");
+            assert!(
+                js_set.insert(token.to_ascii_uppercase()),
+                "duplicate token {token:?} in DRAG_MODIFIER_TOKENS"
+            );
+            js_tokens.push(token);
+        }
+
+        let schema_set: HashSet<String> = crate::config::config_schema::DRAG_MODIFIER_NAMES
+            .iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect();
+        assert_eq!(js_set, schema_set);
+
+        for token in js_tokens {
+            assert!(
+                matches!(
+                    leopardwm_platform_win32::parse_drag_modifier_string(token),
+                    Some(Some(_))
+                ),
+                "parse_drag_modifier_string({token:?}) did not return Some(Some(_))"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "Needs Node.js on PATH for the optional Settings JavaScript check"]
     fn drag_modifier_js_validation_matches_rust_parser() {
         use std::io::Write;
@@ -4955,6 +5013,7 @@ assert.deepStrictEqual(failures, []);
         let mut samples: Vec<String> = [
             "",
             "   ",
+            " \u{FEFF} ",
             "none",
             "NONE",
             " None ",
@@ -4966,6 +5025,7 @@ assert.deepStrictEqual(failures, []);
             "LAlt",
             "RAlt",
             "Menu",
+            "LMenu",
             "Shift",
             "LShift",
             "RShift",
@@ -4974,6 +5034,11 @@ assert.deepStrictEqual(failures, []);
             "Meta",
             "LWin",
             "RWin",
+            "\u{FEFF}Win",
+            "Win\u{FEFF}",
+            "Win+\u{FEFF}Shift",
+            "\u{0085}Win\u{0085}",
+            "Win+\u{0085}Shift",
             "ctrl+alt",
             "ALT + rshift",
             "  shift + menu + rwin  ",
@@ -4984,6 +5049,8 @@ assert.deepStrictEqual(failures, []);
             "+Win",
             "Win++Shift",
             "Win+ +Shift",
+            "Win+none",
+            "Win+H",
             "Cmd",
             "Option",
             "Hyper",
@@ -5008,6 +5075,10 @@ assert.deepStrictEqual(failures, []);
                 })
             })
             .collect();
+        let rust_names: Vec<String> = crate::config::config_schema::DRAG_MODIFIER_NAMES
+            .iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect();
 
         let script = r#"
 const assert = require('assert');
@@ -5017,6 +5088,7 @@ const a = html.indexOf('var lastValidDragModifier');
 const b = html.indexOf('function readScrollModifier()', a);
 assert(a >= 0 && b > a, 'missing drag modifier validation functions');
 eval(html.slice(a, b));
+assert.deepStrictEqual(Object.keys(DRAG_MODIFIER_TOKENS).sort(), payload.rustNames.slice().sort());
 const mismatches = [];
 for (const c of payload.cases) {
   const actual = isValidDragModifier(c.input);
@@ -5035,6 +5107,7 @@ assert.deepStrictEqual(mismatches, []);
             .expect("Node.js is required for the Settings JavaScript test");
         let payload = serde_json::json!({
             "html": SETTINGS_HTML,
+            "rustNames": rust_names,
             "cases": cases,
         });
         child

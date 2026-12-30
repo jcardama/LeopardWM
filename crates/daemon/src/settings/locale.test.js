@@ -234,6 +234,7 @@ function eventElement() {
       contains: name => classes.has(name)
     },
     setAttribute() {}, getAttribute() { return null; }, removeAttribute() {}, closest() { return null; },
+    setCustomValidity() {},
     addEventListener(name, callback) { (listeners[name] ||= []).push(callback); },
     emit(name, event = {}) {
       for (const callback of listeners[name] || []) callback({ target: this, stopPropagation() {}, ...event });

@@ -18,7 +18,7 @@ mod recovery;
 
 #[cfg(test)]
 #[path = "config_schema.rs"]
-mod config_schema;
+pub(crate) mod config_schema;
 
 /// Executables whose windows should never be tiled (system dialogs, security prompts, etc.).
 /// These are appended as built-in Ignore rules after user-defined rules.

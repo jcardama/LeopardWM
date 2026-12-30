@@ -181,7 +181,7 @@ fn focus_lock_modifiers() -> Vec<String> {
 }
 
 /// Modifier names accepted in `behavior.drag_modifier`.
-const DRAG_MODIFIER_NAMES: &[&str] = &[
+pub(crate) const DRAG_MODIFIER_NAMES: &[&str] = &[
     "ctrl", "control", "lctrl", "rctrl", "alt", "menu", "lalt", "ralt", "shift", "lshift",
     "rshift", "win", "super", "meta", "lwin", "rwin",
 ];
