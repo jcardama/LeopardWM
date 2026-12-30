@@ -630,6 +630,11 @@ mod tests {
         fn CloseDesktop(desktop: *mut c_void) -> i32;
     }
 
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmDisableIME(thread: u32) -> i32;
+    }
+
     static TEST_GATE: Mutex<()> = Mutex::new(());
     const MARGIN: Duration = Duration::from_millis(400);
     const DESKTOP_ACCESS: u32 = 0x1000_0000;
@@ -651,6 +656,10 @@ mod tests {
             let guard = TEST_GATE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // With an IME, Windows loads its Text Services UI into this process on a private
+            // desktop, and a topmost write made while that loads succeeds without taking effect.
+            // The call covers every thread, so it needs the fixture's own child process.
+            assert_ne!(unsafe { ImmDisableIME(u32::MAX) }, 0);
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let desktop_name = format!(
                 "LeopardWM-topmost-test-{}-{}",
@@ -1689,8 +1698,7 @@ mod tests {
     }
 
     /// Promotes a float, repeating verify passes until it is observed topmost and recorded. A probe can
-    /// time out right after a thread starts, and a freshly created window now and then keeps its band
-    /// after a successful topmost write; verify repairs both, as it does in the daemon.
+    /// time out right after a thread starts; verify tries again, as it does in the daemon.
     fn promote(target: FloatTarget) {
         pump_until(|| {
             reconcile(&[target], true, "test");
