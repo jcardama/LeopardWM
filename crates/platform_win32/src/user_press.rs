@@ -96,6 +96,8 @@ const MODIFIER_DRAG_POS_TOLERANCE: i32 = 2;
 /// How long an unconfirmed move holds back the next one. Some apps clamp or
 /// snap their own position and never report the requested one.
 const MODIFIER_DRAG_SETTLE_BOUND: Duration = Duration::from_millis(50);
+/// Spacing between autonomous retries after a skipped move.
+const MODIFIER_DRAG_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 
 #[inline]
 fn positions_within_tolerance(a: (i32, i32), b: (i32, i32)) -> bool {
@@ -170,6 +172,7 @@ struct ModifierDragWorker {
     offset: (i32, i32),
     moved_from_start: bool,
     last_move_at: Instant,
+    retry_at: Option<Instant>,
 }
 
 impl ModifierDragWorker {
@@ -182,6 +185,7 @@ impl ModifierDragWorker {
             offset: (0, 0),
             moved_from_start: false,
             last_move_at: Instant::now(),
+            retry_at: None,
         }
     }
 
@@ -205,6 +209,7 @@ impl ModifierDragWorker {
                 self.offset = (start_pos.0 - press.0, start_pos.1 - press.1);
                 self.moved_from_start = false;
                 self.queued = None;
+                self.retry_at = None;
                 crate::keyboard_hook::mask_modifier_key(held);
                 if !self.owns(hwnd) {
                     self.abort(hwnd, generation);
@@ -224,11 +229,23 @@ impl ModifierDragWorker {
                     ));
                 }
             }
-            ModifierDragCmd::Move(generation) => self.follow_cursor(generation),
+            ModifierDragCmd::Move(generation) => self.follow_cursor(generation, false),
             ModifierDragCmd::End { hwnd, endpoint } => {
+                self.retry_at = None;
                 publish_modifier_drag_end(hwnd, self.complete(hwnd, endpoint));
             }
         }
+    }
+
+    fn retry_deferred_move(&mut self) {
+        let _step = MODIFIER_DRAG_STEP
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        if self.retry_at.is_none() {
+            return;
+        }
+        let generation = self.active.1;
+        self.follow_cursor(generation, true);
     }
 
     /// Whether `hwnd` is still the window admitted for this drag.
@@ -241,6 +258,7 @@ impl ModifierDragWorker {
     /// Close this drag early without moving or confirming anything.
     fn abort(&mut self, hwnd: u64, generation: u64) {
         self.queued = None;
+        self.retry_at = None;
         if MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) == generation
             && MODIFIER_DRAG_HWND
                 .compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -261,24 +279,34 @@ impl ModifierDragWorker {
         ))
     }
 
-    fn follow_cursor(&mut self, generation: u64) {
+    fn drag_still_active(&self, hwnd: u64, generation: u64) -> bool {
+        !modifier_drag_stopped()
+            && MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) == generation
+            && MODIFIER_DRAG_HWND.load(Ordering::Acquire) == hwnd
+    }
+
+    fn follow_cursor(&mut self, generation: u64, from_retry: bool) {
+        self.retry_at = None;
         let min_interval = Duration::from_millis(6);
         let elapsed = self.last_move_at.elapsed();
         if elapsed < min_interval {
             std::thread::sleep(min_interval - elapsed);
         }
-        if MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) != generation {
+        if modifier_drag_stopped() || MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) != generation
+        {
             return;
         }
-        MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
+        if !from_retry {
+            MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
+        }
         let hwnd = MODIFIER_DRAG_HWND.load(Ordering::Acquire);
         if hwnd == 0 || self.active != (hwnd, generation) {
             return;
         }
-        let cursor = unpack_pos(MODIFIER_DRAG_TARGET_CURSOR.load(Ordering::Acquire));
-        // A newly admitted drag can publish a different target while this
-        // command is waking from its pacing sleep.
-        if MODIFIER_DRAG_GENERATION.load(Ordering::Acquire) != generation {
+        // Snapshot the target before rechecking generation/HWND so a newly
+        // admitted drag cannot feed the old drag a different target.
+        let mut cursor = unpack_pos(MODIFIER_DRAG_TARGET_CURSOR.load(Ordering::Acquire));
+        if !self.drag_still_active(hwnd, generation) {
             return;
         }
         if !self.owns(hwnd) {
@@ -292,18 +320,46 @@ impl ModifierDragWorker {
         }
         // Keep at most one asynchronous move outstanding. Past the settle
         // bound, an owner that answers has handled it wherever it landed.
-        if self.queued.is_some_and(|previous| {
-            actual.is_none_or(|a| {
-                !positions_within_tolerance(a, previous)
-                    && (self.last_move_at.elapsed() < MODIFIER_DRAG_SETTLE_BOUND
-                        || !crate::placement::placement_owner_answers(raw, 5))
-            })
-        }) {
-            return;
+        let mut settled_elsewhere_at = None;
+        if let Some(previous) = self.queued {
+            let matched = actual.is_some_and(|a| positions_within_tolerance(a, previous));
+            let mut probed = false;
+            let answered_elsewhere = !matched
+                && actual.is_some()
+                && self.last_move_at.elapsed() >= MODIFIER_DRAG_SETTLE_BOUND
+                && {
+                    probed = true;
+                    crate::placement::placement_owner_answers(raw, 5)
+                };
+            if !matched {
+                cursor = unpack_pos(MODIFIER_DRAG_TARGET_CURSOR.load(Ordering::Acquire));
+                if !self.drag_still_active(hwnd, generation) {
+                    return;
+                }
+                if probed && !self.owns(hwnd) {
+                    self.abort(hwnd, generation);
+                    return;
+                }
+            }
+            if !matched && !answered_elsewhere {
+                if self
+                    .window_origin(hwnd, cursor)
+                    .is_some_and(|position| position != previous)
+                {
+                    self.retry_at = Some(Instant::now() + MODIFIER_DRAG_RETRY_INTERVAL);
+                }
+                return;
+            }
+            if answered_elsewhere {
+                settled_elsewhere_at = Some(previous);
+            }
         }
         self.queued = None;
         let position = self.window_origin(hwnd, cursor);
-        if position.is_some() && actual == position {
+        if position.is_some() && (actual == position || settled_elsewhere_at == position) {
+            return;
+        }
+        if !self.drag_still_active(hwnd, generation) {
             return;
         }
         self.last_move_at = Instant::now();
@@ -449,8 +505,24 @@ fn ensure_modifier_drag_worker() -> bool {
         .name("modifier-drag-worker".into())
         .spawn(move || {
             let mut worker = ModifierDragWorker::new();
-            while let Ok(cmd) = rx.recv() {
-                worker.handle(cmd);
+            loop {
+                let next = match worker.retry_at {
+                    Some(deadline) => {
+                        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                            Ok(cmd) => Some(cmd),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    None => match rx.recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => break,
+                    },
+                };
+                match next {
+                    Some(cmd) => worker.handle(cmd),
+                    None => worker.retry_deferred_move(),
+                }
             }
         }) {
         Ok(_) => {
@@ -1151,6 +1223,28 @@ mod tests {
             panic!("expected a modifier drag end, skipped unrelated events: {skipped:?}");
         }
 
+        fn wait_for<T>(
+            &self,
+            label: &str,
+            timeout: Duration,
+            mut accept: impl FnMut(crate::WindowEvent) -> Result<T, crate::WindowEvent>,
+        ) -> T {
+            let deadline = Instant::now() + timeout;
+            let mut skipped = Vec::new();
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.events.recv_timeout(remaining) {
+                    Ok(event) => match accept(event) {
+                        Ok(value) => return value,
+                        Err(other) => skipped.push(other),
+                    },
+                    Err(error) => panic!(
+                        "expected {label} within {timeout:?} ({error:?}), skipped: {skipped:?}"
+                    ),
+                }
+            }
+        }
+
         fn drag_drop_toggled(&self) -> u64 {
             let mut skipped = Vec::new();
             while let Ok(event) = self.events.try_recv() {
@@ -1292,28 +1386,83 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static RECORDED_MOVES: std::cell::RefCell<Option<Vec<(i32, i32)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn recording_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, SWP_NOMOVE, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        };
+        let result = DefWindowProcW(hwnd, message, wparam, lparam);
+        if message == WM_WINDOWPOSCHANGING {
+            let position = &*(lparam.0 as *const WINDOWPOS);
+            if !position.flags.contains(SWP_NOMOVE) {
+                RECORDED_MOVES.with(|slot| {
+                    if let Some(moves) = slot.borrow_mut().as_mut() {
+                        moves.push((position.x, position.y));
+                    }
+                });
+            }
+        }
+        result
+    }
+
     /// A hidden popup at (100, 100) whose thread pumps no messages until
     /// resumed.
     struct FrozenWindow {
         id: u64,
         release: Option<std::sync::mpsc::Sender<()>>,
+        drained: std::sync::mpsc::Receiver<Vec<(i32, i32)>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl FrozenWindow {
         fn new() -> Self {
+            Self::spawn(false)
+        }
+
+        fn recording() -> Self {
+            Self::spawn(true)
+        }
+
+        fn spawn(record: bool) -> Self {
             let (ready, created) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
+            let (drain_tx, drained) = std::sync::mpsc::channel();
             let thread = std::thread::spawn(move || {
-                let window = ClampingWindow::new();
+                let window = if record {
+                    let window = ClampingWindow::with_proc(
+                        windows::core::w!("LeopardWMRecordingFrozenDragTest"),
+                        recording_proc,
+                    );
+                    RECORDED_MOVES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                    window
+                } else {
+                    ClampingWindow::new()
+                };
                 ready.send(window.id()).unwrap();
                 if released.recv().is_err() {
                     return;
                 }
                 let mut msg = MSG::default();
+                let mut signaled = false;
                 while released.try_recv() != Err(std::sync::mpsc::TryRecvError::Disconnected) {
                     while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                         unsafe { DispatchMessageW(&msg) };
+                    }
+                    if !signaled {
+                        let moves = RECORDED_MOVES
+                            .with(|slot| slot.borrow_mut().take())
+                            .unwrap_or_default();
+                        let _ = drain_tx.send(moves);
+                        signaled = true;
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -1321,15 +1470,25 @@ mod tests {
             Self {
                 id: created.recv().unwrap(),
                 release: Some(release),
+                drained,
                 thread: Some(thread),
             }
         }
-    }
 
-    impl FrozenWindow {
         /// Start handling messages, including any already queued.
         fn resume(&self) {
             self.release.as_ref().unwrap().send(()).unwrap();
+        }
+
+        fn resume_and_drain(&self, expected: (i32, i32), timeout: Duration) -> Vec<(i32, i32)> {
+            let raw = HWND(self.id as usize as *mut _);
+            self.resume();
+            wait_until(timeout, &format!("position {expected:?}"), || {
+                crate::placement::observed_async_position(raw) == Some(expected)
+            });
+            self.drained
+                .recv_timeout(timeout)
+                .expect("frozen window did not drain its message queue")
         }
     }
 
@@ -1339,6 +1498,121 @@ mod tests {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    const DRAG_TEST_BOUND: Duration = Duration::from_secs(5);
+
+    fn worker_idle() -> bool {
+        !matches!(
+            MODIFIER_DRAG_STEP.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    fn wait_until(timeout: Duration, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("timed out waiting for {what} within {timeout:?}");
+    }
+
+    /// Drives the real modifier-drag worker with a frozen window. Lock order
+    /// matches the other drag tests: OWNER_SWEEP -> PRESS_COUNT -> GLOBAL_SENDER.
+    struct RealDragFixture {
+        window: FrozenWindow,
+        events: EventCapture,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _sweep: std::sync::RwLockReadGuard<'static, ()>,
+    }
+
+    impl RealDragFixture {
+        fn start_with_skipped_move(record: bool) -> (Self, (i32, i32), (i32, i32)) {
+            let sweep = crate::placement::tests::OWNER_SWEEP
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lock = PRESS_COUNT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            MODIFIER_DRAG_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            assert!(ensure_modifier_drag_worker());
+            let events = EventCapture::install();
+            let window = if record {
+                FrozenWindow::recording()
+            } else {
+                FrozenWindow::new()
+            };
+            let fixture = Self {
+                window,
+                events,
+                _lock: lock,
+                _sweep: sweep,
+            };
+            let id = fixture.window.id;
+            let raw = HWND(id as usize as *mut _);
+            let step = system_drag_threshold().1.max(1) + 10;
+            let first = (100, 100 + step);
+            let second = (100, first.1 + 20);
+            assert!(begin_modifier_drag(
+                id,
+                identity_of(id).unwrap(),
+                POINT { x: 100, y: 100 },
+                (100, 100),
+                HeldModifiers::default(),
+                None,
+            ));
+            fixture
+                .events
+                .wait_for("MoveSizeStart", DRAG_TEST_BOUND, |e| match e {
+                    crate::WindowEvent::MoveSizeStart(hwnd, _) if hwnd == id => Ok(()),
+                    other => Err(other),
+                });
+            for target in [first, second] {
+                update_modifier_drag(POINT {
+                    x: target.0,
+                    y: target.1,
+                });
+                wait_until(DRAG_TEST_BOUND, "pending move clear", || {
+                    !MODIFIER_DRAG_MOVE_PENDING.load(Ordering::SeqCst)
+                });
+                wait_until(DRAG_TEST_BOUND, "worker idle", worker_idle);
+                assert_eq!(
+                    crate::placement::observed_async_position(raw),
+                    Some((100, 100))
+                );
+            }
+            (fixture, first, second)
+        }
+
+        fn end_at(&self, pt: (i32, i32)) -> Option<crate::ModifierDragDrop> {
+            let id = self.window.id;
+            assert!(finish_modifier_drag_release(POINT { x: pt.0, y: pt.1 }));
+            self.events
+                .wait_for("ModifierDragEnd", DRAG_TEST_BOUND, |e| match e {
+                    crate::WindowEvent::ModifierDragEnd(hwnd, drop) if hwnd == id => Ok(drop),
+                    other => Err(other),
+                })
+        }
+    }
+
+    impl Drop for RealDragFixture {
+        fn drop(&mut self) {
+            if MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0 {
+                cancel_active_modifier_drag();
+                let deadline = Instant::now() + DRAG_TEST_BOUND;
+                while Instant::now() < deadline && !worker_idle() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            DRAG_MODIFIER.store(0, Ordering::SeqCst);
+            MODIFIER_DRAG_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            MODIFIER_DRAG_HWND.store(0, Ordering::SeqCst);
+            MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
+            SWALLOW_MODIFIER_PRIMARY_UP.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1965,6 +2239,84 @@ mod tests {
         assert_eq!(events.drag_end(), (window.id, None));
         assert_eq!(queued_owner_target(window.id), Some((120, 100)));
         crate::placement::clear_suspected_oversize(window.id);
+    }
+
+    #[test]
+    fn skipped_modifier_drag_move_catches_up_after_slow_owner_resumes() {
+        let (fixture, _first, second) = RealDragFixture::start_with_skipped_move(false);
+        let raw = HWND(fixture.window.id as usize as *mut _);
+
+        fixture.window.resume();
+        wait_until(
+            DRAG_TEST_BOUND,
+            "skipped modifier-drag move to catch up autonomously before End",
+            || crate::placement::observed_async_position(raw) == Some(second),
+        );
+
+        let drop = fixture
+            .end_at(second)
+            .expect("caught-up drag should drop at the pointer");
+        assert_eq!((drop.rect.x, drop.rect.y), second);
+        assert_eq!(queued_owner_target(fixture.window.id), None);
+    }
+
+    #[test]
+    fn frozen_modifier_drag_owner_does_not_pile_up_moves_and_allows_end_without_thaw() {
+        let (fixture, first, second) = RealDragFixture::start_with_skipped_move(true);
+        let raw = HWND(fixture.window.id as usize as *mut _);
+
+        std::thread::sleep(MODIFIER_DRAG_SETTLE_BOUND + Duration::from_millis(100));
+        assert_eq!(
+            crate::placement::observed_async_position(raw),
+            Some((100, 100))
+        );
+
+        assert_eq!(fixture.end_at((second.0, second.1 + 20)), None);
+        assert_eq!(queued_owner_target(fixture.window.id), Some(first));
+        assert_eq!(
+            fixture.window.resume_and_drain(first, DRAG_TEST_BOUND),
+            vec![first]
+        );
+    }
+
+    #[test]
+    fn skipped_move_schedules_spaced_retry_and_timeout_keeps_pending_flag() {
+        let _sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fake = FakeDragWorker::install();
+        let _recording = crate::window_ops::isolate_current_thread();
+        let window = FrozenWindow::new();
+        let mut worker = worker_for(window.id);
+
+        follow(&mut worker, window.id, (120, 100));
+        assert_eq!(worker.retry_at, None);
+        assert_eq!(drag_moves_posted(), 1);
+
+        let before_skip = Instant::now();
+        follow(&mut worker, window.id, (130, 100));
+        let first_retry = worker.retry_at.expect("skipped move should schedule retry");
+        assert!(first_retry >= before_skip + MODIFIER_DRAG_RETRY_INTERVAL);
+        assert_eq!(drag_moves_posted(), 1);
+
+        // A timeout racing with a newly queued real Move preserves the pending
+        // flag, posts no extra move, and reschedules another spaced retry.
+        MODIFIER_DRAG_TARGET_CURSOR.store(pack_pos(140, 100), Ordering::SeqCst);
+        MODIFIER_DRAG_MOVE_PENDING.store(true, Ordering::SeqCst);
+        let before_retry = Instant::now();
+        worker.retry_deferred_move();
+        assert!(MODIFIER_DRAG_MOVE_PENDING.load(Ordering::SeqCst));
+        let next_retry = worker
+            .retry_at
+            .expect("still-frozen retry should reschedule");
+        assert!(next_retry >= before_retry + MODIFIER_DRAG_RETRY_INTERVAL);
+        assert_eq!(drag_moves_posted(), 1);
+        MODIFIER_DRAG_MOVE_PENDING.store(false, Ordering::SeqCst);
+
+        // Repeating the same queued target clears retries without extra moves.
+        follow(&mut worker, window.id, (120, 100));
+        assert_eq!(worker.retry_at, None);
+        assert_eq!(drag_moves_posted(), 1);
     }
 
     #[test]

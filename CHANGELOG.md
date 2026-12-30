@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- **Modifier-dragging a slow window now catches up to where you stopped the pointer** instead of staying behind until you move the mouse again or release it.
+
 ## 0.5.0
 
 ### Features
