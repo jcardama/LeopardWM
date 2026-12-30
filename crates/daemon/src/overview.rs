@@ -349,6 +349,7 @@ impl AppState {
         }
         // Fill the icon cache before the row loop re-borrows the workspaces.
         self.fill_overview_icon_cache(icon_wids);
+        self.prepare_strip_auto_widths(monitor);
         let ws_vec = self.workspaces.get(&monitor)?;
 
         let geoms = layout_overview_rows(work_area.width, work_area.height, non_empty.len());
@@ -3207,6 +3208,69 @@ mod tests {
         assert!(
             (full_aspect - expected_full).abs() < 0.05,
             "single_column_full_width secondary aspect {full_aspect:.3} != {expected_full:.3}"
+        );
+    }
+
+    #[test]
+    fn test_grid_overview_prepares_auto_widths_for_stale_secondary_inactive_workspace() {
+        let mut config = Config::default();
+        config.overview.all_monitors = true;
+        config.layout.auto_column_width = true;
+        config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+        config.layout.single_column_full_width = false;
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.outer_gap_top = 0;
+        config.layout.outer_gap_bottom = 0;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                    work_area: Rect::new(0, 0, 1920, 1040),
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(1920, 0, 1080, 1920),
+                    work_area: Rect::new(1920, 0, 1080, 1880),
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        state
+            .ensure_workspace_exists(2, 0)
+            .unwrap()
+            .insert_window(201, None)
+            .unwrap();
+        let secondary_inactive = state.ensure_workspace_exists(2, 1).unwrap();
+        secondary_inactive.set_outer_gaps(0, 0, 0, 0);
+        secondary_inactive.set_gap(0);
+        secondary_inactive.insert_window(202, Some(200)).unwrap();
+
+        let entries = state.build_overview_models_for_all_monitors();
+        let (_, _, model) = entries.iter().find(|(m, _, _)| *m == 2).unwrap();
+        let inactive_row = model.rows.iter().find(|r| r.workspace_index == 1).unwrap();
+        assert!(!inactive_row.is_active);
+        let card = &inactive_row.cards[0];
+        let aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        let expected = (1080.0 * 0.6) / 1880.0;
+        assert!(
+            (aspect - expected).abs() < 0.05,
+            "stale secondary inactive workspace aspect {aspect:.3} != {expected:.3}"
         );
     }
 }

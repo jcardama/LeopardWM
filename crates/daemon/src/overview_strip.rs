@@ -141,7 +141,7 @@ impl AppState {
                 .build_overview_model()
                 .map(|(area, model)| (area, OverlayModel::Grid(model))),
             OverviewLayout::Strip => {
-                self.prepare_strip_auto_widths();
+                self.prepare_strip_auto_widths(self.strip_monitor());
                 self.load_strip_tab_icons();
                 self.build_strip_model()
                     .map(|(area, model)| (area, OverlayModel::Strip(model)))
@@ -247,14 +247,13 @@ impl AppState {
             .map_or(self.focused_monitor, |strip| strip.monitor)
     }
 
-    /// Prepare `#257` automatic widths for every workspace the strip can show,
-    /// including stale inactive ones that have not been laid out since a config
-    /// or membership change.
-    fn prepare_strip_auto_widths(&mut self) {
+    /// Prepare `#257` automatic widths for every workspace an overview can show
+    /// on `monitor`, including stale inactive ones that have not been laid out
+    /// since a config or membership change.
+    pub(crate) fn prepare_strip_auto_widths(&mut self, monitor: MonitorId) {
         if !self.config.layout.auto_column_width {
             return;
         }
-        let monitor = self.strip_monitor();
         let ws_count = self.workspaces.get(&monitor).map_or(0, Vec::len);
         for idx in 0..ws_count {
             self.prepare_workspace_geometry(monitor, idx);
@@ -364,7 +363,7 @@ impl AppState {
             return;
         }
         self.move_focus_off_minimized();
-        self.prepare_strip_auto_widths();
+        self.prepare_strip_auto_widths(self.strip_monitor());
         self.load_strip_tab_icons();
         let built = self.build_strip_model();
         let Some(strip) = self.open_strip.as_mut() else {
