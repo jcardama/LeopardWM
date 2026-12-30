@@ -314,7 +314,7 @@ impl ModifierDragWorker {
             return;
         }
         let raw = HWND(hwnd as usize as *mut _);
-        let actual = crate::placement::observed_async_position(raw);
+        let mut actual = crate::placement::observed_async_position(raw);
         if actual.is_some_and(|a| a != self.start_pos) {
             self.moved_from_start = true;
         }
@@ -352,6 +352,10 @@ impl ModifierDragWorker {
             }
             if answered_elsewhere {
                 settled_elsewhere_at = Some(previous);
+                actual = crate::placement::observed_async_position(raw);
+                if actual.is_some_and(|a| a != self.start_pos) {
+                    self.moved_from_start = true;
+                }
             }
         }
         self.queued = None;
@@ -2317,6 +2321,49 @@ mod tests {
         follow(&mut worker, window.id, (120, 100));
         assert_eq!(worker.retry_at, None);
         assert_eq!(drag_moves_posted(), 1);
+    }
+
+    #[test]
+    fn move_landing_during_owner_probe_still_follows_pointer_back_to_start() {
+        thread_local! {
+            static MOVE_ON_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        unsafe extern "system" fn move_on_null_probe_proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_NULL};
+            if message == WM_NULL && MOVE_ON_PROBE.replace(false) {
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(hwnd, None, 120, 100, 0, 0, flags);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+
+        let _sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fake = FakeDragWorker::install();
+        let _recording = crate::window_ops::isolate_current_thread();
+        let window = ClampingWindow::with_proc(
+            windows::core::w!("LeopardWMMoveOnProbeDragTest"),
+            move_on_null_probe_proc,
+        );
+        let mut worker = worker_for(window.id());
+        // Earlier move lands during the WM_NULL probe while the pointer has
+        // returned to the pre-probe starting position.
+        worker.queued = Some((120, 100));
+        worker.last_move_at = Instant::now() - MODIFIER_DRAG_SETTLE_BOUND;
+        MOVE_ON_PROBE.set(true);
+
+        follow(&mut worker, window.id(), (100, 100));
+
+        assert!(!MOVE_ON_PROBE.get(), "expected WM_NULL probe to run");
+        assert!(worker.moved_from_start);
+        assert_eq!(drag_moves_posted(), 1);
+        assert_eq!(window.position(), (100, 100));
     }
 
     #[test]
