@@ -35,6 +35,7 @@ pub(crate) struct RecreatedWindowSlot {
     column: usize,
     window_slot: usize,
     width: i32,
+    manual_width: bool,
     sibling: Option<u64>,
     donor: u64,
     pub(crate) hidden_at: Instant,
@@ -58,17 +59,20 @@ impl RecreatedWindowSlot {
             } else if let Some(focused) = focused {
                 workspace.focus_window(focused)?;
             }
-            Ok(())
-        } else if take_focus {
-            workspace.insert_window_at_row_column(hwnd, self.row, Some(self.width), self.column)
+            return Ok(());
+        }
+        if take_focus {
+            workspace.insert_window_at_row_column(hwnd, self.row, Some(self.width), self.column)?;
         } else {
             workspace.insert_window_at_row_column_no_focus(
                 hwnd,
                 self.row,
                 Some(self.width),
                 self.column,
-            )
+            )?;
         }
+        workspace.set_manual_width_for_window(hwnd, self.manual_width);
+        Ok(())
     }
 }
 
@@ -191,6 +195,7 @@ impl AppState {
                 column,
                 window_slot,
                 width: col.width(),
+                manual_width: col.has_manual_width(),
                 sibling: col.windows().iter().copied().find(|&s| s != hwnd),
                 donor: hwnd,
                 hidden_at: Instant::now(),

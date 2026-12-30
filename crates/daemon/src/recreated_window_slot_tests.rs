@@ -545,3 +545,63 @@ fn remembered_slot_rejoin_does_not_switch_to_rule_workspace() {
         "remembered-slot rejoin must not switch the user's active workspace"
     );
 }
+
+#[test]
+fn recreated_window_restores_manual_width_for_new_column_only() {
+    for take_focus in [true, false] {
+        let mut state = state();
+        create(&mut state, 20, 200, "OtherClass");
+        create(&mut state, 10, 100, "AppClass");
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .resize_focused_column(173, 1920);
+        let width = state.focused_workspace().unwrap().columns()[1].width();
+        assert!(state
+            .focused_workspace()
+            .unwrap()
+            .manual_width_for_window(10));
+        create(&mut state, 30, 300, "OtherClass");
+        cycle(&mut state);
+        hide(&mut state, 10);
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .focus_window(30)
+            .unwrap();
+        state.config.behavior.focus_new_windows = take_focus;
+        create(&mut state, 11, 100, "AppClass");
+        let ws = state.focused_workspace().unwrap();
+        assert_eq!(ws.column_count(), 3, "take_focus={take_focus}");
+        assert_eq!(
+            ws.rows()[0].find_window_location(11),
+            Some((1, 0)),
+            "take_focus={take_focus}"
+        );
+        assert_eq!(ws.columns()[1].width(), width, "take_focus={take_focus}");
+        assert!(ws.manual_width_for_window(11), "take_focus={take_focus}");
+        assert_eq!(
+            ws.focused_window(),
+            Some(if take_focus { 11 } else { 30 }),
+            "take_focus={take_focus}"
+        );
+    }
+
+    let mut state = tabbed_state();
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_manual_width_for_window(10, true);
+    cycle(&mut state);
+    hide(&mut state, 10);
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_manual_width_for_window(20, false);
+    create(&mut state, 11, 100, "AppClass");
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.column_count(), 1);
+    assert_eq!(ws.columns()[0].windows(), &[20, 11, 30]);
+    assert!(!ws.manual_width_for_window(11));
+    assert!(!ws.manual_width_for_window(20));
+}
