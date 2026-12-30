@@ -232,12 +232,12 @@ impl AppState {
         duration_ms: u64,
         allow_ghosts: bool,
     ) {
+        // The first frames of a new window already need its resize flags, and a
+        // learned minimum has to go before widths are computed.
+        self.refresh_ignored_min_size_windows();
         // Finalize target geometry before ghosts capture it or interpolation begins.
         if self.config.layout.auto_column_width {
             self.prepare_layout_geometry();
-        } else {
-            // The first frames of a new window already need its resize flags.
-            self.refresh_ignored_min_size_windows();
         }
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
@@ -311,6 +311,7 @@ impl AppState {
         if !self.desktop_may_animate() {
             return;
         }
+        self.refresh_ignored_min_size_windows();
         self.abort_active_ghost_transition();
         // Clear without painting. Do not carry the deferral: a focus-follow
         // switch shows the new window's border immediately. An explicit

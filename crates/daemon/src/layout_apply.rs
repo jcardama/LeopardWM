@@ -561,7 +561,6 @@ impl AppState {
     /// Preparing widths after ghost capture can change the target mid-transition;
     /// use this same preparation before transition setup and immediate placement.
     pub(crate) fn prepare_layout_geometry(&mut self) {
-        self.refresh_ignored_min_size_windows();
         self.commit_pending_min_size_clears();
         self.update_auto_column_widths();
         self.reconcile_workspace_scroll_bounds();
@@ -823,6 +822,8 @@ impl AppState {
                 "Layout application skipped: shutdown/revert cleanup is in progress"
             ));
         }
+        // Before the transition return below: its live frames read the membership.
+        self.refresh_ignored_min_size_windows();
         self.revoke_ineligible_defocused_restores();
         if self.pending_idle_layout_reapply
             && (!self.animation_placement_worker_is_idle() || self.is_animating())
@@ -1545,10 +1546,17 @@ impl AppState {
         let mut members = HashMap::new();
         if self.compiled_rules.iter().any(|rule| rule.ignore_min_size) {
             for workspace in self.workspaces.values().flatten() {
-                for window_id in workspace.all_window_ids() {
-                    if workspace.is_floating(window_id)
-                        || workspace.fullscreen_window_id() == Some(window_id)
-                    {
+                // Floating windows are not in the rows. A LeopardWM-maximized column
+                // keeps the app's minimum.
+                let tiled = workspace.rows().iter().flat_map(|row| {
+                    row.columns()
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| row.maximized_column_state(*index).is_none())
+                        .flat_map(|(_, column)| column.windows().iter().copied())
+                });
+                for window_id in tiled {
+                    if workspace.fullscreen_window_id() == Some(window_id) {
                         continue;
                     }
                     let previous = self.ignored_min_size_windows.get(&window_id);

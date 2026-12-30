@@ -324,7 +324,7 @@ fn membership_is_tiled_windows_matched_by_any_flagged_rule() {
     }
     let members = |state: &AppState| state.placement_platform_config().ignore_min_size;
 
-    state.prepare_layout_geometry();
+    state.apply_layout().unwrap();
     assert_eq!(members(&state), [tiled, background].into());
     assert!(!state.propagate_size_violations(
         &[platform::WidthViolation {
@@ -352,7 +352,79 @@ fn membership_is_tiled_windows_matched_by_any_flagged_rule() {
     state.workspaces.get_mut(&1).unwrap()[1]
         .remove_window(background)
         .unwrap();
-    state.prepare_layout_geometry();
+    state.refresh_ignored_min_size_windows();
     assert_eq!(members(&state), [tiled, newcomer].into());
     assert!(state.last_placed_layout_rects.contains_key(&background));
+
+    // Each change reaches the next placement, also while a layout transition
+    // holds back the apply itself. LeopardWM-maximized columns are not members.
+    fixture_info(&mut state, tiled);
+    let changes = [
+        (IpcCommand::ToggleFloating, false),
+        (IpcCommand::ToggleFloating, true),
+        (IpcCommand::MaximizeColumn, false),
+        (IpcCommand::MaximizeColumn, true),
+        (IpcCommand::ToggleFullscreen, false),
+        (IpcCommand::ToggleFullscreen, true),
+    ];
+    let column_width = |state: &AppState| {
+        let workspace = &state.workspaces[&1][0];
+        let row = &workspace.rows()[0];
+        let column = row
+            .columns()
+            .iter()
+            .find(|column| column.windows().contains(&newcomer))
+            .unwrap();
+        workspace.effective_column_width(0, column, 800)
+    };
+    for mid_transition in [false, true] {
+        let mut slot_width = 0;
+        for (command, member) in &changes {
+            let case = format!("{command:?} member={member} mid_transition={mid_transition}");
+            state.layout_transition = mid_transition.then(|| crate::state::LayoutTransition {
+                start_rects: Default::default(),
+                exit_rects: Default::default(),
+                exit_provenance: Default::default(),
+                elapsed_ms: 0,
+                duration_ms: 150,
+                easing: Default::default(),
+                ghosted_wids: Default::default(),
+                suppress_landing_focus_resync: false,
+                defer_focus_border: false,
+                reorder_highlight_start: None,
+            });
+            state.previous_focused_hwnd = Some(newcomer);
+            let workspace = &mut state.workspaces.get_mut(&1).unwrap()[0];
+            if !workspace.is_floating(newcomer) {
+                workspace.focus_window(newcomer).unwrap();
+            }
+            let restores = *command == IpcCommand::MaximizeColumn && *member;
+            if *command == IpcCommand::MaximizeColumn && !member {
+                slot_width = column_width(&state);
+            }
+            if restores {
+                // Learned while maximized; it must not widen the restored slot.
+                state.workspaces.get_mut(&1).unwrap()[0].set_window_min_width(newcomer, 600);
+            }
+            assert_eq!(state.handle_command(command.clone()), IpcResponse::Ok);
+            let mut expected = std::collections::HashSet::from([tiled]);
+            expected.extend(member.then_some(newcomer));
+            assert_eq!(members(&state), expected, "{case}");
+            if restores {
+                assert_eq!(column_width(&state), slot_width, "{case}");
+                if !mid_transition {
+                    let placed = state.last_placed_layout_rects[&newcomer];
+                    assert_eq!(placed.width, slot_width, "{case}");
+                }
+            }
+        }
+    }
+
+    // A workspace switch starts its frames without a layout apply of its own.
+    state.reduce_motion = false;
+    state.workspaces.get_mut(&1).unwrap()[1]
+        .insert_window(background, Some(320))
+        .unwrap();
+    state.start_workspace_switch_transition(Default::default(), Default::default(), 100);
+    assert!(members(&state).contains(&background));
 }

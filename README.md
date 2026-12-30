@@ -793,7 +793,7 @@ match_executable = "Discord.exe"
 ignore_min_size = true
 ```
 
-This applies to tiled windows only, and any matching rule turns it on. A rule with `match_max_width` or `match_max_height` does not, because those apply only when a window opens. Parts of some apps may be cut off at small sizes. In Settings, the toggle is **Ignore minimum size** in a rule's **Options** menu under **Window rules**.
+This applies to tiled windows only (floating windows, fullscreen windows and maximized columns keep the app's minimum), and any matching rule turns it on. A rule with `match_max_width` or `match_max_height` does not, because those apply only when a window opens. Parts of some apps may be cut off at small sizes. In Settings, the toggle is **Ignore minimum size** in a rule's **Options** menu under **Window rules**.
 
 ## Focus Border Corners
 
