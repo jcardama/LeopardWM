@@ -661,6 +661,8 @@ unsafe extern "system" fn window_proc(
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut paint);
+            // Stay opaque under the wallpaper thumbnail so its failure cannot
+            // expose the original full-size application windows.
             let brush = CreateSolidBrush(COLORREF(ON_SCREEN.get().backdrop_bgr));
             FillRect(hdc, &paint.rcPaint, brush);
             let _ = DeleteObject(brush.into());
@@ -711,6 +713,7 @@ mod tests {
         StripModel {
             zoom: 0.5,
             backdrop_bgr: 0,
+            background_opacity: 255,
             border: None,
             zoom_ms: 0,
             scroll_ms: 0,

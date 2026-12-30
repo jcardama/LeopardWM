@@ -46,6 +46,7 @@ pub(super) enum Subject {
     Border(StripBorder),
     TabStrip(Arc<StripTabs>),
     Shade(u32),
+    Backdrop { color_bgr: u32, opacity: u8 },
     WorkspaceLabel(WorkspaceLabelSubject),
 }
 
@@ -200,15 +201,29 @@ impl Picture {
                     strip.scale_factor,
                 );
             }
-            Some((_, Subject::Shade(color_bgr))) => paint_solid(self.hwnd, area, *color_bgr),
+            Some((_, Subject::Shade(color_bgr))) => {
+                paint_solid(self.hwnd, area, *color_bgr, OPAQUE)
+            }
+            // Source alpha carries the backdrop opacity. Its thumbnail stays
+            // opaque, so DWM applies this alpha exactly once.
+            Some((_, Subject::Backdrop { color_bgr, opacity })) => {
+                paint_solid(self.hwnd, area, *color_bgr, *opacity);
+            }
             Some((_, Subject::WorkspaceLabel(label))) => paint_text(self.hwnd, area, label),
             None => {}
         }
     }
 }
 
-/// Fill the layered window `hwnd` with a solid opaque color (`0x00BBGGRR`).
-fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32) {
+/// Premultiplied BGRA pixel for a COLORREF (`0x00BBGGRR`) and alpha.
+fn solid_pixel(color_bgr: u32, opacity: u8) -> u32 {
+    let alpha = u32::from(opacity);
+    let channel = |shift: u32| (((color_bgr >> shift) & 0xFF_u32) * alpha + 127) / 255;
+    (alpha << 24) | (channel(0) << 16) | (channel(8) << 8) | channel(16)
+}
+
+/// Fill the layered window `hwnd` with a solid color and per-pixel alpha.
+fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32, opacity: u8) {
     let Rect {
         width: w,
         height: h,
@@ -220,10 +235,7 @@ fn paint_solid(hwnd: HWND, area: Rect, color_bgr: u32) {
     let Some(count) = (w as usize).checked_mul(h as usize) else {
         return;
     };
-    let r = color_bgr & 0xFF;
-    let g = (color_bgr >> 8) & 0xFF;
-    let b = (color_bgr >> 16) & 0xFF;
-    let pixel = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    let pixel = solid_pixel(color_bgr, opacity);
 
     unsafe {
         let bmi = BITMAPINFO {
@@ -392,6 +404,32 @@ mod tests {
     fn contrast(a: u32, b: u32) -> f64 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn backdrop_pixel_is_rounded_premultiplied_bgra() {
+        // COLORREF is 0x00BBGGRR; the DIB is 0xAARRGGBB.
+        let color = 0x00C08040;
+        assert_eq!(solid_pixel(color, 0), 0x00000000);
+        assert_eq!(solid_pixel(color, 50), 0x320D1926);
+        assert_eq!(solid_pixel(color, 255), 0xFF4080C0);
+    }
+
+    #[test]
+    fn backdrop_cache_key_includes_opacity() {
+        let area = Rect::new(0, 0, 100, 100);
+        let backdrop = |opacity| {
+            (
+                area,
+                Subject::Backdrop {
+                    color_bgr: 0x123456,
+                    opacity,
+                },
+            )
+        };
+        assert_eq!(backdrop(50), backdrop(50));
+        assert_ne!(backdrop(50), backdrop(0));
+        assert_ne!(backdrop(50), backdrop(255));
     }
 
     #[test]

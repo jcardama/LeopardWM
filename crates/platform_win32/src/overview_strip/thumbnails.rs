@@ -26,6 +26,10 @@ const SHADE_CROP: Rect = Rect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
+    /// Full-size wallpaper below the tint; never the real application windows.
+    WallpaperBackdrop,
+    /// Translucent background, below every workspace and window.
+    Backdrop,
     /// The desktop behind the workspace with this index.
     Wallpaper(usize),
     Window(WindowId),
@@ -44,7 +48,11 @@ impl Source {
     fn is_picture(self) -> bool {
         matches!(
             self,
-            Self::Border | Self::TabStrip(_) | Self::Shade(_) | Self::WorkspaceLabel(_)
+            Self::Backdrop
+                | Self::Border
+                | Self::TabStrip(_)
+                | Self::Shade(_)
+                | Self::WorkspaceLabel(_)
         )
     }
 
@@ -193,6 +201,16 @@ impl Thumbnails {
 
     /// Have everything ready that `frame` shows through a picture.
     fn paint_pictures(&mut self, frame: &Frame, high_contrast: bool) {
+        if translucent_backdrop(frame, high_contrast) {
+            self.paint(
+                Source::Backdrop,
+                SHADE_PICTURE_SIZE,
+                Subject::Backdrop {
+                    color_bgr: frame.backdrop_bgr,
+                    opacity: frame.background_opacity,
+                },
+            );
+        }
         if let Some(border) = frame.border {
             self.paint(Source::Border, border.size, Subject::Border(border.style));
         }
@@ -246,14 +264,17 @@ impl Thumbnails {
             return None;
         }
         let window_id = match source {
-            Source::Wallpaper(_) => self.desktop,
+            Source::WallpaperBackdrop | Source::Wallpaper(_) => self.desktop,
             Source::Window(window_id) => window_id,
-            Source::Border | Source::TabStrip(_) | Source::Shade(_) | Source::WorkspaceLabel(_) => {
-                self.pictures
-                    .get(&source.picture_key())?
-                    .as_ref()?
-                    .window_id()
-            }
+            Source::Backdrop
+            | Source::Border
+            | Source::TabStrip(_)
+            | Source::Shade(_)
+            | Source::WorkspaceLabel(_) => self
+                .pictures
+                .get(&source.picture_key())?
+                .as_ref()?
+                .window_id(),
         };
         thumbnail::register_for_window(self.overlay, window_id)
             .inspect_err(|error| {
@@ -297,8 +318,8 @@ pub(super) fn monitor_scale_factor(work_area: Rect) -> f64 {
 /// Crop for sources whose source rect does not depend on querying a live window.
 fn fixed_crop(source: Source, wallpaper_crop: Rect) -> Option<Rect> {
     match source {
-        Source::Wallpaper(_) => Some(wallpaper_crop),
-        Source::Shade(_) => Some(SHADE_CROP),
+        Source::WallpaperBackdrop | Source::Wallpaper(_) => Some(wallpaper_crop),
+        Source::Backdrop | Source::Shade(_) => Some(SHADE_CROP),
         Source::Window(_) | Source::Border | Source::TabStrip(_) | Source::WorkspaceLabel(_) => {
             None
         }
@@ -319,6 +340,12 @@ fn apply_crop(slot: &mut Slot, next: Option<Rect>) -> bool {
 /// sits above all windows to dim what lies outside the active view, and
 /// workspace number labels sit last on top of the shade.
 fn contents(frame: &Frame, high_contrast: bool) -> Vec<(Source, Rect)> {
+    // Composite the tint over the wallpaper thumbnail, not over a transparent
+    // host that would expose the original full-size application windows.
+    let backdrop = translucent_backdrop(frame, high_contrast).then_some([
+        (Source::WallpaperBackdrop, frame.backdrop_rect),
+        (Source::Backdrop, frame.backdrop_rect),
+    ]);
     let wallpapers = frame
         .workspaces
         .iter()
@@ -348,11 +375,18 @@ fn contents(frame: &Frame, high_contrast: bool) -> Vec<(Source, Rect)> {
         .workspace_labels
         .iter()
         .map(|label| (Source::WorkspaceLabel(label.workspace_index), label.rect));
-    wallpapers
+    backdrop
+        .into_iter()
+        .flatten()
+        .chain(wallpapers)
         .chain(windows)
         .chain(shade)
         .chain(labels)
         .collect()
+}
+
+fn translucent_backdrop(frame: &Frame, high_contrast: bool) -> bool {
+    frame.background_opacity < OPAQUE && !high_contrast
 }
 
 /// How many registered sources can stay. From the first difference on, all
@@ -443,7 +477,45 @@ mod tests {
             shade: [Rect::new(0, 0, 0, 0); 4],
             workspace_labels: Vec::new(),
             backdrop_bgr: 0,
+            background_opacity: OPAQUE,
+            backdrop_rect: RECT,
         }
+    }
+
+    #[test]
+    fn translucent_backdrop_stays_behind_windows_and_high_contrast_stays_opaque() {
+        let mut frame = frame(&[0], &[1, 2]);
+        let opaque = contents(&frame, false);
+        assert!(!opaque
+            .iter()
+            .any(|(source, _)| matches!(source, Source::WallpaperBackdrop | Source::Backdrop)));
+        for opacity in [0, 50] {
+            frame.background_opacity = opacity;
+            let translucent = contents(&frame, false);
+            assert_eq!(translucent[0], (Source::WallpaperBackdrop, RECT));
+            assert_eq!(translucent[1], (Source::Backdrop, RECT));
+            assert_eq!(&translucent[2..], opaque.as_slice());
+            assert_eq!(
+                contents(&frame, true),
+                contents(&frame_with_opacity(&frame, 255), true)
+            );
+        }
+        frame.background_opacity = 255;
+        assert_eq!(contents(&frame, false), opaque);
+    }
+
+    #[test]
+    fn backdrop_uses_native_wallpaper_and_monitor_crop() {
+        let crop = Rect::new(1920, 40, 1920, 1040);
+        assert!(!Source::WallpaperBackdrop.is_picture());
+        assert_eq!(fixed_crop(Source::WallpaperBackdrop, crop), Some(crop));
+        assert_eq!(fixed_crop(Source::Backdrop, crop), Some(SHADE_CROP));
+    }
+
+    fn frame_with_opacity(frame: &Frame, opacity: u8) -> Frame {
+        let mut frame = frame.clone();
+        frame.background_opacity = opacity;
+        frame
     }
 
     fn focused(window_id: u64) -> Vec<(Source, Rect)> {

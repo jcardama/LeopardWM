@@ -221,6 +221,7 @@ impl AppState {
             zoom: self.config.overview.zoom,
             backdrop_bgr: crate::ui_sync::hex_rgb_to_bgr(&self.config.overview.backdrop_color)
                 .unwrap_or(DEFAULT_BACKDROP_BGR),
+            background_opacity: self.config.overview.background_opacity.unwrap_or(255),
             border,
             zoom_ms: self.overview_anim_ms(),
             scroll_ms: motion_ms(animation.scroll_duration_ms),
@@ -921,6 +922,17 @@ mod tests {
                 .find(|w| w.window_id == placement.window_id)
                 .expect("visible window shown");
             assert_eq!(window.rect, placement.rect, "{}", placement.window_id);
+        }
+    }
+
+    #[test]
+    fn strip_model_uses_configured_background_opacity_and_opaque_default() {
+        let mut state = test_state();
+        assert_eq!(state.config.overview.background_opacity, None);
+        assert_eq!(model(&state).background_opacity, 255);
+        for opacity in [0, 50, 255] {
+            state.config.overview.background_opacity = Some(opacity);
+            assert_eq!(model(&state).background_opacity, opacity);
         }
     }
 
