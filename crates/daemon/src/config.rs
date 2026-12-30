@@ -1366,6 +1366,11 @@ pub struct WindowRule {
     /// stays tiled and follows as a column. Opens on the active workspace.
     #[serde(default)]
     pub sticky: bool,
+
+    /// Let the tiled window get smaller than the minimum size its app asks for.
+    /// Parts of some apps may be cut off. Any matching rule turns this on.
+    #[serde(default)]
+    pub ignore_min_size: bool,
 }
 
 /// Action to take for a matching window.
@@ -1745,6 +1750,8 @@ pub struct CompiledWindowRule {
     pub row: Option<usize>,
     /// Make the window sticky on open.
     pub sticky: bool,
+    /// Size the tiled window below its app's minimum.
+    pub ignore_min_size: bool,
 }
 
 fn matches_window_size(
@@ -2443,6 +2450,7 @@ impl Config {
                 open_in_column,
                 row,
                 sticky: rule.sticky,
+                ignore_min_size: rule.ignore_min_size,
             });
         }
 
@@ -2483,6 +2491,7 @@ impl Config {
                 open_in_column: None,
                 row: None,
                 sticky: false,
+                ignore_min_size: false,
             });
         }
 

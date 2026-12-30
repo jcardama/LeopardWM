@@ -155,7 +155,7 @@ function ruleFixture(source, rule = {}) {
   const shell = { addEventListener() {}, querySelectorAll: () => [], classList: { contains: () => false } };
   const row = {
     querySelectorAll: () => [],
-    querySelector: selector => fields[selector] || (['.rule-opts-btn', '.rule-opts-pop', '.rule-maximized', '.rule-sticky'].includes(selector)
+    querySelector: selector => fields[selector] || (['.rule-opts-btn', '.rule-opts-pop', '.rule-maximized', '.rule-sticky', '.rule-ignore-min-size'].includes(selector)
       ? shell : null)
   };
   const doc = {
@@ -178,6 +178,8 @@ function ruleFixture(source, rule = {}) {
   }
   fields['.rule-workspace'] = { dataset: { value: '' } };
   fields['.rule-opts-summary'] = {};
+  fields['.rule-ignore-min-size'] = eventElement();
+  if (row.innerHTML.includes('menu-toggle rule-ignore-min-size checked"')) fields['.rule-ignore-min-size'].classList.add('checked');
   doc.querySelectorAll = selector => selector === '#rules-body tr' ? [row] : [];
   return { ctx, row, fields };
 }
@@ -223,6 +225,18 @@ assert.equal(sizeRule.match_max_width, 400);
 assert.equal(sizeRule.match_max_height, 300);
 sizeFixture.fields['.rule-exe'].value = '';
 assert.deepEqual(savedRules(), []);
+
+const minSizeRule = { match_executable: 'Discord.exe', action: 'tile', ignore_min_size: true };
+const minSize = ruleFixture(script, minSizeRule);
+const savedMinSize = () => JSON.parse(JSON.stringify(minSize.ctx.readRules()));
+assert.deepEqual(savedMinSize(), [minSizeRule]);
+for (const [strings, label] of [[english, 'Ignore minimum size'], [chinese, '忽略最小尺寸']]) {
+  minSize.ctx.localeStrings = strings;
+  minSize.ctx.updateRuleSummary(minSize.row);
+  assert.equal(minSize.fields['.rule-opts-summary'].textContent, label);
+}
+minSize.fields['.rule-ignore-min-size'].classList.remove('checked');
+assert.deepEqual(savedMinSize(), [{ match_executable: 'Discord.exe', action: 'tile' }]);
 
 function eventElement() {
   const listeners = {};

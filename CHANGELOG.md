@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## Unreleased
 
+### Features
+
+- **A window rule can now make a window smaller than its app allows.** Set `ignore_min_size = true` on a rule, or turn on **Ignore minimum size** in that rule's options in Settings, and tiled windows such as Discord fit their column instead of overflowing it. Parts of some apps may be cut off. Off by default. (#261)
+
 ### Fixes
 
 - **Modifier-dragging a slow window now catches up to where you stopped the pointer** instead of staying behind until you move the mouse again or release it.

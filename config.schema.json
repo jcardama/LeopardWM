@@ -1172,6 +1172,11 @@
           "minimum": -2147483648,
           "type": "integer"
         },
+        "ignore_min_size": {
+          "default": false,
+          "description": "Let the tiled window get smaller than the minimum size its app asks for.\nParts of some apps may be cut off. Any matching rule turns this on.",
+          "type": "boolean"
+        },
         "match_class": {
           "description": "Regex pattern to match window class name.",
           "type": "string"

@@ -165,6 +165,10 @@ pub(crate) const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const WINDOW_MOVE_RECHECK_FIGHT_WINDOW: Duration = MOVED_OR_RESIZED_SUPPRESSION_WINDOW
     .saturating_add(MOVED_OR_RESIZED_SUPPRESSION_WINDOW)
     .saturating_add(PERIODIC_CHECK_INTERVAL);
+/// Corrections a window that ignores its app's minimum gets for growing past one
+/// target, and how long it must go without reporting oversized to get more.
+pub(crate) const OVERSIZE_CORRECTION_LIMIT: u8 = 3;
+pub(crate) const OVERSIZE_CORRECTION_RESET: Duration = Duration::from_secs(10);
 /// Max age for a `crossfade_sources` re-registration barrier entry. A
 /// crossfade runs ~130ms (8 frames); 2s is a generous bound. An entry
 /// older than this means its `CrossfadeComplete` never arrived (worker
@@ -298,6 +302,15 @@ pub(crate) struct ElevationBlockedRecord {
 pub(crate) struct WindowMoveRecheckAttempt {
     pub(crate) target: (Rect, Visibility),
     pub(crate) issued_at: std::time::Instant,
+    pub(crate) gave_up: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OversizeCorrections {
+    pub(crate) target: Rect,
+    pub(crate) issued: u8,
+    /// Last oversize report for `target`, refused ones included.
+    pub(crate) last_seen: std::time::Instant,
     pub(crate) gave_up: bool,
 }
 
@@ -659,6 +672,9 @@ pub(crate) struct AppState {
     pub(crate) size_ignored_windows: HashSet<u64>,
     pub(crate) shell_cloaked_at_admission: HashMap<u64, std::time::Instant>,
     pub(crate) window_move_recheck_attempts: HashMap<u64, WindowMoveRecheckAttempt>,
+    /// Tiled windows sized below their app's minimum by an `ignore_min_size`
+    /// rule, each with its snap-back budget for growing past its current slot.
+    pub(crate) ignored_min_size_windows: HashMap<u64, Option<OversizeCorrections>>,
     /// Last-placed layout rect per managed window (in layout coordinates, the
     /// rect the layout engine asked for — not the OS-level window rect with
     /// invisible borders). Updated on every successful apply_layout. Used by
@@ -1107,6 +1123,7 @@ impl AppState {
     pub(crate) fn placement_platform_config(&self) -> PlatformConfig {
         let mut config = self.platform_config.clone();
         config.monitor_rects = self.monitors.values().map(|monitor| monitor.rect).collect();
+        config.ignore_min_size = self.ignored_min_size_windows.keys().copied().collect();
         config
     }
 
@@ -1271,6 +1288,7 @@ impl AppState {
             size_ignored_windows: HashSet::new(),
             shell_cloaked_at_admission: HashMap::new(),
             window_move_recheck_attempts: HashMap::new(),
+            ignored_min_size_windows: HashMap::new(),
             last_placed_layout_rects: HashMap::new(),
             last_physical_presentations: HashMap::new(),
             pending_physical_presentations: HashMap::new(),

@@ -1,10 +1,11 @@
 use crate::config;
 use crate::state::{
     AppState, ApplicationFullscreenState, DragHintAction, DragState, ElevationBlockedRecord,
-    HiddenColumnWidth, LastWindowDepartureOrigin, PendingLastWindowDeparture, RecentlyHiddenEntry,
-    WindowMoveRecheckAttempt, EDIT_CONFIG_PULL_TTL, FALLBACK_VIEWPORT_HEIGHT,
-    FALLBACK_VIEWPORT_WIDTH, RECENTLY_HIDDEN_TTL, RECENTLY_RESTORED_MANAGED_WINDOW_TTL,
-    TRANSIENT_WINDOW_THRESHOLD, WINDOW_MOVE_RECHECK_FIGHT_WINDOW,
+    HiddenColumnWidth, LastWindowDepartureOrigin, OversizeCorrections, PendingLastWindowDeparture,
+    RecentlyHiddenEntry, WindowMoveRecheckAttempt, EDIT_CONFIG_PULL_TTL, FALLBACK_VIEWPORT_HEIGHT,
+    FALLBACK_VIEWPORT_WIDTH, OVERSIZE_CORRECTION_LIMIT, OVERSIZE_CORRECTION_RESET,
+    RECENTLY_HIDDEN_TTL, RECENTLY_RESTORED_MANAGED_WINDOW_TTL, TRANSIENT_WINDOW_THRESHOLD,
+    WINDOW_MOVE_RECHECK_FIGHT_WINDOW,
 };
 use crate::ui_sync::DepartureCause;
 #[cfg(test)]
@@ -4774,7 +4775,21 @@ impl AppState {
                         hwnd
                     );
                 } else {
-                    if periodic_recheck {
+                    // No minimum is learned for these windows, so an app that keeps
+                    // growing back needs its own bound on corrections.
+                    let oversized_target = expected.filter(|expected| {
+                        !offscreen
+                            && self.ignored_min_size_windows.contains_key(&hwnd)
+                            && dwm_actual.is_some_and(|actual| {
+                                actual.width - expected.width > POSITION_EPSILON_PX
+                                    || actual.height - expected.height > POSITION_EPSILON_PX
+                            })
+                    });
+                    if let Some(target) = oversized_target {
+                        if !self.claim_oversize_correction(hwnd, target) {
+                            return;
+                        }
+                    } else if periodic_recheck {
                         let Some(target) = recheck_target else {
                             return;
                         };
@@ -4824,6 +4839,40 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn claim_oversize_correction(&mut self, hwnd: u64, target: Rect) -> bool {
+        let Some(spent) = self.ignored_min_size_windows.get_mut(&hwnd) else {
+            return true;
+        };
+        let now = std::time::Instant::now();
+        let renewed = spent.is_some_and(|spent| {
+            spent.target != target
+                || now.duration_since(spent.last_seen) >= OVERSIZE_CORRECTION_RESET
+        });
+        if renewed {
+            *spent = None;
+        }
+        let spent = spent.get_or_insert(OversizeCorrections {
+            target,
+            issued: 0,
+            last_seen: now,
+            gave_up: false,
+        });
+        // Refused reports count too, so an app that keeps insisting never renews.
+        spent.last_seen = now;
+        if spent.issued < OVERSIZE_CORRECTION_LIMIT {
+            spent.issued += 1;
+            return true;
+        }
+        if !spent.gave_up {
+            debug!(
+                "Window {} keeps growing past {:?}; leaving it oversized",
+                hwnd, target
+            );
+            spent.gave_up = true;
+        }
+        false
     }
 
     fn on_inactive_workspace_window_moved(

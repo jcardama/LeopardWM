@@ -2,6 +2,7 @@ use crate::animation_worker;
 use crate::state::*;
 use anyhow::{anyhow, Result};
 use leopardwm_ipc::log_text;
+use leopardwm_platform_win32::get_process_executable;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
@@ -560,6 +561,7 @@ impl AppState {
     /// Preparing widths after ghost capture can change the target mid-transition;
     /// use this same preparation before transition setup and immediate placement.
     pub(crate) fn prepare_layout_geometry(&mut self) {
+        self.refresh_ignored_min_size_windows();
         self.commit_pending_min_size_clears();
         self.update_auto_column_widths();
         self.reconcile_workspace_scroll_bounds();
@@ -1538,6 +1540,62 @@ impl AppState {
         }
     }
 
+    /// Recompute which tiled windows an `ignore_min_size` rule covers.
+    pub(crate) fn refresh_ignored_min_size_windows(&mut self) {
+        let mut members = HashMap::new();
+        if self.compiled_rules.iter().any(|rule| rule.ignore_min_size) {
+            for workspace in self.workspaces.values().flatten() {
+                for window_id in workspace.all_window_ids() {
+                    if workspace.is_floating(window_id)
+                        || workspace.fullscreen_window_id() == Some(window_id)
+                    {
+                        continue;
+                    }
+                    let previous = self.ignored_min_size_windows.get(&window_id);
+                    let member = match self.lookup_window_info(window_id) {
+                        Some(info) => {
+                            let executable =
+                                get_process_executable(info.process_id).unwrap_or_default();
+                            self.compiled_rules.iter().any(|rule| {
+                                rule.ignore_min_size
+                                    && rule.matches(
+                                        &info.class_name,
+                                        &info.title,
+                                        &executable,
+                                        None,
+                                    )
+                            })
+                        }
+                        None => previous.is_some(),
+                    };
+                    if member {
+                        members.insert(window_id, previous.copied().flatten());
+                    }
+                }
+            }
+        }
+        let previous = std::mem::replace(&mut self.ignored_min_size_windows, members);
+        let members = &self.ignored_min_size_windows;
+        let joined: std::collections::HashSet<u64> = members
+            .keys()
+            .filter(|id| !previous.contains_key(id))
+            .copied()
+            .collect();
+        // A window that is gone keeps its entry, which is how the next apply notices.
+        let left: Vec<u64> = previous
+            .keys()
+            .filter(|id| !members.contains_key(id) && self.find_window_workspace(**id).is_some())
+            .copied()
+            .collect();
+        // The layout rects may be unchanged; dropping them forces the next apply to resize.
+        for window_id in joined.iter().chain(&left) {
+            self.last_placed_layout_rects.remove(window_id);
+        }
+        if !joined.is_empty() {
+            self.clear_min_size_constraints(|workspace| workspace.clear_min_sizes_for(&joined));
+        }
+    }
+
     fn commit_pending_min_size_clears(&mut self) {
         self.clear_min_size_constraints(|workspace| {
             workspace.commit_pending_min_size_clears();
@@ -1586,6 +1644,12 @@ impl AppState {
         let mut prior_widths = HashMap::new();
 
         for violation in width_violations {
+            if self
+                .ignored_min_size_windows
+                .contains_key(&violation.window_id)
+            {
+                continue;
+            }
             let Some((monitor_id, workspace_idx)) = self.find_window_workspace(violation.window_id)
             else {
                 continue;
@@ -1644,6 +1708,12 @@ impl AppState {
         }
 
         for violation in height_violations {
+            if self
+                .ignored_min_size_windows
+                .contains_key(&violation.window_id)
+            {
+                continue;
+            }
             let Some((monitor_id, workspace_idx)) = self.find_window_workspace(violation.window_id)
             else {
                 continue;

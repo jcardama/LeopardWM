@@ -317,6 +317,13 @@ corner_style = "square"
 # [[window_rules]]
 # match_executable = "slack.exe"
 # sticky = true
+
+# Let a tiled window get smaller than the minimum size its app asks for, so it
+# fits its column. Any matching rule turns this on. Parts of some apps may be
+# cut off.
+# [[window_rules]]
+# match_executable = "Discord.exe"
+# ignore_min_size = true
 "#
     )
 }

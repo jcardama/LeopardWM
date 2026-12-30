@@ -152,6 +152,7 @@ fn run_frame_test(kind: FrameTest) {
     let window = FrameWindow::spawn(visible);
     let config = platform::PlatformConfig {
         monitor_rects: monitors.iter().map(|m| m.rect).collect(),
+        ..Default::default()
     };
     let mut cache = platform::PlacementCache::new();
     let mut placement = WindowPlacement {

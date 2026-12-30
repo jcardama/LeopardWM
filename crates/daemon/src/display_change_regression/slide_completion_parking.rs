@@ -835,6 +835,7 @@ fn orderly_quit_preserves_visible_with_pending_offscreen_and_respects_exclusions
     // Queue a non-sentinel off-screen animation move while the owner is paused.
     let config = platform::PlatformConfig {
         monitor_rects: monitors.iter().map(|m| m.rect).collect(),
+        ..Default::default()
     };
     let mut cache = platform::PlacementCache::new();
     let offscreen_move = WindowPlacement {
@@ -984,6 +985,7 @@ fn orderly_quit_preserves_visible_hung_owner_after_slide_return_clears_tracking(
     // Queue a non-sentinel off-screen exit frame while the owner is paused.
     let config = platform::PlatformConfig {
         monitor_rects: monitors.iter().map(|m| m.rect).collect(),
+        ..Default::default()
     };
     let mut cache = platform::PlacementCache::new();
     let exit_frame = WindowPlacement {
@@ -1065,6 +1067,7 @@ fn orderly_quit_guards_unmarked_sent_only_owner_with_ordinary_async_offscreen_mo
 
     let config = platform::PlatformConfig {
         monitor_rects: monitors.iter().map(|m| m.rect).collect(),
+        ..Default::default()
     };
     let mut cache = platform::PlacementCache::new();
     // Ordinary visible slide-out frames leave GLOBAL_CLOAKED unset and record

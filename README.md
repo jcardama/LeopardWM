@@ -783,6 +783,18 @@ Both optional limits use the outer window size in logical pixels, the same units
 
 Limits are ANDed with the class, title, and executable conditions; size alone cannot match a window. Rules are first-match-wins, so put the size rule above broader rules for the same app. Size conditions apply on admission: an ignored small window is re-evaluated if it grows or its title changes, but a managed window is never dropped for shrinking. Edit **Max width** and **Max height** in a rule's **Options** menu in Settings. Leaving both blank preserves existing matching behavior.
 
+## Ignore an App's Minimum Size
+
+Some apps refuse to get narrower or shorter than a size they choose, so their window overflows its column. Set `ignore_min_size = true` in a window rule to size matching windows to the column anyway:
+
+```toml
+[[window_rules]]
+match_executable = "Discord.exe"
+ignore_min_size = true
+```
+
+This applies to tiled windows only, and any matching rule turns it on. A rule with `match_max_width` or `match_max_height` does not, because those apply only when a window opens. Parts of some apps may be cut off at small sizes. In Settings, the toggle is **Ignore minimum size** in a rule's **Options** menu under **Window rules**.
+
 ## Focus Border Corners
 
 The focus border tries to match each window's actual corner radius. Apps that explicitly set `DWMWA_WINDOW_CORNER_PREFERENCE` are honored (`DONOTROUND` → 0 px, `ROUNDSMALL` → 4 px, `ROUND` → 8 px); everything else falls back to the 8 px Win11 default.

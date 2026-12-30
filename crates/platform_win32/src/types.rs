@@ -1,6 +1,7 @@
 //! Core types for the Win32 platform layer.
 
 use leopardwm_core_layout::{Rect, WindowId};
+use std::collections::HashSet;
 use thiserror::Error;
 
 /// Errors that can occur during Win32 operations.
@@ -85,6 +86,8 @@ impl MonitorInfo {
 #[derive(Debug, Clone, Default)]
 pub struct PlatformConfig {
     pub monitor_rects: Vec<Rect>,
+    /// Windows resized without asking the app, so its minimum size does not apply.
+    pub ignore_min_size: HashSet<WindowId>,
 }
 
 #[cfg(test)]

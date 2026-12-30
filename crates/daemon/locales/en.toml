@@ -198,6 +198,8 @@
 "settings.text.column_width_tooltip" = "Requested initial width of the new tiled column this window opens in, as a fraction of the viewport from 0.05 to 1 (0.35 means 35%). When a window returns automatically, a width still remembered for it is used instead."
 "settings.text.maximize_on_open" = "Maximize on open"
 "settings.text.sticky_follows_workspaces" = "Sticky (follows workspaces)"
+"settings.text.ignore_min_size" = "Ignore minimum size"
+"settings.text.ignore_min_size_tooltip" = "Lets the window get smaller than the app allows. Parts of some apps may be cut off"
 "settings.text.corners" = "Corners"
 "settings.text.e_g_ctrl_alt_h" = "e.g. Ctrl+Alt+H"
 "settings.text.click_or_press_enter_to_record_a_shortcut" = "Click or press Enter to record a shortcut"

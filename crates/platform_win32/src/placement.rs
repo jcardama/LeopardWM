@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClassNameW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, SendMessageTimeoutW, SetWindowPos,
     SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_NULL,
+    SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, WM_NULL,
 };
 
 static OWN_PID: OnceLock<u32> = OnceLock::new();
@@ -1095,7 +1095,7 @@ fn apply_placements_inner(
         allow_offscreen_pin,
         force_positioning,
         owner_deferrals,
-        &config.monitor_rects,
+        config,
         inert_entrants,
     );
     // Uncloak before positioning so DWM composites returning windows at their
@@ -1288,6 +1288,7 @@ fn apply_placements_inner(
                 y: e.y,
                 w: e.w,
                 h: e.h,
+                min_size_flags: e.flags & SWP_NOSENDCHANGING,
             })
             .collect();
         let nudge_rejected =
@@ -1874,9 +1875,10 @@ fn build_defer_entries(
     allow_offscreen_pin: bool,
     force_positioning: bool,
     owner_deferrals: &OwnerDeferrals,
-    monitor_rects: &[Rect],
+    config: &PlatformConfig,
     inert_entrants: &HashSet<WindowId>,
 ) -> BuiltDeferEntries {
+    let monitor_rects = config.monitor_rects.as_slice();
     let mut skipped = 0u32;
     let mut entries: Vec<DeferEntry> = Vec::with_capacity(placements.len());
     let mut maximized_skipped_window_ids = Vec::new();
@@ -1984,6 +1986,10 @@ fn build_defer_entries(
                 .is_none_or(|cache| !cache.positions.contains_key(&placement.window_id));
             if needs_frame_changed || frame_refresh.is_some() {
                 flags |= SWP_FRAMECHANGED;
+            }
+            // Without WM_WINDOWPOSCHANGING the app cannot clamp the size to its minimum.
+            if config.ignore_min_size.contains(&placement.window_id) {
+                flags |= SWP_NOSENDCHANGING;
             }
             entries.push(DeferEntry {
                 hwnd,
@@ -3601,6 +3607,7 @@ struct NudgeTarget {
     y: i32,
     w: i32,
     h: i32,
+    min_size_flags: SET_WINDOW_POS_FLAGS,
 }
 
 /// Send a (w-1 -> w) synchronous SetWindowPos pair to each entry whose window
@@ -3627,7 +3634,7 @@ fn nudge_sticky_compositor_windows(
         if !is_sticky_compositor_class(class) {
             continue;
         }
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | t.min_size_flags;
         unsafe {
             crate::window_ops::record_set_window_pos(
                 "placement::nudge_sticky_w_minus_1",
@@ -7008,6 +7015,7 @@ pub(crate) mod tests {
             y: 0,
             w: 160,
             h: 120,
+            min_size_flags: SET_WINDOW_POS_FLAGS(0),
         };
         for (stale_before, stale_during, expected_resizes, expected_width, rejected) in [
             (true, false, 0, 160, true),
@@ -7893,6 +7901,7 @@ pub(crate) mod tests {
         let _insets = ForgetGlobalInsetsOnDrop(window.id);
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+            ..Default::default()
         };
         let bleed = Rect::new(1000, 8, 240, 180);
         apply_placements(
@@ -8270,6 +8279,7 @@ pub(crate) mod tests {
         let _insets = ForgetGlobalInsetsOnDrop(window.id);
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+            ..Default::default()
         };
         park_window_for_placement(window.id).unwrap();
         let target = Rect::new(1000, 8, 240, 180);
@@ -8318,7 +8328,10 @@ pub(crate) mod tests {
             true,
             true,
             &OwnerDeferrals::default(),
-            &[Rect::new(0, 0, 800, 600)],
+            &PlatformConfig {
+                monitor_rects: vec![Rect::new(0, 0, 800, 600)],
+                ..Default::default()
+            },
             &HashSet::new(),
         );
         assert_eq!(built.skipped, 0);
@@ -8422,6 +8435,7 @@ pub(crate) mod tests {
         assert_eq!(get_window_invisible_insets(window.id), (0, 0, 0, 0));
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(0, 0, 800, 600)],
+            ..Default::default()
         };
         let placement = offscreen_placement(
             window.id,
@@ -8529,6 +8543,7 @@ pub(crate) mod tests {
         ] {
             let config = PlatformConfig {
                 monitor_rects: monitors,
+                ..Default::default()
             };
             apply_placements(std::slice::from_ref(&placement), &config, None, false).unwrap();
             let actual = window.rect();
@@ -8673,6 +8688,7 @@ pub(crate) mod tests {
         forget_global_insets(window.id);
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(virtual_left, 0, 800, 600)],
+            ..Default::default()
         };
         let placement = offscreen_placement(window.id, requested, Visibility::OffScreenLeft);
         let mut cache = PlacementCache::new();
@@ -8760,6 +8776,7 @@ pub(crate) mod tests {
         let owner = Rect::new(0, 0, 1000, 720);
         let config = PlatformConfig {
             monitor_rects: vec![owner],
+            ..Default::default()
         };
 
         let initial = Rect::new(1000, 8, 240, 180);
@@ -8845,6 +8862,7 @@ pub(crate) mod tests {
         // Adding a neighbor monitor over the pinned coordinate must stop pinning.
         let neighbor_config = PlatformConfig {
             monitor_rects: vec![owner, Rect::new(1500, 0, 1000, 720)],
+            ..Default::default()
         };
         let past_neighbor = offscreen_placement(
             window.id,
@@ -9016,6 +9034,7 @@ pub(crate) mod tests {
 
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+            ..Default::default()
         };
         let placement = WindowPlacement {
             window_id: window.id,
@@ -9071,6 +9090,7 @@ pub(crate) mod tests {
 
         let config = PlatformConfig {
             monitor_rects: vec![Rect::new(0, 0, 1000, 720)],
+            ..Default::default()
         };
         let mut cache = PlacementCache::new();
         let inert = HashSet::from([
@@ -9691,5 +9711,198 @@ pub(crate) mod tests {
         // Next call classifies normally (position already matches target -> drained).
         assert!(!pending_async_position(window.id));
         assert!(!mover::is_marked(window.id));
+    }
+
+    // Behavior: a member window is sized below its app's minimum on every path
+    // that resizes it, while parking still asks the app.
+    // Regression: a path that builds its own flags (nudge, mover, queued
+    // endpoint) drops SWP_NOSENDCHANGING and the app clamps the size back.
+    #[test]
+    fn ignore_min_size_reaches_every_resize_path_but_not_parking() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use windows::core::w;
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassW, ShowWindow, MINMAXINFO, MSG, PM_REMOVE, SW_SHOWNOACTIVATE,
+            WM_GETMINMAXINFO, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        const MIN_WIDTH: i32 = 400;
+        static WIDTHS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static PAUSE: AtomicBool = AtomicBool::new(false);
+        static PAUSED: AtomicBool = AtomicBool::new(false);
+        static STOP: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "system" fn window_proc(
+            hwnd: HWND,
+            message: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            match message {
+                WM_GETMINMAXINFO => {
+                    (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize.x = MIN_WIDTH;
+                    return LRESULT(0);
+                }
+                WM_WINDOWPOSCHANGING => {
+                    ASKED.fetch_add(1, Ordering::SeqCst);
+                }
+                WM_WINDOWPOSCHANGED => {
+                    let position =
+                        &*(lp.0 as *const windows::Win32::UI::WindowsAndMessaging::WINDOWPOS);
+                    if !position.flags.contains(SWP_NOSIZE) {
+                        WIDTHS.lock().unwrap().push(position.cx);
+                    }
+                }
+                _ => {}
+            }
+            DefWindowProcW(hwnd, message, wp, lp)
+        }
+
+        fn wait_for(mut ready: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "fixture timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        struct App {
+            id: WindowId,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for App {
+            fn drop(&mut self) {
+                STOP.store(true, Ordering::SeqCst);
+                self.join.take().unwrap().join().unwrap();
+            }
+        }
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap_or_else(|e| e.into_inner());
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let (ready, receiver) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || unsafe {
+            // A sticky-compositor class, so landings also nudge it.
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: w!("CASCADIA_HOSTING_WINDOW_CLASS"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.lpszClassName,
+                None,
+                WS_OVERLAPPEDWINDOW,
+                -9000,
+                -10000,
+                500,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ready.send(hwnd.0 as usize as u64).unwrap();
+            while !STOP.load(Ordering::SeqCst) {
+                let paused = PAUSE.load(Ordering::SeqCst);
+                PAUSED.store(paused, Ordering::SeqCst);
+                if !paused {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            DestroyWindow(hwnd).unwrap();
+        });
+        let app = App {
+            id: receiver.recv().unwrap(),
+            join: Some(join),
+        };
+        let id = app.id;
+        let _cleanup = ClearPlacementOnDrop(id);
+        let _membership = CloakMembershipGuard::claim(id);
+        let _insets = ForgetGlobalInsetsOnDrop(id);
+        let outer_width = || {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(HWND(id as usize as *mut _), &mut rect).unwrap() };
+            rect.right - rect.left
+        };
+        let visible = |x, width| {
+            [offscreen_placement(
+                id,
+                Rect::new(x, -10000, width, 240),
+                Visibility::Visible,
+            )]
+        };
+        let plain = PlatformConfig::default();
+        let ignoring = PlatformConfig {
+            ignore_min_size: HashSet::from([id]),
+            ..Default::default()
+        };
+
+        ASKED.store(0, Ordering::SeqCst);
+        apply_placements(&visible(-9000, 200), &plain, None, false).unwrap();
+        assert_eq!(outer_width(), MIN_WIDTH, "outside the set the minimum wins");
+        assert!(ASKED.load(Ordering::SeqCst) > 0);
+
+        ASKED.store(0, Ordering::SeqCst);
+        WIDTHS.lock().unwrap().clear();
+        apply_placements(&visible(-9000, 200), &ignoring, None, false).unwrap();
+        let borders = outer_width() - 200;
+        assert!(200 + borders < MIN_WIDTH, "synchronous landing clamped");
+
+        let mut cache = PlacementCache::new();
+        apply_placements(&visible(-8900, 220), &ignoring, Some(&mut cache), false).unwrap();
+        wait_for(|| outer_width() == 220 + borders && !pending_async_position(id));
+
+        PAUSE.store(true, Ordering::SeqCst);
+        wait_for(|| PAUSED.load(Ordering::SeqCst));
+        apply_placements(&visible(-8800, 240), &ignoring, None, false).unwrap();
+        assert_eq!(
+            outer_width(),
+            220 + borders,
+            "a busy owner only gets a queued endpoint"
+        );
+        PAUSE.store(false, Ordering::SeqCst);
+        wait_for(|| outer_width() == 240 + borders && !pending_async_position(id));
+
+        mover::mark(id);
+        apply_placements(&visible(-8700, 260), &ignoring, None, false).unwrap();
+        wait_for(|| outer_width() == 260 + borders && !mover::pending(id));
+        mover::forget(id);
+
+        WIDTHS.lock().unwrap().clear();
+        apply_placements(&visible(-8600, 280), &ignoring, None, true).unwrap();
+        wait_for(|| !pending_async_position(id));
+        let widths = WIDTHS.lock().unwrap().clone();
+        assert!(widths.contains(&(279 + borders)), "no nudge: {widths:?}");
+        assert!(widths.iter().all(|w| *w < MIN_WIDTH), "{widths:?}");
+        assert_eq!(outer_width(), 280 + borders);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "a resize asked the app");
+
+        apply_placements(
+            &[offscreen_placement(
+                id,
+                Rect::new(-9000, -10000, 280, 240),
+                Visibility::OffScreenLeft,
+            )],
+            &ignoring,
+            None,
+            false,
+        )
+        .unwrap();
+        wait_for(|| is_placement_parked(id) && ASKED.load(Ordering::SeqCst) > 0);
+        clear_suspected_oversize(id);
     }
 }

@@ -2676,6 +2676,7 @@ function addRuleRow(r) {
         '<div class="menu-sep"></div>' +
         '<div class="menu-item menu-toggle rule-maximized' + (r.open_maximized ? ' checked' : '') + '"><span class="menu-label" data-i18n="settings.text.maximize_on_open">' + escHtml(t('settings.text.maximize_on_open')) + '</span></div>' +
         '<div class="menu-item menu-toggle rule-sticky' + (r.sticky ? ' checked' : '') + '"><span class="menu-label" data-i18n="settings.text.sticky_follows_workspaces">' + escHtml(t('settings.text.sticky_follows_workspaces')) + '</span></div>' +
+        '<div class="menu-item menu-toggle rule-ignore-min-size' + (r.ignore_min_size ? ' checked' : '') + '" data-i18n-title="settings.text.ignore_min_size_tooltip" title="' + escAttr(t('settings.text.ignore_min_size_tooltip')) + '"><span class="menu-label" data-i18n="settings.text.ignore_min_size">' + escHtml(t('settings.text.ignore_min_size')) + '</span></div>' +
         '<div class="menu-sep"></div>' +
         '<div class="menu-item has-sub rule-corner" data-value="' + corner + '">' +
           '<span class="menu-label" data-i18n="settings.text.corners">' + escHtml(t('settings.text.corners')) + '</span><span class="menu-value">' + escHtml(cornerLabels[corner]) + '</span>' + menuArrow +
@@ -2752,6 +2753,7 @@ function updateRuleSummary(tr) {
   if (maxHeightEl && maxHeightEl.value.trim()) parts.push(t('settings.text.max_height') + ' ' + maxHeightEl.value.trim());
   if (tr.querySelector('.rule-maximized').classList.contains('checked')) parts.push(t('settings.text.max'));
   if (tr.querySelector('.rule-sticky').classList.contains('checked')) parts.push(t('settings.text.sticky'));
+  if (tr.querySelector('.rule-ignore-min-size').classList.contains('checked')) parts.push(t('settings.text.ignore_min_size'));
   var sum = tr.querySelector('.rule-opts-summary');
   if (sum) sum.textContent = parts.length ? parts.join(' · ') : t('settings.text.options');
 }
@@ -3163,7 +3165,7 @@ function readRules() {
     var r = Object.assign({}, tr._rule || {});
     delete r.match_class; delete r.match_title; delete r.match_executable;
     delete r.corner_style; delete r.border; delete r.border_color; delete r.open_on_workspace; delete r.open_maximized;
-    delete r.column_width; delete r.open_in_column; delete r.row; delete r.sticky;
+    delete r.column_width; delete r.open_in_column; delete r.row; delete r.sticky; delete r.ignore_min_size;
     delete r.match_max_width; delete r.match_max_height;
     var cls = tr.querySelector('.rule-class').value.trim();
     var title = tr.querySelector('.rule-title').value.trim();
@@ -3202,6 +3204,7 @@ function readRules() {
     if (columnWidthEl && columnWidthEl.value.trim() && Number.isFinite(columnWidth) &&
         columnWidth >= 0.05 && columnWidth <= 1.0) r.column_width = columnWidth;
     if (tr.querySelector('.rule-sticky').classList.contains('checked')) r.sticky = true;
+    if (tr.querySelector('.rule-ignore-min-size').classList.contains('checked')) r.ignore_min_size = true;
     if (cls || title || exe) rules.push(r);
   });
   return rules;
