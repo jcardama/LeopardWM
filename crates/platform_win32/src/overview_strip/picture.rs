@@ -402,12 +402,21 @@ unsafe fn create_plated_text_bitmap(
     plate: LabelPlate,
     format: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) -> HBITMAP {
+    let mut color_bgr = label.style.color_bgr;
+    if label.style.semibold {
+        let plate_lum = luminance_bgr(plate.color_bgr);
+        let text_lum = luminance_bgr(label.style.color_bgr);
+        let contrast = (plate_lum.max(text_lum) + 0.05) / (plate_lum.min(text_lum) + 0.05);
+        if contrast < 4.5 {
+            color_bgr = workspace_label_style(true, plate.color_bgr, true).color_bgr;
+        }
+    }
     let mut bmp = crate::tab_strip::create_text_bitmap(
         utf16,
         "Segoe UI",
         label.font_px,
         weight,
-        label.style.color_bgr,
+        color_bgr,
         w,
         h,
         format,
@@ -859,6 +868,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn active_plated_midtone_labels_use_high_contrast_foreground_pixels() {
+        let count_px = |bytes: &[u8], target: [u8; 4]| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&px| px == target)
+                .count()
+        };
+        for (backdrop, expected_bgr) in [(0x757575, 0xFFFFFF), (0x767676, 0x000000)] {
+            let plate = LabelPlate::new(backdrop, 1.0);
+            let active = workspace_label_style(true, backdrop, false);
+            let inactive = workspace_label_style(false, backdrop, false);
+            let expected_px = solid_pixel(expected_bgr, 255).to_le_bytes();
+            let active_px = solid_pixel(active.color_bgr, 255).to_le_bytes();
+            let inactive_px = solid_pixel(inactive.color_bgr, 255).to_le_bytes();
+
+            assert!(contrast(expected_bgr, backdrop) >= 4.5);
+            let unplated_active = render_label_bgra("8", 18, 27, active, None);
+            let unplated_fg_count = count_px(&unplated_active, active_px);
+            assert!(unplated_fg_count > 0);
+            assert_eq!(count_px(&unplated_active, expected_px), 0);
+
+            let plated_active = render_label_bgra("8", 18, 27, active, Some(plate));
+            assert!(
+                count_px(&plated_active, expected_px) >= unplated_fg_count,
+                "backdrop={backdrop:#08x} expected >= {unplated_fg_count} pixels of {expected_px:?}, got {}",
+                count_px(&plated_active, expected_px)
+            );
+
+            let plated_inactive = render_label_bgra("8", 18, 27, inactive, Some(plate));
+            assert!(count_px(&plated_inactive, inactive_px) > 0);
+            assert_eq!(count_px(&plated_inactive, expected_px), 0);
         }
     }
 }
