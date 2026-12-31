@@ -161,7 +161,7 @@ pub fn register_for_window(
 
 fn register_to(dest: HWND, wid: WindowId, host_z: bool) -> Result<ThumbnailHandle, Win32Error> {
     let source = window_id_to_hwnd(wid)?;
-    crate::window_ops::record_dwm_thumbnail_op();
+    crate::window_ops::record_dwm_thumbnail_op(crate::window_ops::DwmThumbnailOp::Register);
     let raw = unsafe { DwmRegisterThumbnail(dest, source) }.map_err(|e| {
         Win32Error::SetPositionFailed(format!("DwmRegisterThumbnail({:?}): {}", source.0, e))
     })?;
@@ -170,12 +170,6 @@ fn register_to(dest: HWND, wid: WindowId, host_z: bool) -> Result<ThumbnailHandl
             "DwmRegisterThumbnail returned null handle".into(),
         ));
     }
-    #[cfg(test)]
-    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Register {
-        dest: dest.0 as isize,
-        source: source.0 as isize,
-        handle: raw,
-    });
     // Serialize the balance update with the z-order side effect so a
     // concurrent unregister can't sneak its set_topmost(false) in
     // between our increment and our set_topmost(true).
@@ -253,12 +247,9 @@ pub fn update_cropped(
         fVisible: BOOL::from(visible),
         fSourceClientAreaOnly: BOOL::from(false),
     };
-    crate::window_ops::record_dwm_thumbnail_op();
-    #[cfg(test)]
-    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Update {
+    crate::window_ops::record_dwm_thumbnail_op(crate::window_ops::DwmThumbnailOp::Update {
         handle,
         visible,
-        opacity: Some(opacity),
     });
     let result = unsafe { DwmUpdateThumbnailProperties(handle, &props) };
     if let Err(e) = result {
@@ -283,12 +274,9 @@ pub fn hide(handle: isize) -> Result<(), Win32Error> {
         fVisible: BOOL::from(false),
         ..Default::default()
     };
-    crate::window_ops::record_dwm_thumbnail_op();
-    #[cfg(test)]
-    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Update {
+    crate::window_ops::record_dwm_thumbnail_op(crate::window_ops::DwmThumbnailOp::Update {
         handle,
         visible: false,
-        opacity: None,
     });
     let result = unsafe { DwmUpdateThumbnailProperties(handle, &props) };
     if let Err(e) = result {
@@ -333,9 +321,7 @@ fn unregister_impl(handle: isize, host_z: bool) {
     // above zero on a transient failure would strand the host topmost for
     // the rest of the session and make the health metric lie. Clamp at
     // zero so a double-unregister or failure run can't go negative.
-    crate::window_ops::record_dwm_thumbnail_op();
-    #[cfg(test)]
-    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Unregister {
+    crate::window_ops::record_dwm_thumbnail_op(crate::window_ops::DwmThumbnailOp::Unregister {
         handle,
     });
     if let Err(e) = unsafe { DwmUnregisterThumbnail(handle) } {

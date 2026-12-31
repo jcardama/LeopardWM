@@ -164,8 +164,13 @@ impl Thumbnails {
     /// registered, calls `on_reregister` after registering the invisible
     /// replacements and measuring them, before the tight handover pass.
     pub(super) fn draw(&mut self, frame: &Frame, on_screen: bool, on_reregister: impl FnOnce()) {
-        let mut wanted = contents(frame, self.high_contrast);
         self.paint_pictures(frame, self.high_contrast);
+        let has_border_slots = frame.border.is_some()
+            || self
+                .pictures
+                .get(&Source::Border(0))
+                .is_some_and(Option::is_some);
+        let mut wanted = contents(frame, self.high_contrast, has_border_slots);
         wanted.retain(|want| {
             !want.source.is_picture()
                 || self
@@ -297,12 +302,7 @@ impl Thumbnails {
             let subject = Subject::TabStrip(Arc::clone(&tab_strip.strip));
             self.paint(tab_strip_source(&tab_strip.strip), tab_strip.size, subject);
         }
-        if !high_contrast
-            && frame
-                .shade
-                .iter()
-                .any(|rect| rect.width > 0 && rect.height > 0)
-        {
+        if !high_contrast {
             self.paint(
                 Source::Shade(0),
                 SHADE_PICTURE_SIZE,
@@ -421,7 +421,7 @@ fn apply_crop(slot: &mut Slot, next: Option<Rect>) -> bool {
 /// column drawn in front of a float keeps its tabs above that float. The shade
 /// sits above all windows to dim what lies outside the active view, and
 /// workspace number labels sit last on top of the shade.
-fn contents(frame: &Frame, high_contrast: bool) -> Vec<Wanted> {
+fn contents(frame: &Frame, high_contrast: bool, has_border_slots: bool) -> Vec<Wanted> {
     // Composite the tint over the wallpaper thumbnail, not over a transparent
     // host that would expose the original full-size application windows.
     let backdrop = translucent_backdrop(frame, high_contrast).then_some([
@@ -442,12 +442,14 @@ fn contents(frame: &Frame, high_contrast: bool) -> Vec<Wanted> {
         visible: true,
     });
     let windows = frame.windows.iter().flat_map(|window| {
-        let border = frame.border.map(|border| {
-            let focused = border.window_id == window.window_id;
+        let border = has_border_slots.then(|| {
+            let focused = frame
+                .border
+                .filter(|border| border.window_id == window.window_id);
             Wanted {
                 source: Source::Border(window.window_id),
-                rect: if focused { border.rect } else { window.rect },
-                visible: focused,
+                rect: focused.map_or(window.rect, |border| border.rect),
+                visible: focused.is_some(),
             }
         });
         let tab_strip = frame
@@ -472,11 +474,10 @@ fn contents(frame: &Frame, high_contrast: bool) -> Vec<Wanted> {
         .into_iter()
         .flatten()
         .enumerate()
-        .filter(|&(_, rect)| rect.width > 0 && rect.height > 0)
         .map(|(side, rect)| Wanted {
             source: Source::Shade(side),
             rect,
-            visible: true,
+            visible: rect.width > 0 && rect.height > 0,
         });
     let labels = frame.workspace_labels.iter().map(|label| Wanted {
         source: Source::WorkspaceLabel(label.workspace_index),
@@ -561,7 +562,8 @@ mod tests {
     };
 
     fn sources(workspaces: &[usize], windows: &[u64]) -> Vec<Wanted> {
-        contents(&frame(workspaces, windows), false)
+        let f = frame(workspaces, windows);
+        contents(&f, false, f.border.is_some())
     }
 
     fn order_of(wanted: &[Wanted]) -> Vec<Source> {
@@ -597,13 +599,13 @@ mod tests {
     #[test]
     fn translucent_backdrop_stays_behind_windows_and_high_contrast_stays_opaque() {
         let mut frame = frame(&[0], &[1, 2]);
-        let opaque = contents(&frame, false);
+        let opaque = contents(&frame, false, false);
         assert!(!opaque
             .iter()
             .any(|want| matches!(want.source, Source::WallpaperBackdrop | Source::Backdrop)));
         for opacity in [0, 50] {
             frame.background_opacity = opacity;
-            let translucent = contents(&frame, false);
+            let translucent = contents(&frame, false, false);
             assert_eq!(
                 translucent[0],
                 Wanted {
@@ -622,12 +624,12 @@ mod tests {
             );
             assert_eq!(&translucent[2..], opaque.as_slice());
             assert_eq!(
-                contents(&frame, true),
-                contents(&frame_with_opacity(&frame, 255), true)
+                contents(&frame, true, false),
+                contents(&frame_with_opacity(&frame, 255), true, false)
             );
         }
         frame.background_opacity = 255;
-        assert_eq!(contents(&frame, false), opaque);
+        assert_eq!(contents(&frame, false, false), opaque);
     }
 
     #[test]
@@ -657,7 +659,7 @@ mod tests {
                 corner_radius: 8.0,
             },
         });
-        contents(&frame, false)
+        contents(&frame, false, true)
     }
 
     fn kept(old: &[Wanted], new: &[Wanted]) -> usize {
@@ -674,6 +676,10 @@ mod tests {
                 Source::Wallpaper(2),
                 Source::Window(7),
                 Source::Window(5),
+                Source::Shade(0),
+                Source::Shade(1),
+                Source::Shade(2),
+                Source::Shade(3),
             ]
         );
     }
@@ -682,7 +688,7 @@ mod tests {
     fn only_what_follows_a_change_of_order_is_registered_again() {
         let old = sources(&[0, 1], &[1, 2, 3]);
         assert_eq!(kept(&[], &old), 0);
-        assert_eq!(kept(&old, &old), 5);
+        assert_eq!(kept(&old, &old), 9);
         assert_eq!(kept(&old, &sources(&[0, 1], &[1, 2, 3, 4])), 5);
         assert_eq!(kept(&old, &sources(&[0, 1], &[1, 3, 2])), 3);
         assert_eq!(kept(&old, &sources(&[0, 1], &[2, 3])), 2);
@@ -703,6 +709,10 @@ mod tests {
                 Source::Border(2),
                 Source::Window(3),
                 Source::Border(3),
+                Source::Shade(0),
+                Source::Shade(1),
+                Source::Shade(2),
+                Source::Shade(3),
             ]
         );
         let visible_borders: Vec<_> = wanted
@@ -718,15 +728,21 @@ mod tests {
     #[test]
     fn moving_the_focus_keeps_all_slots_and_toggling_border_reregisters_from_first_window() {
         let plain = sources(&[0], &[1, 2, 3]);
-        assert_eq!(kept(&focused(2), &focused(2)), 7);
-        assert_eq!(kept(&focused(1), &focused(3)), 7);
-        assert_eq!(kept(&focused(3), &focused(2)), 7);
+        let hidden_borders = contents(&frame(&[0], &[1, 2, 3]), false, true);
+        assert_eq!(kept(&focused(2), &focused(2)), 11);
+        assert_eq!(kept(&focused(1), &focused(3)), 11);
+        assert_eq!(kept(&focused(3), &focused(2)), 11);
+        assert_eq!(kept(&focused(1), &hidden_borders), 11);
+        assert!(hidden_borders
+            .iter()
+            .filter(|w| matches!(w.source, Source::Border(_)))
+            .all(|w| !w.visible));
         assert_eq!(kept(&plain, &focused(3)), 2);
         assert_eq!(kept(&focused(1), &plain), 2);
     }
 
     #[test]
-    fn shade_sits_last_omits_empty_rects_and_is_skipped_in_high_contrast() {
+    fn shade_keeps_empty_slots_hidden_and_is_skipped_in_high_contrast() {
         let mut shaded = frame(&[0], &[1, 2]);
         let tabs = [2, 5].map(|window_id| StripTab {
             window_id,
@@ -760,8 +776,9 @@ mod tests {
                 corner_radius: 8.0,
             },
         });
+        let normal = contents(&shaded, false, true);
         assert_eq!(
-            order_of(&contents(&shaded, false)),
+            order_of(&normal),
             [
                 Source::Wallpaper(0),
                 Source::Window(1),
@@ -770,13 +787,25 @@ mod tests {
                 Source::Border(2),
                 Source::TabStrip(2),
                 Source::Shade(0),
+                Source::Shade(1),
                 Source::Shade(2),
                 Source::Shade(3),
             ]
         );
+        let shade_visibility: Vec<_> = normal
+            .iter()
+            .filter_map(|w| match w.source {
+                Source::Shade(side) => Some((side, w.visible)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shade_visibility,
+            [(0, true), (1, false), (2, true), (3, true)]
+        );
 
         assert_eq!(
-            order_of(&contents(&shaded, true)),
+            order_of(&contents(&shaded, true, true)),
             [
                 Source::Wallpaper(0),
                 Source::Window(1),
@@ -807,7 +836,7 @@ mod tests {
                     corner_radius: 8.0,
                 },
             });
-            contents(&f, false)
+            contents(&f, false, true)
         };
         let initial = shaded_frame(&[1, 2], 0);
         // Scroll: all slots kept.
@@ -857,7 +886,7 @@ mod tests {
                 rect: RECT,
                 size: (20, 20),
             });
-            contents(&frame, false)
+            contents(&frame, false, false)
         };
         assert_eq!(
             order_of(&showing(1)),
@@ -866,6 +895,10 @@ mod tests {
                 Source::Window(5),
                 Source::TabStrip(4),
                 Source::Window(3),
+                Source::Shade(0),
+                Source::Shade(1),
+                Source::Shade(2),
+                Source::Shade(3),
             ]
         );
         assert_eq!(kept(&showing(0), &showing(1)), 1);
@@ -895,7 +928,7 @@ mod tests {
                 rect: RECT,
                 size: (20, 20),
             });
-            order_of(&contents(&frame, false))
+            order_of(&contents(&frame, false, false))
         };
         // Float behind tabbed column: tab strip sits above the float.
         assert_eq!(
@@ -905,6 +938,10 @@ mod tests {
                 Source::Window(9),
                 Source::Window(4),
                 Source::TabStrip(4),
+                Source::Shade(0),
+                Source::Shade(1),
+                Source::Shade(2),
+                Source::Shade(3),
             ]
         );
         // Float in front of tabbed column: float covers the tab strip.
@@ -915,6 +952,10 @@ mod tests {
                 Source::Window(4),
                 Source::TabStrip(4),
                 Source::Window(9),
+                Source::Shade(0),
+                Source::Shade(1),
+                Source::Shade(2),
+                Source::Shade(3),
             ]
         );
     }
@@ -983,7 +1024,7 @@ mod tests {
         };
 
         let initial = labeled_frame(0, 0);
-        let normal = contents(&initial, false);
+        let normal = contents(&initial, false, false);
         assert_eq!(
             order_of(&normal),
             [
@@ -1000,7 +1041,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            order_of(&contents(&initial, true)),
+            order_of(&contents(&initial, true, false)),
             [
                 Source::Wallpaper(0),
                 Source::Wallpaper(4),
@@ -1011,7 +1052,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            kept(&normal, &contents(&labeled_frame(4, -200), false)),
+            kept(&normal, &contents(&labeled_frame(4, -200), false, false)),
             normal.len()
         );
         assert_eq!(fixed_crop(Source::WorkspaceLabel(0), RECT), None);
@@ -1036,8 +1077,12 @@ mod tests {
             f
         };
 
-        let before = contents(&with_labels([("1", 18), ("5", 18)]), false);
-        let after = contents(&with_labels([("1 web", 120), ("5 chat", 140)]), false);
+        let before = contents(&with_labels([("1", 18), ("5", 18)]), false, false);
+        let after = contents(
+            &with_labels([("1 web", 120), ("5 chat", 140)]),
+            false,
+            false,
+        );
         assert_eq!(kept(&before, &after), before.len());
         assert_eq!(order_of(&before), order_of(&after));
     }
@@ -1247,21 +1292,21 @@ mod tests {
         assert!(
             !delta.iter().any(|op| matches!(
                 op,
-                DwmThumbnailOp::Register { .. } | DwmThumbnailOp::Unregister { .. }
+                DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
             )),
             "focus move A->B must not register or unregister thumbnails: {delta:?}"
         );
         assert!(
             delta.iter().any(|op| matches!(
                 op,
-                DwmThumbnailOp::Update { handle, visible: false, .. } if *handle == border_a
+                DwmThumbnailOp::Update { handle, visible: false } if *handle == border_a
             )),
             "previous border A must be hidden"
         );
         assert!(
             delta.iter().any(|op| matches!(
                 op,
-                DwmThumbnailOp::Update { handle, visible: true, .. } if *handle == border_b
+                DwmThumbnailOp::Update { handle, visible: true } if *handle == border_b
             )),
             "new border B must be shown"
         );
@@ -1289,17 +1334,17 @@ mod tests {
         assert!(
             !delta.iter().any(|op| matches!(
                 op,
-                DwmThumbnailOp::Register { .. } | DwmThumbnailOp::Unregister { .. }
+                DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
             )),
             "focus move B->C must not register or unregister thumbnails: {delta:?}"
         );
         assert!(delta.iter().any(|op| matches!(
             op,
-            DwmThumbnailOp::Update { handle, visible: false, .. } if *handle == border_b
+            DwmThumbnailOp::Update { handle, visible: false } if *handle == border_b
         )));
         assert!(delta.iter().any(|op| matches!(
             op,
-            DwmThumbnailOp::Update { handle, visible: true, .. } if *handle == border_c
+            DwmThumbnailOp::Update { handle, visible: true } if *handle == border_c
         )));
         assert!(
             !delta.iter().any(|op| matches!(
@@ -1326,7 +1371,7 @@ mod tests {
         );
         assert!(delta.iter().all(|op| !matches!(
             op,
-            DwmThumbnailOp::Register { .. } | DwmThumbnailOp::Unregister { .. }
+            DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
         )));
         assert!(
             !delta.iter().any(|op| matches!(
@@ -1337,8 +1382,181 @@ mod tests {
         );
         assert!(delta.iter().any(|op| matches!(
             op,
-            DwmThumbnailOp::Update { handle, visible: true, .. } if *handle == border_c
+            DwmThumbnailOp::Update { handle, visible: true } if *handle == border_c
         )));
+
+        thumbnails.clear();
+    }
+
+    #[test]
+    fn clearing_border_temporarily_keeps_border_slots_without_reregistration() {
+        use crate::window_ops::{self, DwmThumbnailOp};
+
+        let _ops = window_ops::isolate_current_thread();
+        let overlay = DummyWindow::new();
+        let win_a = DummyWindow::new();
+        let win_b = DummyWindow::new();
+        let windows = [win_a.id(), win_b.id()];
+
+        let mut thumbnails = Thumbnails::new(overlay.0 .0 as isize);
+        thumbnails.open(Rect::new(0, 0, 200, 100));
+
+        let mut vsyncs = 0usize;
+        thumbnails.draw(
+            &shaded_frame_with_windows(&windows, win_a.id(), 10),
+            false,
+            || vsyncs += 1,
+        );
+        assert_eq!(vsyncs, 0);
+
+        let handles = slot_handles(&thumbnails);
+        let border_a = handles[&Source::Border(win_a.id())];
+        let border_b = handles[&Source::Border(win_b.id())];
+
+        // Move focus to an empty workspace / borderless window (border = None).
+        let before = window_ops::dwm_thumbnail_ops_log().len();
+        let mut borderless = shaded_frame_with_windows(&windows, win_a.id(), 10);
+        borderless.border = None;
+        thumbnails.draw(&borderless, true, || vsyncs += 1);
+        let delta = &window_ops::dwm_thumbnail_ops_log()[before..];
+        assert_eq!(vsyncs, 0, "clearing border must not wait for extra vsync");
+        assert!(
+            !delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
+            )),
+            "clearing border must not register or unregister thumbnails: {delta:?}"
+        );
+        assert!(
+            delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Update { handle, visible: false } if *handle == border_a
+            )),
+            "previous border A must be hidden when border becomes None"
+        );
+        assert!(
+            !delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Update { handle, .. } if *handle == border_b
+            )),
+            "already-hidden border B must not be updated"
+        );
+
+        // Move focus back to bordered window B.
+        let before = window_ops::dwm_thumbnail_ops_log().len();
+        thumbnails.draw(
+            &shaded_frame_with_windows(&windows, win_b.id(), 10),
+            true,
+            || vsyncs += 1,
+        );
+        let delta = &window_ops::dwm_thumbnail_ops_log()[before..];
+        assert_eq!(vsyncs, 0, "restoring border must not wait for extra vsync");
+        assert!(
+            !delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
+            )),
+            "restoring border must not register or unregister thumbnails: {delta:?}"
+        );
+        assert!(
+            delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Update { handle, visible: true } if *handle == border_b
+            )),
+            "new border B must be shown"
+        );
+        assert!(
+            !delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Update { handle, .. } if *handle == border_a
+            )),
+            "already-hidden border A must not be updated"
+        );
+
+        thumbnails.clear();
+    }
+
+    #[test]
+    fn open_and_close_shade_transitions_do_not_reregister_with_labels() {
+        use crate::window_ops::{self, DwmThumbnailOp};
+
+        let _ops = window_ops::isolate_current_thread();
+        let overlay = DummyWindow::new();
+        let win_a = DummyWindow::new();
+        let windows = [win_a.id()];
+
+        let mut thumbnails = Thumbnails::new(overlay.0 .0 as isize);
+        thumbnails.open(Rect::new(0, 0, 200, 100));
+
+        let mut empty_shade = shaded_frame_with_windows(&windows, win_a.id(), 10);
+        empty_shade.shade = [Rect::new(0, 0, 0, 0); 4];
+        empty_shade.workspace_labels.push(WorkspaceLabelFrame {
+            workspace_index: 0,
+            label: "1".to_string(),
+            rect: Rect::new(10, 0, 18, 20),
+            font_px: 14,
+            active: true,
+        });
+
+        let mut vsyncs = 0usize;
+        thumbnails.draw(&empty_shade, false, || vsyncs += 1);
+        assert_eq!(vsyncs, 0);
+
+        let handles = slot_handles(&thumbnails);
+        for side in 0..4 {
+            assert!(
+                handles.contains_key(&Source::Shade(side)),
+                "shade slot {side} must be registered even when initially empty"
+            );
+        }
+        assert!(handles.contains_key(&Source::WorkspaceLabel(0)));
+
+        // Open zoom introduces non-empty shade rects in front of the label.
+        let before = window_ops::dwm_thumbnail_ops_log().len();
+        let mut with_shade = empty_shade.clone();
+        with_shade.shade = [
+            Rect::new(0, 0, 200, 10),
+            Rect::new(0, 90, 200, 10),
+            Rect::new(0, 10, 10, 80),
+            Rect::new(190, 10, 10, 80),
+        ];
+        thumbnails.draw(&with_shade, true, || vsyncs += 1);
+        let delta = &window_ops::dwm_thumbnail_ops_log()[before..];
+        assert_eq!(vsyncs, 0, "shade appearing must not wait for extra vsync");
+        assert!(
+            !delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
+            )),
+            "shade appearing must not register or unregister thumbnails: {delta:?}"
+        );
+        for side in 0..4 {
+            let shade_h = handles[&Source::Shade(side)];
+            assert!(delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Update { handle, visible: true } if *handle == shade_h
+            )));
+        }
+
+        // Close zoom shrinks all shade rects back to empty.
+        let before = window_ops::dwm_thumbnail_ops_log().len();
+        thumbnails.draw(&empty_shade, true, || vsyncs += 1);
+        let delta = &window_ops::dwm_thumbnail_ops_log()[before..];
+        assert_eq!(vsyncs, 0, "shade shrinking must not wait for extra vsync");
+        assert!(
+            !delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Register | DwmThumbnailOp::Unregister { .. }
+            )),
+            "shade shrinking must not register or unregister thumbnails: {delta:?}"
+        );
+        for side in 0..4 {
+            let shade_h = handles[&Source::Shade(side)];
+            assert!(delta.iter().any(|op| matches!(
+                op,
+                DwmThumbnailOp::Update { handle, visible: false } if *handle == shade_h
+            )));
+        }
 
         thumbnails.clear();
     }
@@ -1396,18 +1614,18 @@ mod tests {
         // any thumbnail update or unregistration.
         let first_non_register = delta
             .iter()
-            .position(|op| !matches!(op, DwmThumbnailOp::Register { .. }))
+            .position(|op| !matches!(op, DwmThumbnailOp::Register))
             .expect("expected updates/unregisters after registers");
         assert!(
             delta[..first_non_register]
                 .iter()
-                .all(|op| matches!(op, DwmThumbnailOp::Register { .. })),
+                .all(|op| matches!(op, DwmThumbnailOp::Register)),
             "all registrations must finish first"
         );
         assert!(
             !delta[first_non_register..]
                 .iter()
-                .any(|op| matches!(op, DwmThumbnailOp::Register { .. })),
+                .any(|op| matches!(op, DwmThumbnailOp::Register)),
             "no registration may happen after handover begins: {delta:?}"
         );
         assert_eq!(
@@ -1426,7 +1644,7 @@ mod tests {
                 .position(|op| {
                     matches!(
                         op,
-                        DwmThumbnailOp::Update { handle, visible: true, .. } if *handle == new_h
+                        DwmThumbnailOp::Update { handle, visible: true } if *handle == new_h
                     )
                 })
                 .expect("new shade must be shown");
@@ -1435,7 +1653,7 @@ mod tests {
                 .position(|op| {
                     matches!(
                         op,
-                        DwmThumbnailOp::Update { handle, visible: false, .. } if *handle == old_h
+                        DwmThumbnailOp::Update { handle, visible: false } if *handle == old_h
                     )
                 })
                 .expect("old shade must be hidden");
@@ -1464,14 +1682,14 @@ mod tests {
                 .position(|op| {
                     matches!(
                         op,
-                        DwmThumbnailOp::Update { handle, visible: true, .. } if *handle == new_h
+                        DwmThumbnailOp::Update { handle, visible: true } if *handle == new_h
                     )
                 })
                 .expect("new window thumbnail must be shown");
             let hide_old = delta.iter().position(|op| {
                 matches!(
                     op,
-                    DwmThumbnailOp::Update { handle, visible: false, .. } if *handle == old_h
+                    DwmThumbnailOp::Update { handle, visible: false } if *handle == old_h
                 )
             });
             let unreg_old = delta
@@ -1500,7 +1718,7 @@ mod tests {
         assert!(
             !delta.iter().any(|op| matches!(
                 op,
-                DwmThumbnailOp::Update { handle, visible: true, .. } if *handle == new_border_a
+                DwmThumbnailOp::Update { handle, visible: true } if *handle == new_border_a
             )),
             "unfocused replacement border must not be shown"
         );
@@ -1509,7 +1727,7 @@ mod tests {
             .position(|op| {
                 matches!(
                     op,
-                    DwmThumbnailOp::Update { handle, visible: false, .. } if *handle == old_border_a
+                    DwmThumbnailOp::Update { handle, visible: false } if *handle == old_border_a
                 )
             })
             .expect("old visible border A must be hidden during handover");

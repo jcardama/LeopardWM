@@ -33,22 +33,12 @@ struct Recorder {
     thread_filter: Option<std::thread::ThreadId>,
 }
 
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DwmThumbnailOp {
-    Register {
-        dest: isize,
-        source: isize,
-        handle: isize,
-    },
-    Update {
-        handle: isize,
-        visible: bool,
-        opacity: Option<u8>,
-    },
-    Unregister {
-        handle: isize,
-    },
+    Register,
+    Update { handle: isize, visible: bool },
+    Unregister { handle: isize },
 }
 
 /// Aggregated Win32 window-operation counters partitioned by target process ownership.
@@ -545,13 +535,14 @@ pub(crate) fn record_shell_taskbar_op() {
 }
 
 #[inline]
-pub(crate) fn record_dwm_thumbnail_op() {
-    with_recorder(|state| state.dwm_thumbnail_ops += 1);
-}
-
-#[cfg(test)]
-pub(crate) fn record_dwm_thumbnail_event(event: DwmThumbnailOp) {
-    with_recorder(|state| state.dwm_thumbnail_log.push(event));
+pub(crate) fn record_dwm_thumbnail_op(
+    #[cfg_attr(not(test), allow(unused_variables))] op: DwmThumbnailOp,
+) {
+    with_recorder(|state| {
+        state.dwm_thumbnail_ops += 1;
+        #[cfg(test)]
+        state.dwm_thumbnail_log.push(op);
+    });
 }
 
 #[cfg(test)]
@@ -734,8 +725,8 @@ mod tests {
 
         // Subsystem counters
         record_shell_taskbar_op();
-        record_dwm_thumbnail_op();
-        record_dwm_thumbnail_op();
+        record_dwm_thumbnail_op(DwmThumbnailOp::Register);
+        record_dwm_thumbnail_op(DwmThumbnailOp::Unregister { handle: 1 });
         record_snapshot_capture();
 
         let snap = snapshot();

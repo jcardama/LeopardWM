@@ -319,7 +319,8 @@ impl Overlay {
         let now = Instant::now();
         let start = scene_at(now).frame(now);
         self.thumbnails.open(work_area);
-        self.thumbnails.draw(&start, false, wait_for_vsync);
+        self.thumbnails
+            .draw(&start, earlier.is_some(), wait_for_vsync);
         self.put_on_screen(work_area, model);
         wait_for_vsync();
 
