@@ -7,7 +7,7 @@ use leopardwm_core_layout::{Rect, WindowId};
 use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
 use super::camera::Frame;
-use super::picture::{workspace_label_style, Picture, Subject, WorkspaceLabelSubject};
+use super::picture::{workspace_label_style, LabelPlate, Picture, Subject, WorkspaceLabelSubject};
 use super::StripTabs;
 use crate::placement::frame_rect_to_visible_rect;
 use crate::thumbnail::{self, ThumbnailHandle};
@@ -91,6 +91,7 @@ pub(super) struct Thumbnails {
     /// Pictures the open overlay has needed so far, `None` for those whose
     /// window could not be created.
     pictures: HashMap<Source, Option<Picture>>,
+    scale_factor: f64,
     high_contrast: bool,
 }
 
@@ -105,6 +106,7 @@ impl Thumbnails {
             reregister_from: usize::MAX,
             failed: HashSet::new(),
             pictures: HashMap::new(),
+            scale_factor: 1.0,
             high_contrast: false,
         }
     }
@@ -114,6 +116,7 @@ impl Thumbnails {
         self.desktop = unsafe { GetShellWindow() }.0 as WindowId;
         self.work_area = work_area;
         self.wallpaper_crop = wallpaper_crop(work_area, thumbnail::virtual_screen_origin());
+        self.scale_factor = monitor_scale_factor(work_area);
         self.failed.clear();
         self.slots.retain(|slot| slot.handle.is_some());
         self.reregister_from = usize::MAX;
@@ -230,12 +233,15 @@ impl Thumbnails {
                 Subject::Shade(frame.backdrop_bgr),
             );
         }
+        let plate = translucent_backdrop(frame, high_contrast)
+            .then(|| LabelPlate::new(frame.backdrop_bgr, self.scale_factor));
         for label in &frame.workspace_labels {
             let style = workspace_label_style(label.active, frame.backdrop_bgr, high_contrast);
             let subject = Subject::WorkspaceLabel(WorkspaceLabelSubject {
                 text: label.label.clone(),
                 font_px: label.font_px,
                 style,
+                plate,
             });
             self.paint(
                 Source::WorkspaceLabel(label.workspace_index),
@@ -904,5 +910,62 @@ mod tests {
             before.iter().map(|s| s.0).collect::<Vec<_>>(),
             after.iter().map(|s| s.0).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn cached_workspace_label_repaints_across_opacity_and_high_contrast_changes() {
+        let _ops = crate::window_ops::isolate_current_thread();
+        let label_paints = || {
+            crate::window_ops::snapshot()
+                .sites
+                .into_iter()
+                .filter(|site| site.site == "overview_strip::label_paint")
+                .map(|site| site.counters.raw_api_calls)
+                .sum::<u64>()
+        };
+        let mut thumbnails = Thumbnails::new(0);
+        thumbnails.open(Rect::new(0, 0, 200, 100));
+        let mut f = frame(&[0], &[1]);
+        f.backdrop_bgr = 0x262626;
+        f.workspace_labels.push(WorkspaceLabelFrame {
+            workspace_index: 0,
+            label: "1".to_string(),
+            rect: Rect::new(0, 0, 18, 27),
+            font_px: 20,
+            active: true,
+        });
+
+        let start = label_paints();
+        f.background_opacity = OPAQUE;
+        thumbnails.paint_pictures(&f, false);
+        assert_eq!(label_paints(), start + 1);
+
+        // Unchanged opaque frame stays cached.
+        thumbnails.paint_pictures(&f, false);
+        assert_eq!(label_paints(), start + 1);
+
+        // Switching opaque -> translucent must repaint the cached label with its plate.
+        f.background_opacity = 120;
+        thumbnails.paint_pictures(&f, false);
+        assert_eq!(label_paints(), start + 2);
+
+        // Switching between two translucent opacities with the same backdrop stays cached.
+        f.background_opacity = 50;
+        thumbnails.paint_pictures(&f, false);
+        assert_eq!(label_paints(), start + 2);
+
+        // Switching translucent -> opaque must repaint to drop the plate.
+        f.background_opacity = OPAQUE;
+        thumbnails.paint_pictures(&f, false);
+        assert_eq!(label_paints(), start + 3);
+
+        // Switching translucent -> high contrast drops the plate and repaints.
+        f.background_opacity = 120;
+        thumbnails.paint_pictures(&f, false);
+        assert_eq!(label_paints(), start + 4);
+        thumbnails.paint_pictures(&f, true);
+        assert_eq!(label_paints(), start + 5);
+
+        thumbnails.clear();
     }
 }
