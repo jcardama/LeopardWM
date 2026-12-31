@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Features
 
+- **The strip overview now respects `background_opacity`.** Values from 0 to 255 tint over the desktop wallpaper, with workspace labels on opaque `backdrop_color` pills. The strip stays opaque by default and in high-contrast mode. Thanks to @vkravets for the contribution. (#279)
 - **A window rule can now make a window smaller than its app allows.** Set `ignore_min_size = true` on a rule, or turn on **Ignore minimum size** in that rule's options in Settings, and tiled windows such as Discord fit their column instead of overflowing it. Parts of some apps may be cut off. Off by default. (#261)
 
 ### Fixes
