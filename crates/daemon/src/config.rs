@@ -96,7 +96,9 @@ pub struct OverviewConfig {
     /// How overview cards render their body. Grid layout only.
     pub render: OverviewRender,
     /// Background tint opacity (0–255); omitted preserves the grid mode's
-    /// default or the strip's opaque background. Strip previews stay opaque.
+    /// default or the strip's opaque background. In strip layout, 0 adds no
+    /// background tint, the area outside the current view stays dimmed with
+    /// `backdrop_color`, and previews stay opaque.
     pub background_opacity: Option<u8>,
     /// Show the overview on every connected monitor simultaneously instead of
     /// only the focused monitor. Grid layout only.
