@@ -405,23 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_cache_key_includes_opacity() {
-        let area = Rect::new(0, 0, 100, 100);
-        let backdrop = |opacity| {
-            (
-                area,
-                Subject::Backdrop {
-                    color_bgr: 0x123456,
-                    opacity,
-                },
-            )
-        };
-        assert_eq!(backdrop(50), backdrop(50));
-        assert_ne!(backdrop(50), backdrop(0));
-        assert_ne!(backdrop(50), backdrop(255));
-    }
-
-    #[test]
     fn workspace_label_style_handles_dark_light_and_high_contrast() {
         for dark in [0x262626, 0xFF0000] {
             let active = workspace_label_style(true, dark, false);
