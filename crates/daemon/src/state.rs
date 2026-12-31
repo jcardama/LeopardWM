@@ -636,6 +636,16 @@ pub(crate) struct AppState {
     /// column widths and shift partially-visible windows. Reset after the
     /// settle handler runs.
     pub(crate) display_change_needs_full: bool,
+    /// True while the console displays are powered off (`GUID_CONSOLE_DISPLAY_STATE == 0`).
+    /// Display-change reconciliation is deferred until the displays power back on so
+    /// transient DisplayPort/HDMI disconnects during standby do not migrate or reset layouts.
+    pub(crate) display_powered_off: bool,
+    /// True while the interactive Windows session is locked (`WTS_SESSION_LOCK`).
+    /// Display-change reconciliation is deferred until unlock.
+    pub(crate) session_locked: bool,
+    /// Set when a display or work-area change arrived (or was pending) while
+    /// `display_reconcile_deferred()` was true.
+    pub(crate) display_change_deferred: bool,
     pub(crate) drag_state: Option<DragState>,
     /// HWND being actively resized via border drag (not title bar move).
     /// Set on MoveSizeStart when cursor is on resize border, cleared on MoveSizeEnd.
@@ -1104,6 +1114,12 @@ pub(crate) struct StateSnapshot {
 }
 
 impl AppState {
+    /// Whether display-change reconciliation is currently deferred because the
+    /// displays are powered off or the Windows session is locked.
+    pub(crate) fn display_reconcile_deferred(&self) -> bool {
+        self.display_powered_off || self.session_locked
+    }
+
     pub(crate) fn placement_platform_config(&self) -> PlatformConfig {
         let mut config = self.platform_config.clone();
         config.monitor_rects = self.monitors.values().map(|monitor| monitor.rect).collect();
@@ -1255,6 +1271,9 @@ impl AppState {
             display_change_apply_retry_generation: 0,
             display_change_apply_retry_used: false,
             display_change_needs_full: false,
+            display_powered_off: false,
+            session_locked: false,
+            display_change_deferred: false,
             drag_state: None,
             resize_hwnd: None,
             last_resize_hint_update: None,

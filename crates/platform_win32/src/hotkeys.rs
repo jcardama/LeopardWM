@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
     PostThreadMessageW, RegisterClassW, UnregisterClassW, MSG, WM_USER, WM_WTSSESSION_CHANGE,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WTS_CONSOLE_CONNECT,
-    WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+    WTS_REMOTE_CONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 /// Window message asking whether an interactive session may end.
@@ -45,10 +45,30 @@ const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 
-#[derive(Debug, Clone, Copy)]
+const GUID_ACDC_POWER_SOURCE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+const GUID_POWER_SAVING_STATUS: windows::core::GUID =
+    windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+/// Console display power state (`0 = off`, `1 = on`, `2 = dimmed`).
+const GUID_CONSOLE_DISPLAY_STATE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspendResumeEvent {
     Suspend,
     Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayPowerEvent {
+    Off,
+    On,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLockEvent {
+    Locked,
+    Unlocked,
 }
 
 thread_local! {
@@ -56,6 +76,12 @@ thread_local! {
 }
 
 static SUSPEND_RESUME_SENDER: std::sync::Mutex<Option<mpsc::Sender<SuspendResumeEvent>>> =
+    std::sync::Mutex::new(None);
+
+static DISPLAY_POWER_SENDER: std::sync::Mutex<Option<mpsc::Sender<DisplayPowerEvent>>> =
+    std::sync::Mutex::new(None);
+
+static SESSION_LOCK_SENDER: std::sync::Mutex<Option<mpsc::Sender<SessionLockEvent>>> =
     std::sync::Mutex::new(None);
 
 /// Unique identifier for a registered hotkey.
@@ -490,6 +516,31 @@ pub fn set_suspend_resume_sender(
     Ok(())
 }
 
+/// Register a sender for console display power-state notifications
+/// (`GUID_CONSOLE_DISPLAY_STATE`).
+///
+/// The system-event window forwards display off/on transitions through this
+/// sender. Call this before `register_system_events`.
+pub fn set_display_power_sender(sender: mpsc::Sender<DisplayPowerEvent>) -> Result<(), Win32Error> {
+    let mut guard = DISPLAY_POWER_SENDER.lock().map_err(|_| {
+        Win32Error::HookInstallFailed("Display power sender mutex poisoned".to_string())
+    })?;
+    *guard = Some(sender);
+    Ok(())
+}
+
+/// Register a sender for interactive session lock/unlock events.
+///
+/// The system-event window forwards `WM_WTSSESSION_CHANGE` lock/unlock
+/// notifications through this sender. Call this before `register_system_events`.
+pub fn set_session_lock_sender(sender: mpsc::Sender<SessionLockEvent>) -> Result<(), Win32Error> {
+    let mut guard = SESSION_LOCK_SENDER.lock().map_err(|_| {
+        Win32Error::HookInstallFailed("Session lock sender mutex poisoned".to_string())
+    })?;
+    *guard = Some(sender);
+    Ok(())
+}
+
 /// Close daemon-owned forwarding channels only at final shutdown, not window recreation.
 pub fn clear_system_event_senders() {
     DISPLAY_CHANGE_SENDER
@@ -497,6 +548,14 @@ pub fn clear_system_event_senders() {
         .unwrap_or_else(|e| e.into_inner())
         .take();
     SUSPEND_RESUME_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    DISPLAY_POWER_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    SESSION_LOCK_SENDER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
@@ -530,17 +589,12 @@ use windows::Win32::System::Power::{
 };
 
 struct PowerSettingRegistrations {
-    handles: [Option<windows::Win32::System::Power::HPOWERNOTIFY>; 2],
+    handles: [Option<windows::Win32::System::Power::HPOWERNOTIFY>; 3],
 }
 
 impl PowerSettingRegistrations {
     unsafe fn register(hwnd: HWND) -> Self {
         use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
-
-        const GUID_ACDC_POWER_SOURCE: windows::core::GUID =
-            windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
-        const GUID_POWER_SAVING_STATUS: windows::core::GUID =
-            windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
 
         let recipient = windows::Win32::Foundation::HANDLE(hwnd.0);
         let register = |guid: &windows::core::GUID, name: &str| match register_power_setting(
@@ -558,6 +612,7 @@ impl PowerSettingRegistrations {
             handles: [
                 register(&GUID_ACDC_POWER_SOURCE, "GUID_ACDC_POWER_SOURCE"),
                 register(&GUID_POWER_SAVING_STATUS, "GUID_POWER_SAVING_STATUS"),
+                register(&GUID_CONSOLE_DISPLAY_STATE, "GUID_CONSOLE_DISPLAY_STATE"),
             ],
         }
     }
@@ -581,12 +636,13 @@ mod power_setting_test_api {
     };
     use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
 
-    const SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
-    const SAVER: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+    const SOURCE: GUID = super::GUID_ACDC_POWER_SOURCE;
+    const SAVER: GUID = super::GUID_POWER_SAVING_STATUS;
+    const DISPLAY_STATE: GUID = super::GUID_CONSOLE_DISPLAY_STATE;
 
     struct Fixture {
-        success: [bool; 2],
-        handles: [isize; 2],
+        success: [bool; 3],
+        handles: [isize; 3],
         requested: Vec<GUID>,
         unregistered: Vec<isize>,
     }
@@ -608,9 +664,11 @@ mod power_setting_test_api {
             fixture.requested.push(guid);
             let index = if guid == SOURCE {
                 0
-            } else {
-                assert_eq!(guid, SAVER);
+            } else if guid == SAVER {
                 1
+            } else {
+                assert_eq!(guid, DISPLAY_STATE);
+                2
             };
             if fixture.success[index] {
                 Ok(HPOWERNOTIFY(fixture.handles[index]))
@@ -636,18 +694,23 @@ mod power_setting_test_api {
     #[test]
     fn power_notification_registrations_release_each_success_once() {
         for (cycle, success) in [
-            [true, false],
-            [false, true],
-            [true, true],
-            [false, false],
-            [true, true],
-            [true, false],
-            [false, true],
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+            [true, true, true],
+            [false, false, false],
+            [true, true, false],
+            [true, false, true],
+            [false, true, true],
         ]
         .into_iter()
         .enumerate()
         {
-            let handles = [cycle as isize * 2 + 1, cycle as isize * 2 + 2];
+            let handles = [
+                cycle as isize * 3 + 1,
+                cycle as isize * 3 + 2,
+                cycle as isize * 3 + 3,
+            ];
             FIXTURE.with_borrow_mut(|fixture| {
                 *fixture = Some(Fixture {
                     success,
@@ -665,9 +728,10 @@ mod power_setting_test_api {
             drop(registrations);
 
             let fixture = FIXTURE.with_borrow_mut(|fixture| fixture.take().unwrap());
-            assert_eq!(fixture.requested.len(), 2, "cycle {cycle}");
+            assert_eq!(fixture.requested.len(), 3, "cycle {cycle}");
             assert!(fixture.requested.contains(&SOURCE), "cycle {cycle}");
             assert!(fixture.requested.contains(&SAVER), "cycle {cycle}");
+            assert!(fixture.requested.contains(&DISPLAY_STATE), "cycle {cycle}");
             let expected: Vec<_> = handles
                 .into_iter()
                 .zip(success)
@@ -847,6 +911,29 @@ fn forget_missed_releases() {
     crate::user_press::cancel_active_modifier_drag();
 }
 
+/// Extract a console display power transition from a `PBT_POWERSETTINGCHANGE`
+/// `lparam` pointing to a `POWERBROADCAST_SETTING` struct.
+fn parse_display_power_setting(
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> Option<DisplayPowerEvent> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    let setting =
+        unsafe { &*(lparam.0 as *const windows::Win32::System::Power::POWERBROADCAST_SETTING) };
+    if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE
+        || (setting.DataLength as usize) < std::mem::size_of::<u32>()
+    {
+        return None;
+    }
+    let state = unsafe { std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>()) };
+    match state {
+        0 => Some(DisplayPowerEvent::Off),
+        1 | 2 => Some(DisplayPowerEvent::On),
+        _ => None,
+    }
+}
+
 pub(crate) fn sysevent_window_proc_inner(
     hwnd: HWND,
     msg: u32,
@@ -898,12 +985,32 @@ pub(crate) fn sysevent_window_proc_inner(
             }
             windows::Win32::Foundation::LRESULT(0)
         }
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK as usize => {
+            tracing::info!("Session locked (WTS_SESSION_LOCK)");
+            let guard = SESSION_LOCK_SENDER
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            if let Some(sender) = guard.as_ref() {
+                let _ = sender.send(SessionLockEvent::Locked);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         WM_WTSSESSION_CHANGE
             if wparam.0 == WTS_SESSION_UNLOCK as usize
                 || wparam.0 == WTS_CONSOLE_CONNECT as usize
                 || wparam.0 == WTS_REMOTE_CONNECT as usize =>
         {
+            tracing::info!(
+                "Session unlocked/connected (WM_WTSSESSION_CHANGE={})",
+                wparam.0
+            );
             forget_missed_releases();
+            let guard = SESSION_LOCK_SENDER
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            if let Some(sender) = guard.as_ref() {
+                let _ = sender.send(SessionLockEvent::Unlocked);
+            }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -926,6 +1033,20 @@ pub(crate) fn sysevent_window_proc_inner(
                 }
                 windows::Win32::Foundation::LRESULT(1)
             } else if wparam.0 == PBT_POWERSETTINGCHANGE {
+                if let Some(display_event) = parse_display_power_setting(lparam) {
+                    tracing::info!(
+                        "Console display power state changed: {:?}",
+                        display_event
+                    );
+                    let guard = DISPLAY_POWER_SENDER
+                        .lock()
+                        .unwrap_or_else(recover_poisoned_mutex);
+                    if let Some(sender) = guard.as_ref() {
+                        let _ = sender.send(display_event);
+                    }
+                    return windows::Win32::Foundation::LRESULT(1);
+                }
+
                 let on_battery_or_saver = crate::system::is_on_battery_or_power_saver();
                 tracing::debug!(
                     "Power state changed: on_battery_or_saver={}",
@@ -1346,15 +1467,27 @@ mod tests {
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .take();
+        let display_power_previous = DISPLAY_POWER_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .take();
+        let session_lock_previous = SESSION_LOCK_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .take();
         let power_previous = POWER_STATE_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .take();
         let (display_tx, display_rx) = mpsc::channel();
         let (suspend_tx, suspend_rx) = mpsc::channel();
+        let (display_power_tx, display_power_rx) = mpsc::channel();
+        let (session_lock_tx, session_lock_rx) = mpsc::channel();
         let (power_tx, power_rx) = mpsc::channel();
         set_display_change_sender(display_tx).unwrap();
         set_suspend_resume_sender(suspend_tx).unwrap();
+        set_display_power_sender(display_power_tx).unwrap();
+        set_session_lock_sender(session_lock_tx).unwrap();
         set_power_state_sender(power_tx).unwrap();
 
         clear_system_event_senders();
@@ -1362,6 +1495,8 @@ mod tests {
         let bound = std::time::Duration::from_secs(1);
         let display = display_rx.recv_timeout(bound);
         let suspend = suspend_rx.recv_timeout(bound);
+        let display_power = display_power_rx.recv_timeout(bound);
+        let session_lock = session_lock_rx.recv_timeout(bound);
         let power = power_rx.recv_timeout(bound);
         *DISPLAY_CHANGE_SENDER
             .lock()
@@ -1369,12 +1504,127 @@ mod tests {
         *SUSPEND_RESUME_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = suspend_previous;
+        *DISPLAY_POWER_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = display_power_previous;
+        *SESSION_LOCK_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = session_lock_previous;
         *POWER_STATE_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = power_previous;
         assert_eq!(display.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
         assert_eq!(suspend.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(
+            display_power.unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
+        assert_eq!(
+            session_lock.unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
         assert_eq!(power.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
+    }
+
+    #[test]
+    fn display_power_setting_change_forwards_off_on_and_dimmed() {
+        #[repr(C)]
+        struct SettingPayload {
+            header: windows::Win32::System::Power::POWERBROADCAST_SETTING,
+            tail: [u8; 3],
+        }
+
+        let _guard = HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        let display_power_previous = DISPLAY_POWER_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .take();
+        let power_previous = POWER_STATE_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .take();
+        let (display_tx, display_rx) = mpsc::channel();
+        let (power_tx, power_rx) = mpsc::channel();
+        set_display_power_sender(display_tx).unwrap();
+        set_power_state_sender(power_tx).unwrap();
+
+        let send_setting = |guid: windows::core::GUID, value: u32, data_len: u32| {
+            let bytes = value.to_ne_bytes();
+            let payload = SettingPayload {
+                header: windows::Win32::System::Power::POWERBROADCAST_SETTING {
+                    PowerSetting: guid,
+                    DataLength: data_len,
+                    Data: [bytes[0]],
+                },
+                tail: [bytes[1], bytes[2], bytes[3]],
+            };
+            sysevent_window_proc_inner(
+                HWND::default(),
+                WM_POWERBROADCAST,
+                windows::Win32::Foundation::WPARAM(PBT_POWERSETTINGCHANGE),
+                windows::Win32::Foundation::LPARAM(&payload as *const SettingPayload as isize),
+            );
+        };
+
+        send_setting(GUID_CONSOLE_DISPLAY_STATE, 0, 4);
+        send_setting(GUID_CONSOLE_DISPLAY_STATE, 1, 4);
+        send_setting(GUID_CONSOLE_DISPLAY_STATE, 2, 4);
+        assert_eq!(display_rx.try_recv().unwrap(), DisplayPowerEvent::Off);
+        assert_eq!(display_rx.try_recv().unwrap(), DisplayPowerEvent::On);
+        assert_eq!(display_rx.try_recv().unwrap(), DisplayPowerEvent::On);
+        assert!(display_rx.try_recv().is_err());
+        assert!(power_rx.try_recv().is_err());
+
+        // Other power settings still route to the battery/power-saver sender.
+        send_setting(GUID_ACDC_POWER_SOURCE, 0, 4);
+        assert!(display_rx.try_recv().is_err());
+        assert!(power_rx.try_recv().is_ok());
+
+        *DISPLAY_POWER_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = display_power_previous;
+        *POWER_STATE_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = power_previous;
+    }
+
+    #[test]
+    fn session_lock_messages_forward_locked_and_unlocked() {
+        let _guard = HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        let previous = SESSION_LOCK_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .take();
+        let (tx, rx) = mpsc::channel();
+        set_session_lock_sender(tx).unwrap();
+
+        for kind in [
+            WTS_SESSION_LOCK as usize,
+            WTS_SESSION_UNLOCK as usize,
+            WTS_CONSOLE_CONNECT as usize,
+            WTS_REMOTE_CONNECT as usize,
+        ] {
+            sysevent_window_proc_inner(
+                HWND::default(),
+                WM_WTSSESSION_CHANGE,
+                windows::Win32::Foundation::WPARAM(kind),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+
+        assert_eq!(rx.try_recv().unwrap(), SessionLockEvent::Locked);
+        assert_eq!(rx.try_recv().unwrap(), SessionLockEvent::Unlocked);
+        assert_eq!(rx.try_recv().unwrap(), SessionLockEvent::Unlocked);
+        assert_eq!(rx.try_recv().unwrap(), SessionLockEvent::Unlocked);
+        assert!(rx.try_recv().is_err());
+
+        *SESSION_LOCK_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = previous;
     }
 
     #[test]
