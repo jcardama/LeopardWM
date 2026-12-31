@@ -170,6 +170,12 @@ fn register_to(dest: HWND, wid: WindowId, host_z: bool) -> Result<ThumbnailHandl
             "DwmRegisterThumbnail returned null handle".into(),
         ));
     }
+    #[cfg(test)]
+    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Register {
+        dest: dest.0 as isize,
+        source: source.0 as isize,
+        handle: raw,
+    });
     // Serialize the balance update with the z-order side effect so a
     // concurrent unregister can't sneak its set_topmost(false) in
     // between our increment and our set_topmost(true).
@@ -248,6 +254,42 @@ pub fn update_cropped(
         fSourceClientAreaOnly: BOOL::from(false),
     };
     crate::window_ops::record_dwm_thumbnail_op();
+    #[cfg(test)]
+    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Update {
+        handle,
+        visible,
+        opacity: Some(opacity),
+    });
+    let result = unsafe { DwmUpdateThumbnailProperties(handle, &props) };
+    if let Err(e) = result {
+        return Err(Win32Error::SetPositionFailed(format!(
+            "DwmUpdateThumbnailProperties: {}",
+            e
+        )));
+    }
+    Ok(())
+}
+
+/// Hide a registered thumbnail without changing its destination rect, crop, or
+/// opacity.
+pub fn hide(handle: isize) -> Result<(), Win32Error> {
+    if handle == 0 {
+        return Err(Win32Error::SetPositionFailed(
+            "thumbnail::hide called with null handle".into(),
+        ));
+    }
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_VISIBLE,
+        fVisible: BOOL::from(false),
+        ..Default::default()
+    };
+    crate::window_ops::record_dwm_thumbnail_op();
+    #[cfg(test)]
+    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Update {
+        handle,
+        visible: false,
+        opacity: None,
+    });
     let result = unsafe { DwmUpdateThumbnailProperties(handle, &props) };
     if let Err(e) = result {
         return Err(Win32Error::SetPositionFailed(format!(
@@ -292,6 +334,10 @@ fn unregister_impl(handle: isize, host_z: bool) {
     // the rest of the session and make the health metric lie. Clamp at
     // zero so a double-unregister or failure run can't go negative.
     crate::window_ops::record_dwm_thumbnail_op();
+    #[cfg(test)]
+    crate::window_ops::record_dwm_thumbnail_event(crate::window_ops::DwmThumbnailOp::Unregister {
+        handle,
+    });
     if let Err(e) = unsafe { DwmUnregisterThumbnail(handle) } {
         warn!(
             "DwmUnregisterThumbnail({}) failed (handle leaked): {}",

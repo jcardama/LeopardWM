@@ -28,7 +28,27 @@ struct Recorder {
     snapshot_captures: u64,
     sites: HashMap<SiteKey, WindowOpCounters>,
     #[cfg(test)]
+    dwm_thumbnail_log: Vec<DwmThumbnailOp>,
+    #[cfg(test)]
     thread_filter: Option<std::thread::ThreadId>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DwmThumbnailOp {
+    Register {
+        dest: isize,
+        source: isize,
+        handle: isize,
+    },
+    Update {
+        handle: isize,
+        visible: bool,
+        opacity: Option<u8>,
+    },
+    Unregister {
+        handle: isize,
+    },
 }
 
 /// Aggregated Win32 window-operation counters partitioned by target process ownership.
@@ -527,6 +547,16 @@ pub(crate) fn record_shell_taskbar_op() {
 #[inline]
 pub(crate) fn record_dwm_thumbnail_op() {
     with_recorder(|state| state.dwm_thumbnail_ops += 1);
+}
+
+#[cfg(test)]
+pub(crate) fn record_dwm_thumbnail_event(event: DwmThumbnailOp) {
+    with_recorder(|state| state.dwm_thumbnail_log.push(event));
+}
+
+#[cfg(test)]
+pub(crate) fn dwm_thumbnail_ops_log() -> Vec<DwmThumbnailOp> {
+    recorder().dwm_thumbnail_log.clone()
 }
 
 #[inline]

@@ -319,7 +319,7 @@ impl Overlay {
         let now = Instant::now();
         let start = scene_at(now).frame(now);
         self.thumbnails.open(work_area);
-        self.thumbnails.draw(&start);
+        self.thumbnails.draw(&start, false, wait_for_vsync);
         self.put_on_screen(work_area, model);
         wait_for_vsync();
 
@@ -448,7 +448,8 @@ impl Overlay {
             return;
         };
         let now = Instant::now();
-        self.thumbnails.draw(&view.scene.frame(now));
+        self.thumbnails
+            .draw(&view.scene.frame(now), true, wait_for_vsync);
         wait_for_vsync();
         if let Some(timing) = &mut view.timing {
             timing.count(now);
@@ -472,7 +473,8 @@ impl Overlay {
         }
         // Windows may have reached their final size only during the motion.
         self.thumbnails.measure();
-        self.thumbnails.draw(&view.scene.frame(now));
+        self.thumbnails
+            .draw(&view.scene.frame(now), true, wait_for_vsync);
     }
 
     /// Hide, then report it. Until the window is gone the lifecycle reads
