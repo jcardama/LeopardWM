@@ -937,6 +937,37 @@ mod tests {
     }
 
     #[test]
+    fn open_strip_updates_background_opacity_on_reload() {
+        let mut state = navigation_state();
+        open(&mut state);
+        assert_eq!(
+            state
+                .open_strip
+                .as_ref()
+                .expect("strip open")
+                .model
+                .background_opacity,
+            255
+        );
+
+        for (configured, expected) in [(Some(0), 0), (Some(120), 120), (None, 255)] {
+            let mut next = state.config.clone();
+            next.overview.background_opacity = configured;
+            state.apply_config(next);
+            state.settle_strip_after_event();
+            assert_eq!(
+                state
+                    .open_strip
+                    .as_ref()
+                    .expect("strip open")
+                    .model
+                    .background_opacity,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn shows_every_workspace_unless_empty_ones_are_skipped() {
         const ALL: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
         for (skip_empty, occupied, active, expected) in [
