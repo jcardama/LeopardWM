@@ -9,6 +9,7 @@
 //! - Visual overlay for snap hints
 
 pub mod autostart;
+mod bitmap;
 pub mod border;
 pub mod clipboard;
 pub mod dialog;

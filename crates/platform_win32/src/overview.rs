@@ -28,6 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::bitmap::top_down_bmi;
 use crate::border::{clamp, rounded_rect_sdf};
 use crate::thumbnail::{self, ThumbnailHandle};
 use crate::Win32Error;
@@ -3815,21 +3816,6 @@ fn mask_snapshot_corners(pixels: &mut [u32], w: i32, h: i32, saves: &[CornerSave
                 }
             }
         }
-    }
-}
-
-fn top_down_bmi(w: i32, h: i32) -> BITMAPINFO {
-    BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // negative = top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
     }
 }
 

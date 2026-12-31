@@ -240,8 +240,11 @@ reduce_motion_on_battery = true
 # (icon until one exists); "placeholder" keeps the static app-icon
 # bodies.
 # render = "live"
-# Background tint opacity (grid layout): 0 (least tint) to 255 (most tint).
-# Omit to retain each backdrop mode's default. Takes effect on next open.
+# Background tint opacity: 0 (transparent) to 255 (opaque). Omit to retain
+# the grid backdrop mode's default or the strip's opaque background.
+# Strip tint blends over the desktop wallpaper, with 0 showing the wallpaper.
+# Strip previews stay opaque; strip changes apply on config reload.
+# Grid changes take effect on next open.
 # Windows transparency effects must be enabled for acrylic translucency.
 # background_opacity = 120
 # Workspace size relative to the work area (strip layout), 0.1 to 0.75.

@@ -353,6 +353,11 @@ impl AppState {
 
         self.sync_taskbar_buttons();
 
+        // The open strip keeps its overlay across a config reload. Refresh
+        // its model now so background opacity and other strip settings apply
+        // without waiting for another navigation event.
+        self.refresh_strip();
+
         info!(
             "Configuration applied to all {} workspaces",
             self.workspaces.len()

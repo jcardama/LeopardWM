@@ -159,6 +159,8 @@ pub(super) struct Frame {
     pub(super) workspace_labels: Vec<WorkspaceLabelFrame>,
     /// COLORREF byte order (`0x00BBGGRR`).
     pub(super) backdrop_bgr: u32,
+    pub(super) background_opacity: u8,
+    pub(super) backdrop_rect: Rect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +229,7 @@ pub(super) struct Scene {
     /// [`StripModel::zoom`] of the latest model.
     zoom: f64,
     backdrop_bgr: u32,
+    background_opacity: u8,
     zoom_ms: u32,
     active_workspace: usize,
     /// [`StripModel::border`] of the latest model.
@@ -262,6 +265,7 @@ impl Scene {
             scale_factor,
             zoom: model.zoom,
             backdrop_bgr: model.backdrop_bgr,
+            background_opacity: model.background_opacity,
             zoom_ms: model.zoom_ms,
             active_workspace: model.active_workspace,
             border: model.border,
@@ -324,6 +328,7 @@ impl Scene {
         self.lanes = lanes;
         self.zoom = model.zoom;
         self.backdrop_bgr = model.backdrop_bgr;
+        self.background_opacity = model.background_opacity;
         self.zoom_ms = model.zoom_ms;
         self.active_workspace = model.active_workspace;
         self.border = model.border;
@@ -412,6 +417,8 @@ impl Scene {
             shade,
             workspace_labels,
             backdrop_bgr: self.backdrop_bgr,
+            background_opacity: self.background_opacity,
+            backdrop_rect: Rect::new(0, 0, self.width as i32, self.height as i32),
         }
     }
 
@@ -678,6 +685,7 @@ mod tests {
         StripModel {
             zoom: 0.5,
             backdrop_bgr: 0,
+            background_opacity: 255,
             border: None,
             zoom_ms: 200,
             scroll_ms: 100,
@@ -711,6 +719,24 @@ mod tests {
     fn rect_of(frame: &Frame, window_id: u64) -> Rect {
         let found = frame.windows.iter().find(|w| w.window_id == window_id);
         found.expect("window in frame").rect
+    }
+
+    #[test]
+    fn background_opacity_reaches_frames_and_updates_an_open_scene() {
+        let now = Instant::now();
+        let mut model = three(0);
+        let mut scene = opened(&model, now);
+        let initial = scene.frame(now);
+        assert_eq!(initial.background_opacity, 255);
+        assert_eq!(initial.backdrop_rect, Rect::new(0, 0, WIDTH, HEIGHT));
+        for opacity in [0, 50, 255] {
+            model.background_opacity = opacity;
+            scene.update(&model, now);
+            let frame = scene.frame(now);
+            assert_eq!(frame.background_opacity, opacity);
+            assert_eq!(frame.backdrop_rect, initial.backdrop_rect);
+            assert_eq!(frame.windows, initial.windows);
+        }
     }
 
     #[test]

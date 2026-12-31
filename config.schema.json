@@ -927,7 +927,7 @@
           "type": "string"
         },
         "background_opacity": {
-          "description": "Background tint opacity (0–255); omitted preserves the mode's default.\nGrid layout only.",
+          "description": "Background tint opacity (0–255); omitted preserves the grid mode's\ndefault or the strip's opaque background. Strip previews stay opaque.",
           "maximum": 255,
           "minimum": 0,
           "type": "integer"

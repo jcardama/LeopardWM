@@ -94,6 +94,8 @@ pub struct StripModel {
     pub zoom: f64,
     /// COLORREF byte order (0x00BBGGRR).
     pub backdrop_bgr: u32,
+    /// Background alpha only; 255 preserves the original opaque backdrop.
+    pub background_opacity: u8,
     /// `None` when the focus border is turned off.
     pub border: Option<StripBorder>,
     /// Duration of the open and close zoom; 0 snaps.
