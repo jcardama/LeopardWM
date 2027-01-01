@@ -333,7 +333,17 @@ async fn timed_out_feed_disconnects_clients_and_recovers_after_late_reply() {
         focused_monitor_device_name: None,
         records: vec![],
     };
-    let closed = tokio::time::timeout(Duration::from_secs(13), first.next())
+    // Virtual time covers only the feed deadline; loopback I/O runs on the real clock.
+    // `sleep` runs expired timers' tasks before returning; `advance` does not guarantee that.
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert!(
+        !responder.is_closed(),
+        "feed must not time out before its 10 s limit"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let closed = tokio::time::timeout(Duration::from_secs(3), first.next())
         .await
         .expect("timed-out feed must disconnect its client");
     assert!(matches!(

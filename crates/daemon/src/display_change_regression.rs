@@ -3306,9 +3306,11 @@ fn test_deferred_landing_keeps_blocked_owner_pending_after_short_wait() {
 
 #[test]
 fn test_display_change_places_responsive_windows_while_owner_is_not_pumping() {
-    let _serial = REAL_WINDOW_STYLE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    if run_in_placement_test_process(
+        "tests::display_change_regression::test_display_change_places_responsive_windows_while_owner_is_not_pumping",
+    ) {
+        return;
+    }
     let blocked = PlacementOwner::spawn();
     let responsive = PlacementOwner::spawn();
     responsive.resume();

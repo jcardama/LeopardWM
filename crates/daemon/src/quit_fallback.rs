@@ -182,6 +182,7 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(30);
     const MARGIN: Duration = Duration::from_secs(2);
+    const SUBPROCESS_QUIT_TIMEOUT: Duration = Duration::from_millis(200);
 
     fn coordinator(
         restore: impl Fn(Instant) + Send + Sync + 'static,
@@ -398,7 +399,11 @@ mod tests {
                     leopardwm_platform_win32::emergency_restore_windows(&[id], deadline)
                 },
                 |code| std::process::exit(code),
-                QuitTiming::default(),
+                QuitTiming {
+                    timeout: SUBPROCESS_QUIT_TIMEOUT,
+                    graceful_cap: SUBPROCESS_QUIT_TIMEOUT * 6,
+                    budget: RESTORE_BUDGET,
+                },
             );
             let (sender, receiver) = mpsc::channel();
             let (event_tx, _event_rx) = tokio::sync::mpsc::channel(1);
@@ -491,7 +496,7 @@ mod tests {
             .env(child_env, id.to_string())
             .spawn()
             .unwrap();
-        let bound = QUIT_TIMEOUT + RESTORE_BUDGET + MARGIN;
+        let bound = SUBPROCESS_QUIT_TIMEOUT + RESTORE_BUDGET + MARGIN;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
@@ -503,6 +508,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        let elapsed = started.elapsed();
         let was_blocked = !fixture.is_finished() && result_rx.try_recv().is_err();
         resume.send(()).unwrap();
         let restored = result_rx.recv_timeout(MARGIN + MARGIN).unwrap();
@@ -513,6 +519,10 @@ mod tests {
                 .expect("tray Quit child exceeded its exit deadline")
                 .code(),
             Some(0)
+        );
+        assert!(
+            elapsed >= SUBPROCESS_QUIT_TIMEOUT,
+            "tray Quit child exited before its quit timeout"
         );
         assert!(
             restored,

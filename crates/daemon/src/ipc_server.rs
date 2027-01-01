@@ -697,9 +697,10 @@ mod workspace_stream_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_writer_is_bounded() {
         let (mut server, _client) = tokio::io::duplex(1);
+        let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             IPC_WRITE_TIMEOUT + Duration::from_secs(2),
             write_event_frame(&mut server, &IpcEvent::Heartbeat { uptime_seconds: 0 }),
@@ -708,6 +709,11 @@ mod workspace_stream_tests {
         assert!(result
             .expect("transport must enforce its own write deadline")
             .is_err());
+        assert!(
+            started.elapsed() >= IPC_WRITE_TIMEOUT,
+            "transport gave up before IPC_WRITE_TIMEOUT: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

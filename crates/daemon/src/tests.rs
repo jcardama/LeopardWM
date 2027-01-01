@@ -32794,132 +32794,175 @@ fn test_reconcile_monitors_new_monitor_gets_scaled_gaps() {
     assert_eq!(ws5.gap(), 12);
 }
 
+static SNAP_STYLE_CHANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Two real windows whose owner thread pumps only once `unblock_tx` releases it.
+struct SnapStyleFixture {
+    thread_id: u32,
+    windows: [u64; 2],
+    blocked_rx: std::sync::mpsc::Receiver<()>,
+    unblock_tx: std::sync::mpsc::Sender<()>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SnapStyleFixture {
+    const BLOCK_OWNER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 41;
+    const QUIT_OWNER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 42;
+    // Only reached when a caller blocks on the owner, which the elapsed assertions then report.
+    const BLOCK_FAILSAFE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn create() -> Self {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            RegisterClassW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, MSG,
+            WM_STYLECHANGED, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+        };
+
+        unsafe extern "system" fn fixture_wndproc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_STYLECHANGED && wparam.0 as i32 == GWL_STYLE.0 {
+                SNAP_STYLE_CHANGES.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let join = std::thread::spawn(move || unsafe {
+            let thread_id = GetCurrentThreadId();
+            let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(fixture_wndproc),
+                hInstance: windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                    .unwrap()
+                    .into(),
+                lpszClassName: w!("LeopardWMStyleRequestFixture"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let create = || {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("LeopardWMStyleRequestFixture"),
+                    None,
+                    WS_OVERLAPPED
+                        | WS_CAPTION
+                        | WS_SYSMENU
+                        | WS_THICKFRAME
+                        | WS_MINIMIZEBOX
+                        | WS_MAXIMIZEBOX,
+                    0,
+                    0,
+                    200,
+                    100,
+                    None,
+                    None,
+                    Some(class.hInstance),
+                    None,
+                )
+                .unwrap()
+            };
+            let windows = [create(), create()];
+            ready_tx
+                .send((
+                    thread_id,
+                    [windows[0].0 as usize as u64, windows[1].0 as usize as u64],
+                ))
+                .unwrap();
+            let _ = unblock_rx.recv_timeout(Self::BLOCK_FAILSAFE);
+            let mut message = MSG::default();
+            loop {
+                let result = GetMessageW(&mut message, None, 0, 0).0;
+                if result <= 0 || message.message == Self::QUIT_OWNER {
+                    break;
+                }
+                if message.message == Self::BLOCK_OWNER {
+                    blocked_tx.send(()).unwrap();
+                    let _ = unblock_rx.recv_timeout(Self::BLOCK_FAILSAFE);
+                    continue;
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            for hwnd in windows {
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let (thread_id, windows) = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        Self {
+            thread_id,
+            windows,
+            blocked_rx,
+            unblock_tx,
+            join: Some(join),
+        }
+    }
+
+    /// Stops the owner pumping until the next `unblock_tx` send.
+    fn block_owner(&self) {
+        self.post(Self::BLOCK_OWNER);
+        self.blocked_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
+    fn post(&self, message: u32) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, message, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+impl Drop for SnapStyleFixture {
+    fn drop(&mut self) {
+        let _ = self.unblock_tx.send(());
+        assert!(
+            leopardwm_platform_win32::wait_for_window_style_requests(
+                std::time::Duration::from_secs(5)
+            ),
+            "window style requests must drain before fixture windows are destroyed"
+        );
+        self.post(Self::QUIT_OWNER);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 #[test]
 fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     let _serial = REAL_WINDOW_STYLE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::{Duration, Instant};
     use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongW, PostThreadMessageW, RegisterClassW, TranslateMessage, CS_HREDRAW,
-        CS_VREDRAW, GWL_STYLE, MSG, WM_APP, WM_STYLECHANGED, WNDCLASSW, WS_CAPTION,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_SYSMENU, WS_THICKFRAME,
+        CreateWindowExW, DestroyWindow, GetWindowLongW, GWL_STYLE, WS_CAPTION, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
     };
 
-    const BLOCK_OWNER: u32 = WM_APP + 41;
-    const QUIT_OWNER: u32 = WM_APP + 42;
-    const BLOCK: Duration = Duration::from_millis(2500);
-    static STYLE_CHANGES: AtomicUsize = AtomicUsize::new(0);
-
-    unsafe extern "system" fn fixture_wndproc(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if message == WM_STYLECHANGED && wparam.0 as i32 == GWL_STYLE.0 {
-            STYLE_CHANGES.fetch_add(1, Ordering::SeqCst);
-        }
-        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-    }
-
-    struct Fixture {
-        thread_id: u32,
-        windows: [u64; 2],
-        join: Option<thread::JoinHandle<()>>,
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            assert!(
-                leopardwm_platform_win32::wait_for_window_style_requests(Duration::from_secs(5)),
-                "window style requests must drain before fixture windows are destroyed"
-            );
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, QUIT_OWNER, WPARAM(0), LPARAM(0));
-            }
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-        }
-    }
-
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (blocked_tx, blocked_rx) = mpsc::channel();
-    let join = thread::spawn(move || unsafe {
-        let thread_id = GetCurrentThreadId();
-        let class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(fixture_wndproc),
-            hInstance: windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
-                .unwrap()
-                .into(),
-            lpszClassName: w!("LeopardWMStyleRequestFixture"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        let create = || {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("LeopardWMStyleRequestFixture"),
-                None,
-                WS_OVERLAPPED
-                    | WS_CAPTION
-                    | WS_SYSMENU
-                    | WS_THICKFRAME
-                    | WS_MINIMIZEBOX
-                    | WS_MAXIMIZEBOX,
-                0,
-                0,
-                200,
-                100,
-                None,
-                None,
-                Some(class.hInstance),
-                None,
-            )
-            .unwrap()
-        };
-        let windows = [create(), create()];
-        ready_tx
-            .send((
-                thread_id,
-                [windows[0].0 as usize as u64, windows[1].0 as usize as u64],
-            ))
-            .unwrap();
-        thread::sleep(BLOCK);
-        let mut message = MSG::default();
-        loop {
-            let result = GetMessageW(&mut message, None, 0, 0).0;
-            if result <= 0 || message.message == QUIT_OWNER {
-                break;
-            }
-            if message.message == BLOCK_OWNER {
-                blocked_tx.send(()).unwrap();
-                thread::sleep(BLOCK);
-                continue;
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        for hwnd in windows {
-            let _ = DestroyWindow(hwnd);
-        }
-    });
-    let (thread_id, windows) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let fixture = Fixture {
-        thread_id,
-        windows,
-        join: Some(join),
-    };
-    STYLE_CHANGES.store(0, Ordering::SeqCst);
+    let fixture = SnapStyleFixture::create();
+    let windows = fixture.windows;
+    SNAP_STYLE_CHANGES.store(0, Ordering::SeqCst);
 
     let mut config = test_config();
     config.behavior.disable_snap_layouts = true;
@@ -32933,6 +32976,7 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     state.disable_snap_for_window(fixture.windows[1]);
     let wait_timed_out =
         !leopardwm_platform_win32::wait_for_window_style_requests(Duration::from_millis(50));
+    fixture.unblock_tx.send(()).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
@@ -32942,12 +32986,9 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     }
     let completed_after_pump =
         leopardwm_platform_win32::wait_for_window_style_requests(Duration::from_secs(5));
-    let removed_once = completed_after_pump && STYLE_CHANGES.load(Ordering::SeqCst) == 2;
+    let removed_once = completed_after_pump && SNAP_STYLE_CHANGES.load(Ordering::SeqCst) == 2;
 
-    unsafe {
-        let _ = PostThreadMessageW(fixture.thread_id, BLOCK_OWNER, WPARAM(0), LPARAM(0));
-    }
-    blocked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    fixture.block_owner();
     state.disable_snap_for_window(fixture.windows[1]);
     let release_start = Instant::now();
     state.restore_snap_for_window(fixture.windows[0]);
@@ -32956,6 +32997,9 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     state.restore_snap_for_all_windows();
     let pause_elapsed = pause_start.elapsed();
     state.disable_snap_for_window(fixture.windows[0]);
+    let restores_are_held =
+        !leopardwm_platform_win32::wait_for_window_style_requests(Duration::from_millis(50));
+    fixture.unblock_tx.send(()).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
@@ -32980,7 +33024,7 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
         GetWindowLongW(HWND(fixture.windows[1] as *mut _), GWL_STYLE) & WS_MAXIMIZEBOX.0 as i32 != 0
     };
     let change_count = if completed_after_restore {
-        STYLE_CHANGES.load(Ordering::SeqCst)
+        SNAP_STYLE_CHANGES.load(Ordering::SeqCst)
     } else {
         usize::MAX
     };
@@ -33016,10 +33060,7 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     assert!(leopardwm_platform_win32::wait_for_window_style_requests(
         Duration::from_secs(5)
     ));
-    unsafe {
-        let _ = PostThreadMessageW(fixture.thread_id, BLOCK_OWNER, WPARAM(0), LPARAM(0));
-    }
-    blocked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    fixture.block_owner();
     assert!(leopardwm_platform_win32::restore_maximizebox(fixture.windows[0]).unwrap());
     let restore_is_blocked =
         !leopardwm_platform_win32::wait_for_window_style_requests(Duration::from_millis(50));
@@ -33027,6 +33068,7 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     leopardwm_platform_win32::restore_maximizebox_panic_recovery();
     let target_still_has_maximizebox =
         unsafe { GetWindowLongW(target, GWL_STYLE) & WS_MAXIMIZEBOX.0 as i32 != 0 };
+    fixture.unblock_tx.send(()).unwrap();
     pump_window_style_worker_until_idle();
     let target_kept_maximizebox_after_drain =
         unsafe { GetWindowLongW(target, GWL_STYLE) & WS_MAXIMIZEBOX.0 as i32 != 0 };
@@ -33057,6 +33099,10 @@ fn test_snap_style_requests_do_not_wait_for_non_pumping_window() {
     assert!(
         pause_elapsed < Duration::from_millis(750),
         "pause restore blocked for {pause_elapsed:?}"
+    );
+    assert!(
+        restores_are_held,
+        "queued restores must wait for the blocked owner"
     );
     assert!(
         tracked_after_readmission,

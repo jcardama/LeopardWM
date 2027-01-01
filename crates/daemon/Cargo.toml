@@ -43,6 +43,7 @@ winresource = "0.1"
 
 [dev-dependencies]
 schemars = "1"
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.wix]
 name = "LeopardWM"
