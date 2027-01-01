@@ -366,6 +366,10 @@ fn focused_event_for_tracked_window_does_not_show_or_restack_when_hidden_or_defe
     assert_no_restack(&mut state, "open_strip", 2_010, true);
     state.toggle_overview();
     assert!(state.open_strip.is_none());
+    assert!(wait_for_fixture(
+        || window_above(target.window_id) == Some(border_hwnd),
+        Duration::from_secs(2),
+    ));
     state.injected_foreground_hwnd = None;
 
     // Deferred workspace-switch slide: keep the border visible so overlays_deferred() guards it.

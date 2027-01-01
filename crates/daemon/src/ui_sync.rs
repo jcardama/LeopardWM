@@ -478,19 +478,13 @@ impl AppState {
                 .is_some_and(|t| t.defer_focus_border)
     }
 
-    pub(crate) fn raise_tab_strip_for_window(&self, hwnd: u64) {
-        if self.overlays_deferred() {
-            return;
-        }
-        let Some((monitor, ws_idx)) = self.find_window_workspace(hwnd) else {
-            return;
-        };
-        let Some(ws) = self.workspaces.get(&monitor).and_then(|v| v.get(ws_idx)) else {
-            return;
-        };
-        let Some((row_idx, col_idx, _)) = ws.find_window_location_rc(hwnd) else {
-            return;
-        };
+    fn active_tab_strip_for_window(
+        &self,
+        hwnd: u64,
+    ) -> Option<&leopardwm_platform_win32::tab_strip::TabStripOverlay> {
+        let (monitor, ws_idx) = self.find_window_workspace(hwnd)?;
+        let ws = self.workspaces.get(&monitor).and_then(|v| v.get(ws_idx))?;
+        let (row_idx, col_idx, _) = ws.find_window_location_rc(hwnd)?;
         let is_active_tab = ws.column_for_row(row_idx, col_idx).is_some_and(|col| {
             col.is_tabbed()
                 && col
@@ -499,14 +493,19 @@ impl AppState {
                     == Some(hwnd)
         });
         if !is_active_tab {
+            return None;
+        }
+        self.tab_strip_overlays
+            .get(&(monitor, ws_idx, row_idx, col_idx))
+    }
+
+    pub(crate) fn raise_tab_strip_for_window(&self, hwnd: u64) {
+        if self.overlays_deferred() {
             return;
         }
-        if let Some(strip) = self
-            .tab_strip_overlays
-            .get(&(monitor, ws_idx, row_idx, col_idx))
-        {
+        if let Some(strip) = self.active_tab_strip_for_window(hwnd) {
             if let Some(ref frame) = self.border_frame {
-                frame.flush_pending_ops();
+                frame.restack_above_target_sync(hwnd);
             }
             strip.raise();
         }
@@ -516,10 +515,14 @@ impl AppState {
         if self.overlays_deferred() {
             return;
         }
-        if let Some(ref frame) = self.border_frame {
+        if let Some(strip) = self.active_tab_strip_for_window(hwnd) {
+            if let Some(ref frame) = self.border_frame {
+                frame.restack_above_target_sync(hwnd);
+            }
+            strip.raise();
+        } else if let Some(ref frame) = self.border_frame {
             frame.restack_above_target(hwnd);
         }
-        self.raise_tab_strip_for_window(hwnd);
     }
 
     pub(crate) fn reconcile_border_without_stealing_focus(&self) {
@@ -950,15 +953,15 @@ impl AppState {
             );
             self.previous_focused_hwnd = Some(hwnd);
             self.show_border(hwnd);
-            let flush_for_tab_strip = !self.tab_strip_overlays.is_empty()
+            let restack_for_tab_strip = !self.tab_strip_overlays.is_empty()
                 || self.focused_workspace().is_some_and(|ws| {
                     ws.find_window_location_rc(hwnd)
                         .and_then(|(row_idx, col_idx, _)| ws.column_for_row(row_idx, col_idx))
                         .is_some_and(|col| col.is_tabbed())
                 });
-            if flush_for_tab_strip {
+            if restack_for_tab_strip {
                 if let Some(ref frame) = self.border_frame {
-                    frame.flush_pending_ops();
+                    frame.restack_above_target_sync(hwnd);
                 }
             }
             self.update_tab_strip();

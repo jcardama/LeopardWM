@@ -194,9 +194,30 @@ pub(crate) fn stack_overlay_above_target(
     demote_site: &'static str,
     stack_site: &'static str,
 ) {
+    stack_overlay_above_target_with_flags(
+        overlay,
+        target,
+        step_over,
+        demote_site,
+        stack_site,
+        true,
+    );
+}
+
+fn stack_overlay_above_target_with_flags(
+    overlay: HWND,
+    target: HWND,
+    step_over: impl Fn(HWND) -> bool,
+    demote_site: &'static str,
+    stack_site: &'static str,
+    async_pos: bool,
+) {
     let plan = plan_overlay_stack_above_target(overlay, target, step_over);
     unsafe {
-        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let mut z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if async_pos {
+            z_flags |= SWP_ASYNCWINDOWPOS;
+        }
         let apply = |insert_after: HWND| {
             let site = if insert_after == HWND_NOTOPMOST {
                 demote_site
@@ -436,25 +457,6 @@ impl BorderFrame {
         self.hwnd.0 as u64
     }
 
-    /// Flush queued async z-order/position ops on the border thread.
-    pub fn flush_pending_ops(&self) {
-        if !self.visible.get() {
-            return;
-        }
-        crate::window_ops::record_send_message_timeout("border::flush_pending_ops", self.hwnd);
-        unsafe {
-            let _ = SendMessageTimeoutW(
-                self.hwnd,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                50,
-                None,
-            );
-        }
-    }
-
     /// Show the border frame around the target window.
     pub fn show(
         &self,
@@ -599,18 +601,30 @@ impl BorderFrame {
     /// Re-stack an already-visible border directly above `target_hwnd` without
     /// moving, re-rendering, or showing it.
     pub fn restack_above_target(&self, target_hwnd: u64) {
+        self.restack_above_target_inner(target_hwnd, true);
+    }
+
+    /// Synchronously re-stack an already-visible border directly above
+    /// `target_hwnd` so a subsequent tab-strip stack observes the committed
+    /// z-order on return.
+    pub fn restack_above_target_sync(&self, target_hwnd: u64) {
+        self.restack_above_target_inner(target_hwnd, false);
+    }
+
+    fn restack_above_target_inner(&self, target_hwnd: u64, async_pos: bool) {
         if !self.visible.get() || self.target_hwnd.get() != target_hwnd {
             return;
         }
         let Some(target) = self.live_target(target_hwnd) else {
             return;
         };
-        stack_overlay_above_target(
+        stack_overlay_above_target_with_flags(
             self.hwnd,
             target,
             |_| false,
             "border::demote_topmost",
             "border::stack_z_order",
+            async_pos,
         );
     }
 
@@ -1262,6 +1276,73 @@ pub(crate) mod tests {
         }
         assert!(!visible_style(overlay));
         assert_ne!(window_above(target), Some(overlay));
+    }
+
+    #[test]
+    fn restack_above_target_sync_commits_zorder_before_returning() {
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            scope.spawn(move || {
+                let fixture = BorderFixture::new();
+                let front = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        windows::core::w!("STATIC"),
+                        None,
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        10,
+                        10,
+                        Some(fixture._parent.0),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                };
+                let raise_to_top = |w: HWND| unsafe {
+                    SetWindowPos(
+                        w,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
+                };
+                raise_to_top(fixture.target);
+                raise_to_top(front);
+                let ids = (fixture.frame.hwnd.0 as usize, fixture.target.0 as u64);
+                ready_tx.send(ids).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                while done_rx.try_recv().is_err() {
+                    pump_owner();
+                    std::thread::yield_now();
+                }
+            });
+
+            let (overlay, target) = ready_rx.recv().unwrap();
+            let frame = std::mem::ManuallyDrop::new(BorderFrame {
+                hwnd: hwnd(overlay),
+                visible: Cell::new(true),
+                target_hwnd: Cell::new(target),
+                last_move: Cell::new(None),
+                _thread: None,
+            });
+            assert_ne!(window_above(hwnd(target as usize)), Some(hwnd(overlay)));
+
+            frame.restack_above_target_sync(target);
+            assert_eq!(
+                window_above(hwnd(target as usize)),
+                Some(hwnd(overlay)),
+                "restack_above_target_sync must commit z-order before returning"
+            );
+            done_tx.send(()).unwrap();
+        });
     }
 
     #[test]
