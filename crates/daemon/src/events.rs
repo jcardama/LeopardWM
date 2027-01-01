@@ -86,9 +86,7 @@ pub(crate) enum DaemonEvent {
     PowerStateChanged {
         on_battery_or_saver: bool,
     },
-    SuspendResume(leopardwm_platform_win32::SuspendResumeEvent),
-    DisplayPower(leopardwm_platform_win32::DisplayPowerEvent),
-    SessionLock(leopardwm_platform_win32::SessionLockEvent),
+    SystemLifecycle(leopardwm_platform_win32::SystemLifecycleEvent),
     UpdateAvailable(String),
     /// User invoked an action on a tab in the tab strip overlay. The
     /// strip captures the column identity (`monitor`, `workspace_idx`,

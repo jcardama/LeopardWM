@@ -40484,7 +40484,7 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
     let epoch = app.apply_epoch.clone();
     #[allow(clippy::arc_with_non_send_sync)]
     let state = Arc::new(Mutex::new(app));
-    let (event_tx, _event_rx) = mpsc::channel(16);
+    let (event_tx, mut event_rx) = mpsc::channel(16);
     let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
     let settings_tx = Arc::new(settings_tx);
     let worker =
@@ -40569,6 +40569,8 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
     assert!(state.lock().await.workspaces[&2][0].contains_window(202));
 
     // Monitor 2 returns and display powers back on: schedules post-wake reconciliation.
+    // Idle layout reapply must remain blocked while display_change_pending is true
+    // so it cannot place windows against stale geometry before the 500 ms settle fires.
     state.lock().await.injected_display_monitors = Some(monitors.clone());
     handle_display_power_event(&mut ctx, DisplayPowerEvent::On).await;
     finish_daemon_event(
@@ -40579,6 +40581,10 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
     assert!(!state.lock().await.display_powered_off);
     assert!(!state.lock().await.display_change_deferred);
     assert!(ctx.display_change_timer.is_some());
+    assert!(
+        ctx.idle_layout_reapply_timer.is_none(),
+        "idle layout reapply must stay blocked until wake reconciliation settles"
+    );
 
     // A stale settle event from before wake must be ignored and must not clear
     // display_change_pending early.
@@ -40594,20 +40600,41 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
     assert_ne!(after_work_area_gen, wake_gen);
     assert!(state.lock().await.display_change_needs_full);
 
-    // Reject the superseded wake generation, then run the active settle generation
-    // and verify full reconciliation preserves both monitors' workspace membership.
+    // Reject the superseded wake generation, then wait for the real debounced timer
+    // to deliver DaemonEvent::DisplayChangeSettled(after_work_area_gen) and run
+    // full reconciliation preserving both monitors' workspace membership.
     handle_display_change_settled(&mut ctx, wake_gen).await;
     assert!(state.lock().await.display_change_pending);
-    if let Some(handle) = ctx.display_change_timer.take() {
-        handle.abort();
-    }
-    handle_display_change_settled(&mut ctx, after_work_area_gen).await;
+    let delivered_gen = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match event_rx.recv().await {
+                Some(DaemonEvent::DisplayChangeSettled(gen)) => break gen,
+                Some(_) => continue,
+                None => panic!("event channel closed before DisplayChangeSettled"),
+            }
+        }
+    })
+    .await
+    .expect("DisplayChangeSettled timer did not fire");
+    assert_eq!(delivered_gen, after_work_area_gen);
+    handle_display_change_settled(&mut ctx, delivered_gen).await;
     {
         let s = state.lock().await;
         assert!(!s.display_change_pending);
         assert!(!s.display_change_needs_full);
         assert!(s.workspaces[&1][0].contains_window(101));
         assert!(s.workspaces[&2][0].contains_window(202));
+    }
+
+    // Active animation frames must not dispatch while deferred.
+    handle_display_power_event(&mut ctx, DisplayPowerEvent::Off).await;
+    *ctx.animation_active = true;
+    advance_and_dispatch_animation_frame(&mut ctx, 16).await;
+    assert!(!*ctx.animation_active);
+    assert!(state.lock().await.display_change_deferred);
+    handle_display_power_event(&mut ctx, DisplayPowerEvent::On).await;
+    if let Some(handle) = ctx.display_change_timer.take() {
+        handle.abort();
     }
 
     // Lock + display off, then ConsoleConnect before auth must NOT unlock.

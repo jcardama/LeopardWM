@@ -1553,48 +1553,14 @@ fn setup_window_hooks(
 
     {
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Err(error) = leopardwm_platform_win32::set_suspend_resume_sender(tx) {
-            warn!("Failed to register suspend/resume sender: {}", error);
+        if let Err(error) = leopardwm_platform_win32::set_system_lifecycle_sender(tx) {
+            warn!("Failed to register system lifecycle sender: {}", error);
         } else {
             match spawn_forwarding_thread(
-                "suspend-resume-fwd",
+                "system-lifecycle-fwd",
                 rx,
                 event_tx.clone(),
-                DaemonEvent::SuspendResume,
-            ) {
-                Ok(handle) => thread_handles.push(handle),
-                Err(error) => warn!("{}", error),
-            }
-        }
-    }
-
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Err(error) = leopardwm_platform_win32::set_display_power_sender(tx) {
-            warn!("Failed to register display power sender: {}", error);
-        } else {
-            match spawn_forwarding_thread(
-                "display-power-fwd",
-                rx,
-                event_tx.clone(),
-                DaemonEvent::DisplayPower,
-            ) {
-                Ok(handle) => thread_handles.push(handle),
-                Err(error) => warn!("{}", error),
-            }
-        }
-    }
-
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Err(error) = leopardwm_platform_win32::set_session_lock_sender(tx) {
-            warn!("Failed to register session lock sender: {}", error);
-        } else {
-            match spawn_forwarding_thread(
-                "session-lock-fwd",
-                rx,
-                event_tx.clone(),
-                DaemonEvent::SessionLock,
+                DaemonEvent::SystemLifecycle,
             ) {
                 Ok(handle) => thread_handles.push(handle),
                 Err(error) => warn!("{}", error),
@@ -4053,6 +4019,21 @@ async fn handle_animation_frame_applied(
 }
 
 async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_ms: u64) {
+    let deferred = {
+        let mut state = ctx.state.lock().await;
+        if state.display_reconcile_deferred() {
+            state.display_change_deferred = true;
+            state.display_change_needs_full = true;
+            true
+        } else {
+            false
+        }
+    };
+    if deferred {
+        *ctx.animation_active = false;
+        *ctx.last_frame_instant = None;
+        return;
+    }
     let still_animating = {
         let mut state = ctx.state.lock().await;
         let running = state.tick_animations(delta_ms);
@@ -4556,7 +4537,7 @@ async fn handle_idle_layout_reapply(ctx: &mut EventLoopCtx<'_>) {
     }
     let outcome = {
         let mut state = ctx.state.lock().await;
-        if state.display_reconcile_deferred() {
+        if state.display_reconcile_deferred() || state.display_change_pending {
             return;
         }
         state.try_consume_idle_layout_reapply()
@@ -4635,7 +4616,9 @@ async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>, topmost: floating_topmo
             state.settle_strip_after_event();
             state.reconcile_floating_topmost(false);
         }
-        let timer_needed = !deferred && state.idle_layout_reapply_timer_needed();
+        let timer_needed = !deferred
+            && !state.display_change_pending
+            && state.idle_layout_reapply_timer_needed();
         let retry_generation = (!deferred)
             .then(|| {
                 state
@@ -5141,9 +5124,17 @@ async fn main() -> Result<()> {
             DaemonEvent::FocusFollowsMouse(request) => {
                 handle_focus_follows_mouse(&mut ctx, request).await
             }
-            DaemonEvent::SuspendResume(event) => handle_suspend_resume(&mut ctx, event).await,
-            DaemonEvent::DisplayPower(event) => handle_display_power_event(&mut ctx, event).await,
-            DaemonEvent::SessionLock(event) => handle_session_lock_event(&mut ctx, event).await,
+            DaemonEvent::SystemLifecycle(event) => match event {
+                leopardwm_platform_win32::SystemLifecycleEvent::SuspendResume(event) => {
+                    handle_suspend_resume(&mut ctx, event).await
+                }
+                leopardwm_platform_win32::SystemLifecycleEvent::DisplayPower(event) => {
+                    handle_display_power_event(&mut ctx, event).await
+                }
+                leopardwm_platform_win32::SystemLifecycleEvent::SessionLock(event) => {
+                    handle_session_lock_event(&mut ctx, event).await
+                }
+            },
             DaemonEvent::PowerStateChanged {
                 on_battery_or_saver,
             } => {
