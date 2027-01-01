@@ -1,3 +1,5 @@
+#[path = "display_change_regression/focus_border_zorder.rs"]
+mod focus_border_zorder;
 #[path = "display_change_regression/frozen_focus_and_quit.rs"]
 mod frozen_focus_and_quit;
 #[path = "display_change_regression/frozen_ordinary_pass.rs"]

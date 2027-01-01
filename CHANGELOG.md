@@ -2,6 +2,12 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- **The focus border now stays above the focused window after keyboard focus switches and late foreground raises** instead of starting behind it until another event updates z-order. (#283)
+
 ## 0.5.1
 
 ### Features

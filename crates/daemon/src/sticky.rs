@@ -326,8 +326,9 @@ impl AppState {
         if !self.prepare_sticky_refocus(wid) {
             return false;
         }
-        self.show_border(wid);
         self.focus_window_or_release_foreground(wid, false, None);
+        self.show_border(wid);
+        self.raise_tab_strip_for_window(wid);
         true
     }
 

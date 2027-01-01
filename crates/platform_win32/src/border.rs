@@ -12,6 +12,7 @@ use std::sync::{mpsc, LazyLock, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, SetThreadDesktop, HDESK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::Win32Error;
@@ -326,6 +327,7 @@ fn fill_border_pixels(
 pub struct BorderFrame {
     hwnd: HWND,
     visible: Cell<bool>,
+    target_hwnd: Cell<u64>,
     last_move: Cell<Option<(i32, i32)>>,
     _thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -336,11 +338,24 @@ impl BorderFrame {
         #[cfg(test)]
         panic!("BorderFrame::new spawns a layered DWM window; gate the call behind cfg(test)");
         #[allow(unreachable_code)]
+        let caller_desktop =
+            unsafe { GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId()) }
+                .ok()
+                .map(|h| h.0 as usize);
         let (tx, rx) = mpsc::channel::<Result<isize, Win32Error>>();
 
         let thread = std::thread::Builder::new()
             .name("border-frame".into())
             .spawn(move || unsafe {
+                if let Some(raw) = caller_desktop {
+                    if let Err(e) = SetThreadDesktop(HDESK(raw as *mut c_void)) {
+                        let _ = tx.send(Err(Win32Error::HookInstallFailed(format!(
+                            "BorderFrame desktop: {}",
+                            e
+                        ))));
+                        return;
+                    }
+                }
                 let class_name: Vec<u16> = "LeopardWMBorderFrame\0".encode_utf16().collect();
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(border_frame_proc),
@@ -400,9 +415,14 @@ impl BorderFrame {
         Ok(Self {
             hwnd,
             visible: Cell::new(false),
+            target_hwnd: Cell::new(0),
             last_move: Cell::new(None),
             _thread: Some(thread),
         })
+    }
+
+    pub fn window_id(&self) -> u64 {
+        self.hwnd.0 as u64
     }
 
     /// Show the border frame around the target window.
@@ -486,6 +506,7 @@ impl BorderFrame {
 
     /// Hide the border frame.
     pub fn hide(&self) {
+        self.target_hwnd.set(0);
         // A requested show can still be queued even when the native window looks hidden.
         let was_visible = self.visible.replace(false);
         if !was_visible
@@ -545,11 +566,30 @@ impl BorderFrame {
         self.stack_above_target(target);
     }
 
+    /// Re-stack an already-visible border directly above `target_hwnd` without
+    /// moving, re-rendering, or showing it.
+    pub fn restack_above_target(&self, target_hwnd: u64) {
+        if !self.visible.get() || self.target_hwnd.get() != target_hwnd {
+            return;
+        }
+        let Some(target) = self.live_target(target_hwnd) else {
+            return;
+        };
+        stack_overlay_above_target(
+            self.hwnd,
+            target,
+            |_| false,
+            "border::demote_topmost",
+            "border::stack_z_order",
+        );
+    }
+
     fn stack_above_target(&self, target: HWND) {
         if target.is_invalid() || unsafe { !IsWindow(Some(target)).as_bool() } {
             self.hide();
             return;
         }
+        self.target_hwnd.set(target.0 as u64);
         stack_overlay_above_target(
             self.hwnd,
             target,
@@ -823,6 +863,7 @@ pub(crate) mod tests {
                 frame: std::mem::ManuallyDrop::new(BorderFrame {
                     hwnd: overlay,
                     visible: Cell::new(true),
+                    target_hwnd: Cell::new(0),
                     last_move: Cell::new(None),
                     _thread: None,
                 }),
@@ -1006,6 +1047,7 @@ pub(crate) mod tests {
                 let frame = std::mem::ManuallyDrop::new(BorderFrame {
                     hwnd: hwnd(overlay),
                     visible: Cell::new(true),
+                    target_hwnd: Cell::new(0),
                     last_move: Cell::new(None),
                     _thread: None,
                 });
@@ -1032,6 +1074,7 @@ pub(crate) mod tests {
                 let frame = std::mem::ManuallyDrop::new(BorderFrame {
                     hwnd: hwnd(overlay),
                     visible: Cell::new(false),
+                    target_hwnd: Cell::new(0),
                     last_move: Cell::new(None),
                     _thread: None,
                 });
@@ -1081,6 +1124,114 @@ pub(crate) mod tests {
         show();
         assert_eq!(origin(), (20, 30));
         assert_eq!(moves(), 1);
+    }
+
+    #[test]
+    fn restack_above_target_ignores_hidden_and_other_targets_and_keeps_adjacent() {
+        let fixture = BorderFixture::new();
+        let frame = &fixture.frame;
+        let overlay = frame.hwnd;
+        let target = fixture.target;
+        let other = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                10,
+                10,
+                Some(fixture._parent.0),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let front = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                10,
+                10,
+                Some(fixture._parent.0),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let raise_to_top = |w: HWND| unsafe {
+            SetWindowPos(
+                w,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        };
+        let place_behind_front = |w: HWND| {
+            raise_to_top(w);
+            raise_to_top(front);
+        };
+
+        // Initially visible with target_hwnd == 0: restack for target is a no-op.
+        place_behind_front(target);
+        assert_ne!(window_above(target), Some(overlay));
+        {
+            let _ops = crate::window_ops::isolate_current_thread();
+            frame.restack_above_target(target.0 as u64);
+            let snap = crate::window_ops::snapshot();
+            assert_eq!(snap.self_ops.raw_api_calls, 0);
+        }
+        assert_ne!(window_above(target), Some(overlay));
+
+        // Track `target` and verify mismatch with `other` is a no-op.
+        frame.stack_above_target(target);
+        assert_eq!(window_above(target), Some(overlay));
+        place_behind_front(other);
+        {
+            let _ops = crate::window_ops::isolate_current_thread();
+            frame.restack_above_target(other.0 as u64);
+            let snap = crate::window_ops::snapshot();
+            assert_eq!(snap.self_ops.raw_api_calls, 0);
+        }
+        assert_ne!(window_above(other), Some(overlay));
+
+        // Raise `target` above `overlay`; restack restores it once and second call is a no-op.
+        place_behind_front(target);
+        assert_ne!(window_above(target), Some(overlay));
+        {
+            let _ops = crate::window_ops::isolate_current_thread();
+            frame.restack_above_target(target.0 as u64);
+            assert_eq!(window_above(target), Some(overlay));
+            frame.restack_above_target(target.0 as u64);
+            let snap = crate::window_ops::snapshot();
+            assert_eq!(snap.self_ops.show_hide, 0);
+            assert_eq!(snap.self_ops.z_order, 1);
+            assert_eq!(snap.self_ops.raw_api_calls, 1);
+        }
+
+        // Hidden border must not be resurrected or restacked.
+        frame.hide();
+        assert!(!visible_style(overlay));
+        place_behind_front(target);
+        {
+            let _ops = crate::window_ops::isolate_current_thread();
+            frame.restack_above_target(target.0 as u64);
+            let snap = crate::window_ops::snapshot();
+            assert_eq!(snap.self_ops.raw_api_calls, 0);
+        }
+        assert!(!visible_style(overlay));
+        assert_ne!(window_above(target), Some(overlay));
     }
 
     #[test]

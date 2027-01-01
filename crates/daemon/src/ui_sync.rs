@@ -469,6 +469,56 @@ impl AppState {
         }
     }
 
+    fn overlays_deferred(&self) -> bool {
+        self.paused
+            || self.open_strip.is_some()
+            || self
+                .layout_transition
+                .as_ref()
+                .is_some_and(|t| t.defer_focus_border)
+    }
+
+    pub(crate) fn raise_tab_strip_for_window(&self, hwnd: u64) {
+        if self.overlays_deferred() {
+            return;
+        }
+        let Some((monitor, ws_idx)) = self.find_window_workspace(hwnd) else {
+            return;
+        };
+        let Some(ws) = self.workspaces.get(&monitor).and_then(|v| v.get(ws_idx)) else {
+            return;
+        };
+        let Some((row_idx, col_idx, _)) = ws.find_window_location_rc(hwnd) else {
+            return;
+        };
+        let is_active_tab = ws.column_for_row(row_idx, col_idx).is_some_and(|col| {
+            col.is_tabbed()
+                && col
+                    .effective_visible_tab(|w| ws.is_minimized(w))
+                    .and_then(|idx| col.get(idx))
+                    == Some(hwnd)
+        });
+        if !is_active_tab {
+            return;
+        }
+        if let Some(strip) = self
+            .tab_strip_overlays
+            .get(&(monitor, ws_idx, row_idx, col_idx))
+        {
+            strip.raise();
+        }
+    }
+
+    pub(crate) fn restack_overlays_above_focused(&self, hwnd: u64) {
+        if self.overlays_deferred() {
+            return;
+        }
+        if let Some(ref frame) = self.border_frame {
+            frame.restack_above_target(hwnd);
+        }
+        self.raise_tab_strip_for_window(hwnd);
+    }
+
     pub(crate) fn reconcile_border_without_stealing_focus(&self) {
         self.reconcile_border_without_stealing_focus_for(None);
     }
@@ -883,8 +933,6 @@ impl AppState {
         }
 
         if let Some(hwnd) = focused_hwnd {
-            self.show_border(hwnd);
-
             // Skip SetForegroundWindow if the target is currently cloaked
             // (off-screen-parked or ghost-animating). Calling
             // SetForegroundWindow on a cloaked HWND is undocumented
@@ -898,6 +946,7 @@ impl AppState {
                 Some(target_cloaked),
             );
             self.previous_focused_hwnd = Some(hwnd);
+            self.show_border(hwnd);
             self.update_tab_strip();
             let monitor = self.focused_monitor as i64;
             self.broadcast_focused_window_if_changed(monitor, Some(hwnd));

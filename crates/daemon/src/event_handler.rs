@@ -2876,7 +2876,10 @@ impl AppState {
         self.retry_pending_unresponsive_focus_with(
             leopardwm_platform_win32::get_foreground_window,
             |hwnd| leopardwm_platform_win32::window_answers_within(hwnd, 5),
-            |state, hwnd| state.focus_window_or_release_foreground(hwnd, true, Some(false)),
+            |state, hwnd| {
+                state.focus_window_or_release_foreground(hwnd, true, Some(false));
+                state.restack_overlays_above_focused(hwnd);
+            },
         )
     }
 
@@ -2948,6 +2951,7 @@ impl AppState {
         // EVENT_SYSTEM_FOREGROUND for the same window.
         if self.previous_focused_hwnd == Some(hwnd) {
             self.pending_unresponsive_focus = None;
+            self.restack_overlays_above_focused(hwnd);
             return;
         }
 
@@ -5387,12 +5391,6 @@ impl AppState {
                 }
                 if is_floating {
                     self.previous_focused_hwnd = Some(hwnd);
-                    // Draw the focus border here. Pre-setting previous_focused_hwnd
-                    // above makes the OS-side EVENT_SYSTEM_FOREGROUND dedup at the
-                    // top of on_window_focused early-return, so it never paints the
-                    // border (or broadcasts) for this window — we must do both here
-                    // or the floating window looks unfocused.
-                    self.show_border(hwnd);
                     // Skip the real Win32 call in tests — placeholder hwnds collide
                     // with real running windows and lag the user's mouse / steal
                     // focus via AttachThreadInput.
@@ -5411,6 +5409,13 @@ impl AppState {
                     {
                         self.pending_unresponsive_focus = None;
                     }
+                    // Draw the focus border after raising the window so the
+                    // overlay stacks above it. Pre-setting previous_focused_hwnd
+                    // above makes the OS-side EVENT_SYSTEM_FOREGROUND dedup at the
+                    // top of on_window_focused early-return, so it never paints the
+                    // border (or broadcasts) for this window — we must do both here
+                    // or the floating window looks unfocused.
+                    self.show_border(hwnd);
                     debug!(
                         "Focus-follows-mouse: focused floating window {} on monitor {}",
                         hwnd, monitor_id
