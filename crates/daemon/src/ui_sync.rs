@@ -505,6 +505,9 @@ impl AppState {
             .tab_strip_overlays
             .get(&(monitor, ws_idx, row_idx, col_idx))
         {
+            if let Some(ref frame) = self.border_frame {
+                frame.flush_pending_ops();
+            }
             strip.raise();
         }
     }
@@ -947,6 +950,17 @@ impl AppState {
             );
             self.previous_focused_hwnd = Some(hwnd);
             self.show_border(hwnd);
+            let flush_for_tab_strip = !self.tab_strip_overlays.is_empty()
+                || self.focused_workspace().is_some_and(|ws| {
+                    ws.find_window_location_rc(hwnd)
+                        .and_then(|(row_idx, col_idx, _)| ws.column_for_row(row_idx, col_idx))
+                        .is_some_and(|col| col.is_tabbed())
+                });
+            if flush_for_tab_strip {
+                if let Some(ref frame) = self.border_frame {
+                    frame.flush_pending_ops();
+                }
+            }
             self.update_tab_strip();
             let monitor = self.focused_monitor as i64;
             self.broadcast_focused_window_if_changed(monitor, Some(hwnd));

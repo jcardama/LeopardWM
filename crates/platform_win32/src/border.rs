@@ -322,6 +322,28 @@ fn fill_border_pixels(
     }
 }
 
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn current_thread_desktop() -> Option<usize> {
+    unsafe { GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId()) }
+        .ok()
+        .map(|h| h.0 as usize)
+}
+
+/// Join a non-default caller thread desktop so `FixtureDesktop` tests stay isolated.
+/// In production both threads share a desktop, so `SetThreadDesktop` is never called.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) unsafe fn join_caller_desktop(caller_desktop: Option<usize>, owner: &str) {
+    let Some(raw) = caller_desktop else {
+        return;
+    };
+    if current_thread_desktop() == Some(raw) {
+        return;
+    }
+    if let Err(e) = SetThreadDesktop(HDESK(raw as *mut c_void)) {
+        tracing::warn!("{owner} failed to join caller desktop: {e}");
+    }
+}
+
 /// Manages a transparent overlay window that draws a colored border frame
 /// around the focused window with anti-aliased rounded corners.
 pub struct BorderFrame {
@@ -338,24 +360,13 @@ impl BorderFrame {
         #[cfg(test)]
         panic!("BorderFrame::new spawns a layered DWM window; gate the call behind cfg(test)");
         #[allow(unreachable_code)]
-        let caller_desktop =
-            unsafe { GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId()) }
-                .ok()
-                .map(|h| h.0 as usize);
+        let caller_desktop = current_thread_desktop();
         let (tx, rx) = mpsc::channel::<Result<isize, Win32Error>>();
 
         let thread = std::thread::Builder::new()
             .name("border-frame".into())
             .spawn(move || unsafe {
-                if let Some(raw) = caller_desktop {
-                    if let Err(e) = SetThreadDesktop(HDESK(raw as *mut c_void)) {
-                        let _ = tx.send(Err(Win32Error::HookInstallFailed(format!(
-                            "BorderFrame desktop: {}",
-                            e
-                        ))));
-                        return;
-                    }
-                }
+                join_caller_desktop(caller_desktop, "BorderFrame");
                 let class_name: Vec<u16> = "LeopardWMBorderFrame\0".encode_utf16().collect();
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(border_frame_proc),
@@ -423,6 +434,25 @@ impl BorderFrame {
 
     pub fn window_id(&self) -> u64 {
         self.hwnd.0 as u64
+    }
+
+    /// Flush queued async z-order/position ops on the border thread.
+    pub fn flush_pending_ops(&self) {
+        if !self.visible.get() {
+            return;
+        }
+        crate::window_ops::record_send_message_timeout("border::flush_pending_ops", self.hwnd);
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                self.hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                None,
+            );
+        }
     }
 
     /// Show the border frame around the target window.

@@ -321,7 +321,15 @@ fn focused_event_for_tracked_window_does_not_show_or_restack_when_hidden_or_defe
         Duration::from_secs(2),
     ));
 
-    let assert_no_show_or_restack = |state: &mut AppState, label: &str, event_ms: u32| {
+    let assert_no_restack = |state: &mut AppState,
+                             label: &str,
+                             event_ms: u32,
+                             expect_visible: bool| {
+        assert_eq!(
+            is_visible(border_hwnd),
+            expect_visible,
+            "{label}: unexpected border visibility before Focused event"
+        );
         target.raise_to_top();
         assert_ne!(window_above(target.window_id), Some(border_hwnd));
         let before = count_border_or_render_ops(&platform::window_ops::snapshot());
@@ -337,51 +345,30 @@ fn focused_event_for_tracked_window_does_not_show_or_restack_when_hidden_or_defe
             Some(border_hwnd),
             "{label}: Focused event must not restack border above target"
         );
-        assert!(
-            !is_visible(border_hwnd),
-            "{label}: Focused event must not resurrect hidden border"
+        assert_eq!(
+            is_visible(border_hwnd),
+            expect_visible,
+            "{label}: Focused event must preserve border visibility"
         );
     };
 
-    // Paused: hide border, then verify Focused event leaves it hidden and behind target.
+    // Paused: keep the border visible so overlays_deferred() is what blocks restacking.
     state.paused = true;
-    state.hide_border();
-    assert!(wait_for_fixture(
-        || !is_visible(border_hwnd),
-        Duration::from_secs(2)
-    ));
-    assert_no_show_or_restack(&mut state, "paused", 2_000);
+    assert_no_restack(&mut state, "paused", 2_000, true);
     state.paused = false;
 
-    // Workspace fullscreen: hide border through show_border, verify Focused event leaves it hidden.
-    assert!(state.workspaces.get_mut(&1).unwrap()[0].toggle_fullscreen());
-    state.show_border(target.window_id);
-    assert!(wait_for_fixture(
-        || !is_visible(border_hwnd),
-        Duration::from_secs(2)
-    ));
-    assert_no_show_or_restack(&mut state, "fullscreen", 2_010);
-    assert!(!state.workspaces.get_mut(&1).unwrap()[0].toggle_fullscreen());
-
-    // Strip overview open: hide border, verify Focused event leaves it hidden.
+    // Strip overview open with target still foreground so strip_ignores_focus_of()
+    // lets the event reach the tracked-focus branch while overlays_deferred() guards it.
     state.config.overview.layout = crate::config::OverviewLayout::Strip;
-    state.hide_border();
-    assert!(wait_for_fixture(
-        || !is_visible(border_hwnd),
-        Duration::from_secs(2)
-    ));
+    state.injected_foreground_hwnd = Some(Some(target.window_id));
     state.toggle_overview();
     assert!(state.open_strip.is_some());
-    assert_no_show_or_restack(&mut state, "open_strip", 2_020);
+    assert_no_restack(&mut state, "open_strip", 2_010, true);
     state.toggle_overview();
     assert!(state.open_strip.is_none());
+    state.injected_foreground_hwnd = None;
 
-    // Deferred workspace-switch slide: hide border, verify Focused event leaves it hidden.
-    state.hide_border();
-    assert!(wait_for_fixture(
-        || !is_visible(border_hwnd),
-        Duration::from_secs(2)
-    ));
+    // Deferred workspace-switch slide: keep the border visible so overlays_deferred() guards it.
     state.layout_transition = Some(LayoutTransition {
         start_rects: HashMap::new(),
         exit_rects: HashMap::new(),
@@ -394,6 +381,84 @@ fn focused_event_for_tracked_window_does_not_show_or_restack_when_hidden_or_defe
         defer_focus_border: true,
         reorder_highlight_start: None,
     });
-    assert_no_show_or_restack(&mut state, "defer_focus_border", 2_030);
+    assert_no_restack(&mut state, "defer_focus_border", 2_020, true);
     state.layout_transition = None;
+
+    // Hidden border (workspace fullscreen): verify a hidden border is neither shown nor restacked.
+    assert!(state.workspaces.get_mut(&1).unwrap()[0].toggle_fullscreen());
+    state.show_border(target.window_id);
+    assert!(wait_for_fixture(
+        || !is_visible(border_hwnd),
+        Duration::from_secs(2)
+    ));
+    assert_no_restack(&mut state, "fullscreen", 2_030, false);
+    assert!(!state.workspaces.get_mut(&1).unwrap()[0].toggle_fullscreen());
+}
+
+#[test]
+fn sync_and_focused_event_keep_tab_strip_above_border_above_target() {
+    if run_in_placement_test_process(
+        "tests::display_change_regression::focus_border_zorder::sync_and_focused_event_keep_tab_strip_above_border_above_target",
+    ) {
+        return;
+    }
+    let _desktop = FixtureDesktop::enter();
+    let target = FixtureWindow::spawn_raising_on_activate(Rect::new(40, 40, 320, 240));
+    let second = FixtureWindow::spawn(Rect::new(40, 40, 320, 240));
+    let other = FixtureWindow::spawn(Rect::new(100, 80, 320, 240));
+
+    let (mut state, border_hwnd) = border_state(&[target.window_id]);
+    {
+        let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        ws.insert_window_in_column(second.window_id, 0).unwrap();
+        ws.column_mut(0).unwrap().set_tabbed(0);
+        ws.focus_window(target.window_id).unwrap();
+    }
+    state
+        .injected_window_info
+        .insert(second.window_id, make_test_window_info(second.window_id));
+    let (tx, _rx) = mpsc::channel();
+    state.tab_strip_action_tx = Some(tx);
+
+    // Start with `other` above `target` so sync raises `target`.
+    other.raise_to_top();
+    assert!(is_above(other.window_id, target.window_id));
+    target.raised_on_focus.store(false, Ordering::SeqCst);
+
+    state.sync_foreground_window();
+    let tab_strip_hwnd = state
+        .tab_strip_overlays
+        .get(&(1, 0, 0, 0))
+        .expect("tab strip overlay must be created for tabbed column")
+        .window_id();
+
+    assert!(
+        wait_for_fixture(
+            || window_above(target.window_id) == Some(border_hwnd)
+                && window_above(border_hwnd) == Some(tab_strip_hwnd),
+            Duration::from_secs(2),
+        ),
+        "after sync: expected tab_strip {tab_strip_hwnd:#x} -> border {border_hwnd:#x} -> target {:#x}, got above(target)={:?}, above(border)={:?}",
+        target.window_id,
+        window_above(target.window_id),
+        window_above(border_hwnd),
+    );
+
+    // Simulate a late raise pushing both border and tab strip behind `target`.
+    target.raise_to_top();
+    assert_ne!(window_above(target.window_id), Some(border_hwnd));
+
+    state.handle_window_event(WindowEvent::Focused(target.window_id, 3_000));
+
+    assert!(
+        wait_for_fixture(
+            || window_above(target.window_id) == Some(border_hwnd)
+                && window_above(border_hwnd) == Some(tab_strip_hwnd),
+            Duration::from_secs(2),
+        ),
+        "after late raise + Focused: expected tab_strip {tab_strip_hwnd:#x} -> border {border_hwnd:#x} -> target {:#x}, got above(target)={:?}, above(border)={:?}",
+        target.window_id,
+        window_above(target.window_id),
+        window_above(border_hwnd),
+    );
 }
