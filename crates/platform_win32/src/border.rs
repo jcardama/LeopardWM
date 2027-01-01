@@ -12,7 +12,6 @@ use std::sync::{mpsc, LazyLock, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, SetThreadDesktop, HDESK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::Win32Error;
@@ -343,28 +342,6 @@ fn fill_border_pixels(
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn current_thread_desktop() -> Option<usize> {
-    unsafe { GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId()) }
-        .ok()
-        .map(|h| h.0 as usize)
-}
-
-/// Join a non-default caller thread desktop so `FixtureDesktop` tests stay isolated.
-/// In production both threads share a desktop, so `SetThreadDesktop` is never called.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) unsafe fn join_caller_desktop(caller_desktop: Option<usize>, owner: &str) {
-    let Some(raw) = caller_desktop else {
-        return;
-    };
-    if current_thread_desktop() == Some(raw) {
-        return;
-    }
-    if let Err(e) = SetThreadDesktop(HDESK(raw as *mut c_void)) {
-        tracing::warn!("{owner} failed to join caller desktop: {e}");
-    }
-}
-
 /// Manages a transparent overlay window that draws a colored border frame
 /// around the focused window with anti-aliased rounded corners.
 pub struct BorderFrame {
@@ -381,13 +358,11 @@ impl BorderFrame {
         #[cfg(test)]
         panic!("BorderFrame::new spawns a layered DWM window; gate the call behind cfg(test)");
         #[allow(unreachable_code)]
-        let caller_desktop = current_thread_desktop();
         let (tx, rx) = mpsc::channel::<Result<isize, Win32Error>>();
 
         let thread = std::thread::Builder::new()
             .name("border-frame".into())
             .spawn(move || unsafe {
-                join_caller_desktop(caller_desktop, "BorderFrame");
                 let class_name: Vec<u16> = "LeopardWMBorderFrame\0".encode_utf16().collect();
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(border_frame_proc),
@@ -451,10 +426,6 @@ impl BorderFrame {
             last_move: Cell::new(None),
             _thread: Some(thread),
         })
-    }
-
-    pub fn window_id(&self) -> u64 {
-        self.hwnd.0 as u64
     }
 
     /// Show the border frame around the target window.
@@ -1319,7 +1290,7 @@ pub(crate) mod tests {
                 let ids = (fixture.frame.hwnd.0 as usize, fixture.target.0 as u64);
                 ready_tx.send(ids).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(15));
-                while done_rx.try_recv().is_err() {
+                while matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     pump_owner();
                     std::thread::yield_now();
                 }

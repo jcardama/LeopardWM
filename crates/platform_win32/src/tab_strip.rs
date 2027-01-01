@@ -435,13 +435,11 @@ impl TabStripOverlay {
         #[allow(unreachable_code)]
         {
             let action_tx_for_thread = action_tx;
-            let caller_desktop = crate::border::current_thread_desktop();
 
             let (tx, rx) = mpsc::channel::<Result<(isize, u32), Win32Error>>();
             let thread = std::thread::Builder::new()
                 .name("tab-strip".into())
                 .spawn(move || unsafe {
-                    crate::border::join_caller_desktop(caller_desktop, "TabStripOverlay");
                     let thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
                     let class_name: Vec<u16> = "LeopardWMTabStrip\0".encode_utf16().collect();
                     // Load the standard arrow cursor. Without an
@@ -560,10 +558,6 @@ impl TabStripOverlay {
                 _thread: Some(thread),
             })
         }
-    }
-
-    pub fn window_id(&self) -> u64 {
-        self.hwnd.0 as u64
     }
 
     /// Show the strip above the column rect, separated by `bottom_gap_px`.

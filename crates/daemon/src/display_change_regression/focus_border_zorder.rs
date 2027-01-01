@@ -1,10 +1,59 @@
 use super::*;
 use leopardwm_platform_win32::{self as platform};
+use windows::core::BOOL;
+use windows::Win32::Foundation::TRUE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindow, GetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    WINDOW_EX_STYLE, WS_VISIBLE,
+    EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowThreadProcessId, SetWindowPos,
+    ShowWindow, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WS_VISIBLE,
 };
+
+fn assert_private_desktop() {
+    assert!(
+        test_desktop::on_private_desktop(),
+        "focus_border_zorder test must run on a private test desktop, not Default"
+    );
+}
+
+fn find_own_overlay_window(expected_class: &str) -> u64 {
+    struct Search {
+        expected_class: Vec<u16>,
+        pid: u32,
+        matches: Vec<u64>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != search.pid {
+            return TRUE;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf) as usize;
+        if len > 0 && buf[..len] == search.expected_class[..] {
+            search.matches.push(hwnd.0 as usize as u64);
+        }
+        TRUE
+    }
+
+    let mut search = Search {
+        expected_class: expected_class.encode_utf16().collect(),
+        pid: std::process::id(),
+        matches: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut search as *mut Search as isize));
+    }
+    assert_eq!(
+        search.matches.len(),
+        1,
+        "expected exactly one {expected_class} window in pid {}, found {:?}",
+        search.pid,
+        search.matches
+    );
+    search.matches[0]
+}
 
 struct FixtureWindow {
     window_id: u64,
@@ -159,8 +208,9 @@ fn border_state(window_ids: &[u64]) -> (AppState, u64) {
     let mut state = placement_state(window_ids);
     state.config.appearance.active_border = true;
     state.config.appearance.active_border_width = 2;
-    let frame = platform::border::BorderFrame::new().expect("BorderFrame::new on FixtureDesktop");
-    let border_hwnd = frame.window_id();
+    let frame =
+        platform::border::BorderFrame::new().expect("BorderFrame::new on private test desktop");
+    let border_hwnd = find_own_overlay_window("LeopardWMBorderFrame");
     state.border_frame = Some(frame);
     (state, border_hwnd)
 }
@@ -188,7 +238,7 @@ fn sync_foreground_window_stacks_border_above_newly_raised_target() {
     ) {
         return;
     }
-    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
     let target = FixtureWindow::spawn_raising_on_activate(Rect::new(40, 40, 320, 240));
     let other = FixtureWindow::spawn(Rect::new(100, 80, 320, 240));
 
@@ -235,7 +285,7 @@ fn focused_event_for_tracked_window_restacks_border_after_late_raise_only() {
     ) {
         return;
     }
-    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
     let target = FixtureWindow::spawn(Rect::new(40, 40, 320, 240));
     let other = FixtureWindow::spawn(Rect::new(100, 80, 320, 240));
 
@@ -308,7 +358,7 @@ fn focused_event_for_tracked_window_does_not_show_or_restack_when_hidden_or_defe
     ) {
         return;
     }
-    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
     let target = FixtureWindow::spawn(Rect::new(40, 40, 320, 240));
     let (mut state, border_hwnd) = border_state(&[target.window_id]);
 
@@ -406,7 +456,7 @@ fn sync_and_focused_event_keep_tab_strip_above_border_above_target() {
     ) {
         return;
     }
-    let _desktop = FixtureDesktop::enter();
+    assert_private_desktop();
     let target = FixtureWindow::spawn_raising_on_activate(Rect::new(40, 40, 320, 240));
     let second = FixtureWindow::spawn(Rect::new(40, 40, 320, 240));
     let other = FixtureWindow::spawn(Rect::new(100, 80, 320, 240));
@@ -430,11 +480,11 @@ fn sync_and_focused_event_keep_tab_strip_above_border_above_target() {
     target.raised_on_focus.store(false, Ordering::SeqCst);
 
     state.sync_foreground_window();
-    let tab_strip_hwnd = state
-        .tab_strip_overlays
-        .get(&(1, 0, 0, 0))
-        .expect("tab strip overlay must be created for tabbed column")
-        .window_id();
+    assert!(
+        state.tab_strip_overlays.contains_key(&(1, 0, 0, 0)),
+        "tab strip overlay must be created for tabbed column"
+    );
+    let tab_strip_hwnd = find_own_overlay_window("LeopardWMTabStrip");
 
     assert!(
         wait_for_fixture(
