@@ -816,6 +816,14 @@ impl AppState {
         if self.paused {
             return Ok(LayoutApplyOutcome::Completed);
         }
+        if self.display_reconcile_deferred() {
+            // Defer window placement while displays are powered off or the
+            // session is locked so hidden/destroyed window events do not
+            // position windows against stale standby monitor geometry.
+            self.display_change_deferred = true;
+            self.display_change_needs_full = true;
+            return Ok(LayoutApplyOutcome::Completed);
+        }
         if self.apply_worker_cancelled.load(Ordering::SeqCst) {
             return Err(anyhow!(
                 "Layout application skipped: shutdown/revert cleanup is in progress"

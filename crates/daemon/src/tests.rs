@@ -22233,7 +22233,8 @@ async fn settled_detached_drag_cleanup() -> (bool, bool) {
         quit_fallback::QuitTiming::default(),
     );
     let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
-    handle_display_change_settled(&mut ctx).await;
+    let settle_gen = state.lock().await.display_change_settle_generation;
+    handle_display_change_settled(&mut ctx, settle_gen).await;
     let state = state.lock().await;
     (
         state.pending_drag_hint.is_none(),
@@ -40466,16 +40467,24 @@ fn auto_width_drag_detach_manual_column_preserves_peers_until_drop() {
 
 #[tokio::test]
 async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
-    use leopardwm_platform_win32::{DisplayPowerEvent, SessionLockEvent};
+    use leopardwm_platform_win32::{DisplayPowerEvent, SessionLockEvent, SuspendResumeEvent};
 
-    let mut app = AppState::new_with_config(test_config(), two_monitors());
+    let monitors = two_monitors();
+    let mut app = AppState::new_with_config(test_config(), monitors.clone());
+    app.paused = false;
     app.injected_apply_placements_behavior =
         Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+    app.workspaces.get_mut(&1).unwrap()[0]
+        .insert_window(101, Some(800))
+        .unwrap();
+    app.workspaces.get_mut(&2).unwrap()[0]
+        .insert_window(202, Some(800))
+        .unwrap();
     let cancelled = app.apply_worker_cancelled.clone();
     let epoch = app.apply_epoch.clone();
     #[allow(clippy::arc_with_non_send_sync)]
     let state = Arc::new(Mutex::new(app));
-    let (event_tx, _event_rx) = mpsc::channel(8);
+    let (event_tx, _event_rx) = mpsc::channel(16);
     let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
     let settings_tx = Arc::new(settings_tx);
     let worker =
@@ -40493,53 +40502,157 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
 
     // Initial DisplayPowerEvent::On at startup (not previously off) is a no-op.
     handle_display_power_event(&mut ctx, DisplayPowerEvent::On).await;
+    finish_daemon_event(
+        &mut ctx,
+        floating_topmost::AfterEvent::before(&DaemonEvent::PeriodicCheck, false),
+    )
+    .await;
     assert!(ctx.display_change_timer.is_none());
     assert!(!state.lock().await.display_change_pending);
 
-    // Display powers off: WM_DISPLAYCHANGE during standby is deferred without arming a timer.
+    // Arm a pre-existing display-change retry and idle layout reapply before standby.
+    {
+        let mut s = state.lock().await;
+        s.display_change_apply_retry = Some(crate::state::DisplayChangeApplyRetry {
+            generation: 7,
+            timeout: Duration::from_secs(2),
+            candidate_window_ids: vec![101],
+        });
+        s.pending_idle_layout_reapply = true;
+    }
+
+    // Display powers off: aborts/clears retry & idle timers, and finish_daemon_event
+    // must NOT rearm either timer while deferred.
     handle_display_power_event(&mut ctx, DisplayPowerEvent::Off).await;
+    finish_daemon_event(
+        &mut ctx,
+        floating_topmost::AfterEvent::before(&DaemonEvent::PeriodicCheck, false),
+    )
+    .await;
     assert!(state.lock().await.display_powered_off);
     assert!(state.lock().await.display_change_pending);
+    assert!(state.lock().await.display_change_deferred);
+    assert!(ctx.display_change_apply_retry_timer.is_none());
+    assert!(ctx.idle_layout_reapply_timer.is_none());
+
+    // Already-queued retry or idle reapply callbacks arriving while deferred must
+    // be ignored and must not pause tiling or rearm timers.
+    handle_display_change_apply_retry(&mut ctx, 7).await;
+    handle_idle_layout_reapply(&mut ctx).await;
+    finish_daemon_event(
+        &mut ctx,
+        floating_topmost::AfterEvent::before(&DaemonEvent::PeriodicCheck, false),
+    )
+    .await;
+    assert!(!state.lock().await.paused);
+    assert!(ctx.display_change_apply_retry_timer.is_none());
+    assert!(ctx.idle_layout_reapply_timer.is_none());
+
+    // Monitor 2 drops during standby; WM_DISPLAYCHANGE is deferred and windows
+    // stay on their original monitors without migration.
+    let stale_gen = state.lock().await.display_change_settle_generation;
+    state.lock().await.injected_display_monitors = Some(vec![monitors[0].clone()]);
     process_window_event(&mut ctx, WindowEvent::DisplayChange).await;
+    finish_daemon_event(
+        &mut ctx,
+        floating_topmost::AfterEvent::before(&DaemonEvent::PeriodicCheck, false),
+    )
+    .await;
     assert!(ctx.display_change_timer.is_none());
     assert!(state.lock().await.display_change_deferred);
+    assert!(state.lock().await.workspaces[&2][0].contains_window(202));
 
-    // A stale DisplayChangeSettled arriving while powered off must not reconcile.
-    handle_display_change_settled(&mut ctx).await;
+    // Stale DisplayChangeSettled arriving while powered off must not reconcile.
+    let current_gen = state.lock().await.display_change_settle_generation;
+    handle_display_change_settled(&mut ctx, current_gen).await;
     assert!(state.lock().await.display_change_deferred);
-    assert!(state.lock().await.display_change_pending);
+    assert!(state.lock().await.workspaces[&2][0].contains_window(202));
 
-    // Display powers back on: schedules post-wake reconciliation.
+    // Monitor 2 returns and display powers back on: schedules post-wake reconciliation.
+    state.lock().await.injected_display_monitors = Some(monitors.clone());
     handle_display_power_event(&mut ctx, DisplayPowerEvent::On).await;
+    finish_daemon_event(
+        &mut ctx,
+        floating_topmost::AfterEvent::before(&DaemonEvent::PeriodicCheck, false),
+    )
+    .await;
     assert!(!state.lock().await.display_powered_off);
     assert!(!state.lock().await.display_change_deferred);
+    assert!(ctx.display_change_timer.is_some());
+
+    // A stale settle event from before wake must be ignored and must not clear
+    // display_change_pending early.
+    handle_display_change_settled(&mut ctx, stale_gen).await;
+    assert!(state.lock().await.display_change_pending);
+    assert!(state.lock().await.display_change_needs_full);
+
+    // A WorkAreaChanged arriving during the 500 ms post-wake debounce must keep
+    // display_change_needs_full = true and advance the settle generation.
+    let wake_gen = state.lock().await.display_change_settle_generation;
+    process_window_event(&mut ctx, WindowEvent::WorkAreaChanged).await;
+    let after_work_area_gen = state.lock().await.display_change_settle_generation;
+    assert_ne!(after_work_area_gen, wake_gen);
+    assert!(state.lock().await.display_change_needs_full);
+
+    // Reject the superseded wake generation, then run the active settle generation
+    // and verify full reconciliation preserves both monitors' workspace membership.
+    handle_display_change_settled(&mut ctx, wake_gen).await;
+    assert!(state.lock().await.display_change_pending);
+    if let Some(handle) = ctx.display_change_timer.take() {
+        handle.abort();
+    }
+    handle_display_change_settled(&mut ctx, after_work_area_gen).await;
+    {
+        let s = state.lock().await;
+        assert!(!s.display_change_pending);
+        assert!(!s.display_change_needs_full);
+        assert!(s.workspaces[&1][0].contains_window(101));
+        assert!(s.workspaces[&2][0].contains_window(202));
+    }
+
+    // Lock + display off, then ConsoleConnect before auth must NOT unlock.
+    handle_session_lock_event(&mut ctx, SessionLockEvent::Locked).await;
+    handle_display_power_event(&mut ctx, DisplayPowerEvent::Off).await;
+    process_window_event(&mut ctx, WindowEvent::DisplayChange).await;
+    handle_session_lock_event(&mut ctx, SessionLockEvent::ConsoleConnect).await;
+    assert!(state.lock().await.session_locked);
+    assert!(state.lock().await.display_powered_off);
+    assert!(ctx.display_change_timer.is_none());
+
+    // Unlock before display powers on must stay deferred until display powers on.
+    handle_session_lock_event(&mut ctx, SessionLockEvent::Unlocked).await;
+    assert!(!state.lock().await.session_locked);
+    assert!(state.lock().await.display_powered_off);
+    assert!(
+        ctx.display_change_timer.is_none(),
+        "unlocking while display is still powered off must stay deferred"
+    );
+
+    // RemoteConnect while unlocked with physical display off clears display_powered_off
+    // and schedules reconciliation.
+    handle_session_lock_event(&mut ctx, SessionLockEvent::RemoteConnect).await;
+    assert!(!state.lock().await.display_powered_off);
+    assert!(
+        ctx.display_change_timer.is_some(),
+        "remote session connect must recover from physical display_powered_off"
+    );
+    if let Some(handle) = ctx.display_change_timer.take() {
+        handle.abort();
+    }
+
+    // Interactive resume clears a stuck display_powered_off while preserving session_locked.
+    handle_session_lock_event(&mut ctx, SessionLockEvent::Locked).await;
+    handle_display_power_event(&mut ctx, DisplayPowerEvent::Off).await;
+    handle_suspend_resume(&mut ctx, SuspendResumeEvent::ResumeInteractive).await;
+    assert!(!state.lock().await.display_powered_off);
+    assert!(state.lock().await.session_locked);
+    assert!(ctx.display_change_timer.is_none());
+
+    handle_session_lock_event(&mut ctx, SessionLockEvent::Unlocked).await;
+    assert!(!state.lock().await.session_locked);
     assert!(ctx.display_change_timer.is_some());
     if let Some(handle) = ctx.display_change_timer.take() {
         handle.abort();
     }
-
-    // Lock + display off: monitor waking at the lock screen must stay deferred until unlock.
-    handle_session_lock_event(&mut ctx, SessionLockEvent::Locked).await;
-    handle_display_power_event(&mut ctx, DisplayPowerEvent::Off).await;
-    process_window_event(&mut ctx, WindowEvent::DisplayChange).await;
-    assert!(ctx.display_change_timer.is_none());
-
-    handle_display_power_event(&mut ctx, DisplayPowerEvent::On).await;
-    assert!(
-        ctx.display_change_timer.is_none(),
-        "waking monitors while still locked must keep reconciliation deferred"
-    );
-    assert!(state.lock().await.session_locked);
-    assert!(state.lock().await.display_change_deferred);
-
-    handle_session_lock_event(&mut ctx, SessionLockEvent::Unlocked).await;
-    assert!(!state.lock().await.session_locked);
-    assert!(!state.lock().await.display_change_deferred);
-    assert!(
-        ctx.display_change_timer.is_some(),
-        "unlocking after display wake must schedule post-unlock reconciliation"
-    );
-    if let Some(handle) = ctx.display_change_timer.take() {
-        handle.abort();
-    }
+    abort_event_timers(&mut ctx);
 }

@@ -80,7 +80,9 @@ pub(crate) enum DaemonEvent {
     HideSnapHint,
     FocusFollowsMouse(FocusFollowsMouseRequest),
     /// Debounced display change — fires after WM_DISPLAYCHANGE settles.
-    DisplayChangeSettled,
+    /// Carries the generation from when the timer was scheduled so stale
+    /// queued events from before deferral or rescheduling are ignored.
+    DisplayChangeSettled(u64),
     PowerStateChanged {
         on_battery_or_saver: bool,
     },
