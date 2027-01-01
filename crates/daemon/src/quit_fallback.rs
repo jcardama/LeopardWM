@@ -389,22 +389,9 @@ mod tests {
     #[test]
     fn tray_quit_recovers_blocked_fixture_subprocess() {
         const CHILD: &str = "LEOPARDWM_QUIT_FIXTURE_HWND";
+        const RECOVERED_EARLY: i32 = 2;
         if let Ok(id) = std::env::var(CHILD) {
             let id: u64 = id.parse().unwrap();
-            let quit = QuitFallback::new(
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicU64::new(0)),
-                || {},
-                move |deadline| {
-                    leopardwm_platform_win32::emergency_restore_windows(&[id], deadline)
-                },
-                |code| std::process::exit(code),
-                QuitTiming {
-                    timeout: SUBPROCESS_QUIT_TIMEOUT,
-                    graceful_cap: SUBPROCESS_QUIT_TIMEOUT * 6,
-                    budget: RESTORE_BUDGET,
-                },
-            );
             let (sender, receiver) = mpsc::channel();
             let (event_tx, _event_rx) = tokio::sync::mpsc::channel(1);
             event_tx.try_send(TrayEvent::Refresh).unwrap();
@@ -415,6 +402,25 @@ mod tests {
                     }
                 }
             });
+            // Timed in the child so process startup cannot hide an early takeover.
+            let armed_at = Instant::now();
+            let quit = QuitFallback::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+                || {},
+                move |deadline| {
+                    if armed_at.elapsed() < SUBPROCESS_QUIT_TIMEOUT {
+                        std::process::exit(RECOVERED_EARLY);
+                    }
+                    leopardwm_platform_win32::emergency_restore_windows(&[id], deadline)
+                },
+                |code| std::process::exit(code),
+                QuitTiming {
+                    timeout: SUBPROCESS_QUIT_TIMEOUT,
+                    graceful_cap: SUBPROCESS_QUIT_TIMEOUT * 6,
+                    budget: RESTORE_BUDGET,
+                },
+            );
             dispatch_menu_event("exit", &sender, &quit).unwrap();
             loop {
                 std::thread::park();
@@ -508,7 +514,6 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let elapsed = started.elapsed();
         let was_blocked = !fixture.is_finished() && result_rx.try_recv().is_err();
         resume.send(()).unwrap();
         let restored = result_rx.recv_timeout(MARGIN + MARGIN).unwrap();
@@ -519,10 +524,6 @@ mod tests {
                 .expect("tray Quit child exceeded its exit deadline")
                 .code(),
             Some(0)
-        );
-        assert!(
-            elapsed >= SUBPROCESS_QUIT_TIMEOUT,
-            "tray Quit child exited before its quit timeout"
         );
         assert!(
             restored,
