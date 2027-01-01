@@ -649,8 +649,10 @@ impl AppState {
         if self.paused {
             return Ok(false);
         }
-        if self.display_reconcile_deferred() {
-            self.display_change_deferred = true;
+        if self.display_placement_deferred() {
+            if self.display_reconcile_deferred() {
+                self.display_change_deferred = true;
+            }
             self.display_change_needs_full = true;
             return Ok(false);
         }
@@ -821,11 +823,13 @@ impl AppState {
         if self.paused {
             return Ok(LayoutApplyOutcome::Completed);
         }
-        if self.display_reconcile_deferred() {
-            // Defer window placement while displays are powered off or the
-            // session is locked so hidden/destroyed window events do not
-            // position windows against stale standby monitor geometry.
-            self.display_change_deferred = true;
+        if self.display_placement_deferred() {
+            // Defer window placement while displays are powered off, the
+            // session is locked, or post-wake monitor reconciliation is still
+            // settling so window events do not place against stale geometry.
+            if self.display_reconcile_deferred() {
+                self.display_change_deferred = true;
+            }
             self.display_change_needs_full = true;
             return Ok(LayoutApplyOutcome::Completed);
         }

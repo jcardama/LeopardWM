@@ -646,6 +646,10 @@ pub(crate) struct AppState {
     /// Set when a display or work-area change arrived (or was pending) while
     /// `display_reconcile_deferred()` was true.
     pub(crate) display_change_deferred: bool,
+    /// True after waking/unlocking while the 500 ms post-wake `DisplayChangeSettled`
+    /// reconciliation has been scheduled but has not yet settled. Keeps direct
+    /// layout placement and animations blocked until monitors are reconciled.
+    pub(crate) display_wake_reconcile_pending: bool,
     /// Monotonic generation for `DaemonEvent::DisplayChangeSettled`. Bumped on
     /// every reschedule and on deferral entry so stale queued settle events
     /// cannot bypass a later debounce window.
@@ -1124,6 +1128,13 @@ impl AppState {
         self.display_powered_off || self.session_locked
     }
 
+    /// Whether window placement and animations are currently deferred — either
+    /// while displays are off / session is locked, or during the post-wake
+    /// debounce window before `DisplayChangeSettled` reconciles monitors.
+    pub(crate) fn display_placement_deferred(&self) -> bool {
+        self.display_reconcile_deferred() || self.display_wake_reconcile_pending
+    }
+
     pub(crate) fn placement_platform_config(&self) -> PlatformConfig {
         let mut config = self.platform_config.clone();
         config.monitor_rects = self.monitors.values().map(|monitor| monitor.rect).collect();
@@ -1278,6 +1289,7 @@ impl AppState {
             display_powered_off: false,
             session_locked: false,
             display_change_deferred: false,
+            display_wake_reconcile_pending: false,
             display_change_settle_generation: 0,
             drag_state: None,
             resize_hwnd: None,

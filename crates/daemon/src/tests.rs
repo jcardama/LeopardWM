@@ -40580,16 +40580,42 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
     .await;
     assert!(!state.lock().await.display_powered_off);
     assert!(!state.lock().await.display_change_deferred);
+    assert!(state.lock().await.display_wake_reconcile_pending);
+    assert!(state.lock().await.display_placement_deferred());
     assert!(ctx.display_change_timer.is_some());
     assert!(
         ctx.idle_layout_reapply_timer.is_none(),
         "idle layout reapply must stay blocked until wake reconciliation settles"
     );
 
+    // During the 500 ms post-wake settle window, direct placement and animation
+    // frame dispatch must remain blocked so window events cannot place against
+    // stale monitor geometry before DisplayChangeSettled runs.
+    {
+        let mut s = state.lock().await;
+        s.last_placed_layout_rects.clear();
+        assert!(matches!(
+            s.apply_layout(),
+            Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
+        ));
+        assert!(
+            s.last_placed_layout_rects.is_empty(),
+            "apply_layout must not place windows before post-wake settlement"
+        );
+        assert!(matches!(s.send_animation_frame(&worker), Ok(false)));
+    }
+    *ctx.animation_active = true;
+    advance_and_dispatch_animation_frame(&mut ctx, 16).await;
+    assert!(
+        !*ctx.animation_active,
+        "animation dispatch must stay blocked during post-wake settlement"
+    );
+
     // A stale settle event from before wake must be ignored and must not clear
     // display_change_pending early.
     handle_display_change_settled(&mut ctx, stale_gen).await;
     assert!(state.lock().await.display_change_pending);
+    assert!(state.lock().await.display_wake_reconcile_pending);
     assert!(state.lock().await.display_change_needs_full);
 
     // A WorkAreaChanged arriving during the 500 ms post-wake debounce must keep
@@ -40621,6 +40647,8 @@ async fn display_power_off_and_session_lock_defer_display_change_until_wake() {
     {
         let s = state.lock().await;
         assert!(!s.display_change_pending);
+        assert!(!s.display_wake_reconcile_pending);
+        assert!(!s.display_placement_deferred());
         assert!(!s.display_change_needs_full);
         assert!(s.workspaces[&1][0].contains_window(101));
         assert!(s.workspaces[&2][0].contains_window(202));

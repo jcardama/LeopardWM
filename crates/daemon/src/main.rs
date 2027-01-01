@@ -2321,7 +2321,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
                 }
             });
 
-            if state.is_animating() && !*ctx.animation_active && !state.display_reconcile_deferred()
+            if state.is_animating() && !*ctx.animation_active && !state.display_placement_deferred()
             {
                 kick_animation_locked(
                     &mut state,
@@ -2369,7 +2369,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
                 }
             }
 
-            if state.is_animating() && !*ctx.animation_active && !state.display_reconcile_deferred()
+            if state.is_animating() && !*ctx.animation_active && !state.display_placement_deferred()
             {
                 kick_animation_locked(
                     &mut state,
@@ -4021,8 +4021,10 @@ async fn handle_animation_frame_applied(
 async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_ms: u64) {
     let deferred = {
         let mut state = ctx.state.lock().await;
-        if state.display_reconcile_deferred() {
-            state.display_change_deferred = true;
+        if state.display_placement_deferred() {
+            if state.display_reconcile_deferred() {
+                state.display_change_deferred = true;
+            }
             state.display_change_needs_full = true;
             true
         } else {
@@ -4334,8 +4336,9 @@ async fn begin_display_deferral(
     set_flag(&mut state);
     state.display_change_settle_generation = state.display_change_settle_generation.wrapping_add(1);
     let had_retry = state.display_change_apply_retry.take().is_some();
+    let had_wake_pending = std::mem::take(&mut state.display_wake_reconcile_pending);
     state.display_change_pending = true;
-    if had_timer || had_retry {
+    if had_timer || had_retry || had_wake_pending {
         state.display_change_deferred = true;
         state.display_change_needs_full = true;
     }
@@ -4355,6 +4358,7 @@ async fn end_display_deferral(
             None
         } else if was_deferred || state.display_change_deferred {
             state.display_change_deferred = false;
+            state.display_wake_reconcile_pending = true;
             state.display_change_pending = true;
             state.display_change_needs_full = true;
             state.display_change_settle_generation =
@@ -4457,6 +4461,8 @@ async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>, generation: u
             state.display_change_needs_full = true;
             return;
         }
+        state.display_wake_reconcile_pending = false;
+        state.display_change_deferred = false;
         state.display_change_apply_retry = None;
     }
     if let Some((_, handle)) = ctx.display_change_apply_retry_timer.take() {
@@ -4611,15 +4617,15 @@ async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>, topmost: floating_topmo
     }
     let (should_arm_idle_reapply, display_retry_generation) = {
         let mut state = ctx.state.lock().await;
-        let deferred = state.display_reconcile_deferred();
-        if !deferred && topmost.reconciles(*ctx.animation_active) {
+        let placement_deferred = state.display_placement_deferred();
+        if !placement_deferred && topmost.reconciles(*ctx.animation_active) {
             state.settle_strip_after_event();
             state.reconcile_floating_topmost(false);
         }
-        let timer_needed = !deferred
+        let timer_needed = !placement_deferred
             && !state.display_change_pending
             && state.idle_layout_reapply_timer_needed();
-        let retry_generation = (!deferred)
+        let retry_generation = (!placement_deferred)
             .then(|| {
                 state
                     .display_change_apply_retry
