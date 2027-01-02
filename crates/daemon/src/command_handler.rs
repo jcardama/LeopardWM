@@ -1402,21 +1402,7 @@ impl AppState {
                     outcome
                 })
             }
-            IpcCommand::CenterColumn => {
-                let resp = self.execute_workspace_command(false, false, |ws, vw| {
-                    ws.center_focused_column_animated(vw);
-                    info!("Centered focused column");
-                });
-                if matches!(resp, IpcResponse::Ok) {
-                    if let Some(hwnd) = self
-                        .focused_workspace()
-                        .and_then(|ws| ws.focused_visible_window())
-                    {
-                        self.warp_cursor_after_center(hwnd);
-                    }
-                }
-                resp
-            }
+            IpcCommand::CenterColumn => self.handle_center_column(),
             IpcCommand::AlignColumnLeft => self.execute_workspace_command(false, false, |ws, vw| {
                 ws.align_focused_column_animated(ColumnAlignment::Left, vw);
             }),
@@ -1506,6 +1492,22 @@ impl AppState {
             IpcCommand::SetActiveTab { column, tab } => self.handle_set_active_tab(column, tab),
         };
         self.warp_cursor_if_focus_moved(focus_before);
+        resp
+    }
+
+    fn handle_center_column(&mut self) -> IpcResponse {
+        let resp = self.execute_workspace_command(false, false, |ws, vw| {
+            ws.center_focused_column_animated(vw);
+            info!("Centered focused column");
+        });
+        if matches!(resp, IpcResponse::Ok) {
+            if let Some(hwnd) = self
+                .focused_workspace()
+                .and_then(|ws| ws.focused_visible_window())
+            {
+                self.warp_cursor_after_center(hwnd);
+            }
+        }
         resp
     }
 
