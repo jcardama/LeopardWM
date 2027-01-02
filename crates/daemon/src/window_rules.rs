@@ -357,6 +357,10 @@ impl AppState {
         preferred_monitor_id: Option<MonitorId>,
         opening_rect: Option<Rect>,
     ) -> Result<(), String> {
+        // Windows reports iconic windows near (-32000, -32000); leave them alone.
+        if leopardwm_platform_win32::window_minimized_state(hwnd) == Some(true) {
+            return Ok(());
+        }
         let current_visible = self
             .lookup_visible_rect(hwnd)
             .ok_or_else(|| format!("window {hwnd} rect unavailable for geometry restore"))?;

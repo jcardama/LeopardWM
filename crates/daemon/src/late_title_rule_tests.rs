@@ -989,6 +989,7 @@ fn reload_ignore_restores_or_preserves_real_window_geometry() {
         ParkedInactiveWorkspace,
         BehindSideTaskbar,
         Visible,
+        Minimized,
         ManagedMonitorGoneFallbackToPrimary,
     }
 
@@ -1000,6 +1001,7 @@ fn reload_ignore_restores_or_preserves_real_window_geometry() {
         ("parked_inactive_workspace", Case::ParkedInactiveWorkspace),
         ("behind_side_taskbar", Case::BehindSideTaskbar),
         ("visible", Case::Visible),
+        ("minimized", Case::Minimized),
         (
             "managed_monitor_gone_fallback_to_primary",
             Case::ManagedMonitorGoneFallbackToPrimary,
@@ -1028,6 +1030,17 @@ fn reload_ignore_restores_or_preserves_real_window_geometry() {
                     primary.id,
                     0,
                     primary.work_area,
+                    false,
+                ),
+                // On a private FixtureDesktop without a shell, Windows places iconic
+                // stubs at the bottom-left corner rather than (-32000, -32000). Use
+                // only `secondary`, whose work_area excludes that corner, so the test
+                // always exercises the off-screen branch.
+                Case::Minimized => (
+                    vec![secondary.clone()],
+                    secondary.id,
+                    0,
+                    secondary.work_area,
                     false,
                 ),
                 Case::ManagedMonitorGoneFallbackToPrimary => (
@@ -1070,6 +1083,13 @@ fn reload_ignore_restores_or_preserves_real_window_geometry() {
             Case::Visible => {
                 leopardwm_platform_win32::position_window(hwnd, visible).unwrap();
             }
+            Case::Minimized => {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+                unsafe {
+                    let _ = ShowWindow(HWND(hwnd as usize as *mut _), SW_MINIMIZE);
+                }
+            }
         }
         let before_chrome = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
         let before_visible = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
@@ -1100,9 +1120,20 @@ fn reload_ignore_restores_or_preserves_real_window_geometry() {
             Case::Visible => {
                 assert!(before_visible.intersects(&primary.work_area), "{name}");
             }
+            Case::Minimized => {
+                assert_eq!(
+                    leopardwm_platform_win32::window_minimized_state(hwnd),
+                    Some(true),
+                    "{name}"
+                );
+                assert!(
+                    !before_visible.intersects(&target_work_area),
+                    "{name}: before_chrome={before_chrome:?} before_visible={before_visible:?} target_work_area={target_work_area:?}"
+                );
+            }
         }
         let expected = match case {
-            Case::Visible => before_chrome,
+            Case::Visible | Case::Minimized => before_chrome,
             _ => leopardwm_platform_win32::compute_restore_rect_from_offscreen(
                 &before_chrome,
                 &target_work_area,
@@ -1134,6 +1165,23 @@ fn reload_ignore_restores_or_preserves_real_window_geometry() {
             Some(expected),
             "{name}"
         );
+        if matches!(case, Case::Minimized) {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE};
+            assert_eq!(
+                leopardwm_platform_win32::window_minimized_state(hwnd),
+                Some(true),
+                "{name}: minimized window must remain iconic"
+            );
+            let after_visible = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+            assert!(
+                !after_visible.intersects(&target_work_area),
+                "{name}: minimized window must not be moved into work_area"
+            );
+            unsafe {
+                let _ = ShowWindow(HWND(hwnd as usize as *mut _), SW_RESTORE);
+            }
+        }
     }
 }
 
