@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Features
 
-- **You can now search Settings.** A search box at the top of the sidebar finds settings and hotkeys by name, description or key combination, and **Ctrl+F** jumps to it.
+- **You can now search Settings.** A search box at the top of the sidebar finds pages, settings and hotkeys by name, description or key combination, and **Ctrl+F** jumps to it.
 
 ### Improvements
 
