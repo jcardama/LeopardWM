@@ -274,7 +274,7 @@ impl AppState {
                 monitor_identity,
             },
         );
-        match self.reflow_peers_after_unmanage(hwnd, was_tiled, snapshot) {
+        match self.reflow_without_focus_resync(hwnd, was_tiled, snapshot) {
             Ok(()) => {
                 info!(
                     "Temporarily ignored window {} (pid {} class {})",
@@ -483,7 +483,7 @@ impl AppState {
         let snapshot = self.snapshot_layout();
         let was_tiled = self.remove_managed_membership(hwnd);
         self.forget_managed_metadata(hwnd);
-        let layout_result = self.reflow_peers_after_unmanage(hwnd, was_tiled, snapshot);
+        let layout_result = self.reflow_without_focus_resync(hwnd, was_tiled, snapshot);
         let mut message =
             "Foreground window is no longer the stamped lifetime and was not ignored".to_string();
         if let Err(error) = layout_result {
@@ -492,7 +492,7 @@ impl AppState {
         IpcResponse::error(message)
     }
 
-    fn reflow_peers_after_unmanage(
+    pub(crate) fn reflow_without_focus_resync(
         &mut self,
         hwnd: u64,
         was_tiled: bool,
@@ -515,7 +515,7 @@ impl AppState {
         }
     }
 
-    fn request_idle_layout_reapply(&mut self) {
+    pub(crate) fn request_idle_layout_reapply(&mut self) {
         self.pending_idle_layout_reapply = true;
         self.idle_layout_reapply_failures = 0;
         let _ = self.try_consume_idle_layout_reapply();

@@ -235,6 +235,22 @@ impl AppState {
             return;
         }
         let action = rule.action;
+        if action == config::WindowAction::Ignore {
+            let exit_windows = self.layout_transition_exit_windows_to_park();
+            let drain_result = self.drain_pending_placement_work();
+            if !self.paused {
+                let mut owner_answers = std::collections::HashMap::new();
+                self.park_inactive_workspace_windows_with_cache(&exit_windows, &mut owner_answers);
+            }
+            if let Err(error) = drain_result {
+                warn!(
+                    "Window {} remains managed after late ignore rule drain failed: {}",
+                    hwnd, error
+                );
+                self.request_idle_layout_reapply();
+                return;
+            }
+        }
         self.late_title_rule_windows.remove(&hwnd);
 
         let float_rect = (action == config::WindowAction::Float).then(|| {
@@ -242,6 +258,7 @@ impl AppState {
             opening_info.rect = record.opening_rect;
             self.floating_rect_for_admission(&opening_info, &executable, monitor_id, true, None)
         });
+        let snapshot = self.snapshot_layout();
         self.apply_window_rule_transition(
             hwnd,
             monitor_id,
@@ -252,10 +269,6 @@ impl AppState {
         );
         match action {
             config::WindowAction::Ignore => {
-                // Keep an in-flight opening animation from resyncing focus to a neighbor on landing.
-                if let Some(ref mut transition) = self.layout_transition {
-                    transition.suppress_landing_focus_resync = true;
-                }
                 if let Err(error) = self.restore_unmanaged_geometry(hwnd) {
                     warn!(
                         "Failed to restore geometry for late-ignored window {}: {}",
@@ -285,7 +298,7 @@ impl AppState {
         {
             workspace.ensure_focused_visible_animated(viewport_width);
         }
-        if let Err(error) = self.apply_layout() {
+        if let Err(error) = self.reflow_without_focus_resync(hwnd, true, snapshot) {
             warn!(
                 "Failed to apply layout after late title rule for window {}: {}",
                 hwnd, error

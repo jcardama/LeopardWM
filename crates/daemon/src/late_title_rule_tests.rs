@@ -131,41 +131,233 @@ fn tiled_to_float_uses_rule_geometry_or_opening_rect() {
     }
 }
 
-#[test]
-fn tiled_to_ignore_unmanages_without_resyncing_focus_to_neighbor() {
-    let mut state = state_with_rules(vec![title_rule("^Hidden$", WindowAction::Ignore)]);
-    state.config.animation.layout_duration_ms = 200;
+fn animated_state_with_rules(rules: Vec<WindowRule>) -> AppState {
+    let config = Config {
+        window_rules: rules,
+        animation: crate::config::AnimationConfig {
+            layout_duration_ms: 200,
+            scroll_duration_ms: 400,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut state = AppState::new_with_config(config, vec![monitor(1, 0, true, "DISPLAY1")]);
     state.reduce_motion = false;
     state.paused = false;
+    state
+        .focused_workspace_mut()
+        .unwrap()
+        .set_reduce_motion(false);
     state.injected_apply_placements_behavior = Some(
         crate::state::TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO),
     );
+    state
+}
+
+fn drive_animation_to_landing(state: &mut AppState) {
+    let mut ticks = 0;
+    while state.tick_animations(50) {
+        ticks += 1;
+        assert!(ticks < 100, "animation did not settle");
+    }
+    let captured_suppress = state.pending_suppress_landing_focus_resync;
+    state.apply_layout().unwrap();
+    state.finish_animation_landing_focus_resync(captured_suppress);
+}
+
+#[test]
+fn late_actions_scroll_and_land_without_focus_resync() {
+    for action in [
+        WindowAction::Ignore,
+        WindowAction::Float,
+        WindowAction::Tile,
+    ] {
+        for transition_running in [true, false] {
+            let mut rules = vec![
+                WindowRule {
+                    match_class: Some(format!("^{CLASS}$")),
+                    match_title: Some("^Wide$".into()),
+                    action: WindowAction::Tile,
+                    column_width: Some(0.6),
+                    ..Default::default()
+                },
+                WindowRule {
+                    match_class: Some(format!("^{CLASS}$")),
+                    match_title: Some("^TargetFloat$".into()),
+                    action: WindowAction::Float,
+                    ..Default::default()
+                },
+            ];
+            rules.push(title_rule("^Late$", action));
+            let mut state = animated_state_with_rules(rules);
+            let target = match action {
+                WindowAction::Ignore | WindowAction::Float => {
+                    admit(&mut state, 10, "Wide", OPENING_RECT);
+                    admit(&mut state, 20, "Wide", OPENING_RECT);
+                    drive_animation_to_landing(&mut state);
+                    admit(&mut state, 30, "Wide", OPENING_RECT);
+                    30
+                }
+                WindowAction::Tile => {
+                    admit(&mut state, 10, "Wide", OPENING_RECT);
+                    admit(&mut state, 20, "Wide", OPENING_RECT);
+                    admit(&mut state, 30, "Wide", OPENING_RECT);
+                    drive_animation_to_landing(&mut state);
+                    admit(&mut state, 40, "TargetFloat", OPENING_RECT);
+                    40
+                }
+            };
+            if transition_running {
+                if action == WindowAction::Tile {
+                    let snapshot = state.snapshot_layout();
+                    assert!(state.start_layout_transition(snapshot));
+                }
+                assert!(
+                    state.layout_transition.is_some(),
+                    "{action:?}/{transition_running}: expected opening transition"
+                );
+            } else {
+                drive_animation_to_landing(&mut state);
+                assert!(state.layout_transition.is_none());
+            }
+            // Select tile 10 (offscreen left) without scrolling yet so the late
+            // rule's ensure_focused_visible_animated must scroll the strip back.
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .focus_window(10)
+                .unwrap();
+            state.previous_focused_hwnd = match action {
+                WindowAction::Ignore => Some(target),
+                WindowAction::Float | WindowAction::Tile => None,
+            };
+            state.foreground_sync_targets.clear();
+
+            rename(&mut state, target, "Late");
+
+            let ws = state.focused_workspace().unwrap();
+            match action {
+                WindowAction::Ignore => {
+                    assert!(state.find_window_workspace(target).is_none());
+                    assert_eq!(state.previous_focused_hwnd, None);
+                }
+                WindowAction::Float => {
+                    assert!(ws.is_floating(target));
+                    assert_eq!(state.previous_focused_hwnd, None);
+                }
+                WindowAction::Tile => {
+                    assert!(!ws.is_floating(target));
+                    assert_eq!(state.previous_focused_hwnd, None);
+                }
+            }
+            assert!(
+                ws.is_animating(),
+                "{action:?}/{transition_running}: strip must scroll so landing tests suppression"
+            );
+
+            drive_animation_to_landing(&mut state);
+            assert!(
+                state.foreground_sync_targets.is_empty(),
+                "{action:?}/{transition_running}: unexpected focus sync {:?}",
+                state.foreground_sync_targets
+            );
+            assert_eq!(state.previous_focused_hwnd, None);
+        }
+    }
+}
+
+#[test]
+fn late_ignore_waits_for_pending_placement_work() {
+    use std::sync::mpsc;
+
+    let mut state = animated_state_with_rules(vec![title_rule("^Hidden$", WindowAction::Ignore)]);
     admit(&mut state, 10, "First", OPENING_RECT);
     admit(&mut state, 20, "Loading", OPENING_RECT);
-    assert!(state.layout_transition.is_some());
-    state.foreground_sync_targets.clear();
+    let (finish_tx, finish_rx) = mpsc::channel();
+    state
+        .pending_apply_workers
+        .push(std::thread::spawn(move || {
+            let _ = finish_rx.recv();
+        }));
 
     rename(&mut state, 20, "Hidden");
-    assert!(state.find_window_workspace(20).is_none());
-    assert_eq!(state.previous_focused_hwnd, None);
-    assert!(state.foreground_sync_targets.is_empty());
     assert!(
-        state
-            .layout_transition
-            .as_ref()
-            .is_some_and(|t| t.suppress_landing_focus_resync),
-        "opening animation landing must suppress focus resync"
+        state.find_window_workspace(20).is_some(),
+        "window must stay managed while placement worker is still running"
     );
 
-    let suppress = state
-        .layout_transition
-        .as_ref()
-        .unwrap()
-        .suppress_landing_focus_resync;
-    state.layout_transition = None;
-    state.sync_foreground_after_animation_landing_with_suppression(suppress);
-    assert!(state.foreground_sync_targets.is_empty());
-    assert_eq!(state.previous_focused_hwnd, None);
+    finish_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.pending_apply_workers[0].is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    state.handle_window_event(WindowEvent::TitleChanged(20));
+    assert!(state.find_window_workspace(20).is_none());
+}
+
+#[test]
+fn late_ignore_waits_for_animation_barrier_and_retries() {
+    let mut state = animated_state_with_rules(vec![title_rule("^Hidden$", WindowAction::Ignore)]);
+    admit(&mut state, 10, "First", OPENING_RECT);
+    admit(&mut state, 20, "Loading", OPENING_RECT);
+    let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
+    let worker = crate::animation_worker::AnimationWorkerHandle::spawn(
+        event_tx,
+        state.apply_worker_cancelled.clone(),
+    )
+    .unwrap();
+    let unblock = worker.block_for_test();
+    state.animation_worker_control = Some(worker.control());
+
+    rename(&mut state, 20, "Hidden");
+    assert!(
+        state.find_window_workspace(20).is_some(),
+        "window must stay managed while animation worker barrier is blocked"
+    );
+
+    unblock.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.animation_placement_worker_is_idle() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    state.handle_window_event(WindowEvent::TitleChanged(20));
+    assert!(state.find_window_workspace(20).is_none());
+}
+
+#[test]
+fn focused_late_float_and_tile_keep_focus_and_border() {
+    use std::sync::atomic::Ordering;
+
+    for (initial, late_action, expect_floating) in [
+        ("Loading", WindowAction::Float, true),
+        ("Dialog", WindowAction::Tile, false),
+    ] {
+        let mut state = animated_state_with_rules(vec![
+            title_rule("^Dialog$", WindowAction::Float),
+            title_rule("^Late$", late_action),
+        ]);
+        admit(&mut state, 10, "First", OPENING_RECT);
+        admit(&mut state, 20, initial, OPENING_RECT);
+        state.previous_focused_hwnd = Some(20);
+        let hides_before = state.border_hide_count.load(Ordering::Relaxed);
+        state.foreground_sync_targets.clear();
+
+        rename(&mut state, 20, "Late");
+        drive_animation_to_landing(&mut state);
+
+        assert_eq!(state.previous_focused_hwnd, Some(20));
+        assert_eq!(
+            state.focused_workspace().unwrap().is_floating(20),
+            expect_floating
+        );
+        assert_eq!(
+            state.border_hide_count.load(Ordering::Relaxed),
+            hides_before
+        );
+        assert!(state.foreground_sync_targets.is_empty());
+    }
 }
 
 #[test]
