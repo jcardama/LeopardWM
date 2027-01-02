@@ -297,7 +297,8 @@ html, body {
 .nav-search-empty:not(:empty) { padding: 10px 16px; color: var(--text-secondary); }
 /* Breaks between caps only when the combination alone is wider than the line. */
 .key-combo { display: inline-flex; flex-wrap: wrap; gap: 2px 3px; }
-.key-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 3px; font-size: 12px; line-height: 14px; color: var(--text-secondary); background: var(--ctrl-fill); border: 1px solid var(--ctrl-stroke-secondary); border-radius: 3px; }
+/* The uneven padding and margin keep brackets and descenders off the border and centre the caps on the page name's capitals. */
+.key-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 14px; height: 14px; margin-top: 2px; padding: 0 3px 2px; font-size: 10px; line-height: 12px; color: var(--text-secondary); background: var(--ctrl-fill); border: 1px solid var(--ctrl-stroke-secondary); border-radius: 3px; }
 @media (forced-colors: active) {
   .nav-search .input-wrap::after { background: Highlight; }
   .nav-search.open .nav-search-popup { background: Canvas !important; border-color: CanvasText !important; }
