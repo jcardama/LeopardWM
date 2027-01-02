@@ -7,6 +7,7 @@ All notable changes to LeopardWM will be documented in this file.
 ### Improvements
 
 - **"Skip empty workspaces" now always leaves one empty workspace within reach.** Next and previous workspace, edge focus and the strip overview also stop at the first empty workspace after your last used one, or at the lowest empty one when workspace 9 is in use. (#287)
+- **Center column now moves the pointer to the centered window when `mouse_follows_focus` is enabled.** It targets the window's final settled position for both tiled columns and floating windows, including when already centered, and leaves alignment and sizing commands unchanged. (#282)
 
 ### Fixes
 

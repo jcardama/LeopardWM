@@ -1022,7 +1022,7 @@ impl AppState {
         };
         let width_presets = self.config.layout.width_presets.clone();
         let height_presets = self.config.layout.height_presets.clone();
-        self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _| {
+        let resp = self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _| {
             let before = floating_rect(ws, hwnd);
             match cmd {
                 IpcCommand::MoveColumnLeft | IpcCommand::MoveWindowLeft | IpcCommand::NudgeLeft => {
@@ -1082,7 +1082,11 @@ impl AppState {
             } else {
                 WorkspaceCommandChange::None
             }
-        })
+        });
+        if matches!(cmd, IpcCommand::CenterColumn) && matches!(resp, IpcResponse::Ok) {
+            self.warp_cursor_after_center(hwnd);
+        }
+        resp
     }
 
     fn visible_floating_focus_target(
@@ -1398,10 +1402,21 @@ impl AppState {
                     outcome
                 })
             }
-            IpcCommand::CenterColumn => self.execute_workspace_command(false, false, |ws, vw| {
-                ws.center_focused_column_animated(vw);
-                info!("Centered focused column");
-            }),
+            IpcCommand::CenterColumn => {
+                let resp = self.execute_workspace_command(false, false, |ws, vw| {
+                    ws.center_focused_column_animated(vw);
+                    info!("Centered focused column");
+                });
+                if matches!(resp, IpcResponse::Ok) {
+                    if let Some(hwnd) = self
+                        .focused_workspace()
+                        .and_then(|ws| ws.focused_visible_window())
+                    {
+                        self.warp_cursor_after_center(hwnd);
+                    }
+                }
+                resp
+            }
             IpcCommand::AlignColumnLeft => self.execute_workspace_command(false, false, |ws, vw| {
                 ws.align_focused_column_animated(ColumnAlignment::Left, vw);
             }),
@@ -1537,6 +1552,16 @@ impl AppState {
             return;
         }
         self.warp_cursor_to_window_target(hwnd, true);
+    }
+
+    fn warp_cursor_after_center(&mut self, hwnd: u64) {
+        if self.config.behavior.mouse_follows_focus
+            && self.open_strip.is_none()
+            && self.drag_state.is_none()
+            && self.resize_hwnd.is_none()
+        {
+            self.warp_cursor_to_window_target(hwnd, false);
+        }
     }
 
     // `allow_window_fallback` stays false for tiled moves so paused and
@@ -5800,5 +5825,257 @@ mod cursor_warp_tests {
             IpcResponse::Ok
         );
         assert!(wrap.cursor_warp_targets.is_empty());
+    }
+
+    fn off_center_tiled_state(motion: MotionMode, mouse_follows_focus: bool) -> AppState {
+        let mut state = test_state_with_monitors(
+            vec![monitor_info(
+                1,
+                Rect::new(0, 0, 1000, 800),
+                true,
+                "DISPLAY1",
+            )],
+            motion,
+            false,
+        );
+        state.config.behavior.mouse_follows_focus = mouse_follows_focus;
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(101, Some(400)).unwrap();
+        ws.insert_window(102, Some(400)).unwrap();
+        ws.insert_window(103, Some(400)).unwrap();
+        ws.set_focus(1, 0).unwrap();
+        ws.set_scroll_offset(0.0);
+        state.previous_focused_hwnd = Some(102);
+        state
+    }
+
+    #[test]
+    fn center_column_warps_to_settled_center_and_leaves_alignment_unchanged() {
+        for mode in MotionMode::ALL {
+            let mut state = off_center_tiled_state(mode, true);
+            assert_eq!(
+                state.handle_command(IpcCommand::CenterColumn),
+                IpcResponse::Ok
+            );
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(ws.is_animating(), mode.expects_animation(), "mode={mode:?}");
+            let settled = settled_rect_for(&state, 1, 0, 102);
+            assert_eq!(settled, Rect::new(300, 0, 400, 800));
+            if mode.expects_animation() {
+                let animated = ws
+                    .compute_placements_animated(state.layout_viewport(1))
+                    .into_iter()
+                    .find(|p| p.window_id == 102)
+                    .unwrap();
+                assert_ne!(animated.rect, settled, "mode={mode:?}");
+            }
+            let (cx, cy) = rect_center(settled);
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(cx, cy)],
+                "mode={mode:?}"
+            );
+
+            // Already centered still warps.
+            state.cursor_warp_targets.clear();
+            state.focused_workspace_mut().unwrap().stop_animation();
+            assert_eq!(
+                state.handle_command(IpcCommand::CenterColumn),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(cx, cy)],
+                "mode={mode:?} already centered"
+            );
+        }
+
+        let mut off = off_center_tiled_state(MotionMode::AnimationsOn, false);
+        assert_eq!(
+            off.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            settled_rect_for(&off, 1, 0, 102),
+            Rect::new(300, 0, 400, 800)
+        );
+        assert!(off.cursor_warp_targets.is_empty());
+
+        for cmd in [IpcCommand::AlignColumnLeft, IpcCommand::AlignColumnRight] {
+            let mut state = off_center_tiled_state(MotionMode::AnimationsOn, true);
+            assert_eq!(
+                state.handle_command(cmd.clone()),
+                IpcResponse::Ok,
+                "{cmd:?}"
+            );
+            assert!(state.cursor_warp_targets.is_empty(), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn center_column_floating_warps_to_centered_rect() {
+        let mut state = test_state(Rect::new(0, 0, 1000, 800), false);
+        {
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.add_floating(199, Rect::new(50, 60, 400, 300)).unwrap();
+        }
+        state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            state.handle_command(IpcCommand::FocusFloating),
+            IpcResponse::Ok
+        );
+        state.cursor_warp_targets.clear();
+
+        assert_eq!(
+            state.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        let centered = Rect::new(300, 250, 400, 300);
+        assert_eq!(
+            state
+                .focused_workspace()
+                .unwrap()
+                .floating_windows()
+                .iter()
+                .find(|f| f.id == 199)
+                .unwrap()
+                .rect,
+            centered
+        );
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(500, 400)]
+        );
+
+        // Already centered still warps.
+        state.cursor_warp_targets.clear();
+        assert_eq!(
+            state.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(500, 400)]
+        );
+
+        // mouse_follows_focus = false does not warp.
+        state.config.behavior.mouse_follows_focus = false;
+        state.cursor_warp_targets.clear();
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .update_floating(199, Rect::new(50, 60, 400, 300));
+        assert_eq!(
+            state.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            state
+                .focused_workspace()
+                .unwrap()
+                .floating_windows()
+                .iter()
+                .find(|f| f.id == 199)
+                .unwrap()
+                .rect,
+            centered
+        );
+        assert!(state.cursor_warp_targets.is_empty());
+    }
+
+    #[test]
+    fn center_column_warp_skips_suppressed_states() {
+        let mut strip = off_center_tiled_state(MotionMode::AnimationsOn, true);
+        let (_, model) = strip.build_strip_model().expect("strip model");
+        strip.begin_strip(
+            Rect::new(0, 0, 1000, 800),
+            &crate::overview_strip::OverlayModel::Strip(model),
+        );
+        assert!(strip.open_strip.is_some());
+        assert_eq!(
+            strip.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert!(strip.cursor_warp_targets.is_empty());
+
+        let mut paused = off_center_tiled_state(MotionMode::AnimationsOn, true);
+        paused.paused = true;
+        assert_eq!(
+            paused.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert!(paused.cursor_warp_targets.is_empty());
+
+        let mut fs = off_center_tiled_state(MotionMode::AnimationsOn, true);
+        fs.application_fullscreen.insert(
+            102,
+            ApplicationFullscreenState {
+                monitor_id: 1,
+                rect: Rect::new(0, 0, 1000, 800),
+            },
+        );
+        assert_eq!(fs.handle_command(IpcCommand::CenterColumn), IpcResponse::Ok);
+        assert!(fs.cursor_warp_targets.is_empty());
+
+        let mut empty = test_state(Rect::new(0, 0, 1000, 800), false);
+        assert_eq!(
+            empty.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert!(empty.cursor_warp_targets.is_empty());
+
+        let mut dragging = off_center_tiled_state(MotionMode::AnimationsOn, true);
+        dragging.drag_state = Some(crate::state::DragState {
+            hwnd: 102,
+            is_tiled: true,
+            drop_toggled: false,
+            start_visible_rect: None,
+            source_monitor: 1,
+            source_workspace_idx: 0,
+            source_row: 0,
+            source_window_slot: 0,
+            current_row_index: 0,
+            current_column_index: 1,
+            last_drop_target: None,
+            last_hint_update: None,
+            preview_reorders: None,
+            removed_from_source: false,
+            preview_mode: crate::state::DragPreviewMode::None,
+            target_column_peers: Vec::new(),
+            source_column_peers: Vec::new(),
+            source_column_snapshot: None,
+            source_fallback_tab: None,
+            source_maximized_column: None,
+            source_single_column_manual: false,
+            source_left_neighbor: None,
+            source_column_width: None,
+            source_manual_width: false,
+            reorder_highlight_active: false,
+        });
+        assert_eq!(
+            dragging.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert!(dragging.cursor_warp_targets.is_empty());
+
+        let mut resizing = off_center_tiled_state(MotionMode::AnimationsOn, true);
+        resizing.resize_hwnd = Some(102);
+        assert_eq!(
+            resizing.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Ok
+        );
+        assert!(resizing.cursor_warp_targets.is_empty());
+
+        let mut failed = off_center_tiled_state(MotionMode::AnimationsOn, true);
+        failed.reduce_motion = true;
+        failed.sync_workspace_motion();
+        failed.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO));
+        assert!(matches!(
+            failed.handle_command(IpcCommand::CenterColumn),
+            IpcResponse::Error { .. }
+        ));
+        assert!(failed.cursor_warp_targets.is_empty());
     }
 }
