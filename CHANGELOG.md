@@ -2,7 +2,7 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
-## Unreleased
+## 0.5.2
 
 ### Fixes
 
