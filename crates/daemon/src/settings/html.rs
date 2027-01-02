@@ -5106,8 +5106,9 @@ assert.deepStrictEqual(failures, []);
     }
 
     #[test]
-    fn report_text_inputs_stay_out_of_config_autosave() {
+    fn non_config_inputs_stay_out_of_config_autosave() {
         for (element, id) in [
+            ("input", "nav-search"),
             ("input", "report-title"),
             ("input", "report-affected_apps"),
             ("textarea", "report-actual"),

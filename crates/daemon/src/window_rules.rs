@@ -106,7 +106,7 @@ impl AppState {
                     continue;
                 }
                 if let Err(error) =
-                    self.restore_ignored_window_geometry(wid, Some(monitor_id), None)
+                    self.restore_ignored_window_geometry(wid, Some(monitor_id), None, false)
                 {
                     warn!(
                         "Window {} remains managed after reload ignore geometry restore failed: {}",
@@ -281,9 +281,12 @@ impl AppState {
                 self.request_idle_layout_reapply();
                 return;
             }
-            if let Err(error) =
-                self.restore_ignored_window_geometry(hwnd, None, Some(record.opening_rect))
-            {
+            if let Err(error) = self.restore_ignored_window_geometry(
+                hwnd,
+                None,
+                Some(record.opening_rect),
+                !is_floating,
+            ) {
                 warn!(
                     "Window {} remains managed after late ignore geometry restore failed: {}",
                     hwnd, error
@@ -356,6 +359,7 @@ impl AppState {
         hwnd: u64,
         preferred_monitor_id: Option<MonitorId>,
         opening_rect: Option<Rect>,
+        restore_opening_if_visible: bool,
     ) -> Result<(), String> {
         // Windows reports iconic windows near (-32000, -32000); leave them alone.
         if leopardwm_platform_win32::window_minimized_state(hwnd) == Some(true) {
@@ -364,12 +368,13 @@ impl AppState {
         let current_visible = self
             .lookup_visible_rect(hwnd)
             .ok_or_else(|| format!("window {hwnd} rect unavailable for geometry restore"))?;
-        if self.monitors.is_empty()
-            || self
-                .monitors
-                .values()
-                .any(|monitor| current_visible.intersects(&monitor.work_area))
-        {
+        let visible_on_monitor = self
+            .monitors
+            .values()
+            .any(|monitor| current_visible.intersects(&monitor.work_area));
+        let keep_visible = visible_on_monitor
+            && (!restore_opening_if_visible || leopardwm_platform_win32::is_window_maximized(hwnd));
+        if self.monitors.is_empty() || keep_visible {
             return self.restore_unmanaged_geometry(hwnd);
         }
 
@@ -499,13 +504,14 @@ impl AppState {
                 rule.action == config::WindowAction::Float && (rule.x.is_some() || rule.y.is_some())
             });
         if use_preferred_monitor && !positioned_by_rule {
-            let monitor = &self.monitors[&monitor_id];
-            if !monitor.contains_rect_center(&rect) {
-                let area = monitor.work_area;
-                rect.width = rect.width.min(area.width.max(1));
-                rect.height = rect.height.min(area.height.max(1));
-                rect.x = area.x + (area.width - rect.width) / 2;
-                rect.y = area.y + (area.height - rect.height) / 2;
+            if let Some(monitor) = self.monitors.get(&monitor_id) {
+                if !monitor.contains_rect_center(&rect) {
+                    let area = monitor.work_area;
+                    rect.width = rect.width.min(area.width.max(1));
+                    rect.height = rect.height.min(area.height.max(1));
+                    rect.x = area.x + (area.width - rect.width) / 2;
+                    rect.y = area.y + (area.height - rect.height) / 2;
+                }
             }
         }
         rect

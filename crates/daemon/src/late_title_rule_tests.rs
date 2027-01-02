@@ -210,6 +210,26 @@ fn animated_state_with_rules(rules: Vec<WindowRule>) -> AppState {
     state
 }
 
+struct RealTarget {
+    _window: crate::tests::display_change_regression::ConsoleWindow,
+    _desktop: crate::tests::display_change_regression::FixtureDesktop,
+    hwnd: u64,
+    token: u64,
+}
+
+fn spawn_real_target() -> RealTarget {
+    let desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+    let window = crate::tests::display_change_regression::ConsoleWindow::spawn();
+    let hwnd = window.window_id;
+    let token = leopardwm_platform_win32::stamp_managed_lifetime_token(hwnd).unwrap();
+    RealTarget {
+        _window: window,
+        _desktop: desktop,
+        hwnd,
+        token,
+    }
+}
+
 fn drive_animation_to_landing(state: &mut AppState) {
     let mut ticks = 0;
     while state.tick_animations(50) {
@@ -223,6 +243,13 @@ fn drive_animation_to_landing(state: &mut AppState) {
 
 #[test]
 fn late_actions_scroll_and_land_without_focus_resync() {
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::late_actions_scroll_and_land_without_focus_resync",
+    ) {
+        return;
+    }
+    let real = spawn_real_target();
+
     for action in [
         WindowAction::Ignore,
         WindowAction::Float,
@@ -251,8 +278,14 @@ fn late_actions_scroll_and_land_without_focus_resync() {
                     admit(&mut state, 10, "Wide", OPENING_RECT);
                     admit(&mut state, 20, "Wide", OPENING_RECT);
                     drive_animation_to_landing(&mut state);
-                    admit(&mut state, 30, "Wide", OPENING_RECT);
-                    30
+                    let id = if action == WindowAction::Ignore {
+                        state.next_injected_lifetime_token = real.token;
+                        real.hwnd
+                    } else {
+                        30
+                    };
+                    admit(&mut state, id, "Wide", OPENING_RECT);
+                    id
                 }
                 WindowAction::Tile => {
                     admit(&mut state, 10, "Wide", OPENING_RECT);
@@ -326,9 +359,16 @@ fn late_actions_scroll_and_land_without_focus_resync() {
 fn late_ignore_waits_for_pending_placement_work() {
     use std::sync::mpsc;
 
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::late_ignore_waits_for_pending_placement_work",
+    ) {
+        return;
+    }
+    let real = spawn_real_target();
     let mut state = animated_state_with_rules(vec![title_rule("^Hidden$", WindowAction::Ignore)]);
     admit(&mut state, 10, "First", OPENING_RECT);
-    admit(&mut state, 20, "Loading", OPENING_RECT);
+    state.next_injected_lifetime_token = real.token;
+    admit(&mut state, real.hwnd, "Loading", OPENING_RECT);
     let (finish_tx, finish_rx) = mpsc::channel();
     state
         .pending_apply_workers
@@ -336,9 +376,9 @@ fn late_ignore_waits_for_pending_placement_work() {
             let _ = finish_rx.recv();
         }));
 
-    rename(&mut state, 20, "Hidden");
+    rename(&mut state, real.hwnd, "Hidden");
     assert!(
-        state.find_window_workspace(20).is_some(),
+        state.find_window_workspace(real.hwnd).is_some(),
         "window must stay managed while placement worker is still running"
     );
 
@@ -348,15 +388,22 @@ fn late_ignore_waits_for_pending_placement_work() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    state.handle_window_event(WindowEvent::TitleChanged(20));
-    assert!(state.find_window_workspace(20).is_none());
+    state.handle_window_event(WindowEvent::TitleChanged(real.hwnd));
+    assert!(state.find_window_workspace(real.hwnd).is_none());
 }
 
 #[test]
 fn late_ignore_waits_for_animation_barrier_and_retries() {
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::late_ignore_waits_for_animation_barrier_and_retries",
+    ) {
+        return;
+    }
+    let real = spawn_real_target();
     let mut state = animated_state_with_rules(vec![title_rule("^Hidden$", WindowAction::Ignore)]);
     admit(&mut state, 10, "First", OPENING_RECT);
-    admit(&mut state, 20, "Loading", OPENING_RECT);
+    state.next_injected_lifetime_token = real.token;
+    admit(&mut state, real.hwnd, "Loading", OPENING_RECT);
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel(4);
     let worker = crate::animation_worker::AnimationWorkerHandle::spawn(
         event_tx,
@@ -366,9 +413,9 @@ fn late_ignore_waits_for_animation_barrier_and_retries() {
     let unblock = worker.block_for_test();
     state.animation_worker_control = Some(worker.control());
 
-    rename(&mut state, 20, "Hidden");
+    rename(&mut state, real.hwnd, "Hidden");
     assert!(
-        state.find_window_workspace(20).is_some(),
+        state.find_window_workspace(real.hwnd).is_some(),
         "window must stay managed while animation worker barrier is blocked"
     );
 
@@ -378,8 +425,8 @@ fn late_ignore_waits_for_animation_barrier_and_retries() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    state.handle_window_event(WindowEvent::TitleChanged(20));
-    assert!(state.find_window_workspace(20).is_none());
+    state.handle_window_event(WindowEvent::TitleChanged(real.hwnd));
+    assert!(state.find_window_workspace(real.hwnd).is_none());
 }
 
 #[test]
@@ -829,33 +876,62 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
         action: WindowAction::Ignore,
         ..Default::default()
     };
+    let console_float_init = WindowRule {
+        match_class: Some("^ConsoleWindowClass$".into()),
+        match_title: Some("^Command Prompt$".into()),
+        action: WindowAction::Float,
+        ..Default::default()
+    };
 
-    for (name, monitor, parked, target_pos, opening_override) in [
-        ("scrolled_off", &primary, false, scrolled, None),
-        ("parked", &primary, true, opening, None),
+    for (name, monitor, parked, target_pos, opening_override, start_floating) in [
+        ("scrolled_off", &primary, false, scrolled, None, false),
+        ("parked", &primary, true, opening, None, false),
         (
             "behind_side_taskbar",
             &side_taskbar_primary,
             false,
             behind_side_taskbar,
             None,
+            false,
         ),
-        ("visible", &primary, false, visible, None),
-        ("fallback_parked", &primary, true, opening, Some(off_all)),
+        ("visible_tiled", &primary, false, visible, None, false),
+        (
+            "visible_tiled_fallback",
+            &primary,
+            false,
+            visible,
+            Some(off_all),
+            false,
+        ),
+        ("visible_floating", &primary, false, visible, None, true),
+        (
+            "fallback_parked",
+            &primary,
+            true,
+            opening,
+            Some(off_all),
+            false,
+        ),
         (
             "fallback_scrolled",
             &primary,
             false,
             scrolled,
             Some(off_all),
+            false,
         ),
     ] {
         set_window_title(hwnd, "Command Prompt");
         leopardwm_platform_win32::position_window(hwnd, opening).unwrap();
         let actual_opening = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+        let rules = if start_floating {
+            vec![console_float_init.clone(), console_ignore.clone()]
+        } else {
+            vec![console_ignore.clone()]
+        };
         let mut state = AppState::new_with_config(
             Config {
-                window_rules: vec![console_ignore.clone()],
+                window_rules: rules,
                 ..Default::default()
             },
             vec![monitor.clone()],
@@ -868,6 +944,11 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
         state.next_injected_lifetime_token = token;
         state.handle_window_event(WindowEvent::Created(hwnd, 0));
         assert!(state.find_window_workspace(hwnd).is_some(), "{name}");
+        assert_eq!(
+            state.focused_workspace().unwrap().is_floating(hwnd),
+            start_floating,
+            "{name}"
+        );
         assert_eq!(
             state.late_title_rule_windows[&hwnd].opening_rect, actual_opening,
             "{name}"
@@ -898,6 +979,9 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
                 !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
                 "{name}"
             );
+        } else if target_pos == visible {
+            assert!(before_visible.intersects(&monitor.work_area), "{name}");
+            assert_ne!(before_chrome, actual_opening, "{name}");
         }
         let expected = if let Some(off_rect) = opening_override {
             state
@@ -906,7 +990,7 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
                 .unwrap()
                 .opening_rect = off_rect;
             Rect::new(area.x, area.y, before_chrome.width, before_chrome.height)
-        } else if target_pos == visible {
+        } else if target_pos == visible && start_floating {
             before_chrome
         } else {
             actual_opening
@@ -922,6 +1006,99 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn size_conditioned_late_ignore_stays_ignored_after_config_reload() {
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::size_conditioned_late_ignore_stays_ignored_after_config_reload",
+    ) {
+        return;
+    }
+    let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+    let window = crate::tests::display_change_regression::ConsoleWindow::spawn();
+    let hwnd = window.window_id;
+    let token = leopardwm_platform_win32::stamp_managed_lifetime_token(hwnd).unwrap();
+    let primary = leopardwm_platform_win32::get_primary_monitor().unwrap();
+    let area = primary.work_area;
+    let opening = Rect::new(area.x + 80, area.y + 60, 480, 320);
+    let tiled_width = (opening.width + 400).min(area.width - 48);
+    let tiled_rect = Rect::new(area.x + 24, area.y + 24, tiled_width, opening.height);
+
+    set_window_title(hwnd, "Command Prompt");
+    leopardwm_platform_win32::position_window(hwnd, tiled_rect).unwrap();
+    let actual_tiled = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+    leopardwm_platform_win32::position_window(hwnd, opening).unwrap();
+    let actual_opening = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+    let opening_logical_w =
+        leopardwm_platform_win32::scale_px(actual_opening.width, 1.0 / primary.scale_factor);
+    let tiled_logical_w =
+        leopardwm_platform_win32::scale_px(actual_tiled.width, 1.0 / primary.scale_factor);
+    assert!(
+        tiled_logical_w > opening_logical_w + 1,
+        "opening={actual_opening:?} ({opening_logical_w}) tiled={actual_tiled:?} ({tiled_logical_w}) area={area:?}"
+    );
+    let max_width = opening_logical_w + (tiled_logical_w - opening_logical_w) / 2;
+    assert!(opening_logical_w <= max_width && max_width < tiled_logical_w);
+
+    let rule = WindowRule {
+        match_class: Some("^ConsoleWindowClass$".into()),
+        match_title: Some("^Hidden$".into()),
+        match_max_width: Some(max_width),
+        action: WindowAction::Ignore,
+        ..Default::default()
+    };
+    let mut state = AppState::new_with_config(
+        Config {
+            window_rules: vec![rule],
+            ..Default::default()
+        },
+        vec![primary.clone()],
+    );
+    state.reduce_motion = true;
+    state.paused = false;
+    state.injected_apply_placements_behavior = Some(
+        crate::state::TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO),
+    );
+    state.next_injected_lifetime_token = token;
+    state.handle_window_event(WindowEvent::Created(hwnd, 0));
+    assert!(state.find_window_workspace(hwnd).is_some());
+    assert!(!state.focused_workspace().unwrap().is_floating(hwnd));
+    assert_eq!(
+        state.late_title_rule_windows[&hwnd].opening_rect,
+        actual_opening
+    );
+
+    leopardwm_platform_win32::position_window(hwnd, tiled_rect).unwrap();
+    assert_eq!(
+        leopardwm_platform_win32::get_window_chrome_rect(hwnd),
+        Some(actual_tiled)
+    );
+    assert!(leopardwm_platform_win32::get_window_visible_rect(hwnd)
+        .unwrap()
+        .intersects(&primary.work_area));
+    assert!(state.window_rule_size(&actual_tiled).0 > max_width);
+
+    set_window_title(hwnd, "Hidden");
+    state.handle_window_event(WindowEvent::TitleChanged(hwnd));
+    assert!(state.find_window_workspace(hwnd).is_none());
+
+    let current_info = leopardwm_platform_win32::get_window_info(hwnd).unwrap();
+    assert_eq!(current_info.title, "Hidden");
+    state.injected_enumerated_windows = Some(vec![current_info.clone()]);
+    let reload_config = state.config.clone();
+    state.apply_config(reload_config);
+
+    assert!(
+        state.find_window_workspace(hwnd).is_none(),
+        "size-conditioned late-ignored window must stay ignored across apply_config (rect: {:?})",
+        current_info.rect
+    );
+    assert!(state.size_ignored_windows.contains(&hwnd));
+    assert_eq!(
+        leopardwm_platform_win32::get_window_chrome_rect(hwnd),
+        Some(actual_opening)
+    );
 }
 
 #[test]
