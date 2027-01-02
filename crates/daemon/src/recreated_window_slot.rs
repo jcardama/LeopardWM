@@ -83,7 +83,10 @@ impl AppState {
     ) {
         match event {
             leopardwm_platform_win32::SuspendResumeEvent::Suspend => self.handle_system_suspend(),
-            leopardwm_platform_win32::SuspendResumeEvent::Resume => self.handle_system_resume(),
+            leopardwm_platform_win32::SuspendResumeEvent::Resume
+            | leopardwm_platform_win32::SuspendResumeEvent::ResumeInteractive => {
+                self.handle_system_resume()
+            }
         }
     }
 

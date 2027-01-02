@@ -80,11 +80,13 @@ pub(crate) enum DaemonEvent {
     HideSnapHint,
     FocusFollowsMouse(FocusFollowsMouseRequest),
     /// Debounced display change — fires after WM_DISPLAYCHANGE settles.
-    DisplayChangeSettled,
+    /// Carries the generation from when the timer was scheduled so stale
+    /// queued events from before deferral or rescheduling are ignored.
+    DisplayChangeSettled(u64),
     PowerStateChanged {
         on_battery_or_saver: bool,
     },
-    SuspendResume(leopardwm_platform_win32::SuspendResumeEvent),
+    SystemLifecycle(leopardwm_platform_win32::SystemLifecycleEvent),
     UpdateAvailable(String),
     /// User invoked an action on a tab in the tab strip overlay. The
     /// strip captures the column identity (`monitor`, `workspace_idx`,

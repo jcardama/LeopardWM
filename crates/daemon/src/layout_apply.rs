@@ -650,6 +650,13 @@ impl AppState {
         if self.paused {
             return Ok(false);
         }
+        if self.display_placement_deferred() {
+            if self.display_reconcile_deferred() {
+                self.display_change_deferred = true;
+            }
+            self.display_change_needs_full = true;
+            return Ok(false);
+        }
         // Gate after console-signal / shutdown latch so we never compute or
         // dispatch a frame that would re-park windows after restore.
         if self.apply_worker_cancelled.load(Ordering::SeqCst) {
@@ -815,6 +822,16 @@ impl AppState {
         self.repin_sticky_floating_windows();
 
         if self.paused {
+            return Ok(LayoutApplyOutcome::Completed);
+        }
+        if self.display_placement_deferred() {
+            // Defer window placement while displays are powered off, the
+            // session is locked, or post-wake monitor reconciliation is still
+            // settling so window events do not place against stale geometry.
+            if self.display_reconcile_deferred() {
+                self.display_change_deferred = true;
+            }
+            self.display_change_needs_full = true;
             return Ok(LayoutApplyOutcome::Completed);
         }
         if self.apply_worker_cancelled.load(Ordering::SeqCst) {

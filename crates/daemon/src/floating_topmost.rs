@@ -976,7 +976,7 @@ mod tests {
             DaemonEvent::WindowEvent(WindowEvent::MovedOrResized(1)),
             DaemonEvent::WindowEvent(WindowEvent::Focused(1, 0)),
             DaemonEvent::PeriodicCheck,
-            DaemonEvent::DisplayChangeSettled,
+            DaemonEvent::DisplayChangeSettled(0),
             DaemonEvent::HideSnapHint,
             DaemonEvent::PersistStateNow,
         ];
