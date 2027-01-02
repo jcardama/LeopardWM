@@ -208,7 +208,7 @@
 "settings.text.app_exe" = "app.exe"
 "settings.text.auto" = "Auto"
 "settings.text.no_valid_presets" = "No valid presets"
-"settings.text.press_shortcut_esc_to_cancel" = "Press shortcut, Esc to cancel"
+"settings.text.press_shortcut_esc_to_cancel" = "Press shortcut, Esc to cancel, Backspace clears a binding"
 "settings.text.square" = "Square"
 "settings.text.rounded" = "Rounded"
 "settings.text.small_rounded" = "Small rounded"

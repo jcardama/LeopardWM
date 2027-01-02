@@ -208,7 +208,7 @@
 "settings.text.app_exe" = "app.exe"
 "settings.text.auto" = "自动"
 "settings.text.no_valid_presets" = "没有有效预设"
-"settings.text.press_shortcut_esc_to_cancel" = "按下快捷键，按 Esc 取消"
+"settings.text.press_shortcut_esc_to_cancel" = "按下快捷键，按 Esc 取消，按 Backspace 清除绑定"
 "settings.text.square" = "直角"
 "settings.text.rounded" = "圆角"
 "settings.text.small_rounded" = "小圆角"
