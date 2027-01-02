@@ -111,7 +111,7 @@ For users who prefer not to install:
 4. Run `leopardwm.exe`
 5. (Optional) Enable autostart: `lwm autostart enable`
 
-Current releases are not code-signed, so Windows SmartScreen may show a warning on first install.
+Windows SmartScreen may show a warning on first install. See [Code signing policy](#code-signing-policy).
 
 ### Put lwm on the PATH
 
@@ -139,6 +139,30 @@ if ($entries -notcontains $dir) {
 Open a new terminal and run `where.exe lwm` to see every `lwm` found on the PATH. Restart Yasb and any other bar, terminal, or launcher after a PATH change: running programs keep the PATH they had at startup. If one still cannot find `lwm`, sign out and back in.
 
 After extracting a newer zip into a different folder, update the PATH entry to that folder.
+
+### Uninstall
+
+1. If you enabled autostart, run `lwm autostart disable`.
+2. Run `lwm stop`.
+3. Remove LeopardWM the way you installed it:
+   - winget: `winget uninstall jcardama.LeopardWM`
+   - Scoop: `scoop uninstall leopardwm`
+   - MSI: open **Settings > Apps > Installed apps** and uninstall **LeopardWM**
+   - zip: delete the extracted folder, and remove it from your PATH if you added it
+
+Your settings and logs stay in `%APPDATA%\leopardwm` and `%LOCALAPPDATA%\leopardwm`. Delete those folders if you no longer need them.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+LeopardWM is applying to this program. Releases are not signed yet, so Windows SmartScreen may show a warning on first install.
+
+- Committers and reviewers: [jcardama](https://github.com/jcardama)
+- Approvers: [jcardama](https://github.com/jcardama)
+- Privacy policy: [Privacy](SECURITY.md#privacy). LeopardWM sends no telemetry. Its only network request is an [update check](SECURITY.md#automatic-update-check) against GitHub, which you can turn off.
+
+Changes from other contributors are reviewed before they are merged. Release files are built by GitHub Actions from the source code in this repository, and each signing request is approved by hand.
 
 ## Quick Start (from source)
 
