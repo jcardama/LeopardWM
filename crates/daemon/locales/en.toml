@@ -152,6 +152,7 @@
 "settings.search.no_results" = "No results"
 "settings.search.clear" = "Clear search"
 "settings.search.results" = "Search results"
+"settings.search.page" = "Page"
 "settings.report.title" = "Report an Issue"
 "settings.report.guide" = "Describe the problem, then select Submit. LeopardWM writes a snapshot and shows it in Explorer, and opens a pre-filled GitHub issue. Drag the file into the issue, review it, and post with your account."
 "settings.report.privacy" = "Submit opens GitHub with your text filled in. The snapshot stays on your computer until you attach it; open and read it first, even though it is redacted. Nothing is posted until you post the issue yourself."

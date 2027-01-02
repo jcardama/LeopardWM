@@ -3554,15 +3554,17 @@ function searchEntries(entries, query) {
   var phrase = words.join(' ');
   var tokens = query.toLowerCase().split(/[+\s]+/).filter(Boolean);
   var keysFirst = query.indexOf('+') !== -1;
-  /* Lower ranks sort first: 0 name start, 1 word start, 2 all words in the
-     name, 3 exact key combination, 4 other key match, 5 description. */
+  /* Lower ranks sort first: -1 page name start or whole page heading, 0 name
+     start, 1 word start, 2 all words in the name, 3 exact key combination,
+     4 other key match, 5 description. */
   var NONE = 9;
   function textRank(entry) {
     var name = entry.name.toLowerCase(), desc = entry.desc.toLowerCase();
     function inName(word) { return name.indexOf(word) !== -1; }
+    if (entry.isPage && desc === phrase) return -1;
     if (!words.every(function(word) { return inName(word) || desc.indexOf(word) !== -1; })) return NONE;
     for (var i = name.indexOf(phrase); i !== -1; i = name.indexOf(phrase, i + 1)) {
-      if (i === 0) return 0;
+      if (i === 0) return entry.isPage ? -1 : 0;
       if (/[\s\-\/(（]/.test(name.charAt(i - 1))) return 1;
     }
     return words.every(inName) ? 2 : 5;
@@ -3598,12 +3600,16 @@ function searchIndex() {
     var nav = document.querySelector('.nav-item[data-section="' + name + '"]');
     var page = nav.querySelector('span').textContent;
     var icon = nav.querySelector('.nav-icon').outerHTML.replace('<svg', '<svg aria-hidden="true"');
-    var first = entries.length, commands = Object.create(null);
+    var commands = Object.create(null);
     function add(row, label, shown, desc) {
       var entry = {id: entries.length, section: name, page: page, icon: icon, row: row, name: label, shown: shown, desc: desc, combos: []};
       entries.push(entry);
       return entry;
     }
+    var title = section.querySelector('.section-title'), titleText = title.textContent.trim();
+    var own = add(title, page, page, titleText === page ? '' : titleText);
+    own.page = t('settings.search.page');
+    own.isPage = true;
     section.querySelectorAll('.field, .section-subtitle, tr[data-cmd], tr[data-special]').forEach(function(row) {
       if (row.tagName === 'TR') {
         var cmd = row.dataset.cmd, id = cmd || row.dataset.special;
@@ -3625,10 +3631,6 @@ function searchIndex() {
         add(row, heading, heading, next && next.classList.contains('section-desc') ? next.textContent : '');
       }
     });
-    if (entries.length === first) {
-      var title = section.querySelector('.section-title');
-      add(title, title.textContent.trim(), title.textContent.trim(), '');
-    }
   });
   return entries;
 }

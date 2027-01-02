@@ -20,10 +20,14 @@ const entries = [
   entry('Ctrl + Alt + Scroll up', ''),
   entry('外侧左间距', '左侧边缘的间距（像素）'),
   entry('间距', '列之间的间距（像素）'),
+  {...entry('Gaps', 'Row gap'), isPage: true},
 ];
 const find = query => Array.from(context.searchEntries(entries, query), hit => hit.name);
 
-assert.deepEqual(find('GAP'), ['Gap', 'Row gap', 'Snap to agape', 'Keep awake']);
+// A page comes first for the start of its name, ahead of an earlier setting that starts the same.
+assert.deepEqual(find('GAP'), ['Gaps', 'Gap', 'Row gap', 'Snap to agape', 'Keep awake']);
+// So does the page whose whole heading is the query.
+assert.deepEqual(find('row gap'), ['Gaps', 'Row gap']);
 assert.deepEqual(find('space columns'), ['Gap']);
 
 // The exact binding first, then longer ones, then text that only mentions it.
