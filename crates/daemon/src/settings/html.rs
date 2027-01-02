@@ -290,12 +290,13 @@ html, body {
 .nav-search-option:hover, .nav-search-option.current { background: var(--subtle-secondary); }
 .nav-search-option.current::before { content: ''; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 3px; height: 16px; border-radius: 1.5px; background: var(--accent); }
 .nav-search-text { min-width: 0; flex: 1; }
-.nav-search-name { overflow-wrap: anywhere; }
-.nav-search-page { font-size: 12px; line-height: 16px; color: var(--text-secondary); }
-.nav-search-keys { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; align-self: center; flex-shrink: 0; }
+.nav-search-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nav-search-meta { display: flex; align-items: flex-start; gap: 8px; }
+.nav-search-page { flex-shrink: 0; font-size: 12px; line-height: 16px; color: var(--text-secondary); }
+.nav-search-keys { display: flex; flex-wrap: wrap; gap: 2px 10px; }
 .nav-search-empty:not(:empty) { padding: 10px 16px; color: var(--text-secondary); }
 .key-combo { display: inline-flex; gap: 3px; flex-shrink: 0; }
-.key-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 4px; font-size: 11px; line-height: 16px; color: var(--text-primary); background: var(--ctrl-fill); border: 1px solid var(--ctrl-stroke-secondary); border-radius: var(--ctrl-radius); }
+.key-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 3px; font-size: 12px; line-height: 14px; color: var(--text-secondary); background: var(--ctrl-fill); border: 1px solid var(--ctrl-stroke-secondary); border-radius: 3px; }
 @media (forced-colors: active) {
   .nav-search.open .nav-search-popup { background: Canvas !important; border-color: CanvasText !important; }
   .nav-search-option { forced-color-adjust: none; color: CanvasText; }
@@ -3638,8 +3639,8 @@ function searchOptionMarkup(entry) {
   }).join('');
   return '<div class="nav-search-option" role="option" id="nav-search-option-' + entry.id + '">' + entry.icon +
     '<div class="nav-search-text"><div class="nav-search-name">' + escHtml(entry.shown) + '</div>' +
-    '<div class="nav-search-page">' + escHtml(entry.page) + '</div></div>' +
-    (keys ? '<div class="nav-search-keys">' + keys + '</div>' : '') + '</div>';
+    '<div class="nav-search-meta"><div class="nav-search-page">' + escHtml(entry.page) + '</div>' +
+    (keys ? '<div class="nav-search-keys">' + keys + '</div>' : '') + '</div></div></div>';
 }
 
 (function() {
@@ -3679,7 +3680,6 @@ function searchOptionMarkup(entry) {
   function search() {
     box.classList.toggle('has-text', input.value !== '');
     if (!input.value.trim()) { close(); return; }
-    if (!box.classList.contains('open')) closePopups();
     hits = searchEntries(searchIndex(), input.value);
     list.innerHTML = hits.map(searchOptionMarkup).join('');
     status.innerHTML = hits.length ? '' : '<span data-i18n="settings.search.no_results">' + escHtml(t('settings.search.no_results')) + '</span>';
@@ -3687,10 +3687,23 @@ function searchOptionMarkup(entry) {
     input.removeAttribute('aria-activedescendant');
     box.classList.add('open');
     place();
+    list.querySelectorAll('.nav-search-name').forEach(function(title, i) {
+      if (hits[i].shown !== hits[i].name || title.scrollWidth > title.clientWidth) title.title = hits[i].name;
+    });
     popup.scrollTop = 0;
     if (hits.length) select(0);
   }
   function reopen() { if (!box.classList.contains('open')) search(); }
+  function identity(entry) { return entry.row.dataset.cmd || entry.row.dataset.special || entry.row; }
+  /* A config reload or a language change leaves the open list with old names and keys. */
+  function refresh() {
+    if (!box.classList.contains('open')) return;
+    var selected = hits[current];
+    search();
+    if (!selected) return;
+    var index = hits.findIndex(function(entry) { return identity(entry) === identity(selected); });
+    if (index > 0) select(index);
+  }
   function highlight(row) {
     clearTimeout(highlightTimer);
     if (highlighted) highlighted.classList.remove('search-hit');
@@ -3704,13 +3717,6 @@ function searchOptionMarkup(entry) {
     search();
     showSection(entry.section);
     var row = entry.row;
-    if (!row.isConnected) {
-      /* A config reload rebuilt the hotkey rows while the list was open. */
-      row = Array.from(document.querySelectorAll('#hotkeys-body tr')).find(function(tr) {
-        return tr.dataset.cmd === entry.row.dataset.cmd && tr.dataset.special === entry.row.dataset.special;
-      });
-      if (!row) return;
-    }
     if (row.hidden) document.querySelector('#hotkeys-body .hk-group[data-category="' + row.dataset.category + '"] button').click();
     /* The row takes focus, not its control: an Enter reaching a recorder would start recording. */
     row.tabIndex = -1;
@@ -3721,7 +3727,7 @@ function searchOptionMarkup(entry) {
 
   input.addEventListener('input', function(e) { if (!e.isComposing) search(); });
   input.addEventListener('compositionend', search);
-  input.addEventListener('focus', reopen);
+  input.addEventListener('focus', function() { closePopups(); reopen(); });
   input.addEventListener('click', reopen);
   input.addEventListener('blur', close);
   input.addEventListener('keydown', function(e) {
@@ -3742,6 +3748,9 @@ function searchOptionMarkup(entry) {
     if (option) openResult(hits[Array.from(list.children).indexOf(option)]);
   });
   window.addEventListener('resize', place);
+  var observer = new MutationObserver(refresh);
+  observer.observe(document.getElementById('hotkeys-body'), {childList: true});
+  observer.observe(document.documentElement, {attributes: true, attributeFilter: ['lang']});
   /* keyCode, so the shortcut also works on layouts whose F key types another letter. */
   document.addEventListener('keydown', function(e) {
     if (activeRecorder || !e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.keyCode !== 70) return;
