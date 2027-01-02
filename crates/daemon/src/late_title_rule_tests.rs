@@ -817,6 +817,11 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
     let opening = Rect::new(area.x + 80, area.y + 60, 480, 320);
     let visible = Rect::new(area.x + 24, area.y + 24, opening.width, opening.height);
     let scrolled = Rect::new(primary.rect.x - 360 - 20, opening.y, 360, 260);
+    let behind_side_taskbar = Rect::new(primary.rect.x, opening.y, 240, 260);
+    let mut side_taskbar_primary = primary.clone();
+    side_taskbar_primary.work_area.x = behind_side_taskbar.right();
+    side_taskbar_primary.work_area.width =
+        primary.work_area.right() - side_taskbar_primary.work_area.x;
     let off_all = Rect::new(primary.rect.right() + 2000, primary.rect.y + 100, 500, 360);
     let console_ignore = WindowRule {
         match_class: Some("^ConsoleWindowClass$".into()),
@@ -825,12 +830,25 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
         ..Default::default()
     };
 
-    for (name, parked, target_pos, opening_override) in [
-        ("scrolled_off", false, scrolled, None),
-        ("parked", true, opening, None),
-        ("visible", false, visible, None),
-        ("fallback_parked", true, opening, Some(off_all)),
-        ("fallback_scrolled", false, scrolled, Some(off_all)),
+    for (name, monitor, parked, target_pos, opening_override) in [
+        ("scrolled_off", &primary, false, scrolled, None),
+        ("parked", &primary, true, opening, None),
+        (
+            "behind_side_taskbar",
+            &side_taskbar_primary,
+            false,
+            behind_side_taskbar,
+            None,
+        ),
+        ("visible", &primary, false, visible, None),
+        ("fallback_parked", &primary, true, opening, Some(off_all)),
+        (
+            "fallback_scrolled",
+            &primary,
+            false,
+            scrolled,
+            Some(off_all),
+        ),
     ] {
         set_window_title(hwnd, "Command Prompt");
         leopardwm_platform_win32::position_window(hwnd, opening).unwrap();
@@ -840,7 +858,7 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
                 window_rules: vec![console_ignore.clone()],
                 ..Default::default()
             },
-            vec![primary.clone()],
+            vec![monitor.clone()],
         );
         state.reduce_motion = true;
         state.paused = false;
@@ -868,7 +886,14 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
                 "{name}"
             );
         } else if target_pos == scrolled {
-            assert!(!before_visible.intersects(&primary.rect), "{name}");
+            assert!(!before_visible.intersects(&monitor.rect), "{name}");
+            assert!(
+                !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
+                "{name}"
+            );
+        } else if target_pos == behind_side_taskbar {
+            assert!(before_visible.intersects(&monitor.rect), "{name}");
+            assert!(!before_visible.intersects(&monitor.work_area), "{name}");
             assert!(
                 !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
                 "{name}"

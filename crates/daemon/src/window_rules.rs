@@ -318,12 +318,6 @@ impl AppState {
         }
     }
 
-    fn rect_on_any_monitor(&self, rect: &Rect) -> bool {
-        self.monitors
-            .values()
-            .any(|monitor| rect.intersects(&monitor.rect))
-    }
-
     fn restore_late_ignored_window_geometry(
         &mut self,
         hwnd: u64,
@@ -332,11 +326,20 @@ impl AppState {
         let current_visible = self
             .lookup_visible_rect(hwnd)
             .ok_or_else(|| format!("window {hwnd} rect unavailable for geometry restore"))?;
-        if self.monitors.is_empty() || self.rect_on_any_monitor(&current_visible) {
+        if self.monitors.is_empty()
+            || self
+                .monitors
+                .values()
+                .any(|monitor| current_visible.intersects(&monitor.work_area))
+        {
             return self.restore_unmanaged_geometry(hwnd);
         }
 
-        let target = if self.rect_on_any_monitor(&opening_rect) {
+        let target = if self
+            .monitors
+            .values()
+            .any(|monitor| opening_rect.intersects(&monitor.rect))
+        {
             opening_rect
         } else {
             let primary_work_area = self
