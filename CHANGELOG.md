@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## 0.5.2
 
+### Features
+
+- **You can now search Settings.** A search box at the top of the sidebar finds settings and hotkeys by name, description or key combination, and **Ctrl+F** jumps to it.
+
 ### Improvements
 
 - **"Skip empty workspaces" now always leaves one empty workspace within reach.** Next and previous workspace, edge focus and the strip overview also stop at the first empty workspace after your last used one, or at the lowest empty one when workspace 9 is in use. (#287)
