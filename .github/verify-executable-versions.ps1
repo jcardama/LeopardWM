@@ -47,6 +47,9 @@ foreach ($target in $Targets) {
             throw "$relative not found under $RepoRoot; build with 'cargo build --release' first"
         }
         $info = (Get-Item -LiteralPath $path).VersionInfo
+        if ($info.ProductName -cne "LeopardWM") {
+            throw "$relative ProductName is '$($info.ProductName)'; expected 'LeopardWM'"
+        }
         if ([string]::IsNullOrWhiteSpace($info.ProductVersion) -or [string]::IsNullOrWhiteSpace($info.FileVersion)) {
             throw "$relative is unversioned; expected ProductVersion and fixed FileVersion $expectedVersion"
         }

@@ -32,6 +32,7 @@ fn embed_locales() {
 fn main() {
     embed_locales();
     let mut res = winresource::WindowsResource::new();
+    res.set("ProductName", "LeopardWM");
     res.set_icon("../../assets/leopardwm.ico");
     res.set_manifest(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
