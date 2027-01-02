@@ -520,13 +520,12 @@ impl TabStripOverlay {
                                 let _ = registry().tooltip_owners.remove(&tooltip_hwnd_raw);
                             }
                             let _ = DestroyWindow(h);
-                            let _ =
-                                UnregisterClassW(windows::core::PCWSTR(class_name.as_ptr()), None);
-                            // Drop the per-instance state. UnregisterClass
-                            // for the tooltip class is intentionally not
-                            // called: many strip instances may share it,
-                            // and Windows handles class cleanup on
-                            // process exit.
+                            // Drop the per-instance state. Keep both the
+                            // strip and tooltip classes registered: many
+                            // strip instances share them, so unregistering
+                            // on drop can race another creator between
+                            // RegisterClassW and CreateWindowExW. Windows
+                            // cleans up classes on process exit.
                             let _ = registry().states.remove(&strip_hwnd_isize);
                         }
                         Err(e) => {
