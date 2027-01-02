@@ -883,9 +883,17 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
         ..Default::default()
     };
 
-    for (name, monitor, parked, target_pos, opening_override, start_floating) in [
-        ("scrolled_off", &primary, false, scrolled, None, false),
-        ("parked", &primary, true, opening, None, false),
+    for (name, monitor, parked, target_pos, opening_override, start_floating, app_fullscreen) in [
+        (
+            "scrolled_off",
+            &primary,
+            false,
+            scrolled,
+            None,
+            false,
+            false,
+        ),
+        ("parked", &primary, true, opening, None, false, false),
         (
             "behind_side_taskbar",
             &side_taskbar_primary,
@@ -893,8 +901,17 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
             behind_side_taskbar,
             None,
             false,
+            false,
         ),
-        ("visible_tiled", &primary, false, visible, None, false),
+        (
+            "visible_tiled",
+            &primary,
+            false,
+            visible,
+            None,
+            false,
+            false,
+        ),
         (
             "visible_tiled_fallback",
             &primary,
@@ -902,14 +919,33 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
             visible,
             Some(off_all),
             false,
+            false,
         ),
-        ("visible_floating", &primary, false, visible, None, true),
+        (
+            "visible_tiled_app_fullscreen",
+            &primary,
+            false,
+            visible,
+            None,
+            false,
+            true,
+        ),
+        (
+            "visible_floating",
+            &primary,
+            false,
+            visible,
+            None,
+            true,
+            false,
+        ),
         (
             "fallback_parked",
             &primary,
             true,
             opening,
             Some(off_all),
+            false,
             false,
         ),
         (
@@ -918,6 +954,7 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
             false,
             scrolled,
             Some(off_all),
+            false,
             false,
         ),
     ] {
@@ -983,6 +1020,16 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
             assert!(before_visible.intersects(&monitor.work_area), "{name}");
             assert_ne!(before_chrome, actual_opening, "{name}");
         }
+        if app_fullscreen {
+            state.application_fullscreen.insert(
+                hwnd,
+                crate::state::ApplicationFullscreenState {
+                    monitor_id: monitor.id,
+                    rect: before_chrome,
+                },
+            );
+            assert!(state.is_application_fullscreen(hwnd), "{name}");
+        }
         let expected = if let Some(off_rect) = opening_override {
             state
                 .late_title_rule_windows
@@ -990,7 +1037,7 @@ fn late_ignore_restores_or_preserves_real_window_geometry() {
                 .unwrap()
                 .opening_rect = off_rect;
             Rect::new(area.x, area.y, before_chrome.width, before_chrome.height)
-        } else if target_pos == visible && start_floating {
+        } else if target_pos == visible && (start_floating || app_fullscreen) {
             before_chrome
         } else {
             actual_opening

@@ -373,7 +373,9 @@ impl AppState {
             .values()
             .any(|monitor| current_visible.intersects(&monitor.work_area));
         let keep_visible = visible_on_monitor
-            && (!restore_opening_if_visible || leopardwm_platform_win32::is_window_maximized(hwnd));
+            && (!restore_opening_if_visible
+                || leopardwm_platform_win32::is_window_maximized(hwnd)
+                || self.is_application_fullscreen(hwnd));
         if self.monitors.is_empty() || keep_visible {
             return self.restore_unmanaged_geometry(hwnd);
         }
