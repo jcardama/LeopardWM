@@ -295,9 +295,11 @@ html, body {
 .nav-search-page { flex-shrink: 0; font-size: 12px; line-height: 16px; color: var(--text-secondary); }
 .nav-search-keys { display: flex; flex-wrap: wrap; gap: 2px 10px; }
 .nav-search-empty:not(:empty) { padding: 10px 16px; color: var(--text-secondary); }
-.key-combo { display: inline-flex; gap: 3px; flex-shrink: 0; }
+/* Breaks between caps only when the combination alone is wider than the line. */
+.key-combo { display: inline-flex; flex-wrap: wrap; gap: 2px 3px; }
 .key-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 3px; font-size: 12px; line-height: 14px; color: var(--text-secondary); background: var(--ctrl-fill); border: 1px solid var(--ctrl-stroke-secondary); border-radius: 3px; }
 @media (forced-colors: active) {
+  .nav-search .input-wrap::after { background: Highlight; }
   .nav-search.open .nav-search-popup { background: Canvas !important; border-color: CanvasText !important; }
   .nav-search-option { forced-color-adjust: none; color: CanvasText; }
   .nav-search-option .nav-search-page { color: inherit; }
