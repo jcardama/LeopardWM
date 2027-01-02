@@ -372,13 +372,13 @@ impl Workspace {
         }
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
+        self.clear_maximized_column_if(fr, foc);
         let mut changed = false;
         if let Some(column) = self.rows[fr].columns.get(foc) {
             let prev_width = column.width();
             let eff_w = self.effective_column_width(fr, column, viewport_width);
             let new_width = eff_w.saturating_add(delta).max(MIN_COLUMN_WIDTH);
             if new_width != eff_w || new_width != prev_width {
-                self.clear_maximized_column_if(fr, foc);
                 self.mark_single_column_manual(fr, foc);
             }
             let column = &mut self.rows[fr].columns[foc];

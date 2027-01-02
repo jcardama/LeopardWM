@@ -8633,6 +8633,14 @@ mod tests {
         assert!(ws.cycle_width(&[0.5, 0.75], 1000));
         assert_eq!(ws.columns()[0].width(), 500);
         assert!(ws.rows[0].maximized_column.is_none());
+
+        assert!(ws.toggle_maximize_column(1000));
+        assert!(!ws.cycle_width_up(&[0.5, 1.0], 1000));
+        assert!(ws.rows[0].maximized_column.is_none());
+        assert_eq!(ws.columns()[0].width(), 1000);
+        assert!(ws.toggle_maximize_column(1000));
+        assert!(!ws.toggle_maximize_column(1000));
+        assert_eq!(ws.columns()[0].width(), 1000);
     }
 
     #[test]

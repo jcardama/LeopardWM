@@ -752,11 +752,12 @@ impl Workspace {
         viewport_width: i32,
         cycle: PresetCycle,
     ) -> bool {
+        let fr = self.focused_row;
+        let foc = self.rows[fr].focused_column;
+        self.clear_maximized_column_if(fr, foc);
         if presets.is_empty() {
             return false;
         }
-        let fr = self.focused_row;
-        let foc = self.rows[fr].focused_column;
         let base = self.width_base(viewport_width);
         let gap = self.gap.max(0);
         let Some(column) = self.rows[fr].columns.get(foc) else {
@@ -771,7 +772,6 @@ impl Workspace {
 
         if let Some(frac) = cycle_preset(presets, current_frac, cycle) {
             let new_width = self.column_width_for_fraction(frac, viewport_width);
-            self.clear_maximized_column_if(fr, foc);
             self.mark_single_column_manual(fr, foc);
             self.rows[fr].columns[foc].set_width(new_width);
             let column = &mut self.rows[fr].columns[foc];
