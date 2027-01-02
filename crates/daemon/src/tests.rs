@@ -31485,7 +31485,7 @@ fn test_skip_empty_workspace_navigation_table() {
             sticky: &[],
             minimized: false,
             next: 3,
-            prev: 6,
+            prev: 7,
         },
         Case {
             name: "populated current",
@@ -31505,7 +31505,7 @@ fn test_skip_empty_workspace_navigation_table() {
             sticky: &[],
             minimized: false,
             next: 7,
-            prev: 7,
+            prev: 8,
         },
         Case {
             name: "wrap from last",
@@ -31514,8 +31514,38 @@ fn test_skip_empty_workspace_navigation_table() {
             floating: &[],
             sticky: &[],
             minimized: false,
-            next: 2,
+            next: 0,
             prev: 2,
+        },
+        Case {
+            name: "workspace 9 occupied uses lowest empty",
+            current: 0,
+            tiled: &[0, 2, 8],
+            floating: &[],
+            sticky: &[],
+            minimized: false,
+            next: 1,
+            prev: 8,
+        },
+        Case {
+            name: "all nine occupied has no extra slot",
+            current: 8,
+            tiled: &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            floating: &[],
+            sticky: &[],
+            minimized: false,
+            next: 0,
+            prev: 7,
+        },
+        Case {
+            name: "standing on empty slot does not advance",
+            current: 5,
+            tiled: &[0, 4],
+            floating: &[],
+            sticky: &[],
+            minimized: false,
+            next: 0,
+            prev: 4,
         },
         Case {
             name: "all empty",
@@ -31534,8 +31564,8 @@ fn test_skip_empty_workspace_navigation_table() {
             floating: &[],
             sticky: &[],
             minimized: false,
-            next: 4,
-            prev: 4,
+            next: 5,
+            prev: 5,
         },
         Case {
             name: "only another populated",
@@ -31545,7 +31575,7 @@ fn test_skip_empty_workspace_navigation_table() {
             sticky: &[],
             minimized: false,
             next: 6,
-            prev: 6,
+            prev: 7,
         },
         Case {
             name: "floating counts",
@@ -31555,7 +31585,7 @@ fn test_skip_empty_workspace_navigation_table() {
             sticky: &[],
             minimized: false,
             next: 2,
-            prev: 7,
+            prev: 8,
         },
         Case {
             name: "minimized counts",
@@ -31565,7 +31595,7 @@ fn test_skip_empty_workspace_navigation_table() {
             sticky: &[],
             minimized: true,
             next: 2,
-            prev: 7,
+            prev: 8,
         },
         Case {
             name: "sticky tiled and floating excluded",
@@ -31575,7 +31605,7 @@ fn test_skip_empty_workspace_navigation_table() {
             sticky: &[1, 2, 7, 8],
             minimized: false,
             next: 3,
-            prev: 3,
+            prev: 4,
         },
         Case {
             name: "only sticky windows",
@@ -31816,7 +31846,9 @@ fn test_workspace_edge_modes_at_both_ends() {
 fn test_workspace_edge_clamp_skips_empty_without_wrapping() {
     use crate::config::WorkspaceEdgeWrap::Clamp;
     for (current, command, expected) in [
-        (5, IpcCommand::FocusDown, 5),
+        (5, IpcCommand::FocusDown, 6),
+        (6, IpcCommand::FocusDown, 6),
+        (6, IpcCommand::FocusUp, 5),
         (2, IpcCommand::FocusUp, 2),
         (2, IpcCommand::FocusDown, 5),
         (5, IpcCommand::FocusUp, 2),
@@ -31839,6 +31871,34 @@ fn test_workspace_edge_clamp_skips_empty_without_wrapping() {
             state.active_workspace_idx(1),
             expected,
             "{command:?} from {current}"
+        );
+        if expected == current {
+            assert!(state.layout_transition.is_none());
+        }
+    }
+    for (current, command, expected) in [
+        (2, IpcCommand::FocusUp, 0),
+        (0, IpcCommand::FocusUp, 0),
+        (0, IpcCommand::FocusDown, 2),
+    ] {
+        let mut state = AppState::new_with_config(test_config(), test_monitors());
+        state.config.behavior.workspace_edge_wrap = Clamp;
+        state.config.behavior.skip_empty_workspaces = true;
+        state.ensure_workspace_exists(1, 8).unwrap();
+        for idx in [2, 8] {
+            state.workspaces.get_mut(&1).unwrap()[idx]
+                .insert_window(100 + idx as u64, None)
+                .unwrap();
+        }
+        state.active_workspace.insert(1, current);
+        assert!(matches!(
+            state.handle_command(command.clone()),
+            IpcResponse::Ok
+        ));
+        assert_eq!(
+            state.active_workspace_idx(1),
+            expected,
+            "ws9 occupied: {command:?} from {current}"
         );
         if expected == current {
             assert!(state.layout_transition.is_none());

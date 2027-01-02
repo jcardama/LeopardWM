@@ -1904,21 +1904,35 @@ impl AppState {
         }
     }
 
-    /// Whether prev/next stop at workspace `idx`. With `skip_empty_workspaces`
-    /// that takes a window there other than a sticky one.
-    pub(crate) fn prev_next_stops_at(&self, monitor: MonitorId, idx: usize) -> bool {
+    /// Workspace indices (0..9) on `monitor` that relative navigation, edge
+    /// focus, and the strip overview stop at. With `skip_empty_workspaces` on,
+    /// that is each workspace holding a non-sticky window plus one reachable
+    /// empty slot: the first after the highest occupied, or the lowest empty
+    /// when workspace 9 is occupied (none extra when all nine are occupied).
+    pub(crate) fn workspace_stops(&self, monitor: MonitorId) -> [bool; 9] {
         if !self.config.behavior.skip_empty_workspaces {
-            return true;
+            return [true; 9];
         }
+        let Some(workspaces) = self.workspaces.get(&monitor) else {
+            return [false; 9];
+        };
         let sticky_followers = self.sticky_followers();
-        self.workspaces
-            .get(&monitor)
-            .and_then(|workspaces| workspaces.get(idx))
-            .is_some_and(|ws| {
-                ws.all_window_ids()
-                    .iter()
-                    .any(|hwnd| !sticky_followers.contains(hwnd))
-            })
+        let mut stops = [false; 9];
+        for (idx, ws) in workspaces.iter().enumerate().take(9) {
+            stops[idx] = ws
+                .all_window_ids()
+                .iter()
+                .any(|hwnd| !sticky_followers.contains(hwnd));
+        }
+        if let Some(highest) = stops.iter().rposition(|&occupied| occupied) {
+            let extra = (highest + 1 < 9)
+                .then_some(highest + 1)
+                .or_else(|| stops.iter().position(|&occupied| !occupied));
+            if let Some(idx) = extra {
+                stops[idx] = true;
+            }
+        }
+        stops
     }
 
     pub(crate) fn handle_workspace_prev_next(
@@ -1934,6 +1948,7 @@ impl AppState {
             IpcCommand::WorkspaceNext => true,
             _ => unreachable!(),
         };
+        let stops = self.workspace_stops(monitor);
         let target = (1..COUNT).find_map(|distance| {
             let idx = if wrap {
                 if forward {
@@ -1946,7 +1961,7 @@ impl AppState {
             } else {
                 current.checked_sub(distance)?
             };
-            self.prev_next_stops_at(monitor, idx).then_some(idx)
+            stops[idx].then_some(idx)
         });
         let Some(target) = target else {
             return IpcResponse::Ok;
@@ -5078,6 +5093,13 @@ mod cursor_warp_tests {
 
                     state.cursor_warp_targets.clear();
                     assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 2);
+                    assert!(
+                        state.cursor_warp_targets.is_empty(),
+                        "mode={mode:?} FocusDown -> empty ws3"
+                    );
+
+                    assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
                     assert_eq!(state.active_workspace_idx(1), 0);
                     assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
                     assert_eq!(
@@ -5113,6 +5135,13 @@ mod cursor_warp_tests {
                     );
 
                     state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 2);
+                    assert!(
+                        state.cursor_warp_targets.is_empty(),
+                        "mode={mode:?} FocusUp -> empty ws3"
+                    );
+
                     assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
                     assert_eq!(state.active_workspace_idx(1), 1);
                     assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
@@ -5203,8 +5232,22 @@ mod cursor_warp_tests {
                 state.previous_focused_hwnd = Some(199);
 
                 assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
-                assert_eq!(state.active_workspace_idx(1), 1);
-                assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                if matches!(direction, IpcCommand::FocusDown) {
+                    assert_eq!(state.active_workspace_idx(1), 1);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 2);
+                    assert!(state.cursor_warp_targets.is_empty());
+                } else {
+                    assert_eq!(state.active_workspace_idx(1), 2);
+                    assert!(state.cursor_warp_targets.is_empty());
+
+                    assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 1);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                }
 
                 state.cursor_warp_targets.clear();
                 assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
@@ -5315,6 +5358,10 @@ mod cursor_warp_tests {
             assert_eq!(state.active_workspace_idx(1), 1);
 
             state.cursor_warp_targets.clear();
+            assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+            assert_eq!(state.active_workspace_idx(1), 2);
+            assert!(state.cursor_warp_targets.is_empty());
+
             assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
             assert_eq!(state.active_workspace_idx(1), 0);
             assert_eq!(state.previous_focused_hwnd, Some(199));
@@ -5471,6 +5518,10 @@ mod cursor_warp_tests {
         );
 
         state.cursor_warp_targets.clear();
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(2), 2);
+        assert!(state.cursor_warp_targets.is_empty());
+
         assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
         assert_eq!(state.active_workspace_idx(2), 0);
         assert_eq!(

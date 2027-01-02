@@ -159,13 +159,15 @@ focus_follows_mouse = false
 # Vertical focus/move at a column edge: "off" (default) stays put, "wrap"
 # switches to the adjacent workspace and wraps between 1 and 9, and "clamp"
 # stops at the ends. Legacy true and false mean "wrap" and "off".
-# With skip_empty_workspaces, clamp focus stops at the first/last occupied workspace.
+# With skip_empty_workspaces, clamp focus stops at the first/last stop (occupied
+# workspaces plus the one reachable empty workspace).
 # workspace_edge_wrap = "off"
 
-# Skip empty workspaces for prev/next and edge-wrap focus on this monitor.
-# Tiled, floating and minimized windows count; sticky windows do not.
-# No other occupied workspace means no change. Window moves are unaffected.
-# The strip overview leaves them out as well.
+# Skip empty workspaces for prev/next, edge-wrap focus, and the strip overview on
+# this monitor, keeping one empty workspace reachable: the first after the highest
+# occupied workspace, or the lowest empty one when workspace 9 is occupied (none
+# extra when all nine are occupied). Tiled, floating and minimized windows count;
+# sticky windows do not. Window moves are unaffected.
 # skip_empty_workspaces = false
 
 # Switch to the destination workspace when moving the focused window.

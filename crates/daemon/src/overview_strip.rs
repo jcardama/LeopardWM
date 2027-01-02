@@ -171,9 +171,10 @@ impl AppState {
 
         let floats_on_top = self.floating_topmost_enabled();
 
+        let stops = self.workspace_stops(monitor);
         // `ws_vec` grows on demand, so empty workspaces may not exist in it yet.
         let workspaces = (0..WORKSPACE_COUNT)
-            .filter(|&idx| idx == active_workspace || self.prev_next_stops_at(monitor, idx))
+            .filter(|&idx| idx == active_workspace || stops[idx])
             .map(|idx| StripWorkspace {
                 workspace_index: idx,
                 label: self.config.workspaces.label_for(idx),
@@ -973,8 +974,11 @@ mod tests {
         for (skip_empty, occupied, active, expected) in [
             (false, &[0, 4][..], 0, ALL),
             (false, &[], 3, ALL),
-            (true, &[0, 4], 0, &[0, 4]),
-            (true, &[0, 4], 2, &[0, 2, 4]),
+            (true, &[0, 4], 0, &[0, 4, 5]),
+            (true, &[0, 4], 2, &[0, 2, 4, 5]),
+            (true, &[0, 4], 5, &[0, 4, 5]),
+            (true, &[0, 1, 8], 1, &[0, 1, 2, 8]),
+            (true, &[0, 1, 2, 3, 4, 5, 6, 7, 8], 4, ALL),
             (true, &[], 3, &[3]),
         ] {
             let mut state = test_state();
@@ -1687,14 +1691,18 @@ mod tests {
                         (true, (2, Some(301))),
                         (true, (3, None)),
                         (false, (2, Some(301))),
+                        (false, (1, None)),
+                        (false, (0, Some(101))),
                     ],
                 ),
                 (
                     true,
                     [
                         (true, (2, Some(301))),
+                        (true, (3, None)),
                         // Nothing further down, though there are more workspaces.
-                        (true, (2, Some(301))),
+                        (true, (3, None)),
+                        (false, (2, Some(301))),
                         (false, (0, Some(101))),
                         (false, (0, Some(101))),
                     ],
@@ -2481,7 +2489,11 @@ mod tests {
         state.config.behavior.skip_empty_workspaces = true;
         assert_eq!(
             labels_of(&model(&state)),
-            [(0, "1 web".to_string()), (3, "4 chat".to_string())]
+            [
+                (0, "1 web".to_string()),
+                (3, "4 chat".to_string()),
+                (4, "5".to_string()),
+            ]
         );
 
         open(&mut state);
@@ -2492,7 +2504,11 @@ mod tests {
         assert!(state.open_strip.is_some());
         assert_eq!(
             labels_of(&state.open_strip.as_ref().unwrap().model),
-            [(0, "1 browser".to_string()), (3, "4".to_string())]
+            [
+                (0, "1 browser".to_string()),
+                (3, "4".to_string()),
+                (4, "5".to_string()),
+            ]
         );
     }
 }

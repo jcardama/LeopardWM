@@ -4,6 +4,10 @@ All notable changes to LeopardWM will be documented in this file.
 
 ## 0.5.2
 
+### Improvements
+
+- With `skip_empty_workspaces` enabled, previous/next workspace switching, edge focus, and the strip overview keep one empty workspace reachable after the highest occupied workspace, or the lowest empty one when workspace 9 is occupied. (#287)
+
 ### Fixes
 
 - **Adding an ignore rule no longer leaves a window out of sight.** When a config reload or a Settings save starts to ignore a window that is scrolled away or on another workspace, the window now comes back on screen.
