@@ -311,7 +311,7 @@
 "settings.behavior.follow_window_to_workspace.label" = "Follow moved windows"
 "settings.behavior.follow_window_to_workspace.description" = "Switch to the destination workspace when moving a focused window"
 "settings.behavior.skip_empty_workspaces.label" = "Skip empty workspaces"
-"settings.behavior.skip_empty_workspaces.description" = "Previous/next workspace, edge-wrap focus, and the strip overview skip workspaces without tiled or floating windows (sticky windows do not count), keeping one empty workspace reachable after the highest occupied one (or the lowest empty workspace when workspace 9 is occupied)"
+"settings.behavior.skip_empty_workspaces.description" = "Previous/next workspace, edge-wrap focus and the strip overview skip empty workspaces, but always leave one within reach (sticky windows do not count)"
 "settings.behavior.focus_crosses_monitors.label" = "Focus across monitors"
 "settings.behavior.focus_crosses_monitors.description" = "At a horizontal tiled edge, focus the neighboring monitor; independent of vertical workspace edge wrap"
 "settings.behavior.focus_wrap.label" = "Wrap horizontal focus"

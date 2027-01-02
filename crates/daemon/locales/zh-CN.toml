@@ -311,7 +311,7 @@
 "settings.behavior.follow_window_to_workspace.label" = "跟随移动的窗口"
 "settings.behavior.follow_window_to_workspace.description" = "移动焦点窗口时切换到目标工作区"
 "settings.behavior.skip_empty_workspaces.label" = "跳过空工作区"
-"settings.behavior.skip_empty_workspaces.description" = "上一个／下一个工作区、跨边缘聚焦和条带概览会跳过没有平铺或浮动窗口的工作区（不计固定窗口），并保留一个可到达的空工作区：最高已占用工作区之后的第一个空工作区，若工作区 9 已占用则为编号最小的空工作区"
+"settings.behavior.skip_empty_workspaces.description" = "上一个／下一个工作区、跨边缘聚焦和条带概览会跳过空工作区，但始终保留一个可到达的空工作区（不计固定窗口）"
 "settings.behavior.focus_crosses_monitors.label" = "跨显示器切换焦点"
 "settings.behavior.focus_crosses_monitors.description" = "在平铺区域的水平边缘，将焦点切换到相邻显示器；不受垂直工作区边缘设置影响"
 "settings.behavior.focus_wrap.label" = "水平焦点循环"

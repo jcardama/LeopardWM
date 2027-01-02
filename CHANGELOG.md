@@ -6,7 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Improvements
 
-- With `skip_empty_workspaces` enabled, previous/next workspace switching, edge focus, and the strip overview keep one empty workspace reachable after the highest occupied workspace, or the lowest empty one when workspace 9 is occupied. (#287)
+- **"Skip empty workspaces" now always leaves one empty workspace within reach.** Next and previous workspace, edge focus and the strip overview also stop at the first empty workspace after your last used one, or at the lowest empty one when workspace 9 is in use. (#287)
 
 ### Fixes
 
