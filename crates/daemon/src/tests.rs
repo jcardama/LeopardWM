@@ -27042,6 +27042,49 @@ fn dialog_like_reload_removed_tile_rule_stays_tiled() {
     fixed_caption_reload_case(Float, Some(WindowAction::Tile), Float, None, false, true);
 }
 
+#[test]
+fn fixed_caption_late_title_rule_tiles_window() {
+    use crate::config::{FixedSizeWindows::Float, WindowAction, WindowRule};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongW, GWL_STYLE, WS_CAPTION, WS_MINIMIZEBOX,
+    };
+
+    let window = ResizeTestWindow::new(400);
+    let hwnd = window.id();
+    unsafe {
+        SetWindowLongW(
+            window.0,
+            GWL_STYLE,
+            (WS_CAPTION.0 | WS_MINIMIZEBOX.0) as i32,
+        )
+    };
+    let mut config = test_config();
+    config.behavior.fixed_size_windows = Float;
+    config.behavior.focus_new_windows = false;
+    config.window_rules = vec![WindowRule {
+        match_class: Some("^TestWindowClass$".into()),
+        match_title: Some("^Dashboard$".into()),
+        action: WindowAction::Tile,
+        ..Default::default()
+    }];
+    let mut state = AppState::new_with_config(config, test_monitors());
+    state.paused = true;
+    let mut info = make_test_window_info(hwnd);
+    info.process_id = std::process::id();
+    info.title = "Loading".into();
+    info.rect = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+    state.injected_window_info.insert(hwnd, info);
+
+    state.handle_window_event(WindowEvent::Created(hwnd, 0));
+    assert!(state.focused_workspace().unwrap().is_floating(hwnd));
+
+    state.injected_window_info.get_mut(&hwnd).unwrap().title = "Dashboard".into();
+    state.handle_window_event(WindowEvent::TitleChanged(hwnd));
+    let workspace = state.focused_workspace().unwrap();
+    assert!(workspace.contains_window(hwnd));
+    assert!(!workspace.is_floating(hwnd));
+}
+
 fn new_window_monitor_state(mut config: Config) -> AppState {
     config.animation.scroll_duration_ms = 0;
     let mut state = AppState::new_with_config(config, two_monitors());

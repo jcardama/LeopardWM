@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Window rules with `match_title` can now float, tile or ignore a window whose app sets its title just after it opens**, such as browser pop-ups. (#281)
 - **The focus border now stays above the focused window after keyboard focus switches and late foreground raises** instead of starting behind it until another event updates z-order. (#283)
 
 ## 0.5.1

@@ -733,7 +733,7 @@ These processes are ignored via built-in window rules (action = `ignore`):
 |---|---|---|
 | `Audacity.exe` | `^Importing` | Import progress popup |
 
-A user rule matching the same window overrides the built-in rule.
+A user rule matching the same window overrides the built-in rule. Rules are checked in order and the first match wins, so put specific rules above general ones. Some apps set their title just after the window opens, so LeopardWM checks title rules once more while a new window gets its title in its first five seconds. That late check can float, tile or ignore the window; a rule's column width, workspace and other opening settings still need the title to be there when the window opens.
 
 ### Fixed-size caption windows
 

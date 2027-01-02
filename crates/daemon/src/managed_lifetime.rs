@@ -172,6 +172,7 @@ impl AppState {
         self.pending_unresponsive_focus
             .take_if(|p| p.window_id == hwnd);
         self.managed_lifetime_admitted_at_event_ms.remove(&hwnd);
+        self.late_title_rule_windows.remove(&hwnd);
         leopardwm_platform_win32::forget_stale_frame_refresh(hwnd);
         self.managed_lifetime_tokens.remove(&hwnd)
     }

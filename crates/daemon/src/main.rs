@@ -17,6 +17,8 @@ mod helpers;
 mod hotkey_resolution;
 mod ipc_server;
 mod keep_awake;
+#[cfg(test)]
+mod late_title_rule_tests;
 mod layout_apply;
 mod locale;
 mod managed_lifetime;

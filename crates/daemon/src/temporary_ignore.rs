@@ -631,7 +631,7 @@ impl AppState {
         }
     }
 
-    fn restore_unmanaged_geometry(&mut self, hwnd: u64) -> Result<(), String> {
+    pub(crate) fn restore_unmanaged_geometry(&mut self, hwnd: u64) -> Result<(), String> {
         #[cfg(not(test))]
         {
             leopardwm_platform_win32::restore_window_moved_offscreen(hwnd)
@@ -648,7 +648,7 @@ impl AppState {
         }
     }
 
-    fn release_unmanaged_native_state(&mut self, hwnd: u64) {
+    pub(crate) fn release_unmanaged_native_state(&mut self, hwnd: u64) {
         self.restore_snap_for_window(hwnd);
         self.release_departing_hwnd_ghost(hwnd);
         leopardwm_platform_win32::taskbar::taskbar_show(hwnd);

@@ -82,68 +82,214 @@ impl AppState {
             .collect();
 
         for (wid, monitor_id, ws_idx, action, is_floating) in transitions {
-            let viewport_width = self.viewport_width_for(monitor_id);
-            match action {
-                config::WindowAction::Float if !is_floating => {
-                    self.restore_snap_for_window(wid);
-                    let viewport = self
-                        .monitors
-                        .get(&monitor_id)
-                        .map(|m| m.work_area)
-                        .unwrap_or_else(|| {
-                            Rect::new(0, 0, FALLBACK_VIEWPORT_WIDTH, FALLBACK_VIEWPORT_HEIGHT)
-                        });
-                    let rect = float_rects.get(&wid).copied().unwrap_or_else(|| {
-                        Rect::new(
-                            viewport.x + (viewport.width - 800) / 2,
-                            viewport.y + (viewport.height - 600) / 2,
-                            800,
-                            600,
-                        )
-                    });
-                    if let Some(workspace) = self
-                        .workspaces
-                        .get_mut(&monitor_id)
-                        .and_then(|v| v.get_mut(ws_idx))
-                    {
-                        if workspace.remove_window(wid).is_ok() {
-                            workspace.reconcile_scroll_bounds(viewport_width);
-                        }
-                        let _ = workspace.add_floating(wid, rect);
-                        info!("Rule change: moved window {} to floating", wid);
+            self.apply_window_rule_transition(
+                wid,
+                monitor_id,
+                ws_idx,
+                action,
+                is_floating,
+                float_rects.get(&wid).copied(),
+            );
+        }
+    }
+
+    fn apply_window_rule_transition(
+        &mut self,
+        wid: u64,
+        monitor_id: MonitorId,
+        ws_idx: usize,
+        action: config::WindowAction,
+        is_floating: bool,
+        float_rect: Option<Rect>,
+    ) {
+        let viewport_width = self.viewport_width_for(monitor_id);
+        match action {
+            config::WindowAction::Float if !is_floating => {
+                self.restore_snap_for_window(wid);
+                let rect =
+                    float_rect.unwrap_or_else(|| self.default_centered_floating_rect(monitor_id));
+                if let Some(workspace) = self
+                    .workspaces
+                    .get_mut(&monitor_id)
+                    .and_then(|v| v.get_mut(ws_idx))
+                {
+                    if workspace.remove_window(wid).is_ok() {
+                        workspace.reconcile_scroll_bounds(viewport_width);
                     }
+                    let _ = workspace.add_floating(wid, rect);
+                    info!("Rule change: moved window {} to floating", wid);
                 }
-                config::WindowAction::Tile if is_floating => {
-                    if let Some(workspace) = self
-                        .workspaces
-                        .get_mut(&monitor_id)
-                        .and_then(|v| v.get_mut(ws_idx))
-                    {
-                        workspace.unfloat_window(wid);
-                        self.disable_snap_for_window(wid);
-                        info!("Rule change: moved window {} to tiled", wid);
-                    }
-                }
-                config::WindowAction::Ignore => {
-                    self.restore_snap_for_window(wid);
-                    if let Some(workspace) = self
-                        .workspaces
-                        .get_mut(&monitor_id)
-                        .and_then(|v| v.get_mut(ws_idx))
-                    {
-                        if is_floating {
-                            workspace.remove_floating(wid);
-                        } else if workspace.remove_window(wid).is_ok() {
-                            workspace.reconcile_scroll_bounds(viewport_width);
-                        }
-                        self.window_managed_at.remove(&wid);
-                        self.window_last_maximized_at.remove(&wid);
-                        self.take_managed_lifetime_token(wid);
-                        info!("Rule change: unmanaged window {} (ignore)", wid);
-                    }
-                }
-                _ => {}
             }
+            config::WindowAction::Tile if is_floating => {
+                if let Some(workspace) = self
+                    .workspaces
+                    .get_mut(&monitor_id)
+                    .and_then(|v| v.get_mut(ws_idx))
+                {
+                    workspace.unfloat_window(wid);
+                    self.disable_snap_for_window(wid);
+                    info!("Rule change: moved window {} to tiled", wid);
+                }
+            }
+            config::WindowAction::Ignore => {
+                self.restore_snap_for_window(wid);
+                if let Some(workspace) = self
+                    .workspaces
+                    .get_mut(&monitor_id)
+                    .and_then(|v| v.get_mut(ws_idx))
+                {
+                    if is_floating {
+                        workspace.remove_floating(wid);
+                    } else if workspace.remove_window(wid).is_ok() {
+                        workspace.reconcile_scroll_bounds(viewport_width);
+                    }
+                    self.window_managed_at.remove(&wid);
+                    self.window_last_maximized_at.remove(&wid);
+                    self.take_managed_lifetime_token(wid);
+                    info!("Rule change: unmanaged window {} (ignore)", wid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn track_late_title(
+        &mut self,
+        win_info: &WindowInfo,
+        executable: &str,
+        action: config::WindowAction,
+        kind: AdmissionKind,
+        recreated_slot: &Option<crate::recreated_window_slot::RecreatedWindowSlot>,
+    ) {
+        if kind != AdmissionKind::Automatic || recreated_slot.is_some() {
+            return;
+        }
+        let eligible = self.compiled_rules.iter().any(|r| {
+            r.title_regex.is_some()
+                && !r.has_size_condition()
+                && r.class_regex
+                    .as_ref()
+                    .is_none_or(|re| re.is_match(&win_info.class_name))
+                && r.match_executable
+                    .as_ref()
+                    .is_none_or(|exe| executable.eq_ignore_ascii_case(exe))
+        });
+        if eligible {
+            self.late_title_rule_windows.insert(
+                win_info.hwnd,
+                LateTitleRuleWindow {
+                    title: win_info.title.clone(),
+                    action,
+                    opening_rect: win_info.rect,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn apply_late_title_rule(&mut self, hwnd: u64) {
+        let Some(record) = self.late_title_rule_windows.get(&hwnd).cloned() else {
+            return;
+        };
+        if !self
+            .window_managed_at
+            .get(&hwnd)
+            .is_some_and(|managed_at| managed_at.elapsed() < LATE_TITLE_RULE_WINDOW)
+        {
+            self.late_title_rule_windows.remove(&hwnd);
+            return;
+        }
+        if self.managed_lifetime_replaced(hwnd)
+            || self.drag_state.as_ref().is_some_and(|d| d.hwnd == hwnd)
+            || self.resize_hwnd == Some(hwnd)
+            || self.scratchpad.is_some_and(|pad| pad.window_id == hwnd)
+        {
+            return;
+        }
+        let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) else {
+            return;
+        };
+        let Some(workspace) = self.workspaces.get(&monitor_id).and_then(|v| v.get(ws_idx)) else {
+            return;
+        };
+        if workspace.is_minimized(hwnd) {
+            return;
+        }
+        let is_floating = workspace.is_floating(hwnd);
+        if is_floating != matches!(record.action, config::WindowAction::Float) {
+            return;
+        }
+        let previous_focused_tile = workspace.focused_window();
+        let Some(win_info) = self.lookup_window_info(hwnd) else {
+            return;
+        };
+        if win_info.title == record.title {
+            return;
+        }
+        let executable = get_process_executable(win_info.process_id).unwrap_or_default();
+        let Some(rule) =
+            self.matched_rule(&win_info.class_name, &win_info.title, &executable, None)
+        else {
+            return;
+        };
+        if rule.title_regex.is_none() || rule.action == record.action {
+            return;
+        }
+        let action = rule.action;
+        self.late_title_rule_windows.remove(&hwnd);
+
+        let float_rect = (action == config::WindowAction::Float).then(|| {
+            let mut opening_info = win_info;
+            opening_info.rect = record.opening_rect;
+            self.floating_rect_for_admission(&opening_info, &executable, monitor_id, true, None)
+        });
+        self.apply_window_rule_transition(
+            hwnd,
+            monitor_id,
+            ws_idx,
+            action,
+            is_floating,
+            float_rect,
+        );
+        match action {
+            config::WindowAction::Ignore => {
+                // Keep an in-flight opening animation from resyncing focus to a neighbor on landing.
+                if let Some(ref mut transition) = self.layout_transition {
+                    transition.suppress_landing_focus_resync = true;
+                }
+                if let Err(error) = self.restore_unmanaged_geometry(hwnd) {
+                    warn!(
+                        "Failed to restore geometry for late-ignored window {}: {}",
+                        hwnd, error
+                    );
+                }
+                self.release_unmanaged_native_state(hwnd);
+            }
+            config::WindowAction::Tile if self.previous_focused_hwnd != Some(hwnd) => {
+                if let Some(prev) = previous_focused_tile.filter(|&prev| prev != hwnd) {
+                    if let Some(workspace) = self
+                        .workspaces
+                        .get_mut(&monitor_id)
+                        .and_then(|v| v.get_mut(ws_idx))
+                    {
+                        let _ = workspace.focus_window(prev);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let viewport_width = self.viewport_width_for(monitor_id);
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor_id)
+            .and_then(|v| v.get_mut(ws_idx))
+        {
+            workspace.ensure_focused_visible_animated(viewport_width);
+        }
+        if let Err(error) = self.apply_layout() {
+            warn!(
+                "Failed to apply layout after late title rule for window {}: {}",
+                hwnd, error
+            );
         }
     }
 
@@ -219,6 +365,7 @@ impl AppState {
         executable: &str,
         monitor_id: MonitorId,
         use_preferred_monitor: bool,
+        size: Option<(i32, i32)>,
     ) -> Rect {
         let mut rect = self.get_floating_rect_from_rules(
             &window.class_name,
@@ -226,15 +373,10 @@ impl AppState {
             executable,
             &window.rect,
             Some(monitor_id),
-            Some(self.window_rule_size(&window.rect)),
+            size,
         );
         let positioned_by_rule = self
-            .matched_rule(
-                &window.class_name,
-                &window.title,
-                executable,
-                Some(self.window_rule_size(&window.rect)),
-            )
+            .matched_rule(&window.class_name, &window.title, executable, size)
             .is_some_and(|rule| {
                 rule.action == config::WindowAction::Float && (rule.x.is_some() || rule.y.is_some())
             });

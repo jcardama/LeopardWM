@@ -771,6 +771,8 @@ impl AppState {
             WindowEvent::TitleChanged(hwnd) => {
                 if self.size_ignored_windows.remove(&hwnd) {
                     self.try_admit_window_at(hwnd, AdmissionKind::Automatic, None);
+                } else {
+                    self.apply_late_title_rule(hwnd);
                 }
                 // Background title churn should not redraw strips. Labels are read from
                 // lookup_window_info, so the event need not carry the new title.
@@ -1348,7 +1350,7 @@ impl AppState {
         outcome
     }
 
-    fn default_centered_floating_rect(
+    pub(crate) fn default_centered_floating_rect(
         &self,
         monitor_id: leopardwm_platform_win32::MonitorId,
     ) -> Rect {
@@ -1554,6 +1556,7 @@ impl AppState {
                     &executable,
                     monitor_id,
                     recreated_slot.is_none() && preferred_monitor.is_some(),
+                    Some(self.window_rule_size(&win_info.rect)),
                 )
             });
             let default_float_rect = self.default_centered_floating_rect(monitor_id);
@@ -1686,6 +1689,7 @@ impl AppState {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     }
                     self.record_managed_lifetime(hwnd, admitted_at_event_ms);
+                    self.track_late_title(&win_info, &executable, action, kind, &recreated_slot);
                     if skip_reveal {
                         let event_time =
                             admitted_at_event_ms.unwrap_or_else(|| self.event_time_now_ms());

@@ -178,6 +178,9 @@ pub(crate) const CROSSFADE_BARRIER_MAX_AGE: Duration = Duration::from_secs(2);
 /// transient (e.g., Electron notification popups) and suppressed on re-creation.
 /// Windows managed longer (e.g., close-to-tray apps) are allowed to re-tile.
 pub(crate) const TRANSIENT_WINDOW_THRESHOLD: Duration = Duration::from_secs(30);
+/// Window after automatic admission during which a title change may apply a
+/// late `match_title` rule action.
+pub(crate) const LATE_TITLE_RULE_WINDOW: Duration = Duration::from_secs(5);
 /// How long transient window HWNDs stay in the suppression list before expiring.
 pub(crate) const RECENTLY_HIDDEN_TTL: Duration = Duration::from_secs(300);
 // Startup cloaks are brief; older records can be revealed by a desktop switch.
@@ -291,6 +294,13 @@ pub(crate) fn derive_native_swipe_status(
     } else {
         NativeSwipeStatus::Active
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LateTitleRuleWindow {
+    pub(crate) title: String,
+    pub(crate) action: config::WindowAction,
+    pub(crate) opening_rect: Rect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -768,6 +778,7 @@ pub(crate) struct AppState {
     /// distinguish transient popups (managed briefly) from real windows
     /// (managed for a long time, e.g., close-to-tray apps).
     pub(crate) window_managed_at: HashMap<u64, std::time::Instant>,
+    pub(crate) late_title_rule_windows: HashMap<u64, LateTitleRuleWindow>,
     pub(crate) left_insert_focus_reveal_guards: HashMap<u64, LeftInsertFocusRevealGuard>,
     pub(crate) pending_maximized_admission_restores: HashSet<u64>,
     pub(crate) defocused_maximized_restore_attempts: HashSet<u64>,
@@ -1331,6 +1342,7 @@ impl AppState {
             move_origins: HashMap::new(),
             stashed_monitor_layouts: HashMap::new(),
             window_managed_at: HashMap::new(),
+            late_title_rule_windows: HashMap::new(),
             left_insert_focus_reveal_guards: HashMap::new(),
             pending_maximized_admission_restores: HashSet::new(),
             defocused_maximized_restore_attempts: HashSet::new(),
