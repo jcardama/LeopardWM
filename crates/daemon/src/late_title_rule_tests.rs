@@ -106,6 +106,14 @@ fn tiled_to_float_uses_rule_geometry_or_opening_rect() {
             title_rule("^Popup$", WindowAction::Float),
             OPENING_RECT,
         ),
+        (
+            "size_conditioned_opening_rect",
+            WindowRule {
+                match_max_width: Some(900),
+                ..title_rule("^Popup$", WindowAction::Float)
+            },
+            OPENING_RECT,
+        ),
     ];
 
     for (name, rule, expected) in cases {
@@ -120,6 +128,9 @@ fn tiled_to_float_uses_rule_geometry_or_opening_rect() {
             .unwrap()
             .rect;
         assert_ne!(column_rect, OPENING_RECT, "{name}: column rect must differ");
+        // Move and enlarge past match_max_width after admission so both
+        // opening_rect position/size and opening_size matching are exercised.
+        state.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(400, 300, 1000, 800);
 
         rename(&mut state, 10, "Popup");
         let ws = state.focused_workspace().unwrap();
@@ -129,6 +140,51 @@ fn tiled_to_float_uses_rule_geometry_or_opening_rect() {
         );
         assert_eq!(floating_rect(&state, 10), expected, "{name}");
     }
+}
+
+#[test]
+fn size_conditioned_title_rule_respects_first_match_and_opening_size() {
+    let mut geometry = state_with_rules(vec![
+        WindowRule {
+            match_max_width: Some(800),
+            width: Some(420),
+            height: Some(310),
+            ..title_rule("^Popup$", WindowAction::Float)
+        },
+        WindowRule {
+            width: Some(650),
+            height: Some(500),
+            ..title_rule("^Popup$", WindowAction::Float)
+        },
+    ]);
+    admit(&mut geometry, 10, "Loading", OPENING_RECT);
+    geometry.injected_window_info.get_mut(&10).unwrap().rect = Rect::new(400, 300, 1000, 800);
+    rename(&mut geometry, 10, "Popup");
+    assert!(geometry.focused_workspace().unwrap().is_floating(10));
+    assert_eq!(
+        floating_rect(&geometry, 10),
+        Rect::new(OPENING_RECT.x, OPENING_RECT.y, 420, 310)
+    );
+
+    let mut non_title_above = state_with_rules(vec![
+        WindowRule {
+            match_class: Some(format!("^{CLASS}$")),
+            match_max_width: Some(900),
+            action: WindowAction::Float,
+            ..Default::default()
+        },
+        title_rule("^Popup$", WindowAction::Ignore),
+    ]);
+    admit(&mut non_title_above, 20, "Loading", OPENING_RECT);
+    assert!(non_title_above.focused_workspace().unwrap().is_floating(20));
+    non_title_above
+        .injected_window_info
+        .get_mut(&20)
+        .unwrap()
+        .rect = Rect::new(400, 300, 1200, 800);
+    rename(&mut non_title_above, 20, "Popup");
+    assert!(non_title_above.find_window_workspace(20).is_some());
+    assert!(non_title_above.focused_workspace().unwrap().is_floating(20));
 }
 
 fn animated_state_with_rules(rules: Vec<WindowRule>) -> AppState {
@@ -734,4 +790,131 @@ fn startup_explicit_readmit_and_restored_slot_get_no_late_check() {
     admit(&mut restored, 31, "Loading", OPENING_RECT);
     rename(&mut restored, 31, "Popup");
     assert!(!restored.focused_workspace().unwrap().is_floating(31));
+}
+
+fn set_window_title(hwnd: u64, title: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+
+    let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe { SetWindowTextW(HWND(hwnd as usize as *mut _), PCWSTR(wide.as_ptr())).unwrap() };
+}
+
+#[test]
+fn late_ignore_restores_or_preserves_real_window_geometry() {
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::late_ignore_restores_or_preserves_real_window_geometry",
+    ) {
+        return;
+    }
+    let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+    let window = crate::tests::display_change_regression::ConsoleWindow::spawn();
+    let hwnd = window.window_id;
+    let token = leopardwm_platform_win32::stamp_managed_lifetime_token(hwnd).unwrap();
+    let primary = leopardwm_platform_win32::get_primary_monitor().unwrap();
+    let area = primary.work_area;
+    let opening = Rect::new(area.x + 80, area.y + 60, 480, 320);
+    let visible = Rect::new(area.x + 24, area.y + 24, opening.width, opening.height);
+    let scrolled = Rect::new(primary.rect.x - 360 - 20, opening.y, 360, 260);
+    let off_all = Rect::new(primary.rect.right() + 2000, primary.rect.y + 100, 500, 360);
+    let console_ignore = WindowRule {
+        match_class: Some("^ConsoleWindowClass$".into()),
+        match_title: Some("^Hidden$".into()),
+        action: WindowAction::Ignore,
+        ..Default::default()
+    };
+
+    for (name, parked, target_pos, opening_override) in [
+        ("scrolled_off", false, scrolled, None),
+        ("parked", true, opening, None),
+        ("visible", false, visible, None),
+        ("fallback_parked", true, opening, Some(off_all)),
+        ("fallback_scrolled", false, scrolled, Some(off_all)),
+    ] {
+        set_window_title(hwnd, "Command Prompt");
+        leopardwm_platform_win32::position_window(hwnd, opening).unwrap();
+        let actual_opening = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+        let mut state = AppState::new_with_config(
+            Config {
+                window_rules: vec![console_ignore.clone()],
+                ..Default::default()
+            },
+            vec![primary.clone()],
+        );
+        state.reduce_motion = true;
+        state.paused = false;
+        state.injected_apply_placements_behavior = Some(
+            crate::state::TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO),
+        );
+        state.next_injected_lifetime_token = token;
+        state.handle_window_event(WindowEvent::Created(hwnd, 0));
+        assert!(state.find_window_workspace(hwnd).is_some(), "{name}");
+        assert_eq!(
+            state.late_title_rule_windows[&hwnd].opening_rect, actual_opening,
+            "{name}"
+        );
+
+        if parked {
+            leopardwm_platform_win32::move_window_offscreen(hwnd).unwrap();
+        } else {
+            leopardwm_platform_win32::position_window(hwnd, target_pos).unwrap();
+        }
+        let before_chrome = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+        let before_visible = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        if parked {
+            assert!(
+                leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
+                "{name}"
+            );
+        } else if target_pos == scrolled {
+            assert!(!before_visible.intersects(&primary.rect), "{name}");
+            assert!(
+                !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
+                "{name}"
+            );
+        }
+        let expected = if let Some(off_rect) = opening_override {
+            state
+                .late_title_rule_windows
+                .get_mut(&hwnd)
+                .unwrap()
+                .opening_rect = off_rect;
+            Rect::new(area.x, area.y, before_chrome.width, before_chrome.height)
+        } else if target_pos == visible {
+            before_chrome
+        } else {
+            actual_opening
+        };
+
+        set_window_title(hwnd, "Hidden");
+        state.handle_window_event(WindowEvent::TitleChanged(hwnd));
+
+        assert!(state.find_window_workspace(hwnd).is_none(), "{name}");
+        assert_eq!(
+            leopardwm_platform_win32::get_window_chrome_rect(hwnd),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn late_ignore_restore_failure_keeps_window_managed_and_requests_reapply() {
+    let mut state = state_with_rules(vec![title_rule("^Hidden$", WindowAction::Ignore)]);
+    state.paused = false;
+    state.injected_apply_placements_behavior = Some(
+        crate::state::TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO),
+    );
+    admit(&mut state, 0, "Loading", OPENING_RECT);
+    state.injected_window_info.get_mut(&0).unwrap().rect = Rect::new(-1000, 80, 740, 520);
+    let applies_before = state.layout_apply_count;
+
+    rename(&mut state, 0, "Hidden");
+
+    assert!(state.find_window_workspace(0).is_some());
+    assert!(state.late_title_rule_windows.contains_key(&0));
+    assert!(state.pending_idle_layout_reapply);
+    assert_eq!(state.layout_apply_count, applies_before + 1);
+    assert_eq!(state.idle_layout_reapply_failures, 1);
 }

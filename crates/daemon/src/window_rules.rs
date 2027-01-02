@@ -166,7 +166,6 @@ impl AppState {
         }
         let eligible = self.compiled_rules.iter().any(|r| {
             r.title_regex.is_some()
-                && !r.has_size_condition()
                 && r.class_regex
                     .as_ref()
                     .is_none_or(|re| re.is_match(&win_info.class_name))
@@ -226,9 +225,13 @@ impl AppState {
             return;
         }
         let executable = get_process_executable(win_info.process_id).unwrap_or_default();
-        let Some(rule) =
-            self.matched_rule(&win_info.class_name, &win_info.title, &executable, None)
-        else {
+        let opening_size = Some(self.window_rule_size(&record.opening_rect));
+        let Some(rule) = self.matched_rule(
+            &win_info.class_name,
+            &win_info.title,
+            &executable,
+            opening_size,
+        ) else {
             return;
         };
         if rule.title_regex.is_none() || rule.action == record.action {
@@ -250,13 +253,28 @@ impl AppState {
                 self.request_idle_layout_reapply();
                 return;
             }
+            if let Err(error) = self.restore_late_ignored_window_geometry(hwnd, record.opening_rect)
+            {
+                warn!(
+                    "Window {} remains managed after late ignore geometry restore failed: {}",
+                    hwnd, error
+                );
+                self.request_idle_layout_reapply();
+                return;
+            }
         }
         self.late_title_rule_windows.remove(&hwnd);
 
         let float_rect = (action == config::WindowAction::Float).then(|| {
             let mut opening_info = win_info;
             opening_info.rect = record.opening_rect;
-            self.floating_rect_for_admission(&opening_info, &executable, monitor_id, true, None)
+            self.floating_rect_for_admission(
+                &opening_info,
+                &executable,
+                monitor_id,
+                true,
+                opening_size,
+            )
         });
         let snapshot = self.snapshot_layout();
         self.apply_window_rule_transition(
@@ -269,12 +287,6 @@ impl AppState {
         );
         match action {
             config::WindowAction::Ignore => {
-                if let Err(error) = self.restore_unmanaged_geometry(hwnd) {
-                    warn!(
-                        "Failed to restore geometry for late-ignored window {}: {}",
-                        hwnd, error
-                    );
-                }
                 self.release_unmanaged_native_state(hwnd);
             }
             config::WindowAction::Tile if self.previous_focused_hwnd != Some(hwnd) => {
@@ -303,6 +315,54 @@ impl AppState {
                 "Failed to apply layout after late title rule for window {}: {}",
                 hwnd, error
             );
+        }
+    }
+
+    fn rect_on_any_monitor(&self, rect: &Rect) -> bool {
+        self.monitors
+            .values()
+            .any(|monitor| rect.intersects(&monitor.rect))
+    }
+
+    fn restore_late_ignored_window_geometry(
+        &mut self,
+        hwnd: u64,
+        opening_rect: Rect,
+    ) -> Result<(), String> {
+        let current_visible = self
+            .lookup_visible_rect(hwnd)
+            .ok_or_else(|| format!("window {hwnd} rect unavailable for geometry restore"))?;
+        if self.monitors.is_empty() || self.rect_on_any_monitor(&current_visible) {
+            return self.restore_unmanaged_geometry(hwnd);
+        }
+
+        let target = if self.rect_on_any_monitor(&opening_rect) {
+            opening_rect
+        } else {
+            let primary_work_area = self
+                .monitors
+                .values()
+                .find(|monitor| monitor.is_primary)
+                .map(|monitor| monitor.work_area)
+                .or_else(|| {
+                    leopardwm_platform_win32::get_primary_monitor()
+                        .ok()
+                        .map(|monitor| monitor.work_area)
+                })
+                .ok_or_else(|| "no primary monitor available for fallback restore".to_string())?;
+            let current_chrome =
+                leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap_or(current_visible);
+            leopardwm_platform_win32::compute_restore_rect_from_offscreen(
+                &current_chrome,
+                &primary_work_area,
+            )
+        };
+        let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
+        match leopardwm_platform_win32::position_window_with_identity(hwnd, target, expected_token)
+        {
+            Ok(leopardwm_platform_win32::PositionOutcome::Positioned) => Ok(()),
+            Ok(outcome) => Err(format!("geometry restore did not complete ({outcome:?})")),
+            Err(error) => Err(error.to_string()),
         }
     }
 

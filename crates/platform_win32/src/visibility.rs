@@ -272,7 +272,7 @@ pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error
     position_window_with_identity(window_id, rect, None).map(|_| ())
 }
 
-fn compute_restore_rect_from_offscreen(current_rect: &Rect, work_area: &Rect) -> Rect {
+pub fn compute_restore_rect_from_offscreen(current_rect: &Rect, work_area: &Rect) -> Rect {
     let max_width = work_area.width.max(1);
     let max_height = work_area.height.max(1);
     let width = current_rect.width.max(1).min(max_width);
