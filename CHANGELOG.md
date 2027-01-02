@@ -6,6 +6,7 @@ All notable changes to LeopardWM will be documented in this file.
 
 ### Fixes
 
+- **Adding an ignore rule no longer leaves a window out of sight.** When a config reload or a Settings save starts to ignore a window that is scrolled away or on another workspace, the window now comes back on screen.
 - **Window rules with `match_title` can now float, tile or ignore a window whose app sets its title just after it opens**, such as browser pop-ups. (#281)
 - **The focus border now stays above the focused window after keyboard focus switches and late foreground raises** instead of starting behind it until another event updates z-order. (#283)
 - **All LeopardWM programs now show `LeopardWM` as their product name** in the file properties instead of internal names such as `leopardwm-daemon`.

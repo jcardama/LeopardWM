@@ -943,3 +943,346 @@ fn late_ignore_restore_failure_keeps_window_managed_and_requests_reapply() {
     assert_eq!(state.layout_apply_count, applies_before + 1);
     assert_eq!(state.idle_layout_reapply_failures, 1);
 }
+
+#[test]
+fn reload_ignore_restores_or_preserves_real_window_geometry() {
+    use std::sync::atomic::Ordering;
+
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::reload_ignore_restores_or_preserves_real_window_geometry",
+    ) {
+        return;
+    }
+    let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+    let window = crate::tests::display_change_regression::ConsoleWindow::spawn();
+    let hwnd = window.window_id;
+    let token = leopardwm_platform_win32::stamp_managed_lifetime_token(hwnd).unwrap();
+    let primary = leopardwm_platform_win32::get_primary_monitor().unwrap();
+    let area = primary.work_area;
+    let opening = Rect::new(area.x + 80, area.y + 60, 480, 320);
+    let visible = Rect::new(area.x + 24, area.y + 24, opening.width, opening.height);
+    let scrolled = Rect::new(primary.rect.x - 360 - 20, opening.y, 360, 260);
+    let behind_side_taskbar = Rect::new(primary.rect.x, opening.y, 240, 260);
+    let mut side_taskbar_primary = primary.clone();
+    side_taskbar_primary.work_area.x = behind_side_taskbar.right();
+    side_taskbar_primary.work_area.width =
+        primary.work_area.right() - side_taskbar_primary.work_area.x;
+    let mut secondary = primary.clone();
+    secondary.id = primary.id + 1;
+    secondary.is_primary = false;
+    secondary.device_name = "DISPLAY2".into();
+    secondary.work_area = Rect::new(
+        area.x + 240,
+        area.y + 120,
+        (area.width - 240).max(400),
+        (area.height - 120).max(300),
+    );
+    let console_ignore = WindowRule {
+        match_class: Some("^ConsoleWindowClass$".into()),
+        match_title: Some("^Hidden$".into()),
+        action: WindowAction::Ignore,
+        ..Default::default()
+    };
+
+    enum Case {
+        ScrolledOffManagedMonitor,
+        ParkedInactiveWorkspace,
+        BehindSideTaskbar,
+        Visible,
+        ManagedMonitorGoneFallbackToPrimary,
+    }
+
+    for (name, case) in [
+        (
+            "scrolled_off_managed_monitor",
+            Case::ScrolledOffManagedMonitor,
+        ),
+        ("parked_inactive_workspace", Case::ParkedInactiveWorkspace),
+        ("behind_side_taskbar", Case::BehindSideTaskbar),
+        ("visible", Case::Visible),
+        (
+            "managed_monitor_gone_fallback_to_primary",
+            Case::ManagedMonitorGoneFallbackToPrimary,
+        ),
+    ] {
+        set_window_title(hwnd, "Hidden");
+        leopardwm_platform_win32::position_window(hwnd, opening).unwrap();
+        let (monitors, target_monitor_id, target_ws_idx, target_work_area, disconnect_monitor) =
+            match case {
+                Case::ScrolledOffManagedMonitor | Case::ParkedInactiveWorkspace => (
+                    vec![primary.clone(), secondary.clone()],
+                    secondary.id,
+                    usize::from(matches!(case, Case::ParkedInactiveWorkspace)),
+                    secondary.work_area,
+                    false,
+                ),
+                Case::BehindSideTaskbar => (
+                    vec![side_taskbar_primary.clone()],
+                    side_taskbar_primary.id,
+                    0,
+                    side_taskbar_primary.work_area,
+                    false,
+                ),
+                Case::Visible => (
+                    vec![primary.clone()],
+                    primary.id,
+                    0,
+                    primary.work_area,
+                    false,
+                ),
+                Case::ManagedMonitorGoneFallbackToPrimary => (
+                    vec![primary.clone(), secondary.clone()],
+                    secondary.id,
+                    0,
+                    primary.work_area,
+                    true,
+                ),
+            };
+        let mut state = AppState::new_with_config(Config::default(), monitors);
+        state.reduce_motion = true;
+        state.paused = false;
+        state.ensure_workspace_exists(target_monitor_id, target_ws_idx + 1);
+        state
+            .workspaces
+            .get_mut(&target_monitor_id)
+            .unwrap()
+            .get_mut(target_ws_idx)
+            .unwrap()
+            .insert_window(hwnd, None)
+            .unwrap();
+        if disconnect_monitor {
+            state.monitors.remove(&target_monitor_id);
+        }
+        state.managed_lifetime_tokens.insert(hwnd, token);
+        state.snap_disabled_hwnds.insert(hwnd);
+        state.previous_focused_hwnd = Some(hwnd);
+
+        match case {
+            Case::ScrolledOffManagedMonitor => {
+                leopardwm_platform_win32::position_window(hwnd, scrolled).unwrap();
+            }
+            Case::ParkedInactiveWorkspace | Case::ManagedMonitorGoneFallbackToPrimary => {
+                leopardwm_platform_win32::move_window_offscreen(hwnd).unwrap();
+            }
+            Case::BehindSideTaskbar => {
+                leopardwm_platform_win32::position_window(hwnd, behind_side_taskbar).unwrap();
+            }
+            Case::Visible => {
+                leopardwm_platform_win32::position_window(hwnd, visible).unwrap();
+            }
+        }
+        let before_chrome = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+        let before_visible = leopardwm_platform_win32::get_window_visible_rect(hwnd).unwrap();
+        match case {
+            Case::ScrolledOffManagedMonitor => {
+                assert!(!before_visible.intersects(&primary.rect), "{name}");
+                assert!(
+                    !leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
+                    "{name}"
+                );
+            }
+            Case::ParkedInactiveWorkspace | Case::ManagedMonitorGoneFallbackToPrimary => {
+                assert!(
+                    leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&before_chrome),
+                    "{name}"
+                );
+            }
+            Case::BehindSideTaskbar => {
+                assert!(
+                    before_visible.intersects(&side_taskbar_primary.rect),
+                    "{name}"
+                );
+                assert!(
+                    !before_visible.intersects(&side_taskbar_primary.work_area),
+                    "{name}"
+                );
+            }
+            Case::Visible => {
+                assert!(before_visible.intersects(&primary.work_area), "{name}");
+            }
+        }
+        let expected = match case {
+            Case::Visible => before_chrome,
+            _ => leopardwm_platform_win32::compute_restore_rect_from_offscreen(
+                &before_chrome,
+                &target_work_area,
+            ),
+        };
+        let invalidations_before = state.physical_invalidation_id.load(Ordering::SeqCst);
+
+        let mut next_config = state.config.clone();
+        next_config.window_rules = vec![console_ignore.clone()];
+        state.apply_config(next_config);
+
+        assert!(state.find_window_workspace(hwnd).is_none(), "{name}");
+        // One bump from the drain, plus one from clear_physical_window_state on the ignored window.
+        assert_eq!(
+            state.physical_invalidation_id.load(Ordering::SeqCst),
+            invalidations_before + 2,
+            "{name}: drain must run exactly once"
+        );
+        assert_eq!(
+            state.injected_native_uncloak_count.load(Ordering::Relaxed),
+            1,
+            "{name}: reload ignore must release native state"
+        );
+        assert!(!state.snap_disabled_hwnds.contains(&hwnd), "{name}");
+        assert!(!state.managed_lifetime_tokens.contains_key(&hwnd), "{name}");
+        assert_eq!(state.previous_focused_hwnd, None, "{name}");
+        assert_eq!(
+            leopardwm_platform_win32::get_window_chrome_rect(hwnd),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn reload_ignore_isolates_restore_failure_and_drains_once() {
+    use std::sync::atomic::Ordering;
+
+    if crate::tests::run_in_placement_test_process(
+        "late_title_rule_tests::reload_ignore_isolates_restore_failure_and_drains_once",
+    ) {
+        return;
+    }
+    let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+    let window = crate::tests::display_change_regression::ConsoleWindow::spawn();
+    let hwnd = window.window_id;
+    let token = leopardwm_platform_win32::stamp_managed_lifetime_token(hwnd).unwrap();
+    let primary = leopardwm_platform_win32::get_primary_monitor().unwrap();
+    let area = primary.work_area;
+    let opening = Rect::new(area.x + 80, area.y + 60, 480, 320);
+
+    set_window_title(hwnd, "Hidden");
+    leopardwm_platform_win32::position_window(hwnd, opening).unwrap();
+    leopardwm_platform_win32::move_window_offscreen(hwnd).unwrap();
+    let before_chrome = leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap();
+    assert!(leopardwm_platform_win32::is_move_offscreen_sentinel_rect(
+        &before_chrome
+    ));
+
+    let mut state = AppState::new_with_config(Config::default(), vec![primary.clone()]);
+    state.reduce_motion = true;
+    state.paused = false;
+    state.injected_apply_placements_behavior = Some(
+        crate::state::TestApplyPlacementsBehavior::SleepAndFail(Duration::ZERO),
+    );
+    state
+        .injected_window_info
+        .insert(0, make_info(0, "Hidden", Rect::new(-1000, 80, 740, 520)));
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(0, None).unwrap();
+    ws.insert_window(hwnd, None).unwrap();
+    state.managed_lifetime_tokens.insert(hwnd, token);
+
+    let invalidations_before = state.physical_invalidation_id.load(Ordering::SeqCst);
+    let mut next_config = state.config.clone();
+    next_config.window_rules = vec![
+        WindowRule {
+            match_class: Some(format!("^{CLASS}$")),
+            match_title: Some("^Hidden$".into()),
+            action: WindowAction::Ignore,
+            ..Default::default()
+        },
+        WindowRule {
+            match_class: Some("^ConsoleWindowClass$".into()),
+            match_title: Some("^Hidden$".into()),
+            action: WindowAction::Ignore,
+            ..Default::default()
+        },
+    ];
+    state.apply_config(next_config);
+
+    // One bump from the single drain, plus one from clear_physical_window_state on the ignored window.
+    assert_eq!(
+        state.physical_invalidation_id.load(Ordering::SeqCst),
+        invalidations_before + 2,
+        "drain must run once even when two windows are ignored"
+    );
+    assert!(
+        state.find_window_workspace(0).is_some(),
+        "unmovable window must stay managed"
+    );
+    assert!(
+        state.find_window_workspace(hwnd).is_none(),
+        "movable window must still be ignored"
+    );
+    assert_eq!(
+        state.injected_native_uncloak_count.load(Ordering::Relaxed),
+        1,
+        "only the ignored window must release native state"
+    );
+    assert!(state.pending_idle_layout_reapply);
+    let expected = leopardwm_platform_win32::compute_restore_rect_from_offscreen(
+        &before_chrome,
+        &primary.work_area,
+    );
+    assert_eq!(
+        leopardwm_platform_win32::get_window_chrome_rect(hwnd),
+        Some(expected)
+    );
+}
+
+#[test]
+fn reload_ignore_skips_ignore_on_drain_failure_and_skips_drain_without_ignore() {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
+    let mut state = state_with_rules(vec![]);
+    state.paused = false;
+    admit(&mut state, 10, "IgnoreMe", OPENING_RECT);
+    admit(&mut state, 20, "FloatMe", OPENING_RECT);
+    let (finish_tx, finish_rx) = mpsc::channel();
+    state
+        .pending_apply_workers
+        .push(std::thread::spawn(move || {
+            let _ = finish_rx.recv();
+        }));
+
+    let invalidations_before = state.physical_invalidation_id.load(Ordering::SeqCst);
+    let mut float_only = state.config.clone();
+    float_only.window_rules = vec![title_rule("^FloatMe$", WindowAction::Float)];
+    state.apply_config(float_only);
+
+    assert_eq!(
+        state.physical_invalidation_id.load(Ordering::SeqCst),
+        invalidations_before,
+        "reload without ignore transitions must not drain"
+    );
+    assert!(state.focused_workspace().unwrap().is_floating(20));
+
+    let mut ignore_and_tile = state.config.clone();
+    ignore_and_tile.window_rules = vec![
+        title_rule("^IgnoreMe$", WindowAction::Ignore),
+        title_rule("^FloatMe$", WindowAction::Tile),
+    ];
+    state.apply_config(ignore_and_tile);
+
+    assert_eq!(
+        state.physical_invalidation_id.load(Ordering::SeqCst),
+        invalidations_before + 1,
+        "reload with ignore transition must drain once"
+    );
+    assert!(
+        state.find_window_workspace(10).is_some(),
+        "ignore transition must be skipped when drain fails"
+    );
+    assert_eq!(
+        state.injected_native_uncloak_count.load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        !state.focused_workspace().unwrap().is_floating(20),
+        "non-ignore transition must still apply when ignore drain fails"
+    );
+    assert!(state.pending_idle_layout_reapply);
+
+    finish_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.pending_apply_workers[0].is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    state.reap_finished_pending_apply_workers();
+}

@@ -81,7 +81,41 @@ impl AppState {
             })
             .collect();
 
+        let has_ignore = transitions
+            .iter()
+            .any(|(_, _, _, action, _)| *action == config::WindowAction::Ignore);
+        let ignore_drain_ok = if has_ignore {
+            match self.drain_before_rule_ignore() {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(
+                        "Windows remain managed after reload ignore rule drain failed: {}",
+                        error
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let mut needs_idle_reapply = !ignore_drain_ok;
+
         for (wid, monitor_id, ws_idx, action, is_floating) in transitions {
+            if action == config::WindowAction::Ignore {
+                if !ignore_drain_ok {
+                    continue;
+                }
+                if let Err(error) =
+                    self.restore_ignored_window_geometry(wid, Some(monitor_id), None)
+                {
+                    warn!(
+                        "Window {} remains managed after reload ignore geometry restore failed: {}",
+                        wid, error
+                    );
+                    needs_idle_reapply = true;
+                    continue;
+                }
+            }
             self.apply_window_rule_transition(
                 wid,
                 monitor_id,
@@ -90,6 +124,9 @@ impl AppState {
                 is_floating,
                 float_rects.get(&wid).copied(),
             );
+        }
+        if needs_idle_reapply {
+            self.request_idle_layout_reapply();
         }
     }
 
@@ -132,7 +169,6 @@ impl AppState {
                 }
             }
             config::WindowAction::Ignore => {
-                self.restore_snap_for_window(wid);
                 if let Some(workspace) = self
                     .workspaces
                     .get_mut(&monitor_id)
@@ -143,11 +179,9 @@ impl AppState {
                     } else if workspace.remove_window(wid).is_ok() {
                         workspace.reconcile_scroll_bounds(viewport_width);
                     }
-                    self.window_managed_at.remove(&wid);
-                    self.window_last_maximized_at.remove(&wid);
-                    self.take_managed_lifetime_token(wid);
                     info!("Rule change: unmanaged window {} (ignore)", wid);
                 }
+                self.release_unmanaged_native_state(wid);
             }
             _ => {}
         }
@@ -239,13 +273,7 @@ impl AppState {
         }
         let action = rule.action;
         if action == config::WindowAction::Ignore {
-            let exit_windows = self.layout_transition_exit_windows_to_park();
-            let drain_result = self.drain_pending_placement_work();
-            if !self.paused {
-                let mut owner_answers = std::collections::HashMap::new();
-                self.park_inactive_workspace_windows_with_cache(&exit_windows, &mut owner_answers);
-            }
-            if let Err(error) = drain_result {
+            if let Err(error) = self.drain_before_rule_ignore() {
                 warn!(
                     "Window {} remains managed after late ignore rule drain failed: {}",
                     hwnd, error
@@ -253,7 +281,8 @@ impl AppState {
                 self.request_idle_layout_reapply();
                 return;
             }
-            if let Err(error) = self.restore_late_ignored_window_geometry(hwnd, record.opening_rect)
+            if let Err(error) =
+                self.restore_ignored_window_geometry(hwnd, None, Some(record.opening_rect))
             {
                 warn!(
                     "Window {} remains managed after late ignore geometry restore failed: {}",
@@ -285,22 +314,16 @@ impl AppState {
             is_floating,
             float_rect,
         );
-        match action {
-            config::WindowAction::Ignore => {
-                self.release_unmanaged_native_state(hwnd);
-            }
-            config::WindowAction::Tile if self.previous_focused_hwnd != Some(hwnd) => {
-                if let Some(prev) = previous_focused_tile.filter(|&prev| prev != hwnd) {
-                    if let Some(workspace) = self
-                        .workspaces
-                        .get_mut(&monitor_id)
-                        .and_then(|v| v.get_mut(ws_idx))
-                    {
-                        let _ = workspace.focus_window(prev);
-                    }
+        if action == config::WindowAction::Tile && self.previous_focused_hwnd != Some(hwnd) {
+            if let Some(prev) = previous_focused_tile.filter(|&prev| prev != hwnd) {
+                if let Some(workspace) = self
+                    .workspaces
+                    .get_mut(&monitor_id)
+                    .and_then(|v| v.get_mut(ws_idx))
+                {
+                    let _ = workspace.focus_window(prev);
                 }
             }
-            _ => {}
         }
         let viewport_width = self.viewport_width_for(monitor_id);
         if let Some(workspace) = self
@@ -318,10 +341,21 @@ impl AppState {
         }
     }
 
-    fn restore_late_ignored_window_geometry(
+    fn drain_before_rule_ignore(&mut self) -> Result<(), String> {
+        let exit_windows = self.layout_transition_exit_windows_to_park();
+        let drain_result = self.drain_pending_placement_work();
+        if !self.paused {
+            let mut owner_answers = std::collections::HashMap::new();
+            self.park_inactive_workspace_windows_with_cache(&exit_windows, &mut owner_answers);
+        }
+        drain_result
+    }
+
+    fn restore_ignored_window_geometry(
         &mut self,
         hwnd: u64,
-        opening_rect: Rect,
+        preferred_monitor_id: Option<MonitorId>,
+        opening_rect: Option<Rect>,
     ) -> Result<(), String> {
         let current_visible = self
             .lookup_visible_rect(hwnd)
@@ -335,18 +369,22 @@ impl AppState {
             return self.restore_unmanaged_geometry(hwnd);
         }
 
-        let target = if self
-            .monitors
-            .values()
-            .any(|monitor| opening_rect.intersects(&monitor.rect))
-        {
-            opening_rect
-        } else {
-            let primary_work_area = self
-                .monitors
+        let target = if let Some(opening) = opening_rect.filter(|opening| {
+            self.monitors
                 .values()
-                .find(|monitor| monitor.is_primary)
+                .any(|monitor| opening.intersects(&monitor.rect))
+        }) {
+            opening
+        } else {
+            let work_area = preferred_monitor_id
+                .and_then(|mid| self.monitors.get(&mid))
                 .map(|monitor| monitor.work_area)
+                .or_else(|| {
+                    self.monitors
+                        .values()
+                        .find(|monitor| monitor.is_primary)
+                        .map(|monitor| monitor.work_area)
+                })
                 .or_else(|| {
                     leopardwm_platform_win32::get_primary_monitor()
                         .ok()
@@ -357,7 +395,7 @@ impl AppState {
                 leopardwm_platform_win32::get_window_chrome_rect(hwnd).unwrap_or(current_visible);
             leopardwm_platform_win32::compute_restore_rect_from_offscreen(
                 &current_chrome,
-                &primary_work_area,
+                &work_area,
             )
         };
         let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
